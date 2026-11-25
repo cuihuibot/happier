@@ -7195,6 +7195,7 @@ export const ru: TranslationStructure = {
               ttsFailed: "Не удалось воспроизвести голосовой ответ. Проверьте синтез речи в разделе Настройки → Голос.",
               voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `Для режима агента включите «${feature}» в разделе Настройки → Функции.`,
               voiceAgentUnavailable: "Голосовой агент недоступен на этом сервере.",
+              voiceAgentTargetUnsupported: "Агент этой сессии не поддерживает голосовой режим агента. Переключите голос в прямой режим в Настройки → Голос.",
               generic: "В работе голоса возникла проблема.",
           },
           a11y: {
@@ -7203,6 +7204,8 @@ export const ru: TranslationStructure = {
             clearActivity: "Очистить голосовую активность",
             bargeIn: "Перебить",
             cancelTurn: "Отменить ответ",
+            sendRecording: "Отправить запись",
+            discardRecording: "Удалить запись",
           },
         },
 
@@ -10663,6 +10666,7 @@ settingsSession: {
       "Happier нужен доступ к микрофону для голосового чата. Включите доступ к микрофону в настройках устройства.",
     microphoneAccessRequiredBrowserInstructions:
       "Разрешите доступ к микрофону в настройках браузера. Возможно, нужно нажать на значок замка в адресной строке и включить разрешение микрофона для этого сайта.",
+    microphoneAccessRequiredDesktopInstructions: "Разрешите Happier в Системных настройках → Конфиденциальность и безопасность → Микрофон и попробуйте снова.",
     openSettings: "Открыть настройки",
     developerMode: "Режим разработчика",
     developerModeEnabled: "Режим разработчика включен",

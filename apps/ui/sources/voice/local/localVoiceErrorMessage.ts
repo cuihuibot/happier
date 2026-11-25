@@ -25,6 +25,7 @@ const LOCAL_VOICE_ERROR_KEYS: Readonly<Record<string, TranslationKeyNoParams>> =
   local_neural_audio_capture_failed: 'voiceSurface.errors.localNeuralAudioCaptureFailed',
   tts_failed: 'voiceSurface.errors.ttsFailed',
   voice_agent_unavailable: 'voiceSurface.errors.voiceAgentUnavailable',
+  voice_agent_target_unsupported: 'voiceSurface.errors.voiceAgentTargetUnsupported',
 };
 
 /** Feature toggles (Settings → Features) the daemon voice agent depends on, by error code. */

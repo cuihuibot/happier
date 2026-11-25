@@ -6270,6 +6270,7 @@ export const fr: TranslationStructure = {
             ttsFailed: "Impossible de lire la réponse vocale. Vérifie la synthèse vocale dans Réglages → Voix.",
             voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `Le mode agent nécessite d'activer « ${feature} » dans Réglages → Fonctionnalités.`,
             voiceAgentUnavailable: "L'agent vocal n'est pas disponible sur ce serveur.",
+            voiceAgentTargetUnsupported: "L'agent de cette session ne prend pas en charge le mode vocal agent. Passe la voix en mode direct dans Réglages → Voix.",
             generic: "La voix a rencontré un problème.",
         },
         a11y: {
@@ -6278,6 +6279,8 @@ export const fr: TranslationStructure = {
             clearActivity: 'Effacer l’activité vocale',
             bargeIn: 'Interrompre',
             cancelTurn: 'Annuler la réponse',
+            sendRecording: "Envoyer l'enregistrement",
+            discardRecording: "Supprimer l'enregistrement",
         },
     },
 
@@ -10124,6 +10127,7 @@ settingsSession: {
         microphoneAccessRequiredRequestPermission: 'Happier a besoin d’accéder à ton micro pour le chat vocal. Accorde l’autorisation quand elle est demandée.',
         microphoneAccessRequiredEnableInSettings: 'Happier a besoin d’accéder à ton micro pour le chat vocal. Active l’accès au micro dans les réglages de ton appareil.',
         microphoneAccessRequiredBrowserInstructions: 'Autorise l’accès au micro dans les réglages de ton navigateur. Tu devras peut-être cliquer sur l’icône de cadenas dans la barre d’adresse et activer la permission micro pour ce site.',
+        microphoneAccessRequiredDesktopInstructions: "Autorise Happier dans Réglages Système → Confidentialité et sécurité → Micro, puis réessaie.",
         openSettings: 'Ouvrir les réglages',
         developerMode: 'Mode développeur',
         developerModeEnabled: 'Mode développeur activé',

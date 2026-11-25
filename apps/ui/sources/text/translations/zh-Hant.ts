@@ -1279,6 +1279,7 @@ const zhHantOverrides: DeepPartial<TranslationStructure> = {
             ttsFailed: "無法播放語音回覆。請在 設定 → 語音 中檢查語音合成。",
             voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `代理模式需要在 設定 → 功能 中開啟「${feature}」。`,
             voiceAgentUnavailable: "此伺服器不支援語音代理。",
+            voiceAgentTargetUnsupported: "此工作階段的代理不支援代理語音模式。請在 設定 → 語音 中切換到直接模式。",
             generic: "語音發生問題。",
         },
 	        a11y: {
@@ -1287,6 +1288,8 @@ const zhHantOverrides: DeepPartial<TranslationStructure> = {
 	            clearActivity: '清除語音活動',
 	            bargeIn: '插話',
 	            cancelTurn: '取消回覆',
+	            sendRecording: "傳送錄音",
+	            discardRecording: "捨棄錄音",
 	        },
 	    },
 

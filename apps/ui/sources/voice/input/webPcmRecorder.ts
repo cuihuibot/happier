@@ -1,0 +1,134 @@
+import { encodeMonoPcm16Wav, resampleLinear } from './wavEncoding';
+
+const STT_SAMPLE_RATE = 16_000;
+const PROCESSOR_BUFFER_SIZE = 4096;
+
+export type WebPcmRecorder = {
+  readonly uri: string | null;
+  prepareToRecordAsync(): Promise<void>;
+  record(): void;
+  stop(): Promise<void>;
+};
+
+type AudioContextCtor = new () => AudioContext;
+
+function resolveAudioContextCtor(): AudioContextCtor | null {
+  const scope = globalThis as unknown as { AudioContext?: AudioContextCtor; webkitAudioContext?: AudioContextCtor };
+  return scope.AudioContext ?? scope.webkitAudioContext ?? null;
+}
+
+export function isWebPcmRecordingSupported(): boolean {
+  const mediaDevices = (globalThis as { navigator?: Navigator }).navigator?.mediaDevices;
+  return typeof mediaDevices?.getUserMedia === 'function' && resolveAudioContextCtor() !== null;
+}
+
+/**
+ * Captures raw PCM through WebAudio and produces a 16 kHz mono WAV blob URL.
+ * WKWebView's MediaRecorder WebM/Opus output drops packets, which garbles audio sent to Whisper.
+ */
+export function createWebPcmRecorder(opts?: Readonly<{ firstFrameTimeoutMs?: number }>): WebPcmRecorder {
+  const firstFrameTimeoutMs = opts?.firstFrameTimeoutMs ?? 2_000;
+  let stream: MediaStream | null = null;
+  let context: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let processor: ScriptProcessorNode | null = null;
+  let sink: GainNode | null = null;
+  let recording = false;
+  let released = false;
+  let uri: string | null = null;
+  const chunks: Float32Array[] = [];
+
+  const release = async () => {
+    if (released) return;
+    released = true;
+    recording = false;
+    if (processor) processor.onaudioprocess = null;
+    try { source?.disconnect(); } catch { /* best-effort */ }
+    try { processor?.disconnect(); } catch { /* best-effort */ }
+    try { sink?.disconnect(); } catch { /* best-effort */ }
+    stream?.getTracks().forEach((track) => track.stop());
+    if (context && context.state !== 'closed') {
+      await context.close().catch(() => {});
+    }
+  };
+
+  return {
+    get uri() {
+      return uri;
+    },
+
+    async prepareToRecordAsync() {
+      const Ctor = resolveAudioContextCtor();
+      if (!Ctor) throw new Error('web_pcm_recording_unsupported');
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      try {
+        context = new Ctor();
+        source = context.createMediaStreamSource(stream);
+        processor = context.createScriptProcessor(PROCESSOR_BUFFER_SIZE, 1, 1);
+        // WebKit only runs a ScriptProcessor that reaches the destination; a muted gain keeps it silent.
+        sink = context.createGain();
+        sink.gain.value = 0;
+
+        let resolveFirstFrame: (() => void) | null = null;
+        const firstFrame = new Promise<void>((resolve) => { resolveFirstFrame = resolve; });
+        processor.onaudioprocess = (event: AudioProcessingEvent) => {
+          resolveFirstFrame?.();
+          resolveFirstFrame = null;
+          if (!recording) return;
+          const input = event.inputBuffer;
+          const first = input.getChannelData(0);
+          if (input.numberOfChannels <= 1) {
+            chunks.push(new Float32Array(first));
+            return;
+          }
+          const mono = new Float32Array(first.length);
+          for (let channel = 0; channel < input.numberOfChannels; channel += 1) {
+            const data = input.getChannelData(channel);
+            for (let i = 0; i < mono.length; i += 1) mono[i]! += data[i]! / input.numberOfChannels;
+          }
+          chunks.push(mono);
+        };
+
+        source.connect(processor);
+        processor.connect(sink);
+        sink.connect(context.destination);
+        await context.resume?.();
+
+        // Report readiness only once audio actually flows so the first spoken word is captured.
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          firstFrame,
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, firstFrameTimeoutMs); }),
+        ]);
+        if (timer) clearTimeout(timer);
+      } catch (error) {
+        await release();
+        throw error;
+      }
+    },
+
+    record() {
+      if (!released) recording = true;
+    },
+
+    async stop() {
+      const sampleRate = context?.sampleRate ?? STT_SAMPLE_RATE;
+      const hadRecording = recording || chunks.length > 0;
+      await release();
+      if (!hadRecording) return;
+
+      const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+      const samples = new Float32Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        samples.set(chunk, offset);
+        offset += chunk.length;
+      }
+      chunks.length = 0;
+      const wav = encodeMonoPcm16Wav(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE), STT_SAMPLE_RATE);
+      uri = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
+    },
+  };
+}

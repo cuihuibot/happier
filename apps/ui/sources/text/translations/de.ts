@@ -6283,6 +6283,7 @@ export const de: TranslationStructure = {
             ttsFailed: "Die gesprochene Antwort konnte nicht abgespielt werden. Prüfe die Sprachausgabe unter Einstellungen → Sprachassistent.",
             voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `Der Agent-Modus erfordert, dass „${feature}“ unter Einstellungen → Features aktiviert ist.`,
             voiceAgentUnavailable: "Der Sprachagent ist auf diesem Server nicht verfügbar.",
+            voiceAgentTargetUnsupported: "Der Agent dieser Sitzung unterstützt den Agent-Sprachmodus nicht. Stell die Sprache unter Einstellungen → Sprache auf den Direktmodus um.",
             generic: "Bei der Sprachfunktion ist ein Problem aufgetreten.",
         },
         a11y: {
@@ -6291,6 +6292,8 @@ export const de: TranslationStructure = {
             clearActivity: 'Sprachaktivität leeren',
             bargeIn: 'Dazwischenreden',
             cancelTurn: 'Antwort abbrechen',
+            sendRecording: "Aufnahme senden",
+            discardRecording: "Aufnahme verwerfen",
         },
     },
 
@@ -10137,6 +10140,7 @@ settingsSession: {
         microphoneAccessRequiredRequestPermission: 'Happier braucht Zugriff auf dein Mikrofon für den Sprach-Chat. Erteile die Berechtigung, wenn du gefragt wirst.',
         microphoneAccessRequiredEnableInSettings: 'Happier braucht Zugriff auf dein Mikrofon für den Sprach-Chat. Aktiviere den Mikrofonzugriff in deinen Geräteeinstellungen.',
         microphoneAccessRequiredBrowserInstructions: 'Erlaub den Mikrofonzugriff in deinen Browser-Einstellungen. Womöglich musst du auf das Schloss-Symbol in der Adressleiste klicken und die Mikrofon-Berechtigung für diese Seite aktivieren.',
+        microphoneAccessRequiredDesktopInstructions: "Erlaube Happier unter Systemeinstellungen → Datenschutz & Sicherheit → Mikrofon und versuch es erneut.",
         openSettings: 'Einstellungen öffnen',
         developerMode: 'Entwicklermodus',
         developerModeEnabled: 'Entwicklermodus aktiviert',

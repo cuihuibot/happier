@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { resolveVoiceSurfacePrimaryAction } from './voiceSurfacePrimaryAction';
 import { Platform, Pressable, ScrollView, View, type StyleProp, type ViewStyle } from 'react-native';
 import { usePathname } from 'expo-router';
 
@@ -237,12 +238,26 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
       )
       : null;
 
+  const primaryAction = resolveVoiceSurfacePrimaryAction({
+    readingAloud: Boolean(props.readingAloud),
+    canStop,
+    providerId,
+    mode: snap.mode,
+    sessionId: snap.sessionId,
+  });
+  const activeSessionId = typeof snap.sessionId === 'string' ? snap.sessionId.trim() : '';
+  const canDiscardRecording = primaryAction === 'send_recording';
+
   const onTogglePress = () => {
-    if (props.readingAloud) {
+    if (primaryAction === 'stop_read_aloud') {
       stopReadAloud();
       return;
     }
-    if (canStop) {
+    if (primaryAction === 'send_recording') {
+      fireAndForget(toggleLocalVoiceTurn(activeSessionId), { tag: 'VoiceSurface.sendRecording' });
+      return;
+    }
+    if (primaryAction === 'stop') {
       fireAndForget(voiceSessionManager.stop(''), { tag: 'VoiceSurface.stop' });
       return;
     }
@@ -321,6 +336,19 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
         <View style={styles.statusRight}>
           {isSpeaking ? <VoiceBars isActive color={theme.colors.text.secondary} size="small" /> : null}
 
+          {canDiscardRecording ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('voiceSurface.a11y.discardRecording')}
+              onPress={() => {
+                fireAndForget(voiceSessionManager.interrupt(activeSessionId), { tag: 'VoiceSurface.discardRecording' });
+              }}
+              style={({ pressed }) => [{ opacity: pressed ? 0.72 : 1 }, styles.iconAction as any]}
+            >
+              <Icon name="x-circle" size={16} color={theme.colors.text.secondary} />
+            </Pressable>
+          ) : null}
+
           {canCancelTurn ? (
             <Pressable
               accessibilityRole="button"
@@ -393,9 +421,15 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
             disabled={!canStop && !canStart}
             loading={showConnectingSpinner}
             active={snap.status !== 'disconnected' || providerId !== 'off'}
-            accessibilityLabel={props.readingAloud ? t('message.stopReadAloudA11y') : canStop ? t('voiceAssistant.tapToEnd') : t('voiceAssistant.label')}
+            accessibilityLabel={props.readingAloud
+              ? t('message.stopReadAloudA11y')
+              : primaryAction === 'send_recording'
+                ? t('voiceSurface.a11y.sendRecording')
+                : canStop ? t('voiceAssistant.tapToEnd') : t('voiceAssistant.label')}
           >
-            {canStop ? (
+            {primaryAction === 'send_recording' ? (
+              <Icon name="paper-plane-right" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
+            ) : canStop ? (
               <Icon name="stop-circle" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
             ) : (
               <Image

@@ -6754,6 +6754,7 @@ export const pt: TranslationStructure = {
         ttsFailed: "Não foi possível reproduzir a resposta falada. Verifique a síntese de voz em Configurações → Voz.",
         voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `O modo agente precisa que “${feature}” esteja ativado em Configurações → Recursos.`,
         voiceAgentUnavailable: "O agente de voz não está disponível neste servidor.",
+        voiceAgentTargetUnsupported: "O agente desta sessão não suporta o modo de voz com agente. Mude a voz para o modo direto em Configurações → Voz.",
         generic: "A voz encontrou um problema.",
     },
     a11y: {
@@ -6762,6 +6763,8 @@ export const pt: TranslationStructure = {
       clearActivity: "Limpar atividade de voz",
       bargeIn: "Interromper",
       cancelTurn: "Cancelar resposta",
+      sendRecording: "Enviar gravação",
+      discardRecording: "Descartar gravação",
     },
   },
 
@@ -10812,6 +10815,7 @@ settingsSession: {
       "O Happier precisa de acesso ao seu microfone para o chat por voz. Ative o acesso ao microfone nas configurações do seu dispositivo.",
     microphoneAccessRequiredBrowserInstructions:
       "Permita o acesso ao microfone nas configurações do navegador. Talvez seja necessário clicar no ícone de cadeado na barra de endereços e habilitar a permissão do microfone para este site.",
+    microphoneAccessRequiredDesktopInstructions: "Permita o Happier em Ajustes do Sistema → Privacidade e Segurança → Microfone e tente novamente.",
     openSettings: "Abrir configurações",
     developerMode: "Modo desenvolvedor",
     developerModeEnabled: "Modo desenvolvedor ativado",

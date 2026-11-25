@@ -6441,6 +6441,7 @@ export const zhHans: TranslationStructure = {
         ttsFailed: "无法播放语音回复。请在 设置 → 语音 中检查语音合成。",
         voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `智能体模式需要在 设置 → 功能 中开启“${feature}”。`,
         voiceAgentUnavailable: "此服务器不支持语音智能体。",
+        voiceAgentTargetUnsupported: "此会话的智能体不支持智能体语音模式。请在 设置 → 语音 中切换到直接模式。",
         generic: "语音出现问题。",
     },
     a11y: {
@@ -6449,6 +6450,8 @@ export const zhHans: TranslationStructure = {
       clearActivity: "清除语音活动",
       bargeIn: "打断",
       cancelTurn: "取消回复",
+      sendRecording: "发送录音",
+      discardRecording: "丢弃录音",
     },
   },
 
@@ -10340,6 +10343,7 @@ settingsSession: {
       "Happier 需要访问你的麦克风用于语音聊天。请在设备设置中启用麦克风权限。",
     microphoneAccessRequiredBrowserInstructions:
       "请在浏览器设置中允许麦克风访问。你可能需要点击地址栏中的锁形图标，并为此网站启用麦克风权限。",
+    microphoneAccessRequiredDesktopInstructions: "请在 系统设置 → 隐私与安全性 → 麦克风 中允许 Happier，然后重试。",
     openSettings: "打开设置",
     developerMode: "开发者模式",
     developerModeEnabled: "开发者模式已启用",

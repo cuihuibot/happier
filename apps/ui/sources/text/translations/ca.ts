@@ -6282,6 +6282,7 @@ deps: {
               ttsFailed: "No s'ha pogut reproduir la resposta parlada. Revisa la síntesi de veu a Configuració → Veu.",
               voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `El mode agent necessita activar «${feature}» a Configuració → Funcions.`,
               voiceAgentUnavailable: "L'agent de veu no està disponible en aquest servidor.",
+              voiceAgentTargetUnsupported: "L'agent d'aquesta sessió no admet el mode de veu amb agent. Canvia la veu al mode directe a Configuració → Veu.",
               generic: "La veu ha tingut un problema.",
           },
 	          a11y: {
@@ -6290,6 +6291,8 @@ deps: {
 	              clearActivity: 'Esborra l’activitat de veu',
 	              bargeIn: 'Interromp',
 	              cancelTurn: 'Cancel·la la resposta',
+	              sendRecording: "Envia la gravació",
+	              discardRecording: "Descarta la gravació",
 	          },
 	      },
 
@@ -10073,6 +10076,7 @@ settingsSession: {
         microphoneAccessRequiredRequestPermission: 'Happier necessita accés al micròfon per al xat de veu. Concedeix el permís quan se’t demani.',
         microphoneAccessRequiredEnableInSettings: 'Happier necessita accés al micròfon per al xat de veu. Activa l’accés al micròfon a la configuració del dispositiu.',
         microphoneAccessRequiredBrowserInstructions: 'Permet l’accés al micròfon a la configuració del navegador. Potser hauràs de fer clic a la icona del cadenat a la barra d’adreces i habilitar el permís del micròfon per a aquest lloc.',
+        microphoneAccessRequiredDesktopInstructions: "Permet Happier a Configuració del Sistema → Privacitat i seguretat → Micròfon i torna-ho a provar.",
         openSettings: 'Obre la configuració',
         developerMode: 'Mode desenvolupador',
         developerModeEnabled: 'Mode desenvolupador activat',

@@ -6303,6 +6303,7 @@ export const en = {
             ttsFailed: "Couldn't play the spoken reply. Check text-to-speech in Settings → Voice.",
             voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `Agent mode needs “${feature}” turned on in Settings → Features.`,
             voiceAgentUnavailable: "The voice agent isn't available on this server.",
+            voiceAgentTargetUnsupported: "This session's agent doesn't support agent voice mode. Switch Voice to Direct mode in Settings → Voice.",
             generic: "Voice ran into a problem.",
         },
         a11y: {
@@ -6311,6 +6312,8 @@ export const en = {
             clearActivity: 'Clear voice activity',
             bargeIn: 'Barge in',
             cancelTurn: 'Cancel response',
+            sendRecording: "Send recording",
+            discardRecording: "Discard recording",
         },
     },
 
@@ -10168,6 +10171,7 @@ settingsSession: {
         microphoneAccessRequiredRequestPermission: 'Happier needs access to your microphone for voice chat. Please grant permission when prompted.',
         microphoneAccessRequiredEnableInSettings: 'Happier needs access to your microphone for voice chat. Please enable microphone access in your device settings.',
         microphoneAccessRequiredBrowserInstructions: 'Please allow microphone access in your browser settings. You may need to click the lock icon in the address bar and enable microphone permission for this site.',
+        microphoneAccessRequiredDesktopInstructions: "Allow Happier in System Settings → Privacy & Security → Microphone, then try again.",
         openSettings: 'Open Settings',
         developerMode: 'Developer Mode',
         developerModeEnabled: 'Developer mode enabled',

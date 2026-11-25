@@ -19,7 +19,8 @@
       "allow": [
         { "url": "https://*" },
         { "url": "http://*" },
-        { "url": "mailto:*" }
+        { "url": "mailto:*" },
+        { "url": "x-apple.systempreferences:*" }
       ]
     },
     "allow-desktop-fetch-update",

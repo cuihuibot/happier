@@ -41,21 +41,24 @@ export async function transcribeRecordedAudioWithHttpStt(params: {
   const fileName = (RecordingPresets.HIGH_QUALITY as any)?.extension
     ? `recording${(RecordingPresets.HIGH_QUALITY as any).extension}`
     : 'recording.m4a';
+  const language = resolveSttLanguage(voice?.assistantLanguage);
 
-	  const transcriptionReq = await (async () => {
-	    if (Platform.OS === 'web' && uri.startsWith('blob:')) {
-	      const blob = await (await runtimeFetch(uri)).blob();
-	      return buildOpenAiTranscriptionRequest({
-	        baseUrl: sttBaseUrl,
-	        apiKey: sttApiKey,
-	        model: sttModel,
-	        file: { kind: 'web', blob, name: fileName.replace(/\.m4a$/i, '.webm') },
-	      });
-	    }
+  const transcriptionReq = await (async () => {
+    if (Platform.OS === 'web' && uri.startsWith('blob:')) {
+      const blob = await (await runtimeFetch(uri)).blob();
+      return buildOpenAiTranscriptionRequest({
+        baseUrl: sttBaseUrl,
+        apiKey: sttApiKey,
+        model: sttModel,
+        language,
+        file: { kind: 'web', blob, name: resolveWebRecordingFileName(blob.type) },
+      });
+    }
     return buildOpenAiTranscriptionRequest({
       baseUrl: sttBaseUrl,
       apiKey: sttApiKey,
       model: sttModel,
+      language,
       file: { kind: 'native', uri, name: fileName, mimeType: guessMimeType(fileName) },
     });
   })();
@@ -68,6 +71,21 @@ export async function transcribeRecordedAudioWithHttpStt(params: {
   const json = await response.json().catch(() => null);
   const text = json && typeof json.text === 'string' ? json.text.trim() : '';
   return text || null;
+}
+
+/** OpenAI-compatible STT expects ISO-639-1, while voice settings store BCP-47 tags such as `vi-VN`. */
+function resolveSttLanguage(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const primary = value.trim().split(/[-_]/)[0]?.toLowerCase() ?? '';
+  return /^[a-z]{2}$/.test(primary) ? primary : null;
+}
+
+function resolveWebRecordingFileName(blobType: string): string {
+  const type = blobType.toLowerCase();
+  if (type.startsWith('audio/wav') || type.startsWith('audio/x-wav') || type.startsWith('audio/wave')) return 'recording.wav';
+  if (type.startsWith('audio/mp4') || type.startsWith('audio/aac') || type.startsWith('audio/x-m4a')) return 'recording.m4a';
+  if (type.startsWith('audio/ogg')) return 'recording.ogg';
+  return 'recording.webm';
 }
 
 function guessMimeType(uri: string): string {

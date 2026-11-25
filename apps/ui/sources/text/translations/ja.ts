@@ -6911,6 +6911,7 @@ localTailscale: {
         ttsFailed: "音声の返答を再生できませんでした。設定 → 音声 で読み上げ設定を確認してください。",
         voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `エージェントモードを使うには、設定 → 機能 で「${feature}」をオンにしてください。`,
         voiceAgentUnavailable: "このサーバーでは音声エージェントを利用できません。",
+        voiceAgentTargetUnsupported: "このセッションのエージェントはエージェント音声モードに対応していません。設定 → 音声でダイレクトモードに切り替えてください。",
         generic: "音声で問題が発生しました。",
     },
     a11y: {
@@ -6919,6 +6920,8 @@ localTailscale: {
       clearActivity: "音声アクティビティをクリア",
       bargeIn: "割り込み",
       cancelTurn: "応答をキャンセル",
+      sendRecording: "録音を送信",
+      discardRecording: "録音を破棄",
     },
   },
 
@@ -10935,6 +10938,7 @@ settingsSession: {
       "Happier は音声チャットのためにマイクへのアクセスが必要です。端末の設定でマイクのアクセスを有効にしてください。",
     microphoneAccessRequiredBrowserInstructions:
       "ブラウザの設定でマイクへのアクセスを許可してください。アドレスバーの鍵アイコンをクリックし、このサイトのマイク権限を有効にする必要がある場合があります。",
+    microphoneAccessRequiredDesktopInstructions: "システム設定 → プライバシーとセキュリティ → マイクで Happier を許可してから、もう一度お試しください。",
     openSettings: "設定を開く",
     developerMode: "開発者モード",
     developerModeEnabled: "開発者モードが有効になりました",

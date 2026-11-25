@@ -6661,6 +6661,7 @@ export const pl: TranslationStructure = {
         ttsFailed: "Nie udało się odtworzyć odpowiedzi głosowej. Sprawdź syntezę mowy w Ustawienia → Głos.",
         voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `Tryb agenta wymaga włączenia „${feature}” w Ustawienia → Funkcje.`,
         voiceAgentUnavailable: "Agent głosowy nie jest dostępny na tym serwerze.",
+        voiceAgentTargetUnsupported: "Agent tej sesji nie obsługuje trybu głosowego z agentem. Przełącz głos na tryb bezpośredni w Ustawienia → Głos.",
         generic: "Wystąpił problem z głosem.",
     },
     a11y: {
@@ -6669,6 +6670,8 @@ export const pl: TranslationStructure = {
       clearActivity: "Wyczyść aktywność głosową",
       bargeIn: "Przerwij",
       cancelTurn: "Anuluj odpowiedź",
+      sendRecording: "Wyślij nagranie",
+      discardRecording: "Odrzuć nagranie",
     },
   },
 
@@ -10704,6 +10707,7 @@ settingsSession: {
       "Happier potrzebuje dostępu do mikrofonu do czatu głosowego. Włącz dostęp do mikrofonu w ustawieniach urządzenia.",
     microphoneAccessRequiredBrowserInstructions:
       "Zezwól na dostęp do mikrofonu w ustawieniach przeglądarki. Być może musisz kliknąć ikonę kłódki na pasku adresu i włączyć uprawnienie mikrofonu dla tej witryny.",
+    microphoneAccessRequiredDesktopInstructions: "Zezwól aplikacji Happier w Ustawieniach systemowych → Prywatność i ochrona → Mikrofon, a potem spróbuj ponownie.",
     openSettings: "Otwórz ustawienia",
     developerMode: "Tryb deweloperski",
     developerModeEnabled: "Tryb deweloperski włączony",

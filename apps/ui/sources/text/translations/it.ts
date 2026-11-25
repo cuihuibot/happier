@@ -6989,6 +6989,7 @@ export const it: TranslationStructure = {
         ttsFailed: "Impossibile riprodurre la risposta vocale. Controlla la sintesi vocale in Impostazioni → Voce.",
         voiceAgentRequiresFeature: ({ feature }: { feature: string }) => `La modalità agente richiede di attivare «${feature}» in Impostazioni → Funzionalità.`,
         voiceAgentUnavailable: "L'agente vocale non è disponibile su questo server.",
+        voiceAgentTargetUnsupported: "L'agente di questa sessione non supporta la modalità vocale con agente. Passa la voce alla modalità diretta in Impostazioni → Voce.",
         generic: "La voce ha riscontrato un problema.",
     },
     a11y: {
@@ -6997,6 +6998,8 @@ export const it: TranslationStructure = {
       clearActivity: "Cancella attività vocale",
       bargeIn: "Interrompi",
       cancelTurn: "Annulla risposta",
+      sendRecording: "Invia registrazione",
+      discardRecording: "Scarta registrazione",
     },
   },
 
@@ -11031,6 +11034,7 @@ settingsSession: {
       "Happier ha bisogno dell’accesso al microfono per la chat vocale. Abilita l’accesso al microfono nelle impostazioni del dispositivo.",
     microphoneAccessRequiredBrowserInstructions:
       "Consenti l’accesso al microfono nelle impostazioni del browser. Potrebbe essere necessario fare clic sull’icona del lucchetto nella barra degli indirizzi e abilitare il permesso del microfono per questo sito.",
+    microphoneAccessRequiredDesktopInstructions: "Consenti Happier in Impostazioni di Sistema → Privacy e sicurezza → Microfono, poi riprova.",
     openSettings: "Apri impostazioni",
     developerMode: "Modalità sviluppatore",
     developerModeEnabled: "Modalità sviluppatore attivata",
