@@ -1,0 +1,111 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createWebPcmRecorder, isWebPcmRecordingSupported } from './webPcmRecorder';
+
+type Processor = {
+  onaudioprocess: ((event: any) => void) | null;
+  connect: ReturnType<typeof vi.fn>;
+  disconnect: ReturnType<typeof vi.fn>;
+};
+
+function installFakeAudio(params: { sampleRate: number }) {
+  const track = { stop: vi.fn() };
+  const stream = { getTracks: () => [track] };
+  const getUserMedia = vi.fn(async () => stream);
+  const processors: Processor[] = [];
+  const contexts: any[] = [];
+
+  class FakeAudioContext {
+    sampleRate = params.sampleRate;
+    state = 'running';
+    destination = {};
+    close = vi.fn(async () => { this.state = 'closed'; });
+    resume = vi.fn(async () => {});
+    constructor() { contexts.push(this); }
+    createMediaStreamSource() { return { connect: vi.fn(), disconnect: vi.fn() }; }
+    createGain() { return { gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }; }
+    createScriptProcessor() {
+      const processor: Processor = { onaudioprocess: null, connect: vi.fn(), disconnect: vi.fn() };
+      processors.push(processor);
+      return processor;
+    }
+  }
+
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+  vi.stubGlobal('AudioContext', FakeAudioContext);
+  const createObjectURL = vi.fn((_blob: Blob) => 'blob:pcm-recording');
+  vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+
+  const emitFrame = async (samples: number[]) => {
+    await vi.waitFor(() => expect(processors[0]?.onaudioprocess).toBeTypeOf('function'));
+    const data = new Float32Array(samples);
+    processors[0]?.onaudioprocess?.({ inputBuffer: { numberOfChannels: 1, getChannelData: () => data } });
+  };
+
+  return { track, getUserMedia, contexts, emitFrame, createObjectURL };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('webPcmRecorder', () => {
+  it('reports support only when getUserMedia and AudioContext exist', () => {
+    vi.stubGlobal('navigator', {});
+    expect(isWebPcmRecordingSupported()).toBe(false);
+    installFakeAudio({ sampleRate: 48_000 });
+    expect(isWebPcmRecordingSupported()).toBe(true);
+  });
+
+  it('waits for the first audio frame before preparation resolves', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
+    let prepared = false;
+    const preparing = recorder.prepareToRecordAsync().then(() => { prepared = true; });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(prepared).toBe(false);
+
+    await fake.emitFrame([0, 0]);
+    await preparing;
+    expect(prepared).toBe(true);
+    expect(fake.getUserMedia).toHaveBeenCalledWith({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  });
+
+  it('produces a 16 kHz WAV blob covering every recorded frame and releases the microphone', async () => {
+    const fake = installFakeAudio({ sampleRate: 48_000 });
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame(new Array(480).fill(0));
+    await preparing;
+    recorder.record();
+    await fake.emitFrame(new Array(4_800).fill(0.25));
+    await fake.emitFrame(new Array(4_800).fill(-0.25));
+
+    await recorder.stop();
+
+    expect(recorder.uri).toBe('blob:pcm-recording');
+    const blob = fake.createObjectURL.mock.calls[0]![0] as Blob;
+    expect(blob.type).toBe('audio/wav');
+    // 9,600 samples at 48 kHz = 0.2 s = 3,200 samples at 16 kHz.
+    expect(blob.size).toBe(44 + 3_200 * 2);
+    expect(fake.track.stop).toHaveBeenCalled();
+    expect(fake.contexts[0].close).toHaveBeenCalled();
+  });
+
+  it('releases the microphone when stopped before recording starts', async () => {
+    const fake = installFakeAudio({ sampleRate: 48_000 });
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+
+    await recorder.stop();
+
+    expect(recorder.uri).toBeNull();
+    expect(fake.track.stop).toHaveBeenCalled();
+    expect(fake.contexts[0].close).toHaveBeenCalled();
+  });
+});

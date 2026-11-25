@@ -1,4 +1,5 @@
 import { AudioModule, RecordingPresets } from 'expo-audio';
+import { Platform } from 'react-native';
 
 import { requestMicrophonePermission, showMicrophonePermissionDeniedAlert } from '@/utils/platform/microphonePermissions';
 import { fireAndForget } from '@/utils/system/fireAndForget';
@@ -9,6 +10,8 @@ import { createSherpaStreamingSttController } from '@/voice/input/SherpaStreamin
 import { MissingGeminiApiKeyError, MissingSttBaseUrlError, transcribeRecordedAudioWithProvider } from '@/voice/input/transcribeRecordedAudioWithProvider';
 import { resolveSttFailureCode } from '@/voice/input/sttRequestError';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
+import { resolveBoundTargetSessionId, supportsDaemonVoiceAgentTargetSession } from '@/voice/agent/voiceAgentRunState';
+import { createWebPcmRecorder, isWebPcmRecordingSupported, type WebPcmRecorder } from '@/voice/input/webPcmRecorder';
 import { findVoiceConversationSessionId } from '@/voice/sessionBinding/voiceConversationSession';
 import { voiceAgentSessions } from '@/voice/agent/voiceAgentSessions';
 import { speakAssistantText } from '@/voice/output/speakAssistantText';
@@ -40,7 +43,10 @@ import { stopReadAloud } from './readAloudState';
 export type { LocalVoiceState, LocalVoiceStatus } from './localVoiceState';
 export { getLocalVoiceState, useLocalVoiceStatus, subscribeLocalVoiceState } from './localVoiceState';
 
-let recorder: InstanceType<typeof AudioModule.AudioRecorder> | null = null;
+type LocalVoiceRecorder = Pick<InstanceType<typeof AudioModule.AudioRecorder>, 'prepareToRecordAsync' | 'record' | 'stop' | 'uri'>
+  | WebPcmRecorder;
+
+let recorder: LocalVoiceRecorder | null = null;
 let inFlight: Promise<void> | null = null;
 // Input startup can be awaiting native permission/preparation before status becomes recording.
 let inputStartup: Promise<void> | null = null;
@@ -129,7 +135,10 @@ async function startRecording(sessionId: string): Promise<void> {
     AudioRecorderWeb?: typeof AudioModule.AudioRecorder;
   };
   const Recorder = audioModule.AudioRecorderWeb ?? audioModule.AudioRecorder;
-  const nextRecorder = new Recorder(RecordingPresets.HIGH_QUALITY);
+  // WKWebView's MediaRecorder garbles WebM/Opus, so web capture records PCM and uploads WAV.
+  const nextRecorder: LocalVoiceRecorder = Platform.OS === 'web' && isWebPcmRecordingSupported()
+    ? createWebPcmRecorder()
+    : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
     nextRecorder.record();
@@ -145,6 +154,14 @@ async function startRecording(sessionId: string): Promise<void> {
     patchLocalVoiceState({ status: 'idle', sessionId: null, error: 'recording_start_failed' });
     throw error;
   }
+}
+
+function isVoiceAgentTargetUnsupported(sessionId: string, config: any): boolean {
+  if (config?.conversationMode !== 'agent') return false;
+  if ((config?.agent?.backend ?? 'daemon') !== 'daemon') return false;
+  const targetSessionId = resolveBoundTargetSessionId(sessionId)
+    ?? (sessionId === VOICE_AGENT_GLOBAL_SESSION_ID ? null : sessionId);
+  return targetSessionId ? !supportsDaemonVoiceAgentTargetSession(targetSessionId) : false;
 }
 
 function prepareLocalVoiceTextTurn(sessionId: string) {
@@ -528,6 +545,15 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
   if (current.status === 'idle' || current.status === 'speaking') {
     const settings = storage.getState().settings as any;
     const { config } = resolveLocalVoiceAdapterSettings(settings);
+    if (isVoiceAgentTargetUnsupported(sessionId, config)) {
+      // Fail before recording: the daemon voice agent would reject this provider only after the user spoke.
+      patchLocalVoiceState({
+        status: 'idle',
+        error: 'voice_agent_target_unsupported',
+        errorMessage: 'This session provider does not support agent voice mode. Switch Voice to Direct mode.',
+      });
+      return;
+    }
     prewarmLocalVoiceAgentOnConnect({ settings, config });
     const sttProvider = resolveLocalSttProvider(settings);
     const useDeviceStt = sttProvider === 'device';

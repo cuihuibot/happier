@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-test('every desktop channel signs bundled hsetup with the shared Bun JIT entitlement policy', () => {
+test('every desktop channel signs the app and bundled hsetup with the desktop JIT and microphone entitlements', () => {
   const tauriDir = new URL('../../../apps/ui/src-tauri/', import.meta.url);
   const baseConfig = JSON.parse(readFileSync(new URL('tauri.conf.json', tauriDir), 'utf8'));
   const standalone = readFileSync(new URL('../release/bun-standalone.entitlements.plist', import.meta.url), 'utf8');
@@ -17,12 +17,20 @@ test('every desktop channel signs bundled hsetup with the shared Bun JIT entitle
     assert.equal(typeof macOS.entitlements, 'string', channel);
     assert.equal(
       new URL(macOS.entitlements, tauriDir).href,
-      new URL('../release/bun-standalone.entitlements.plist', import.meta.url).href,
-      'desktop and standalone signing must consume one entitlement file',
+      new URL('Entitlements.plist', tauriDir).href,
+      'the desktop app signs with its own entitlement file',
     );
     const desktop = readFileSync(new URL(macOS.entitlements, tauriDir), 'utf8');
     assert.match(desktop, /<key>com\.apple\.security\.cs\.allow-jit<\/key>\s*<true\s*\/>/u, channel);
+    // Hardened runtime blocks WebKit microphone capture without this entitlement.
+    assert.match(desktop, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\s*\/>/u, channel);
     assert.doesNotMatch(desktop, /allow-unsigned-executable-memory|disable-library-validation/u, channel);
   }
   assert.doesNotMatch(standalone, /com\.apple\.security\.device\.audio-input/u);
+});
+
+test('the desktop Info.plist declares microphone and speech recognition usage', () => {
+  const infoPlist = readFileSync(new URL('../../../apps/ui/src-tauri/Info.plist', import.meta.url), 'utf8');
+  assert.match(infoPlist, /<key>NSMicrophoneUsageDescription<\/key>\s*<string>[^<]+<\/string>/u);
+  assert.match(infoPlist, /<key>NSSpeechRecognitionUsageDescription<\/key>\s*<string>[^<]+<\/string>/u);
 });

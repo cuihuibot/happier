@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
     getStorage,
@@ -7,8 +7,76 @@ import {
     setPlatformOs,
 } from './localVoiceEngine.testHarness';
 
+const webPcm = vi.hoisted(() => ({
+    supported: false,
+    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null }>,
+}));
+
+vi.mock('@/voice/input/webPcmRecorder', () => ({
+    isWebPcmRecordingSupported: () => webPcm.supported,
+    createWebPcmRecorder: () => {
+        const recorder = {
+            prepared: false,
+            recording: false,
+            stopped: false,
+            uri: null as string | null,
+            async prepareToRecordAsync() { recorder.prepared = true; },
+            record() { recorder.recording = true; },
+            async stop() { recorder.stopped = true; recorder.uri = 'blob:pcm-wav'; },
+        };
+        webPcm.created.push(recorder);
+        return recorder;
+    },
+}));
+
 describe('local voice engine recording lifecycle', () => {
     registerLocalVoiceEngineHarnessHooks();
+
+    it('records PCM WAV on web when WebAudio capture is available', async () => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        try {
+            const { toggleLocalVoiceTurn, stopLocalVoiceSession, getLocalVoiceState } = await import('./localVoiceEngine');
+            await toggleLocalVoiceTurn('s1');
+            expect(webPcm.created).toHaveLength(1);
+            expect(webPcm.created[0]).toMatchObject({ prepared: true, recording: true });
+            expect(getLocalVoiceState()).toMatchObject({ status: 'recording', sessionId: 's1' });
+
+            await stopLocalVoiceSession();
+            expect(webPcm.created[0]!.stopped).toBe(true);
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('rejects an agent-mode target without local voice control before opening the microphone', async () => {
+        webPcm.created.length = 0;
+        const storage = await getStorage();
+        const settings = storage.getState().settings;
+        storage.__setState({
+            sessions: { s1: { id: 's1', active: true, presence: 'online', metadata: { flavor: 'copilot' } } },
+            settings: {
+                ...settings,
+                voice: {
+                    ...settings.voice,
+                    adapters: {
+                        ...settings.voice.adapters,
+                        local_conversation: {
+                            ...settings.voice.adapters.local_conversation,
+                            conversationMode: 'agent',
+                            agent: { ...(settings.voice.adapters.local_conversation.agent ?? {}), backend: 'daemon' },
+                        },
+                    },
+                },
+            },
+        });
+
+        const { toggleLocalVoiceTurn, getLocalVoiceState } = await import('./localVoiceEngine');
+        await toggleLocalVoiceTurn('s1');
+
+        expect(getLocalVoiceState()).toMatchObject({ status: 'idle', error: 'voice_agent_target_unsupported' });
+    });
 
     it('starts and stops browser recording with the web-only Expo constructor', async () => {
         setPlatformOs('web');
