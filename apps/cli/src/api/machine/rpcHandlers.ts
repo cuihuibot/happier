@@ -719,6 +719,7 @@ export function registerMachineRpcHandlers(params: Readonly<{
       machineId,
       approvedNewDirectoryCreation,
       backendTarget,
+      agent,
       environmentVariables,
       profileId,
       terminal,
@@ -811,22 +812,35 @@ export function registerMachineRpcHandlers(params: Readonly<{
       || attachMetadataIdentityPolicy === 'replace_with_runtime_identity'
         ? attachMetadataIdentityPolicy
         : undefined;
+    // Legacy spawn payloads (older UIs) carry only `agent`; map it instead of silently
+    // falling back to the default agent.
+    const legacyAgentId = typeof agent === 'string' ? agent.trim() : '';
+    const hasBackendTarget = backendTarget !== undefined && backendTarget !== null;
     const normalizedBackendTarget = (() => {
-      const parsed = BackendTargetRefSchema.safeParse(backendTarget);
-      if (!parsed.success) return undefined;
-      if (parsed.data.kind === 'builtInAgent') {
-        const agentId = parsed.data.agentId.trim();
-        if (!isKnownAgentId(agentId)) {
-          return null;
+      if (hasBackendTarget) {
+        const parsed = BackendTargetRefSchema.safeParse(backendTarget);
+        if (!parsed.success) return undefined;
+        if (parsed.data.kind === 'builtInAgent') {
+          const agentId = parsed.data.agentId.trim();
+          if (!isKnownAgentId(agentId)) {
+            return null;
+          }
+          return {
+            kind: 'builtInAgent' as const,
+            agentId,
+          };
         }
         return {
-          kind: 'builtInAgent' as const,
-          agentId,
+          kind: 'configuredAcpBackend' as const,
+          backendId: parsed.data.backendId.trim(),
         };
       }
+
+      if (!legacyAgentId) return undefined;
+      if (!isKnownAgentId(legacyAgentId)) return null;
       return {
-        kind: 'configuredAcpBackend' as const,
-        backendId: parsed.data.backendId.trim(),
+        kind: 'builtInAgent' as const,
+        agentId: legacyAgentId,
       };
     })();
     if (normalizedBackendTarget === null) {
@@ -874,7 +888,11 @@ export function registerMachineRpcHandlers(params: Readonly<{
       machineId,
       spawnNonce: normalizedSpawnNonce,
       terminal,
-      backendTarget: normalizedBackendTarget,
+      // Explicit nulls: the logger drops undefined fields, which hid legacy payloads that
+      // silently fell back to the default agent.
+      payloadShape: hasBackendTarget ? 'current' : legacyAgentId ? 'legacy' : 'unspecified',
+      backendTarget: normalizedBackendTarget ?? null,
+      legacyAgent: legacyAgentId || null,
       hasResume: normalizedResume !== undefined,
       requestOrigin: normalizedRequestOrigin,
     });
