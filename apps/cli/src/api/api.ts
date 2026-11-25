@@ -102,6 +102,7 @@ import { resolveMachineRegistrationIdentity } from '@/daemon/machineIdentity/res
 import { consumeMachineReplacementCandidateAfterRegistration } from '@/daemon/machineIdentity/machineReplacementCandidates';
 import { readSessionRuntimeActivityProjectionBoundary } from './session/runtimeActivityProjection';
 import { lazySchema } from '@happier-dev/protocol';
+import type { ProcessOwnedDaemonState } from '@/api/machine/buildRunningDaemonState';
 
 export {
   ConnectedServiceAuthGroupGenerationConflictError,
@@ -788,10 +789,12 @@ export class ApiClient {
       serviceManaged?: boolean;
       serviceLabel?: string;
     }>,
+    processOwnedDaemonState?: ProcessOwnedDaemonState,
   ): ApiMachineClient {
     return new ApiMachineClient(this.credential.token, machine, ownershipMetadata, {
       connectedAccounts: this.createConnectedAccountCredentialResolver(),
       connectedServiceImportAccount: { api: this, credentials: this.credential },
+      processOwnedDaemonState,
     });
   }
 

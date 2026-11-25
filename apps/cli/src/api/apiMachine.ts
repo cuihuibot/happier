@@ -74,10 +74,12 @@ import { resolveServerHttpBaseUrl } from '@/session/transport/http/serverHttpBas
 import { fetchAccountProfile } from '@/api/accountProfile';
 import type { RpcHandlerActiveExecution } from '@/api/rpc/types';
 import { PushNotificationClient } from './pushNotifications';
+import { buildRunningDaemonState, type ProcessOwnedDaemonState } from '@/api/machine/buildRunningDaemonState';
 
 export type ApiMachineClientDeps = Readonly<{
     connectedAccounts?: ScmConnectedAccountCredentialResolver;
     connectedServiceImportAccount?: import('@/cloud/connectedServices/connectedServiceImport').ConnectedServiceImportAccount;
+    processOwnedDaemonState?: ProcessOwnedDaemonState;
 }>;
 
 export type AccountSettingsVersionHintSource = 'changes' | 'cursor-gone' | 'page-limit';
@@ -198,6 +200,7 @@ export class ApiMachineClient {
     private readonly rpcLifecycleRegistrations: RpcLifecycleRegistration[] = [];
     private readonly machineRpcWorkingDirectory: string;
     private readonly filesystemAccessPolicy: FilesystemAccessPolicy;
+    private readonly processOwnedDaemonState: ProcessOwnedDaemonState | undefined;
     private readonly ownershipMetadata: Readonly<{
         runtimeId?: string;
         cliVersion?: string;
@@ -291,12 +294,11 @@ export class ApiMachineClient {
             return { ready: published, readiness };
         }
 
-        const promise = this.updateDaemonState((state) => ({
-            ...state,
-            status: 'running',
+        const promise = this.updateDaemonState((state) => buildRunningDaemonState({
+            previous: state,
+            processOwned: this.processOwnedDaemonState,
             pid: process.pid,
-            httpPort: this.machine.daemonState?.httpPort,
-            startedAt: Date.now(),
+            now: Date.now(),
         })).then(() => {
             if (
                 this.socket === socket
@@ -336,6 +338,7 @@ export class ApiMachineClient {
     ) {
         this.ownershipMetadata = ownershipMetadata ?? {};
         this.connectedServiceImportAccount = deps?.connectedServiceImportAccount;
+        this.processOwnedDaemonState = deps?.processOwnedDaemonState;
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
             scopePrefix: this.machine.id,
