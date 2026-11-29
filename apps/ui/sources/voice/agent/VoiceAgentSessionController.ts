@@ -262,6 +262,7 @@ export function createVoiceAgentSessionController(): VoiceAgentSessionController
         return await sendWithHandle(userText);
       }
       if (!isVoiceAgentNotFoundError(error)) throw error;
+      await clearStaleDaemonRunState(sessionId, lastHandle).catch(() => {});
       voiceAgentBySessionId.delete(sessionId);
       return await sendWithHandle(userText);
     }
