@@ -143,3 +143,69 @@ describe('listSessionsNeedingAttentionForVoiceTool', () => {
     expect(summary.spoken).toBe('Payments wants permission to run yarn deploy and Docs finished.');
   });
 });
+
+describe('sessions known only as list renderables', () => {
+  function setRenderablesOnly(sessions: readonly Session[]) {
+    storage.setState((current) => ({
+      ...current,
+      sessions: {},
+      sessionMessages: {},
+      sessionListRenderables: Object.fromEntries(sessions.map((session) => [session.id, session])),
+    }) as never);
+  }
+  function hydrator(sessions: readonly Session[]) {
+    return vi.fn(async (sessionId: string) => {
+      const session = sessions.find((candidate) => candidate.id === sessionId);
+      if (!session) return;
+      storage.setState((current) => ({ ...current, sessions: { ...current.sessions, [sessionId]: session } }));
+    });
+  }
+  afterEach(() => {
+    storage.setState((current) => ({ ...current, sessionListRenderables: {} }) as never);
+  });
+
+  it('hydrates the matched session before briefing it', async () => {
+    const all = [createSession('s1', 'Billing tests'), createSession('s2', 'Docs site')];
+    setRenderablesOnly(all);
+    const ensureSessionHydrated = hydrator(all);
+
+    const result = await getSessionBriefForVoiceTool({ sessionTitle: 'Billing tests' }, { ensureSessionHydrated, nowMs: () => NOW });
+
+    expect(ensureSessionHydrated).toHaveBeenCalledWith('s1');
+    expect(result).toMatchObject({ ok: true, sessionId: 's1', title: 'Billing tests' });
+  });
+
+  it('refreshes an already loaded session so a just-approved request is not reported as pending', async () => {
+    const stale = createSession('s1', 'Billing tests');
+    setStore([stale]);
+    const ensureSessionHydrated = vi.fn(async (sessionId: string) => {
+      storage.setState((current) => ({ ...current, sessions: { ...current.sessions, [sessionId]: { ...stale, updatedAt: NOW } } }));
+    });
+
+    await getSessionBriefForVoiceTool({ sessionTitle: 'Billing tests' }, { ensureSessionHydrated, nowMs: () => NOW });
+
+    expect(ensureSessionHydrated).toHaveBeenCalledWith('s1');
+  });
+
+  it('reports not found when hydration cannot load the session', async () => {
+    setRenderablesOnly([createSession('s1', 'Billing tests')]);
+
+    const result = await getSessionBriefForVoiceTool({ sessionTitle: 'Billing tests' }, { ensureSessionHydrated: async () => undefined });
+
+    expect(result).toMatchObject({ ok: false, errorCode: 'session_not_found' });
+  });
+
+  it('hydrates every active session before triaging attention', async () => {
+    const all = [
+      createSession('s1', 'Billing tests', { thinking: true, thinkingAt: NOW - 1_000, latestTurnStatus: 'running' as Session['latestTurnStatus'] }),
+      createSession('s2', 'Docs site', { active: false }),
+    ];
+    setRenderablesOnly(all);
+    const ensureSessionHydrated = hydrator(all);
+
+    const result = await listSessionsNeedingAttentionForVoiceTool({ includeWorking: true }, { ensureSessionHydrated, nowMs: () => NOW });
+
+    expect(ensureSessionHydrated).toHaveBeenCalledWith('s1');
+    expect(result.counts.working).toBe(1);
+  });
+});

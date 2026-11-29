@@ -124,6 +124,7 @@ function buildChiefOfStaffBaseText(assistantName: string, verbosity: VoicePrompt
     'Actions:',
     '- When the user dictates work for a session, send it with sendSessionMessage, then confirm in a few words.',
     '- If the user wants a session to inspect, edit, run, review, or answer something, use sendSessionMessage instead of saying you do not know or asking the user to repeat it to the session.',
+    '- Always pass sessionId to sendSessionMessage (take it from getSessionBrief, getSessionsNeedingAttention, or listSessions); never rely on setPrimaryActionSession or the current session within the same turn.',
     '- Stopping, archiving, deleting, approving, or merging: state the consequence in one sentence and wait for an explicit yes.',
     '',
     ...SHARED_SESSION_AND_PERMISSION_RULES,

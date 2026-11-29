@@ -276,6 +276,19 @@ describe('voiceAgentPrompt', () => {
     }
   });
 
+  it('tells the chief-of-staff to address sendSessionMessage explicitly instead of relying on the primary session', () => {
+    const localPrompt = buildLocalVoiceAgentSystemPrompt({ actionsTag: 'voice_actions', sessionId: 's1' });
+    const elevenLabsPrompt = buildElevenLabsVoiceAgentPrompt({
+      initialConversationContextPlaceholder: '{{initialConversationContext}}',
+      sessionIdPlaceholder: '{{sessionId}}',
+    });
+
+    for (const prompt of [localPrompt, elevenLabsPrompt]) {
+      expect(prompt).toContain('Always pass sessionId to sendSessionMessage');
+      expect(prompt).toContain('never rely on setPrimaryActionSession');
+    }
+  });
+
   it('uses a longer length rule for balanced verbosity in the chief-of-staff role', () => {
     const shortPrompt = buildLocalVoiceAgentSystemPrompt({ verbosity: 'short' });
     const balancedPrompt = buildLocalVoiceAgentSystemPrompt({ verbosity: 'balanced' });

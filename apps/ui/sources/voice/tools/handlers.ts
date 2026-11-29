@@ -374,6 +374,13 @@ export function createVoiceToolHandlers(
     if (!resolved.ok) return jsonError('session_not_selected', resolved.error);
 
     const sessionId = resolved.sessionId;
+    if (!storage.getState().sessions?.[sessionId]) {
+      try {
+        await sync.ensureSessionVisibleForMessageRoute(sessionId);
+      } catch {
+        // Falls through to the not-found error below.
+      }
+    }
     const session: any = storage.getState().sessions?.[sessionId] ?? null;
     if (!session) {
       voiceActivityController.appendError(sessionId, resolveAdapterId(), 'session_not_found', 'session_not_found');

@@ -22,6 +22,8 @@ import {
 import { collectVoiceSessionRows, type VoiceSessionRow } from './voiceSessionRows';
 
 export type SessionBriefDeps = Readonly<{
+  /** Loads or refreshes the full session record; loaded records outside the active working set can be stale. */
+  ensureSessionHydrated?: (sessionId: string) => Promise<void>;
   /** Loads the session transcript if it is not loaded yet. Resolves once loaded or after giving up. */
   ensureMessagesLoaded?: (sessionId: string) => Promise<void>;
   nowMs?: () => number;
@@ -35,6 +37,7 @@ export type SessionBriefFailure = Readonly<{
 }>;
 
 const MESSAGE_LOAD_TIMEOUT_MS = 1_500;
+const MAX_HYDRATED_FOR_TRIAGE = 12;
 
 function normalizeTitle(value: string): string {
   return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -139,6 +142,20 @@ function buildBriefForSession(session: Session, row: VoiceSessionRow | undefined
   });
 }
 
+async function withTimeout(task: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([task.catch(() => undefined), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function ensureHydrated(sessionId: string, deps: SessionBriefDeps): Promise<void> {
+  if (!deps.ensureSessionHydrated) return;
+  await withTimeout(deps.ensureSessionHydrated(sessionId), MESSAGE_LOAD_TIMEOUT_MS * 2);
+}
+
 async function ensureLoaded(sessionId: string, deps: SessionBriefDeps): Promise<void> {
   const state = storage.getState() as { sessionMessages?: Record<string, { isLoaded?: boolean } | undefined> };
   if (state.sessionMessages?.[sessionId]?.isLoaded || !deps.ensureMessagesLoaded) return;
@@ -157,8 +174,7 @@ export async function getSessionBriefForVoiceTool(
   params: Readonly<{ sessionId?: string | null; sessionTitle?: string | null; fresh?: boolean }>,
   deps: SessionBriefDeps = {},
 ): Promise<SessionBrief | SessionBriefFailure> {
-  const sessions = readSessions();
-  const rows = collectVoiceSessionRows(storage.getState()).filter((row) => isListedSession(sessions[row.id]));
+  const rows = collectVoiceSessionRows(storage.getState());
   const rowsById = new Map(rows.map((row) => [row.id, row]));
 
   let sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
@@ -186,7 +202,8 @@ export async function getSessionBriefForVoiceTool(
     return { ok: false, errorCode: 'session_not_specified', errorMessage: 'No session given and no session is in focus. Ask which one.' };
   }
 
-  if (!sessions[sessionId]) {
+  await ensureHydrated(sessionId, deps);
+  if (!isListedSession(readSessions()[sessionId])) {
     return { ok: false, errorCode: 'session_not_found', errorMessage: 'session_not_found' };
   }
   await ensureLoaded(sessionId, deps);
@@ -199,8 +216,11 @@ export async function listSessionsNeedingAttentionForVoiceTool(
   params: Readonly<{ includeWorking?: boolean; limit?: number }>,
   deps: SessionBriefDeps = {},
 ): Promise<SessionAttentionSummary> {
-  const sessions = readSessions();
   const rows = collectVoiceSessionRows(storage.getState());
+  await Promise.all(
+    rows.filter((row) => row.active).slice(0, MAX_HYDRATED_FOR_TRIAGE).map((row) => ensureHydrated(row.id, deps)),
+  );
+  const sessions = readSessions();
   const nowMs = (deps.nowMs ?? Date.now)();
   const briefs: SessionBrief[] = [];
   for (const row of rows) {

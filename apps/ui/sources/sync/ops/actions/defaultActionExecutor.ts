@@ -312,8 +312,16 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       return await listAgentModelsForVoiceTool({ agentId, machineId, limit, backendTargetKey });
     },
 
-    sessionSendMessage: async ({ sessionId, message, requestedAction, serverId }) =>
-      await sendSessionMessageWithServerScope({ sessionId, message, requestedAction, serverId }),
+    sessionSendMessage: async ({ sessionId, message, requestedAction, serverId }) => {
+      // The session list is bounded, so the target may only exist as a list renderable until loaded.
+      const scopedServerId = typeof serverId === 'string' && serverId.trim().length > 0 ? serverId.trim() : null;
+      try {
+        await sync.ensureSessionVisibleForMessageRoute(sessionId, scopedServerId ? { serverId: scopedServerId } : undefined);
+      } catch {
+        // Sending reports its own failure if the session still cannot be resolved.
+      }
+      return await sendSessionMessageWithServerScope({ sessionId, message, requestedAction, serverId });
+    },
 
     sessionTitleSet: async ({ sessionId, title, serverId }) => {
       const sid = String(sessionId ?? '').trim();
@@ -449,9 +457,12 @@ export function createDefaultActionExecutor(opts?: Readonly<{
     sessionList: async ({ limit, cursor, includeLastMessagePreview }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview }),
     sessionActivityGet: async ({ sessionId, windowSeconds }) => await getSessionActivityForVoiceTool({ sessionId, windowSeconds }),
     sessionBriefGet: async (args) => await getSessionBriefForVoiceTool(args, {
+      ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
       ensureMessagesLoaded: (sessionId) => sync.refreshSessionMessages(sessionId),
     }),
-    sessionAttentionList: async (args) => await listSessionsNeedingAttentionForVoiceTool(args),
+    sessionAttentionList: async (args) => await listSessionsNeedingAttentionForVoiceTool(args, {
+      ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
+    }),
     sessionTranscriptGet: async ({ sessionId, limit, cursor, roles, maxCharsPerMessage }) => {
       const roleSet = Array.isArray(roles) ? new Set(roles) : null;
       const res = await getSessionRecentMessagesForVoiceTool({
