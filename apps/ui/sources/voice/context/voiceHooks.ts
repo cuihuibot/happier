@@ -38,6 +38,11 @@ interface SessionMetadata {
   [key: string]: any;
 }
 
+function isHiddenVoiceConversationSession(sessionId: string): boolean {
+  const metadata = (storage.getState() as any)?.sessions?.[sessionId]?.metadata ?? null;
+  return isVoiceConversationSystemSessionMetadata(metadata);
+}
+
 function resolvePolicy(sessionId: string): VoiceSessionUpdatePolicy {
   // NOTE: we deliberately avoid a session-scoped API here; global voice uses explicit target.
   const targetState = resolveEffectiveVoiceTargetState(sessionId);
@@ -159,6 +164,7 @@ function shouldInterruptForAssistantReply(
 
 export const voiceHooks = {
   onSessionOnline(sessionId: string, metadata?: SessionMetadata) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_SESSION_STATUS) return;
     if (resolvePolicy(sessionId).level === 'none') return;
 
@@ -168,6 +174,7 @@ export const voiceHooks = {
   },
 
   onSessionOffline(sessionId: string, metadata?: SessionMetadata) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_SESSION_STATUS) return;
     if (resolvePolicy(sessionId).level === 'none') return;
 
@@ -189,6 +196,7 @@ export const voiceHooks = {
   },
 
   onAgentRequest(sessionId: string, requestId: string, requestKind: AgentRequestKind, toolName: string, toolArgs: any) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_PERMISSION_REQUESTS) return;
     if (!readVoicePrivacySettings(storage.getState().settings).sharePermissionRequests) return;
 
@@ -207,6 +215,7 @@ export const voiceHooks = {
   },
 
   onMessages(sessionId: string, messages: Message[]) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_MESSAGES) return;
     const policy = resolvePolicy(sessionId);
     const level = policy.level;
@@ -286,6 +295,7 @@ export const voiceHooks = {
   },
 
   onReady(sessionId: string, messages?: Message[]) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_READY_EVENTS) return;
 
     reportSession(sessionId);
