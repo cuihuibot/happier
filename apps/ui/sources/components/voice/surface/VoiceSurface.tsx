@@ -460,7 +460,7 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
                 : canStop && primaryAction !== 'record' ? t('voiceAssistant.tapToEnd') : t('voiceAssistant.label')}
           >
             {primaryAction === 'send_recording' ? (
-              <Icon name="paper-plane-right" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
+              <Icon name="paper-plane-tilt" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
             ) : canStop && primaryAction !== 'record' ? (
               <Icon name="stop-circle" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
             ) : (
