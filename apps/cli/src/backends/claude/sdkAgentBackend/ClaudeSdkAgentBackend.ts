@@ -564,18 +564,27 @@ export class ClaudeSdkAgentBackend implements AgentBackend {
 
     if (type === 'result') {
       const result = msg as SDKResultMessage;
-      if (result.num_turns <= this.settledTurnOrdinal) {
+      // Newer Claude CLIs report num_turns per prompt (it resets to 1 each turn) rather than cumulatively,
+      // so a low ordinal alone does not prove the result is stale while a turn is awaiting its result.
+      const pendingTurnAwaitingResult =
+        Boolean(this.pendingTurn) &&
+        this.currentTurnOrdinal > this.settledTurnOrdinal &&
+        !this.ignoreNextNonSuccessResult;
+      if (result.num_turns <= this.settledTurnOrdinal && !pendingTurnAwaitingResult) {
         if (this.ignoreNextNonSuccessResult) {
           this.ignoreNextNonSuccessResult = false;
         }
         return;
       }
+      const resultTurnOrdinal = pendingTurnAwaitingResult
+        ? Math.max(this.currentTurnOrdinal, result.num_turns)
+        : result.num_turns;
 
       this.noteVendorSessionId(result.session_id);
       this.emitTokenCountTelemetry(result);
 
       if (result.subtype === 'success') {
-        this.completeSuccessfulTurn({ settledTurnOrdinal: result.num_turns });
+        this.completeSuccessfulTurn({ settledTurnOrdinal: resultTurnOrdinal });
         return;
       }
 
@@ -591,7 +600,7 @@ export class ClaudeSdkAgentBackend implements AgentBackend {
         this.suppressedExplicitDiffCallIds.clear();
         pending.reject(createClaudeSdkResultError(result));
       }
-      this.settledTurnOrdinal = result.num_turns;
+      this.settledTurnOrdinal = resultTurnOrdinal;
       this.emit({ type: 'status', status: 'error', detail: String(result.subtype) });
       return;
     }

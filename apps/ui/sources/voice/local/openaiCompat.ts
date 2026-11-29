@@ -53,6 +53,8 @@ export function buildOpenAiTranscriptionRequest(opts: {
   apiKey: string | null;
   model: string;
   language?: string | null;
+  /** Ask faster-whisper based servers (speaches, faster-whisper-server) to skip non-speech with Silero VAD. */
+  vadFilter?: boolean;
   file: OpenAiCompatibleFile;
 }): { url: string; init: RequestInit } {
   const baseV1 = normalizeOpenAiCompatibleBaseUrl(opts.baseUrl);
@@ -74,6 +76,9 @@ export function buildOpenAiTranscriptionRequest(opts: {
   form.append('model', opts.model);
   if (opts.language) {
     form.append('language', opts.language);
+  }
+  if (opts.vadFilter) {
+    form.append('vad_filter', 'true');
   }
 
   return {

@@ -5990,6 +5990,10 @@ export const en = {
         connectionError: 'Connection Error',
         label: 'Voice Assistant',
         tapToEnd: 'Tap to end',
+        listening: 'Listening…',
+        transcribing: 'Transcribing…',
+        waitingForReply: 'Waiting for reply…',
+        speaking: 'Speaking…',
     },
 
     voiceSurface: {

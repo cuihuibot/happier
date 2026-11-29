@@ -58,6 +58,7 @@ vi.mock('@/voice/agent/voiceAgentSessions', () => ({
 vi.mock('@/voice/sessionBinding/voiceSessionBindingRuntime', () => ({
   voiceSessionBindingManager: {
     ensureBound: (params: any) => ensureBound(params),
+    syncTargetSession: vi.fn(),
   },
 }));
 
@@ -75,6 +76,20 @@ describe('local conversation voice adapter', () => {
 
   afterAll(() => {
     vi.resetModules();
+  });
+
+  it('makes the session where the mic was pressed the voice action target and tells the agent', async () => {
+    const { useVoiceTargetStore } = await import('@/voice/runtime/voiceTargetStore');
+    useVoiceTargetStore.setState({ primaryActionSessionId: 'other' } as any);
+    const { createLocalConversationVoiceAdapter } = await import('./localConversationAdapter');
+
+    await createLocalConversationVoiceAdapter().toggle({ sessionId: 's_code' });
+
+    expect(useVoiceTargetStore.getState().primaryActionSessionId).toBe('s_code');
+    expect(appendLocalVoiceAgentContextUpdate).toHaveBeenCalledWith(
+      VOICE_AGENT_GLOBAL_SESSION_ID,
+      expect.stringContaining('sessionId s_code'),
+    );
   });
 
   it('delegates toggle to local voice engine', async () => {

@@ -239,4 +239,17 @@ describe('extractVoiceActionsFromAssistantText', () => {
     expect(result.assistantText).toBe('Ok.');
     expect(result.actions).toEqual([{ t: 'sendSessionMessage', args: { message: 'Please continue.' } }]);
   });
+
+  it('recovers an action block with stray characters after the JSON object', () => {
+    const input = [
+      'Sending now.',
+      '<voice_actions>',
+      '{"actions":[{"t":"sendSessionMessage","args":{"sessionId":"s1","message":"Say {hi} \\"now\\""}}]}"',
+      '</voice_actions>',
+    ].join('\n');
+
+    const result = extractVoiceActionsFromAssistantText(input);
+    expect(result.assistantText).toBe('Sending now.');
+    expect(result.actions).toEqual([{ t: 'sendSessionMessage', args: { sessionId: 's1', message: 'Say {hi} "now"' } }]);
+  });
 });

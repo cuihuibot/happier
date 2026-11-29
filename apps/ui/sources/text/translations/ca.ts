@@ -5968,6 +5968,10 @@ deps: {
           connectionError: 'Error de connexió',
         label: 'Assistent de veu',
         tapToEnd: 'Toca per acabar',
+        listening: 'Escoltant…',
+        transcribing: 'Transcrivint…',
+        waitingForReply: 'Esperant resposta…',
+        speaking: 'Parlant…',
     },
 
       voiceSurface: {

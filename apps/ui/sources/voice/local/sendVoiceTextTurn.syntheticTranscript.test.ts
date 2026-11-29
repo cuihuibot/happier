@@ -594,7 +594,7 @@ describe('sendVoiceTextTurn synthetic transcript mirroring', () => {
 
     expect(appendAssistant).toHaveBeenNthCalledWith(1, {
       conversationSessionId: 'carrier-s1',
-      text: 'I sent that to the coding assistant and am waiting for its update.',
+      text: 'Sending that to the coding assistant now.',
     });
     expect(sendTurn.mock.calls[1]?.[1]).toContain('"ok":true');
     expect(appendNote).toHaveBeenCalledWith({

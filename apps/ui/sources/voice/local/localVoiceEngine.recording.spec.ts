@@ -55,7 +55,7 @@ describe('local voice engine recording lifecycle', () => {
         const storage = await getStorage();
         const settings = storage.getState().settings;
         storage.__setState({
-            sessions: { s1: { id: 's1', active: true, presence: 'online', metadata: { flavor: 'copilot' } } },
+            sessions: { s1: { id: 's1', active: true, presence: 'online', metadata: { flavor: 'gemini' } } },
             settings: {
                 ...settings,
                 voice: {

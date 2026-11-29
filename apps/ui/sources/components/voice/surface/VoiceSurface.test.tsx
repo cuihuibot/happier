@@ -725,6 +725,37 @@ describe('VoiceSurface', () => {
     expect(texts).toContain('voiceSurface.errors.localNeuralPackNotInstalled');
   });
 
+  it.each([
+    ['listening', 'voiceAssistant.listening'],
+    ['transcribing', 'voiceAssistant.transcribing'],
+    ['thinking', 'voiceAssistant.waitingForReply'],
+    ['speaking', 'voiceAssistant.speaking'],
+  ] as const)('labels the %s phase so the user knows what voice is doing', async (mode, label) => {
+    vi.resetModules();
+    featureEnabledState['voice.agent'] = true;
+    voiceSettingState.current = {
+      providerId: 'local_direct',
+      ui: { activityFeedEnabled: false, scopeDefault: 'session', surfaceLocation: 'auto' },
+      adapters: { local_direct: {} },
+    };
+
+    const { setVoiceSessionSnapshot } = await import('@/voice/session/voiceSessionStore');
+    setVoiceSessionSnapshot({
+      adapterId: 'local_direct',
+      sessionId: 's1',
+      status: 'connected',
+      mode,
+      canStop: true,
+    });
+
+    const { VoiceSurface } = await import('./VoiceSurface');
+    const screen = await renderScreen(React.createElement(VoiceSurface, { variant: 'session', sessionId: 's1' }));
+
+    const texts = screen.getTextContent();
+    expect(texts).toContain(label);
+    expect(texts).not.toContain('voiceAssistant.active');
+  });
+
   it('renders a cancel-turn control while thinking and calls voiceSessionManager.interrupt', async () => {
     vi.resetModules();
     featureEnabledState['voice.agent'] = true;

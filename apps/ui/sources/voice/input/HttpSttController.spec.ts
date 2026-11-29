@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { encodeMonoPcm16Wav } from './wavEncoding';
+
 const fetchWithTimeout = vi.fn();
 let fetchedBlob: Blob = new Blob([]);
 
@@ -60,5 +62,32 @@ describe('transcribeRecordedAudioWithHttpStt (web)', () => {
     fetchedBlob = new Blob([new Uint8Array(4)], { type: 'audio/wav' });
     const form = await transcribe(settingsWithLanguage(null));
     expect(form.has('language')).toBe(false);
+  });
+  describe('server-side VAD for long recordings', () => {
+    const wavBlob = (secondsLong: number) =>
+      new Blob([encodeMonoPcm16Wav(new Float32Array(16_000 * secondsLong), 16_000)], { type: 'audio/wav' });
+    const withBaseUrl = (baseUrl: string) => {
+      const settings = settingsWithLanguage(null);
+      settings.voice.adapters.local_direct.stt.baseUrl = baseUrl;
+      return settings;
+    };
+
+    it('asks a self-hosted server to filter non-speech in long recordings', async () => {
+      fetchedBlob = wavBlob(21);
+      const form = await transcribe(settingsWithLanguage(null));
+      expect(form.get('vad_filter')).toBe('true');
+    });
+
+    it('skips VAD for short recordings', async () => {
+      fetchedBlob = wavBlob(5);
+      const form = await transcribe(settingsWithLanguage(null));
+      expect(form.has('vad_filter')).toBe(false);
+    });
+
+    it('never sends vad_filter to hosted OpenAI-style APIs', async () => {
+      fetchedBlob = wavBlob(21);
+      const form = await transcribe(withBaseUrl('https://api.openai.com/v1'));
+      expect(form.has('vad_filter')).toBe(false);
+    });
   });
 });

@@ -24,6 +24,35 @@ describe('sendVoiceSessionComposerText', () => {
     vi.restoreAllMocks();
   });
 
+  it('dismisses the duplicate pending row when the agent already committed the transcript (409)', async () => {
+    const pendingPort = {
+      ...createAcceptedPendingPort(),
+      markPendingDeliveryHandled: vi.fn(async () => {
+        throw new Error('Failed to mark pending delivery handled (409)');
+      }),
+      dismissPendingDelivery: vi.fn(async () => undefined),
+      deleteDiscardedPendingDelivery: vi.fn(async () => undefined),
+    };
+
+    await expect(submitDurableVoiceTextTurn({
+      conversationSessionId: 'carrier-s1',
+      text: 'hello',
+      localId: 'voice-local-409',
+      pendingPort,
+      dispatch: vi.fn(async () => undefined),
+    })).resolves.toEqual({ ok: true, localId: 'voice-local-409', disposition: 'handoff_acknowledged' });
+
+    expect(pendingPort.dismissPendingDelivery).toHaveBeenCalledWith({
+      conversationSessionId: 'carrier-s1',
+      localId: 'voice-local-409',
+    });
+    expect(pendingPort.deleteDiscardedPendingDelivery).toHaveBeenCalledWith({
+      conversationSessionId: 'carrier-s1',
+      localId: 'voice-local-409',
+    });
+    expect(pendingPort.blockPendingDelivery).not.toHaveBeenCalled();
+  });
+
   it('preserves an opaque caller-owned Pending local id byte-for-byte', async () => {
     const enqueuePendingMessage = vi.fn(async ({ localId }: Readonly<{ localId: string }>) => ({
       localId,

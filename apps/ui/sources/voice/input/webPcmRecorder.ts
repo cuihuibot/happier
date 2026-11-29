@@ -1,4 +1,7 @@
 import { encodeMonoPcm16Wav, resampleLinear } from './wavEncoding';
+import { compactSilence } from './silenceCompaction';
+import { createEnergyEndpointDetector } from './energyEndpointDetector';
+import type { TurnEndpointPolicy } from './TurnEndpointDetector';
 
 const STT_SAMPLE_RATE = 16_000;
 const PROCESSOR_BUFFER_SIZE = 4096;
@@ -26,8 +29,15 @@ export function isWebPcmRecordingSupported(): boolean {
  * Captures raw PCM through WebAudio and produces a 16 kHz mono WAV blob URL.
  * WKWebView's MediaRecorder WebM/Opus output drops packets, which garbles audio sent to Whisper.
  */
-export function createWebPcmRecorder(opts?: Readonly<{ firstFrameTimeoutMs?: number }>): WebPcmRecorder {
+export function createWebPcmRecorder(opts?: Readonly<{
+  firstFrameTimeoutMs?: number;
+  /** Hands-free: called once when speech is followed by the policy's silence. */
+  endpointing?: Readonly<{ policy: TurnEndpointPolicy; onEndpoint: () => void }>;
+}>): WebPcmRecorder {
   const firstFrameTimeoutMs = opts?.firstFrameTimeoutMs ?? 2_000;
+  const endpointDetector = opts?.endpointing
+    ? createEnergyEndpointDetector({ policy: opts.endpointing.policy, onEndpoint: opts.endpointing.onEndpoint })
+    : null;
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
@@ -79,8 +89,11 @@ export function createWebPcmRecorder(opts?: Readonly<{ firstFrameTimeoutMs?: num
           if (!recording) return;
           const input = event.inputBuffer;
           const first = input.getChannelData(0);
+          const sampleRate = context?.sampleRate ?? STT_SAMPLE_RATE;
           if (input.numberOfChannels <= 1) {
-            chunks.push(new Float32Array(first));
+            const mono = new Float32Array(first);
+            chunks.push(mono);
+            endpointDetector?.push(mono, sampleRate);
             return;
           }
           const mono = new Float32Array(first.length);
@@ -89,6 +102,7 @@ export function createWebPcmRecorder(opts?: Readonly<{ firstFrameTimeoutMs?: num
             for (let i = 0; i < mono.length; i += 1) mono[i]! += data[i]! / input.numberOfChannels;
           }
           chunks.push(mono);
+          endpointDetector?.push(mono, sampleRate);
         };
 
         source.connect(processor);
@@ -127,7 +141,10 @@ export function createWebPcmRecorder(opts?: Readonly<{ firstFrameTimeoutMs?: num
         offset += chunk.length;
       }
       chunks.length = 0;
-      const wav = encodeMonoPcm16Wav(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE), STT_SAMPLE_RATE);
+      const speech = compactSilence(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE), STT_SAMPLE_RATE);
+      // Nothing to transcribe: leaving uri null skips STT instead of letting Whisper hallucinate over silence.
+      if (speech.length === 0) return;
+      const wav = encodeMonoPcm16Wav(speech, STT_SAMPLE_RATE);
       uri = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
     },
   };

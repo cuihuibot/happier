@@ -6675,6 +6675,10 @@ export const it: TranslationStructure = {
     connectionError: "Errore di connessione",
     label: "Assistente vocale",
     tapToEnd: "Tocca per terminare",
+    listening: "In ascolto…",
+    transcribing: "Trascrizione…",
+    waitingForReply: "In attesa di risposta…",
+    speaking: "Riproduzione…",
   },
 
   voiceSurface: {

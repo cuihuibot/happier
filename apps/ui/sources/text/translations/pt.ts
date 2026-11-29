@@ -6440,6 +6440,10 @@ export const pt: TranslationStructure = {
     connectionError: "Erro de conexão",
     label: "Assistente de voz",
     tapToEnd: "Toque para encerrar",
+    listening: "Ouvindo…",
+    transcribing: "Transcrevendo…",
+    waitingForReply: "Aguardando resposta…",
+    speaking: "Falando…",
   },
 
   voiceSurface: {

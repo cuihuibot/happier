@@ -119,6 +119,8 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
     canStop?: boolean;
     micPressHandler?: (() => void) | undefined;
     micActive: boolean;
+    /** Voice input stopped and is still being transcribed. */
+    micBusy?: boolean;
     /**
      * The Agent the in-session picker has armed, or null for an ordinary send.
      *
@@ -145,13 +147,14 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
     };
 
     React.useEffect(() => { setSendMenuOpen(false); }, [props.sessionId, sendMenuEnabled]);
-    const showStopWhenEmpty = !hasSendIntent && !props.micPressHandler && props.canStop === true;
+    // A running session keeps its Stop control; the voice surface in the sidebar still drives voice.
+    const micPressHandler = props.canStop === true ? undefined : props.micPressHandler;
+    const showStopWhenEmpty = !hasSendIntent && !micPressHandler && props.canStop === true;
     /*
-     * With nothing to send, a composer that has Voice hands this button to the
-     * microphone — `submitPress` routes there before it ever reaches Stop, whether
-     * or not the mic is already listening. Text takes the button back.
+     * With nothing to send and no run to stop, a composer that has Voice hands this
+     * button to the microphone. A stoppable run keeps Stop. Text takes the button back.
      */
-    const micHoldsSubmit = Boolean(props.micPressHandler) && !hasSendIntent;
+    const micHoldsSubmit = Boolean(micPressHandler) && !hasSendIntent;
     const disabled = props.disabled || (!hasSendIntent && !micHoldsSubmit && !showStopWhenEmpty);
 
     // The armed switch only reaches the button while the button is actually a
@@ -176,12 +179,12 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
         hapticsLight();
         if (hasSendIntent) {
             props.onSend();
-        } else if (props.micPressHandler) {
-            props.micPressHandler();
+        } else if (micPressHandler) {
+            micPressHandler();
         } else if (showStopWhenEmpty) {
             props.onStop?.();
         }
-    }, [hasSendIntent, props.micPressHandler, props.onSend, props.onStop, showStopWhenEmpty]);
+    }, [hasSendIntent, micPressHandler, props.onSend, props.onStop, showStopWhenEmpty]);
 
     if (armedContinuation) {
         const mark = armedContinuation.markAgentId ? (
@@ -239,14 +242,14 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
           <AgentInputSubmitShape>
             <PrimaryCircleIconButton
                 testID={props.testID}
-                active={props.hasSendableContent || props.isSending || Boolean(props.micPressHandler) || showStopWhenEmpty}
-                loading={props.isSending || (showStopWhenEmpty && props.isStopping)}
+                active={props.hasSendableContent || props.isSending || Boolean(micPressHandler) || showStopWhenEmpty}
+                loading={props.isSending || (micHoldsSubmit && props.micBusy === true) || (showStopWhenEmpty && props.isStopping)}
                 disabled={disabled}
                 accessibilityLabel={
                     props.hasSendableContent
                         ? (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
                         : (
-                            props.micPressHandler
+                            micPressHandler
                                 ? t('voiceAssistant.label')
                                 : showStopWhenEmpty
                                     ? t('runs.stop.stopRunA11y')
@@ -254,7 +257,7 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
                         )
                 }
                 accessibilityHint={
-                    (!props.hasSendableContent && !props.micPressHandler && !showStopWhenEmpty)
+                    (!props.hasSendableContent && !micPressHandler && !showStopWhenEmpty)
                         ? t('session.inputPlaceholder')
                         : sendMenuEnabled ? t('agentInput.sendOptions.hint') : undefined
                 }
@@ -281,7 +284,7 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
                         color={theme.colors.button.primary.tint}
                         style={{ marginTop: Platform.OS === 'web' ? 2 : 0 }}
                     />
-                ) : props.micPressHandler ? (
+                ) : micPressHandler ? (
                     props.micActive ? (
                         <Icon name="stop-circle" size={20} color={theme.colors.button.primary.tint} />
                     ) : (

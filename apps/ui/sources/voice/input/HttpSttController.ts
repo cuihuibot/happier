@@ -51,6 +51,7 @@ export async function transcribeRecordedAudioWithHttpStt(params: {
         apiKey: sttApiKey,
         model: sttModel,
         language,
+        vadFilter: acceptsVadFilterParam(sttBaseUrl) && (await readWavDurationSeconds(blob)) >= LONG_RECORDING_VAD_SECONDS,
         file: { kind: 'web', blob, name: resolveWebRecordingFileName(blob.type) },
       });
     }
@@ -71,6 +72,30 @@ export async function transcribeRecordedAudioWithHttpStt(params: {
   const json = await response.json().catch(() => null);
   const text = json && typeof json.text === 'string' ? json.text.trim() : '';
   return text || null;
+}
+
+/**
+ * Long recordings are more likely to contain pauses the client keeps, so ask the server to drop
+ * non-speech too. Short clips skip it: server-side VAD adds roughly half a second per request.
+ */
+const LONG_RECORDING_VAD_SECONDS = 20;
+
+/** Hosted OpenAI-style APIs may reject unknown fields; only self-hosted faster-whisper servers get `vad_filter`. */
+function acceptsVadFilterParam(baseUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return !/(^|\.)(openai\.com|openai\.azure\.com|groq\.com)$/.test(host);
+}
+
+async function readWavDurationSeconds(blob: Blob): Promise<number> {
+  if (!/^audio\/(x-)?wav/i.test(blob.type) || blob.size <= 44) return 0;
+  const header = new DataView(await blob.slice(0, 44).arrayBuffer());
+  const byteRate = header.getUint32(28, true);
+  return byteRate > 0 ? (blob.size - 44) / byteRate : 0;
 }
 
 /** OpenAI-compatible STT expects ISO-639-1, while voice settings store BCP-47 tags such as `vi-VN`. */

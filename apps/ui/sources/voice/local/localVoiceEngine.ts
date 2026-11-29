@@ -34,6 +34,7 @@ import {
 import {
   isHandsFreeSttEnabled,
   isVoiceBargeInEnabled,
+  resolveHandsFreeTurnEndpointPolicy,
   resolveLocalSttProvider,
   resolveLocalVoiceAdapterSettings,
 } from './localVoiceSettings';
@@ -53,6 +54,35 @@ let inputStartup: Promise<void> | null = null;
 let inputShutdown: Promise<unknown> | null = null;
 let activeTurnAbortController: AbortController | null = null;
 let activeTurnAbortSessionId: string | null = null;
+// Hands-free for recorder-based STT: the web PCM recorder's energy VAD ends the turn.
+let webHandsFreeSessionId: string | null = null;
+
+function clearWebHandsFreeSession(sessionId?: string): void {
+  if (!sessionId || webHandsFreeSessionId === sessionId) webHandsFreeSessionId = null;
+}
+
+function isWebHandsFreeSession(sessionId: string): boolean {
+  return webHandsFreeSessionId === sessionId && isHandsFreeSttEnabled(storage.getState().settings);
+}
+
+function onWebHandsFreeEndpoint(sessionId: string): void {
+  if (inFlight || !isWebHandsFreeSession(sessionId)) return;
+  const state = getLocalVoiceState();
+  if (state.status !== 'recording' || state.sessionId !== sessionId) return;
+  inFlight = stopAndSendRecordedTurn(sessionId)
+    .catch((error) => {
+      // Hands-free auto-stop has no awaiting caller; surface the failure on the voice surface.
+      patchLocalVoiceState({ status: 'idle', ...resolveLocalVoiceError(error, 'stt_failed') });
+    })
+    .finally(() => {
+      inFlight = null;
+    });
+}
+
+async function rearmWebHandsFree(sessionId: string): Promise<void> {
+  if (!isWebHandsFreeSession(sessionId)) return;
+  await startLocalVoiceInput(sessionId, resolveLocalSttProvider(storage.getState().settings as any));
+}
 
 const deviceSttController = createDeviceSttController({
   setState: patchLocalVoiceState,
@@ -137,7 +167,14 @@ async function startRecording(sessionId: string): Promise<void> {
   const Recorder = audioModule.AudioRecorderWeb ?? audioModule.AudioRecorder;
   // WKWebView's MediaRecorder garbles WebM/Opus, so web capture records PCM and uploads WAV.
   const nextRecorder: LocalVoiceRecorder = Platform.OS === 'web' && isWebPcmRecordingSupported()
-    ? createWebPcmRecorder()
+    ? createWebPcmRecorder(webHandsFreeSessionId === sessionId
+      ? {
+          endpointing: {
+            policy: resolveHandsFreeTurnEndpointPolicy(storage.getState().settings),
+            onEndpoint: () => onWebHandsFreeEndpoint(sessionId),
+          },
+        }
+      : undefined)
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
@@ -197,6 +234,7 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
 
   if (!uri) {
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
+    await rearmWebHandsFree(sessionId);
     return;
   }
 
@@ -219,6 +257,7 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
 
   if (!text) {
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
+    await rearmWebHandsFree(sessionId);
     return;
   }
 
@@ -229,6 +268,10 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
       signal,
     }),
   );
+
+  if (!getLocalVoiceState().error) {
+    await rearmWebHandsFree(sessionId);
+  }
 }
 
 async function startLocalVoiceInput(sessionId: string, provider: ReturnType<typeof resolveLocalSttProvider>): Promise<void> {
@@ -247,6 +290,7 @@ async function stopLocalVoiceInput(sessionId: string): Promise<void> {
   // Disable endpointing before stopping recognition so discarded input cannot submit or re-arm.
   deviceSttController.clearHandsFreeSession(sessionId);
   sherpaSttController.clearHandsFreeSession(sessionId);
+  clearWebHandsFreeSession(sessionId);
   const activeRecorder = recorder;
   const stopRecorder = async () => {
     if (!activeRecorder) return;
@@ -319,6 +363,7 @@ async function stopSherpaSpeechRecognitionAndSend(sessionId: string): Promise<vo
 export async function stopLocalVoiceAgent(sessionId: string): Promise<void> {
   deviceSttController.clearHandsFreeSession(sessionId);
   sherpaSttController.clearHandsFreeSession(sessionId);
+  clearWebHandsFreeSession(sessionId);
   await voiceAgentSessions.stop(sessionId);
 }
 
@@ -400,6 +445,7 @@ async function runAbortableVoiceTurn(sessionId: string, runner: (signal: AbortSi
 export function cancelLocalVoiceRecording(): Promise<void> | null {
   deviceSttController.clearHandsFreeSession();
   sherpaSttController.clearHandsFreeSession();
+  clearWebHandsFreeSession();
   if (inputShutdown) return inputShutdown.then(() => {});
   const starting = inputStartup;
   if (!starting && getLocalVoiceState().status !== 'recording') return null;
@@ -560,6 +606,7 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     const useSherpaStt = sttProvider === 'local_neural';
     deviceSttController.setHandsFreeSession(useDeviceStt && config?.handsFree?.enabled === true ? sessionId : null);
     sherpaSttController.setHandsFreeSession(useSherpaStt && config?.handsFree?.enabled === true ? sessionId : null);
+    webHandsFreeSessionId = !useDeviceStt && !useSherpaStt && isHandsFreeSttEnabled(settings) ? sessionId : null;
     inFlight = startLocalVoiceInput(sessionId, sttProvider).finally(() => {
       inFlight = null;
     });
@@ -583,6 +630,10 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
 
     if (useSherpaStt) {
       sherpaSttController.clearHandsFreeSession();
+    }
+
+    if (!useDeviceStt && !useSherpaStt) {
+      clearWebHandsFreeSession();
     }
 
     inFlight = (useDeviceStt
@@ -629,6 +680,7 @@ export async function stopLocalVoiceSession(): Promise<void> {
   } else {
     deviceSttController.clearHandsFreeSession();
     sherpaSttController.clearHandsFreeSession();
+    clearWebHandsFreeSession();
   }
 
   patchLocalVoiceState({ status: 'idle', sessionId: null, error: null });

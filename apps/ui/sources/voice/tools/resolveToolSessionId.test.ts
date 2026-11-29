@@ -45,4 +45,16 @@ describe('resolveToolSessionId', () => {
     useVoiceTargetStore.setState({ scope: 'session', primaryActionSessionId: 's_global', lastFocusedSessionId: 's_last' } as any);
     expect(resolveToolSessionId({ explicitSessionId: null, currentSessionId: 's_current' })).toBe('s_current');
   });
+
+  it('skips the hidden voice conversation session and falls back to the focused coding session', async () => {
+    vi.resetModules();
+    const { storage } = await import('@/sync/domains/state/storage');
+    const { useVoiceTargetStore } = await import('@/voice/runtime/voiceTargetStore');
+    const { resolveToolSessionId } = await import('./resolveToolSessionId');
+
+    const sessions = { s_voice: { id: 's_voice', metadata: { systemSessionV1: { v: 1, key: 'voice_conversation', hidden: true } } } };
+    vi.spyOn(storage, 'getState').mockReturnValue({ sessions } as any);
+    useVoiceTargetStore.setState({ scope: 'session', primaryActionSessionId: 's_voice', lastFocusedSessionId: 's_code' } as any);
+    expect(resolveToolSessionId({ explicitSessionId: null, currentSessionId: 's_voice' })).toBe('s_code');
+  });
 });

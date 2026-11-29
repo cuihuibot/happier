@@ -456,6 +456,17 @@ describe('VoiceAgentSessionController (streaming)', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it('accepts a Copilot target session, which the voice agent drives through session messages', async () => {
+    setVoiceControllerState({
+      sessions: {
+        s1: { id: 's1', active: true, presence: 'online', modelMode: 'default', metadata: { flavor: 'copilot' } },
+      },
+    });
+    const { supportsDaemonVoiceAgentTargetSession } = await import('./voiceAgentRunState');
+
+    expect(supportsDaemonVoiceAgentTargetSession('s1')).toBe(true);
+  });
+
   it('surfaces a clear error when starting local voice on an OpenCode ACP session without effective local control support', async () => {
     setVoiceControllerState({
       settings: {

@@ -6128,6 +6128,10 @@ export const zhHans: TranslationStructure = {
     connectionError: "连接错误",
     label: "语音助手",
     tapToEnd: "点击结束",
+    listening: "正在聆听…",
+    transcribing: "正在转写…",
+    waitingForReply: "正在等待回复…",
+    speaking: "正在朗读…",
   },
 
   voiceSurface: {

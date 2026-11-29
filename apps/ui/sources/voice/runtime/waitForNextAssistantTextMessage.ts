@@ -104,19 +104,22 @@ type StorageConditionResult = Readonly<{ done: false }> | Readonly<{ done: true;
 
 function waitForStorageCondition(
   evaluate: () => StorageConditionResult,
-  opts: Readonly<{ timeoutMs?: number; signal?: AbortSignal }>,
+  opts: Readonly<{ timeoutMs?: number; signal?: AbortSignal; recheckEveryMs?: number }>,
 ): Promise<string | null> {
   const { signal } = opts;
   if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     let settled = false;
     let timeout: ReturnType<typeof setTimeout> | null = null;
+    let recheck: ReturnType<typeof setInterval> | null = null;
     let unsubscribe: null | (() => void) = null;
     const abortListener = () => done(null);
 
     const cleanup = () => {
       if (timeout) clearTimeout(timeout);
       timeout = null;
+      if (recheck) clearInterval(recheck);
+      recheck = null;
       try {
         unsubscribe?.();
       } catch {
@@ -144,6 +147,9 @@ function waitForStorageCondition(
 
     if (typeof opts.timeoutMs === 'number') {
       timeout = setTimeout(() => done(null), opts.timeoutMs);
+    }
+    if (typeof opts.recheckEveryMs === 'number') {
+      recheck = setInterval(check, opts.recheckEveryMs);
     }
     signal?.addEventListener('abort', abortListener, { once: true });
     try {
@@ -218,6 +224,14 @@ export function collectFinalAssistantReplySinceBaseline(
   return reply.length > 0 ? reply.join('\n\n') : null;
 }
 
+/**
+ * Turns-projection hydration is triggered by selected socket updates only; a missed or overwritten
+ * hydration would otherwise hold a finished turn forever. After this grace the session's own turn
+ * marker decides, which is the path producers without transcript anchors (Claude) rely on.
+ */
+const STALE_TURNS_PROJECTION_GRACE_MS = 2_000;
+const STALE_TURNS_PROJECTION_RECHECK_MS = 500;
+
 function hasTurnProjection(marker: SessionTurnMarker | null): boolean {
   return marker !== null && (marker.latestTurnId !== null || marker.latestTurnStatus !== null);
 }
@@ -245,6 +259,7 @@ export async function waitForTurnFinalAssistantText(params: Readonly<{
   const { sessionId, baseline, signal, submittedUserLocalId } = params;
   let sawWorking = false;
   let submittedReply: SubmittedReplyBoundary | undefined;
+  let staleProjectionSince: number | null = null;
   const ended = await waitForStorageCondition(() => {
     const session = getSession(sessionId);
     if (submittedUserLocalId) {
@@ -271,7 +286,14 @@ export async function waitForTurnFinalAssistantText(params: Readonly<{
       }
       if (session?.sessionTurns && session.latestTurnId
         && session.sessionTurns.latestTurnId !== session.latestTurnId) {
-        return { done: false };
+        if (!isTerminalPrimaryTurnStatus(session.latestTurnStatus ?? null)) {
+          staleProjectionSince = null;
+          return { done: false };
+        }
+        staleProjectionSince ??= Date.now();
+        if (Date.now() - staleProjectionSince < STALE_TURNS_PROJECTION_GRACE_MS) return { done: false };
+      } else {
+        staleProjectionSince = null;
       }
       const latestTurn = turns.find(turn => turn.turnId === session?.latestTurnId);
       // A session can change producers. Historical input anchors do not establish support
@@ -297,7 +319,7 @@ export async function waitForTurnFinalAssistantText(params: Readonly<{
       return { done: false };
     }
     return sawWorking ? { done: true, value: 'ended' } : { done: false };
-  }, { signal });
+  }, { signal, recheckEveryMs: STALE_TURNS_PROJECTION_RECHECK_MS });
   if (ended === null || signal?.aborted) return null;
 
   await settleReceivedSessionMessages(sessionId);

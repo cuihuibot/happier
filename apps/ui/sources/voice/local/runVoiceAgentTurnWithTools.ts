@@ -1,7 +1,11 @@
 import { createVoiceToolHandlers } from '@/voice/tools/handlers';
 import { resolveToolSessionId } from '@/voice/tools/resolveToolSessionId';
 import { resolveVoiceToolResultHumanSummary } from '@/voice/context/resolveVoiceToolResultHumanSummary';
-import type { ExecutionRunUserTranscriptDirective } from '@happier-dev/protocol';
+import {
+  extractVoiceActionsFromAssistantText,
+  VOICE_ACTIONS_BLOCK,
+  type ExecutionRunUserTranscriptDirective,
+} from '@happier-dev/protocol';
 
 type VoiceToolAction = Readonly<{ t?: unknown; args?: unknown }>;
 
@@ -276,10 +280,40 @@ function resolveDirectPermissionDisambiguationText(
   return null;
 }
 
+const VIETNAMESE_TEXT_PATTERN = /[ăâđêôơưàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵ]/i;
+
+const INVALID_VOICE_ACTIONS_PROMPT =
+  'VOICE_ACTIONS_PARSE_ERROR: Your previous <voice_actions> block was not valid JSON, so NOTHING was executed. '
+  + 'Re-emit the same intended actions in one <voice_actions> block containing only valid JSON. '
+  + 'Do not say the action is done until you receive VOICE_TOOL_RESULTS_JSON.';
+
+/**
+ * The daemon parser drops action blocks it cannot parse and returns the raw text. Re-parse here so a
+ * recoverable block still runs, and flag an unrecoverable one instead of letting the reply claim success.
+ */
+function recoverVoiceActions(response: Readonly<{ assistantText?: string; actions?: ReadonlyArray<unknown> }>): Readonly<{
+  assistantText: string;
+  actions: ReadonlyArray<unknown>;
+  invalidActionBlock: boolean;
+}> {
+  const assistantText = String(response.assistantText ?? '');
+  const actions = Array.isArray(response.actions) ? response.actions : [];
+  if (actions.length > 0 || !assistantText.includes(VOICE_ACTIONS_BLOCK.startTag)) {
+    return { assistantText, actions, invalidActionBlock: false };
+  }
+  const extracted = extractVoiceActionsFromAssistantText(assistantText);
+  if (extracted.actions.length > 0) {
+    return { assistantText: extracted.assistantText, actions: extracted.actions, invalidActionBlock: false };
+  }
+  const startIndex = assistantText.lastIndexOf(VOICE_ACTIONS_BLOCK.startTag);
+  return { assistantText: assistantText.slice(0, startIndex).trim(), actions: [], invalidActionBlock: true };
+}
+
 function normalizeAssistantTextForActions(
   assistantText: string,
   actions: ReadonlyArray<unknown>,
   turnIndex: number,
+  userText = '',
 ): string {
   const trimmed = String(assistantText ?? '').trim();
   if (turnIndex !== 0) return trimmed;
@@ -292,7 +326,9 @@ function normalizeAssistantTextForActions(
     .filter((name) => name.length > 0);
 
   if (actionNames.includes('sendSessionMessage')) {
-    return 'I sent that to the coding assistant and am waiting for its update.';
+    return VIETNAMESE_TEXT_PATTERN.test(userText)
+      ? 'Em đang gửi cho trợ lý lập trình, chờ chút nhé.'
+      : 'Sending that to the coding assistant now.';
   }
 
   return trimmed;
@@ -511,8 +547,11 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
 
     throwIfAborted(params.signal);
 
-    const assistantText = normalizeAssistantTextForActions(response.assistantText ?? '', Array.isArray(response.actions) ? response.actions : [], turnIndex);
-    const actions = Array.isArray(response.actions) ? response.actions : [];
+    const recovered = recoverVoiceActions(response);
+    const actions = recovered.actions;
+    const assistantText = recovered.invalidActionBlock
+      ? (VIETNAMESE_TEXT_PATTERN.test(params.userText) ? 'Em đang thử lại thao tác đó.' : 'Retrying that action.')
+      : normalizeAssistantTextForActions(recovered.assistantText, actions, turnIndex, params.userText);
     assistantTurns.push(assistantText);
     totalActions += actions.length;
 
@@ -521,6 +560,11 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
       actions,
       turnIndex,
     });
+
+    if (recovered.invalidActionBlock && turnIndex < maxToolRounds) {
+      nextPrompt = INVALID_VOICE_ACTIONS_PROMPT;
+      continue;
+    }
 
     if (actions.length === 0 || turnIndex === maxToolRounds) {
       return {
