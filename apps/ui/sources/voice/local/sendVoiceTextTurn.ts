@@ -111,12 +111,13 @@ async function dispatchVoiceTextTurn(
     });
     if (!result.ok) throw new Error(result.message ?? result.reason);
     if (result.disposition === 'settled') return;
-    if (result.disposition !== 'handoff_acknowledged') {
+    if (result.disposition === 'ambiguous') {
       throw new Error(
-        result.disposition === 'ambiguous'
-          ? 'voice_turn_dispatch_ambiguous'
-          : 'voice_turn_pending',
+        result.message ? `voice_turn_dispatch_ambiguous: ${result.message}` : 'voice_turn_dispatch_ambiguous',
       );
+    }
+    if (result.disposition !== 'handoff_acknowledged') {
+      throw new Error('voice_turn_pending');
     }
     return;
   }

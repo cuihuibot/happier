@@ -4906,9 +4906,13 @@ function SessionViewLoaded({
                 voiceProviderId !== 'off' || voiceSnap.status !== 'disconnected'
                     ? handleMicrophonePress
                     : undefined,
-            isMicActive: voiceSnap.status !== 'disconnected',
+            // Between push-to-talk turns a local voice session stays open; the mic then records the next turn.
+            isMicActive: voiceSnap.status !== 'disconnected'
+                && !(voiceSnap.status === 'connected' && voiceSnap.mode === 'idle'
+                    && (voiceSnap.adapterId === 'local_conversation' || voiceSnap.adapterId === 'local_direct')),
+            isMicBusy: voiceSnap.status === 'connected' && voiceSnap.mode === 'transcribing',
         }),
-        [handleMicrophonePress, voiceProviderId, voiceSnap.status],
+        [handleMicrophonePress, voiceProviderId, voiceSnap.status, voiceSnap.mode, voiceSnap.adapterId],
     );
 
     const showInactiveNotResumableNotice = inactiveUi.noticeKind === 'not-resumable';
@@ -6481,6 +6485,7 @@ function SessionViewLoaded({
                 isSending={isComposerSendPending}
                 onMicPress={micButtonState.onMicPress}
                 isMicActive={micButtonState.isMicActive}
+                isMicBusy={micButtonState.isMicBusy}
                 onAbort={handleAgentInputAbort}
                 inactiveStatusText={inactiveStatusText}
                 onFileViewerPress={handleAgentInputFileViewerPress}

@@ -141,6 +141,27 @@ describe('ensureVoiceConversationSessionForVoiceHome', () => {
     }));
   });
 
+  it('spawns the voice home session on the account default connected service for the voice agent', async () => {
+    state.settings.voice.adapters.local_conversation.agent = {
+      ...state.settings.voice.adapters.local_conversation.agent,
+      agentSource: 'agent',
+      agentId: 'claude',
+    };
+    const binding = { source: 'connected', selection: 'profile', profileId: 'work' };
+    state.settings.connectedServicesDefaultAuthByAgentIdV1 = {
+      v: 1,
+      bindingsByAgentId: { claude: { v: 1, bindingsByServiceId: { 'claude-subscription': binding } } },
+    };
+    const { ensureVoiceConversationSessionForVoiceHome } = await import('./voiceConversationSession');
+
+    await ensureVoiceConversationSessionForVoiceHome();
+
+    expect(machineSpawnNewSession).toHaveBeenCalledWith(expect.objectContaining({
+      backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+      connectedServices: { v: 1, bindingsByServiceId: { 'claude-subscription': binding } },
+    }));
+  });
+
   it('falls back to another available auto target when the sticky auto-target machine no longer resolves a voice-home directory', async () => {
     state.settings.voice.adapters.local_conversation.agent.autoTargetMachineId = 'stale-machine';
     state.machines['stale-machine'] = {

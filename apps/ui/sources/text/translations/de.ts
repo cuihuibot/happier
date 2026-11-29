@@ -6254,6 +6254,10 @@ export const de: TranslationStructure = {
         connectionError: 'Verbindungsfehler',
         label: 'Sprachassistent',
         tapToEnd: 'Zum Beenden tippen',
+        listening: 'Hört zu…',
+        transcribing: 'Wird transkribiert…',
+        waitingForReply: 'Warte auf Antwort…',
+        speaking: 'Spricht…',
     },
 
     voiceSurface: {

@@ -316,6 +316,28 @@ describe('AgentInput (send button accessibility)', () => {
         await screen.unmount();
     });
 
+    it.each([
+        { value: '', expectSpinner: true },
+        { value: 'draft', expectSpinner: false },
+    ])('shows a busy mic while voice is transcribing only when the mic holds the button: %j', async ({ value, expectSpinner }) => {
+        const { AgentInput } = await import('./AgentInput');
+        const screen = await renderScreen(<AgentInput
+            value={value}
+            sessionId="session-1"
+            placeholder="Type"
+            onChangeText={() => {}}
+            onSend={() => {}}
+            onMicPress={() => {}}
+            isMicActive={true}
+            isMicBusy={true}
+            autocompleteKinds={[]}
+            autocompleteSuggestions={async () => []}
+        />);
+        const button = screen.root.findAll((node) => node.props?.testID === 'session-composer-send' && 'loading' in (node.props ?? {}))[0];
+        expect(button?.props.loading).toBe(expectSpinner);
+        await screen.unmount();
+    });
+
     it.each(['agent_queue', 'server_pending', 'interrupt'] as const)(
         'opens send choices without submitting and sends once with the selected %s intent',
         async (mode) => {
@@ -882,6 +904,32 @@ describe('AgentInput (send button accessibility)', () => {
 
         await screen.unmount();
         featureEnabledState.voice = true;
+    });
+
+    it('prefers stop over voice on an empty composer while the session can be aborted', async () => {
+        const { AgentInput } = await import('./AgentInput');
+        const onAbort = vi.fn();
+        const onMicPress = vi.fn();
+
+        const screen = await renderScreen(<AgentInput
+                    sessionId="session-1"
+                    value=""
+                    placeholder="Type"
+                    onChangeText={() => {}}
+                    onSend={() => {}}
+                    onAbort={onAbort}
+                    showAbortButton={true}
+                    onMicPress={onMicPress}
+                    autocompleteKinds={[]}
+                    autocompleteSuggestions={async () => []}
+                />);
+
+        await screen.pressByTestIdAsync('session-composer-send');
+
+        expect(onAbort).toHaveBeenCalledTimes(1);
+        expect(onMicPress).not.toHaveBeenCalled();
+
+        await screen.unmount();
     });
 
     it('sets an accessible label for session creation context (no sessionId)', async () => {

@@ -108,4 +108,19 @@ describe('webPcmRecorder', () => {
     expect(fake.track.stop).toHaveBeenCalled();
     expect(fake.contexts[0].close).toHaveBeenCalled();
   });
+  it('skips the upload when the recording holds no speech', async () => {
+    const fake = installFakeAudio({ sampleRate: 48_000 });
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    recorder.record();
+    await fake.emitFrame(new Array(48_000).fill(0.0005));
+
+    await recorder.stop();
+
+    expect(recorder.uri).toBeNull();
+    expect(fake.createObjectURL).not.toHaveBeenCalled();
+    expect(fake.track.stop).toHaveBeenCalled();
+  });
 });

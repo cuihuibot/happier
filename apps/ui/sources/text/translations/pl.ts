@@ -6632,6 +6632,10 @@ export const pl: TranslationStructure = {
     connectionError: "Błąd połączenia",
     label: "Asystent głosowy",
     tapToEnd: "Dotknij, aby zakończyć",
+    listening: "Słucham…",
+    transcribing: "Transkrypcja…",
+    waitingForReply: "Czekam na odpowiedź…",
+    speaking: "Mówię…",
   },
 
   voiceSurface: {

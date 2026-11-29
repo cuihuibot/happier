@@ -177,6 +177,38 @@ function parseVoiceAssistantAction(rawAction: unknown): VoiceAssistantAction | n
   return { t: toolName, args: coerced.data };
 }
 
+/**
+ * Models occasionally emit stray characters around the JSON object (for example a trailing quote).
+ * Fall back to the first balanced top-level object so a valid action is not silently dropped.
+ */
+function parseVoiceActionsJsonLeniently(jsonRaw: string): unknown {
+  try {
+    return JSON.parse(jsonRaw);
+  } catch (error) {
+    const start = jsonRaw.indexOf('{');
+    if (start < 0) throw error;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < jsonRaw.length; i += 1) {
+      const ch = jsonRaw[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return JSON.parse(jsonRaw.slice(start, i + 1));
+      }
+    }
+    throw error;
+  }
+}
+
 export function extractVoiceActionsFromAssistantText(
   assistantTextRaw: string,
 ): Readonly<{ assistantText: string; actions: VoiceAssistantAction[] }> {
@@ -193,7 +225,7 @@ export function extractVoiceActionsFromAssistantText(
     .trim();
 
   try {
-    const parsedJson = JSON.parse(jsonRaw) as unknown;
+    const parsedJson = parseVoiceActionsJsonLeniently(jsonRaw);
     if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
       return { assistantText: assistantText.trim(), actions: [] };
     }

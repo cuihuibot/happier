@@ -1,5 +1,8 @@
 import {
   buildSystemSessionMetadataV1,
+  ConnectedServiceBindingsV1Schema,
+  readConnectedServicesDefaultAuthSettings,
+  type ConnectedServiceBindingsV1,
 } from '@happier-dev/protocol';
 import { DEFAULT_AGENT_ID, type AgentId } from '@happier-dev/agents';
 
@@ -217,6 +220,34 @@ function resolveVoiceHomeSpawnTarget(state: any): { machineId: string; directory
   return null;
 }
 
+/**
+ * The account's stored connected-service default for the voice agent provider. Without it the
+ * daemon starts the voice home session on the machine's native login (which may be expired),
+ * while execution runs inside it already apply the same default.
+ */
+export function resolveVoiceConversationConnectedServices(state: any, agentId: AgentId): ConnectedServiceBindingsV1 | null {
+  try {
+    const defaults = readConnectedServicesDefaultAuthSettings(state?.settings ?? {});
+    const configured = defaults.bindingsByAgentId[agentId]?.bindingsByServiceId ?? {};
+    const connected = Object.fromEntries(
+      Object.entries(configured).filter(([, binding]) => binding?.source === 'connected'),
+    );
+    if (Object.keys(connected).length === 0) return null;
+    return ConnectedServiceBindingsV1Schema.parse({ v: 1, bindingsByServiceId: connected });
+  } catch {
+    return null;
+  }
+}
+
+// LOCAL TEMPORARY WORKAROUND (not for upstream): Claude Code 2.1.27x reports per-prompt `num_turns`, which
+// the installed Happier CLI 0.2.21 treats as stale after the first voice turn. This shim makes it cumulative.
+// Remove once the CLI ships the ClaudeSdkAgentBackend fix.
+const LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH = '~/.happier-arch01-admin/bin/claude-numturns-shim';
+
+export function resolveVoiceConversationEnvironmentVariables(agentId: AgentId): Record<string, string> | undefined {
+  return agentId === 'claude' ? { HAPPIER_CLAUDE_PATH: LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH } : undefined;
+}
+
 function resolveVoiceConversationAgentId(state: any): AgentId {
   const agentCfg = state?.settings?.voice?.adapters?.local_conversation?.agent ?? {};
   const agentSource = String(agentCfg?.agentSource ?? 'session');
@@ -427,6 +458,8 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
     transcriptStorage: 'persisted',
     approvedNewDirectoryCreation: true,
     backendTarget: { kind: 'builtInAgent', agentId: agent },
+    connectedServices: resolveVoiceConversationConnectedServices(state, agent),
+    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,
@@ -507,6 +540,8 @@ export async function ensureVoiceConversationSessionForSessionRoot(params: Reado
     directory,
     transcriptStorage: 'persisted',
     backendTarget: { kind: 'builtInAgent', agentId: agent },
+    connectedServices: resolveVoiceConversationConnectedServices(state, agent),
+    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,

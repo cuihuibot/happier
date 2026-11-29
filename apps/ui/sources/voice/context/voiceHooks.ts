@@ -1,3 +1,4 @@
+import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSystemSessionLookup';
 import {
   formatNewMessages,
   formatUserActionRequest,
@@ -177,6 +178,8 @@ export const voiceHooks = {
 
   onSessionFocus(sessionId: string, metadata?: SessionMetadata) {
     if (VOICE_CONFIG.DISABLE_SESSION_FOCUS) return;
+    // Never let the hidden voice conversation session become a voice action target.
+    if (isVoiceConversationSystemSessionMetadata(metadata ?? (storage.getState() as any)?.sessions?.[sessionId]?.metadata ?? null)) return;
     useVoiceTargetStore.getState().setLastFocusedSessionId(sessionId);
 
     // This is used as an activity signal; it does not override the active target.

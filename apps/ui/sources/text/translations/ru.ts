@@ -7166,6 +7166,10 @@ export const ru: TranslationStructure = {
         connectionError: "Ошибка соединения",
         label: "Голосовой ассистент",
       tapToEnd: "Нажмите, чтобы завершить",
+      listening: "Слушаю…",
+      transcribing: "Распознаю речь…",
+      waitingForReply: "Жду ответа…",
+      speaking: "Говорю…",
     },
 
         voiceSurface: {

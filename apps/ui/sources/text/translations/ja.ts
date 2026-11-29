@@ -6882,6 +6882,10 @@ localTailscale: {
     connectionError: "接続エラー",
     label: "音声アシスタント",
     tapToEnd: "タップして終了",
+    listening: "聞き取り中…",
+    transcribing: "文字起こし中…",
+    waitingForReply: "返信を待っています…",
+    speaking: "読み上げ中…",
   },
 
   voiceSurface: {
