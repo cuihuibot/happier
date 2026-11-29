@@ -108,6 +108,7 @@ describe('OpenAiCompatVoiceAgentClient', () => {
       idleTtlSeconds: 300,
       initialContext: 'Initial context',
       verbosity: 'balanced',
+      role: 'direct_assistant',
     } as any);
 
     await client.sendTurn({ sessionId: 's1', voiceAgentId, userText: 'hello' });

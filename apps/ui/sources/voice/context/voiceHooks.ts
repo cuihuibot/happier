@@ -20,6 +20,7 @@ import { resolveEffectiveVoiceTargetState } from '@/voice/context/resolveEffecti
 import { getVoiceContextFormatterPrefs } from '@/voice/context/voiceContextPrefs';
 import { useVoiceContextSeenStore } from '@/voice/runtime/voiceContextSeenStore';
 import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
+import { notifyVoiceProactiveSessionChanged, resetVoiceProactiveUpdates } from '@/voice/runtime/voiceProactiveUpdatesRuntime';
 import { resolveVoiceSessionUpdatePolicy, type VoiceSessionUpdatePolicy } from '@/voice/runtime/voiceUpdatePolicy';
 import type { AgentRequestKind } from '@/utils/sessions/permissions/permissionPromptPolicy';
 
@@ -199,6 +200,7 @@ export const voiceHooks = {
         ? formatUserActionRequest(sessionId, requestId, toolName, toolArgs, getVoiceContextPrefs(sessionId))
         : formatPermissionRequest(sessionId, requestId, toolName, toolArgs, getVoiceContextPrefs(sessionId)),
     );
+    notifyVoiceProactiveSessionChanged(sessionId);
   },
 
   onMessages(sessionId: string, messages: Message[]) {
@@ -251,6 +253,7 @@ export const voiceHooks = {
       console.log('🎤 Voice session started for:', sessionId);
     }
     useVoiceContextSeenStore.getState().clearShownSessions();
+    resetVoiceProactiveUpdates();
     const state: any = storage.getState();
     const normalized = String(sessionId ?? '').trim();
 
@@ -287,6 +290,7 @@ export const voiceHooks = {
       ? messages
       : readStoredSessionMessages(storage.getState(), sessionId);
     reportInterruptingUpdate(sessionId, formatReadyEvent(sessionId, recentMessages, getVoiceContextPrefs(sessionId)));
+    notifyVoiceProactiveSessionChanged(sessionId);
   },
 
   onVoiceStopped() {
@@ -295,5 +299,6 @@ export const voiceHooks = {
       console.log('🎤 Voice session stopped');
     }
     useVoiceContextSeenStore.getState().clearShownSessions();
+    resetVoiceProactiveUpdates();
   },
 };

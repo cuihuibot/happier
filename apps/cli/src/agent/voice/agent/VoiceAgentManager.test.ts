@@ -678,6 +678,7 @@ describe('VoiceAgentManager', () => {
       idleTtlSeconds: 60,
       initialContext: 'CTX',
       verbosity: 'balanced',
+      role: 'direct_assistant',
     });
 
     await manager.sendTurn({ voiceAgentId: started.voiceAgentId, userText: 'hi' });
