@@ -227,6 +227,10 @@ const VoiceLocalConversationSchema = z.object({
         })
         .prefault({}),
       verbosity: z.enum(['short', 'balanced']).default('short'),
+      // chief_of_staff briefs on session work and suggests next steps; direct_assistant keeps the older behavior.
+      role: z.enum(['chief_of_staff', 'direct_assistant']).default('chief_of_staff'),
+      // Which session transitions the assistant announces without being asked.
+      proactivity: z.enum(['off', 'needs_you_and_errors', 'all']).default('needs_you_and_errors'),
     })
     .prefault({}),
 	  streaming: z

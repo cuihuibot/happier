@@ -41,6 +41,8 @@ const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'session.wait.idle',
   'session.list',
   'session.activity.get',
+  'session.brief.get',
+  'session.attention.list',
   'session.messages.recent.get',
   'agents.backends.list',
   'agents.models.list',

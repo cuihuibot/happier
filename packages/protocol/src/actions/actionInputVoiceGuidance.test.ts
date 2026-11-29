@@ -27,9 +27,21 @@ describe('actionInputVoiceGuidance', () => {
       { path: 'sessionId', title: 'Session id', widget: 'text' } as any,
     ).join(' ');
 
-    expect(workflowNotes).toContain('Use getSessionTranscript instead when the user asks what was said');
-    expect(workflowNotes).toContain('lightweight status or activity digest');
+    expect(workflowNotes).toContain('Use getSessionTranscript only when the user asks what was said');
     expect(recentNotes).toContain('Use getSessionTranscript');
     expect(transcriptFieldNotes).toContain('Use listSessions');
+  });
+
+  it('routes status questions from getSessionActivity to getSessionBrief', () => {
+    const activityNotes = getActionVoiceWorkflowNotes('session.activity.get').join(' ');
+    const briefNotes = getActionVoiceWorkflowNotes('session.brief.get').join(' ');
+    const attentionNotes = getActionVoiceWorkflowNotes('session.attention.list').join(' ');
+
+    expect(activityNotes).toContain('call getSessionBrief instead');
+    expect(activityNotes).toContain('low-level runtime flag check');
+    expect(briefNotes).toContain('Pass sessionTitle when the user named a session');
+    expect(briefNotes).toContain("Say the brief's spoken field");
+    expect(attentionNotes).toContain('what needs me');
+    expect(attentionNotes).toContain('name at most three sessions');
   });
 });

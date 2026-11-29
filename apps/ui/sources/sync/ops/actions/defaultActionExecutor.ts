@@ -45,6 +45,7 @@ import { spawnSessionWithPickerForVoiceTool } from '@/voice/tools/actionImpl/spa
 import { setPrimaryActionSessionId, setTrackedSessionIds } from '@/voice/tools/actionImpl/sessionTargets';
 import { listSessionsForVoiceTool } from '@/voice/tools/actionImpl/sessionList';
 import { getSessionActivityForVoiceTool } from '@/voice/tools/actionImpl/sessionActivity';
+import { getSessionBriefForVoiceTool, listSessionsNeedingAttentionForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 import { getSessionRecentMessagesForVoiceTool } from '@/voice/tools/actionImpl/sessionRecentMessages';
 import { listRecentPathsForVoiceTool } from '@/voice/tools/actionImpl/pathsListRecent';
 import { listMachinesForVoiceTool } from '@/voice/tools/actionImpl/machinesList';
@@ -447,6 +448,10 @@ export function createDefaultActionExecutor(opts?: Readonly<{
     sessionTargetTrackedSet: async ({ sessionIds }) => await setTrackedSessionIds({ sessionIds }),
     sessionList: async ({ limit, cursor, includeLastMessagePreview }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview }),
     sessionActivityGet: async ({ sessionId, windowSeconds }) => await getSessionActivityForVoiceTool({ sessionId, windowSeconds }),
+    sessionBriefGet: async (args) => await getSessionBriefForVoiceTool(args, {
+      ensureMessagesLoaded: (sessionId) => sync.refreshSessionMessages(sessionId),
+    }),
+    sessionAttentionList: async (args) => await listSessionsNeedingAttentionForVoiceTool(args),
     sessionTranscriptGet: async ({ sessionId, limit, cursor, roles, maxCharsPerMessage }) => {
       const roleSet = Array.isArray(roles) ? new Set(roles) : null;
       const res = await getSessionRecentMessagesForVoiceTool({

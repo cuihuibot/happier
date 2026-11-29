@@ -210,9 +210,18 @@ const WORKFLOW_NOTES_BY_ACTION_ID: Readonly<Record<string, readonly VoiceGuidanc
     { text: 'If the exact session title is not in the first listSessions page, continue with its next cursor or use spawnSessionPicker', requiresActionIds: ['session.list'] },
   ],
   'session.activity.get': [
-    { text: 'Use getSessionTranscript instead when the user asks what was said, asks to read transcript/messages, or needs conversation text; keep getSessionActivity for a lightweight status or activity digest', requiresActionIds: ['session.transcript.get'] },
+    { text: 'For status questions (check, how is it going, what is it doing, is it done, what does it need), call getSessionBrief instead; getSessionActivity is only a low-level runtime flag check', requiresActionIds: ['session.brief.get'] },
+    { text: 'Use getSessionTranscript only when the user asks what was said or wants message text read out', requiresActionIds: ['session.transcript.get'] },
     { text: 'Use listSessions before choosing sessionId internally', requiresActionIds: ['session.list'] },
     { text: 'If the exact session title is not in the first listSessions page, continue with its next cursor or use spawnSessionPicker', requiresActionIds: ['session.list'] },
+  ],
+  'session.brief.get': [
+    { text: 'Pass sessionTitle when the user named a session; otherwise omit both sessionTitle and sessionId to use the primary session' },
+    { text: "Say the brief's spoken field, shortened if needed; answer follow-ups from its structured fields without another call" },
+    { text: 'If the user says the report is wrong, call again with fresh=true' },
+  ],
+  'session.attention.list': [
+    { text: 'Use for "what needs me", "anything waiting", "status of everything"; name at most three sessions' },
   ],
   'session.transcript.get': [
     { text: 'Use listSessions before choosing sessionId internally', requiresActionIds: ['session.list'] },

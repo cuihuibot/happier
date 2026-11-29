@@ -63,6 +63,8 @@ export function LocalConversationSection(props: {
     | 'mediatorCommitModelSource'
     | 'mediatorCommitModelId'
     | 'mediatorVerbosity'
+    | 'mediatorRole'
+    | 'mediatorProactivity'
   >(null);
 
   const cfg = props.voice.adapters.local_conversation;
@@ -1023,6 +1025,63 @@ export function LocalConversationSection(props: {
           ]}
           onSelect={(id) => {
             setAgent({ verbosity: id as any });
+            setOpenMenu(null);
+          }}
+        />
+        <DropdownMenu
+          open={openMenu === 'mediatorRole'}
+          onOpenChange={(next) => setOpenMenu(next ? 'mediatorRole' : null)}
+          variant="selectable"
+          search={false}
+          selectedId={cfg.agent.role}
+          showCategoryTitles={false}
+          matchTriggerWidth={true}
+          connectToTrigger={true}
+          rowKind="item"
+          popoverBoundaryRef={props.popoverBoundaryRef}
+          itemTrigger={{
+            title: t('settingsVoice.local.mediatorRole'),
+          }}
+          items={[
+            {
+              id: 'chief_of_staff',
+              title: t('settingsVoice.local.mediatorRoleChiefOfStaff'),
+              subtitle: t('settingsVoice.local.mediatorRoleChiefOfStaffSubtitle'),
+              icon: <Icon name="users" size={20} color={theme.colors.text.secondary} />,
+            },
+            {
+              id: 'direct_assistant',
+              title: t('settingsVoice.local.mediatorRoleDirect'),
+              subtitle: t('settingsVoice.local.mediatorRoleDirectSubtitle'),
+              icon: <Icon name="person" size={20} color={theme.colors.text.secondary} />,
+            },
+          ]}
+          onSelect={(id) => {
+            if (id === 'chief_of_staff' || id === 'direct_assistant') setAgent({ role: id });
+            setOpenMenu(null);
+          }}
+        />
+        <DropdownMenu
+          open={openMenu === 'mediatorProactivity'}
+          onOpenChange={(next) => setOpenMenu(next ? 'mediatorProactivity' : null)}
+          variant="selectable"
+          search={false}
+          selectedId={cfg.agent.proactivity}
+          showCategoryTitles={false}
+          matchTriggerWidth={true}
+          connectToTrigger={true}
+          rowKind="item"
+          popoverBoundaryRef={props.popoverBoundaryRef}
+          itemTrigger={{
+            title: t('settingsVoice.local.mediatorProactivity'),
+          }}
+          items={[
+            { id: 'off', title: t('settingsVoice.local.mediatorProactivityOff') },
+            { id: 'needs_you_and_errors', title: t('settingsVoice.local.mediatorProactivityNeedsYou') },
+            { id: 'all', title: t('settingsVoice.local.mediatorProactivityAll') },
+          ]}
+          onSelect={(id) => {
+            if (id === 'off' || id === 'needs_you_and_errors' || id === 'all') setAgent({ proactivity: id });
             setOpenMenu(null);
           }}
         />

@@ -70,6 +70,8 @@ export const ACTION_IDS = [
   'session.target.tracked.set',
   'session.list',
   'session.activity.get',
+  'session.brief.get',
+  'session.attention.list',
   'session.messages.recent.get',
   // Session permissions (voice)
   'session.permission.respond',

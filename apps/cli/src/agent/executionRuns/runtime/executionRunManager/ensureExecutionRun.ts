@@ -106,6 +106,7 @@ export async function ensureExecutionRun(args: Readonly<{
         initialContext: config.initialContext,
         initialContextMode: config.initialContextMode,
         verbosity: config.verbosity,
+        ...(config.role ? { role: config.role } : {}),
         ...(typeof config.bootstrapTimeoutMs === 'number' ? { bootstrapTimeoutMs: config.bootstrapTimeoutMs } : {}),
         disabledActionIds: config.disabledActionIds,
         resumeHandle,

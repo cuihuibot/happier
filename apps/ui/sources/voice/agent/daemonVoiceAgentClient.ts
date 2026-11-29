@@ -91,6 +91,7 @@ export class DaemonVoiceAgentClient implements VoiceAgentClient {
       initialContext: params.initialContext,
       initialContextMode: params.initialContextMode,
       verbosity: params.verbosity,
+      ...(params.role ? { role: params.role } : {}),
       bootstrapMode: params.bootstrapMode,
       ...(typeof params.bootstrapTimeoutMs === 'number' ? { bootstrapTimeoutMs: params.bootstrapTimeoutMs } : {}),
       ...(Array.isArray(params.disabledActionIds) && params.disabledActionIds.length > 0 ? { disabledActionIds: params.disabledActionIds } : {}),

@@ -1003,6 +1003,17 @@ const SessionActivityInputSchema = lazySchema(() => z.object({
   windowSeconds: z.number().int().min(1).max(86_400).optional(),
 }).passthrough());
 
+const SessionBriefInputSchema = lazySchema(() => z.object({
+  sessionId: z.string().min(1).optional(),
+  sessionTitle: z.string().trim().min(1).optional(),
+  fresh: z.boolean().optional(),
+}).passthrough());
+
+const SessionAttentionListInputSchema = lazySchema(() => z.object({
+  includeWorking: z.boolean().optional(),
+  limit: z.number().int().min(1).max(10).optional(),
+}).passthrough());
+
 const SessionRecentMessagesInputSchema = lazySchema(() => z.object({
   sessionId: z.string().min(1),
   limit: z.number().int().min(1).max(50).optional(),
@@ -3484,7 +3495,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ui_button: false,
       ui_slash_command: false,
       voice_tool: true,
-      voice_action_block: true,
+      voice_action_block: false,
       session_agent: true,
       mcp: true,
       cli: true,
@@ -3497,6 +3508,67 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ],
     },
     inputSchema: SessionActivityInputSchema,
+  },
+  {
+    id: 'session.brief.get',
+    title: 'Get session brief',
+    description: 'Spoken-ready status of a session: its task, latest result, blocker or question, and a suggested next step.',
+    safety: 'safe',
+    approval: APPROVAL_RESULT_REQUIRED,
+    placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
+    bindings: { voiceClientToolName: 'getSessionBrief' },
+    examples: {
+      voice: { argsExample: '{"sessionTitle":"API refactor"}' },
+    },
+    surfaces: {
+      ui_button: false,
+      ui_slash_command: false,
+      voice_tool: true,
+      voice_action_block: true,
+      session_agent: false,
+      mcp: false,
+      cli: false,
+    },
+    inputHints: {
+      title: 'Get session brief',
+      fields: [
+        { path: 'sessionTitle', title: 'Session title', widget: 'text' },
+        { path: 'sessionId', title: 'Session id', widget: 'text' },
+        { path: 'fresh', title: 'Fresh', widget: 'toggle' },
+      ],
+    },
+    inputSchema: SessionBriefInputSchema,
+  },
+  {
+    id: 'session.attention.list',
+    title: 'List sessions needing attention',
+    description: 'Triage active sessions: which are waiting on the user, errored, finished, or still working, with a spoken summary.',
+    safety: 'safe',
+    approval: APPROVAL_RESULT_REQUIRED,
+    placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
+    bindings: { voiceClientToolName: 'getSessionsNeedingAttention' },
+    examples: {
+      voice: { argsExample: '{"limit":3}' },
+    },
+    surfaces: {
+      ui_button: false,
+      ui_slash_command: false,
+      voice_tool: true,
+      voice_action_block: true,
+      session_agent: false,
+      mcp: false,
+      cli: false,
+    },
+    inputHints: {
+      title: 'List sessions needing attention',
+      fields: [
+        { path: 'includeWorking', title: 'Include working sessions', widget: 'toggle' },
+        { path: 'limit', title: 'Limit', widget: 'text' },
+      ],
+    },
+    inputSchema: SessionAttentionListInputSchema,
   },
   {
     id: 'session.messages.recent.get',

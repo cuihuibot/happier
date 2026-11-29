@@ -465,6 +465,8 @@ export type ActionExecutorDeps = Readonly<{
     includeRows?: boolean;
   }>) => Promise<unknown>;
   sessionActivityGet: (args: Readonly<{ sessionId: string; windowSeconds?: number }>) => Promise<unknown>;
+  sessionBriefGet?: (args: Readonly<{ sessionId?: string; sessionTitle?: string; fresh?: boolean }>) => Promise<unknown>;
+  sessionAttentionList?: (args: Readonly<{ includeWorking?: boolean; limit?: number }>) => Promise<unknown>;
   sessionRecentMessagesGet: (args: Readonly<{
     sessionId: string;
     defaultSessionId?: string | null;
@@ -2921,6 +2923,33 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           const res = await deps.sessionActivityGet({
             sessionId,
             ...(typeof (parsed.data as any).windowSeconds === 'number' ? { windowSeconds: (parsed.data as any).windowSeconds } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.brief.get') {
+          if (!deps.sessionBriefGet) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.brief.get' };
+          }
+          const sessionTitle = normalizeId((parsed.data as any).sessionTitle);
+          const sessionId = sessionTitle
+            ? normalizeId((parsed.data as any).sessionId)
+            : resolveSessionIdFromInput(parsed.data, ctx);
+          const res = await deps.sessionBriefGet({
+            ...(sessionId ? { sessionId } : {}),
+            ...(sessionTitle ? { sessionTitle } : {}),
+            ...((parsed.data as any).fresh === true ? { fresh: true } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.attention.list') {
+          if (!deps.sessionAttentionList) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.attention.list' };
+          }
+          const res = await deps.sessionAttentionList({
+            ...(typeof (parsed.data as any).includeWorking === 'boolean' ? { includeWorking: (parsed.data as any).includeWorking } : {}),
+            ...(typeof (parsed.data as any).limit === 'number' ? { limit: (parsed.data as any).limit } : {}),
           });
           return { ok: true, result: res };
         }

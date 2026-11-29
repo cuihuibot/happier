@@ -357,6 +357,7 @@ export async function startExecutionRun(args: Readonly<{
       const idleTtlSeconds = typeof args.params.idleTtlSeconds === 'number' ? args.params.idleTtlSeconds : 600;
       const initialContextMode = args.params.initialContextMode === 'first_turn' ? 'first_turn' : 'bootstrap';
       const verbosity = args.params.verbosity === 'balanced' ? 'balanced' : 'short';
+      const role = args.params.role === 'direct_assistant' ? 'direct_assistant' : 'chief_of_staff';
       const bootstrapMode = args.params.bootstrapMode === 'ready_handshake' ? 'ready_handshake' : 'none';
       const bootstrapTimeoutMs =
         typeof args.params.bootstrapTimeoutMs === 'number' && Number.isFinite(args.params.bootstrapTimeoutMs) && args.params.bootstrapTimeoutMs > 0
@@ -383,6 +384,7 @@ export async function startExecutionRun(args: Readonly<{
         initialContext,
         initialContextMode,
         verbosity,
+        role,
         bootstrapMode,
         ...(typeof bootstrapTimeoutMs === 'number' ? { bootstrapTimeoutMs } : {}),
         disabledActionIds,
@@ -409,6 +411,7 @@ export async function startExecutionRun(args: Readonly<{
             initialContext,
             initialContextMode,
             verbosity,
+            role,
             ...(typeof bootstrapTimeoutMs === 'number' ? { bootstrapTimeoutMs } : {}),
             disabledActionIds,
             transcript: { persistenceMode, epoch },

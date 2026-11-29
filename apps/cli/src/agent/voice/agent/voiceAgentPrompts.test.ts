@@ -23,6 +23,14 @@ describe('voiceAgentPrompts', () => {
     }
   }, 15_000);
 
+  it('defaults to the chief-of-staff role and honours direct_assistant', async () => {
+    const { buildVoiceAgentSeededUserTurnPrompt } = await import('./voiceAgentPrompts');
+    const base = { verbosity: 'short' as const, initialContext: 'CTX', userText: 'check the auth session' };
+
+    expect(buildVoiceAgentSeededUserTurnPrompt(base)).toContain('chief of staff');
+    expect(buildVoiceAgentSeededUserTurnPrompt({ ...base, role: 'direct_assistant' })).not.toContain('chief of staff');
+  });
+
   it('filters explicitly disabled discovery actions from seeded prompts', async () => {
     const { buildVoiceAgentSeededUserTurnPrompt } = await import('./voiceAgentPrompts');
     const prompt = buildVoiceAgentSeededUserTurnPrompt({

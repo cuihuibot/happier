@@ -1,4 +1,4 @@
-import { buildLocalVoiceAgentSystemPrompt } from '@happier-dev/agents';
+import { buildLocalVoiceAgentSystemPrompt, type VoiceAssistantRole } from '@happier-dev/agents';
 import { buildPromptPlanV1, renderPromptPlanV1, type PromptBlockV1 } from '@happier-dev/protocol';
 
 import { listDisabledActionIdsForSurfaceFromEnv } from '../../../settings/actionsSettings';
@@ -16,6 +16,7 @@ function resolveDisabledVoicePromptActionIds(disabledActionIds?: readonly string
 
 export function buildVoiceAgentBootstrapPrompt(params: Readonly<{
   verbosity: 'short' | 'balanced';
+  role?: VoiceAssistantRole;
   initialContext: string;
   mode: 'ready_handshake' | 'welcome';
   welcomeText?: string;
@@ -30,6 +31,7 @@ export function buildVoiceAgentBootstrapPrompt(params: Readonly<{
       scope: 'session' as const,
       text: buildLocalVoiceAgentSystemPrompt({
         verbosity: params.verbosity,
+        ...(params.role ? { role: params.role } : {}),
         disabledActionIds,
         memoryRecallGuidanceEnabled: params.memoryRecallGuidanceEnabled,
         extraSystemAppendBlocks: params.systemAppendBlocks,
@@ -92,6 +94,7 @@ export function buildVoiceAgentUserTurnPrompt(params: Readonly<{ userText: strin
 
 export function buildVoiceAgentSeededUserTurnPrompt(params: Readonly<{
   verbosity: 'short' | 'balanced';
+  role?: VoiceAssistantRole;
   initialContext: string;
   userText: string;
   disabledActionIds?: readonly string[];
@@ -107,6 +110,7 @@ export function buildVoiceAgentSeededUserTurnPrompt(params: Readonly<{
         scope: 'session',
         text: buildLocalVoiceAgentSystemPrompt({
           verbosity: params.verbosity,
+          ...(params.role ? { role: params.role } : {}),
           disabledActionIds,
           memoryRecallGuidanceEnabled: params.memoryRecallGuidanceEnabled,
           extraSystemAppendBlocks: params.systemAppendBlocks,

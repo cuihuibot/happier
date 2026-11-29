@@ -8,6 +8,7 @@ import type {
 export type VoiceAgentPermissionPolicy = 'no_tools' | 'read_only';
 export type VoiceAgentAgentSource = 'session' | 'agent';
 export type VoiceAgentVerbosity = 'short' | 'balanced';
+export type VoiceAgentRole = 'chief_of_staff' | 'direct_assistant';
 export type VoiceAgentTranscriptPersistenceMode = 'ephemeral' | 'persistent';
 export type VoiceAgentSendTurnOptions = Readonly<{
   onTextDelta?: (textDelta: string) => void | Promise<void>;
@@ -21,6 +22,7 @@ export type VoiceAgentStartParams = Readonly<{
   agentSource?: VoiceAgentAgentSource;
   agentId?: string;
   verbosity?: VoiceAgentVerbosity;
+  role?: VoiceAgentRole;
   chatModelId: string;
   commitModelId: string;
   /**

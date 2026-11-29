@@ -20,6 +20,7 @@ import type {
   VoiceAgentTurnStreamState,
   PermissionPolicy,
   Verbosity,
+  VoiceAssistantRole,
   VoiceAgentCommitResult,
   VoiceAgentSendTurnResult,
   VoiceAgentStartParams,
@@ -235,6 +236,7 @@ export class VoiceAgentManager {
     const idleTtlMs =
       Math.max(VoiceAgentManager.MIN_IDLE_TTL_SECONDS, Math.min(VoiceAgentManager.MAX_IDLE_TTL_SECONDS, rawTtlSeconds)) * 1000;
     const verbosity: Verbosity = params.verbosity === 'balanced' ? 'balanced' : 'short';
+    const role: VoiceAssistantRole = params.role === 'direct_assistant' ? 'direct_assistant' : 'chief_of_staff';
     const disabledActionIds = Array.isArray(params.disabledActionIds)
       ? params.disabledActionIds.map((value) => String(value ?? '').trim()).filter(Boolean)
       : [];
@@ -357,6 +359,7 @@ export class VoiceAgentManager {
         commitResumeSessionId: resume.commitSessionId,
         permissionPolicy: params.permissionPolicy,
         verbosity,
+        role,
         chatModelId: params.chatModelId,
         commitModelId: params.commitModelId,
         initialContext: params.initialContext,
@@ -391,6 +394,7 @@ export class VoiceAgentManager {
           instance.clearChatBuffer();
           const prompt = buildVoiceAgentBootstrapPrompt({
             verbosity: instance.verbosity,
+            role: instance.role,
             initialContext: shouldDeferInitialContextUntilFirstTurn ? '' : instance.initialContext,
             mode: 'ready_handshake',
             disabledActionIds: instance.disabledActionIds,
@@ -463,6 +467,7 @@ export class VoiceAgentManager {
             ? buildVoiceAgentUserTurnPrompt({ userText: params.userText })
             : buildVoiceAgentSeededUserTurnPrompt({
                 verbosity: voiceAgent.verbosity,
+                role: voiceAgent.role,
                 initialContext: voiceAgent.initialContext,
                 userText: params.userText,
                 disabledActionIds: voiceAgent.disabledActionIds,
@@ -501,6 +506,7 @@ export class VoiceAgentManager {
       voiceAgent.clearChatBuffer();
       const prompt = buildVoiceAgentBootstrapPrompt({
         verbosity: voiceAgent.verbosity,
+                role: voiceAgent.role,
         initialContext: voiceAgent.initialContext,
         mode: 'welcome',
         welcomeText: params.welcomeText,
@@ -548,6 +554,7 @@ export class VoiceAgentManager {
               ? buildVoiceAgentUserTurnPrompt({ userText: params.userText })
               : buildVoiceAgentSeededUserTurnPrompt({
                   verbosity: voiceAgent.verbosity,
+                role: voiceAgent.role,
                   initialContext: voiceAgent.initialContext,
                   userText: params.userText,
                   disabledActionIds: voiceAgent.disabledActionIds,
