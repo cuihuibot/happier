@@ -1,6 +1,6 @@
 import { encodeMonoPcm16Wav, normalizePeak, resampleLinear } from './wavEncoding';
 import { compactSilence } from './silenceCompaction';
-import { createEnergyEndpointDetector } from './energyEndpointDetector';
+import { createSileroEndpointDetector } from './sileroEndpointDetector';
 import type { TurnEndpointPolicy } from './TurnEndpointDetector';
 
 const STT_SAMPLE_RATE = 16_000;
@@ -36,7 +36,7 @@ export function createWebPcmRecorder(opts?: Readonly<{
 }>): WebPcmRecorder {
   const firstFrameTimeoutMs = opts?.firstFrameTimeoutMs ?? 2_000;
   const endpointDetector = opts?.endpointing
-    ? createEnergyEndpointDetector({ policy: opts.endpointing.policy, onEndpoint: opts.endpointing.onEndpoint })
+    ? createSileroEndpointDetector({ policy: opts.endpointing.policy, onEndpoint: opts.endpointing.onEndpoint })
     : null;
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;

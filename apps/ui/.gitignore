@@ -35,6 +35,7 @@ public/vendor/kokoro/*
 !public/vendor/kokoro/kokoroTtsWorker.js
 !public/vendor/kokoro/resolveKokoroVoice.js
 !public/vendor/kokoro/resolveKokoroVoice.d.ts
+!public/vendor/silero
 
 # Vendored by postinstall for Pierre diffs worker (do not commit).
 public/pierre-diff-worker*.js

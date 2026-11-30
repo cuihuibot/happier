@@ -409,6 +409,8 @@ if (wants('vendor-kokoro-web')) {
             const dstDir = path.resolve(expoAppDir, 'public', 'vendor', 'kokoro', 'onnxruntime-web');
             fs.mkdirSync(dstDir, { recursive: true });
             const files = [
+                // Entry for the Silero VAD hands-free endpoint detector (Kokoro bundles its own ORT JS).
+                'ort.wasm.min.mjs',
                 'ort-wasm-simd-threaded.jsep.mjs',
                 'ort-wasm-simd-threaded.jsep.wasm',
                 'ort-wasm-simd-threaded.mjs',
