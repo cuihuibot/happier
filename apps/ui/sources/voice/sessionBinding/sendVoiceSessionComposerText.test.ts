@@ -277,6 +277,82 @@ describe('sendVoiceSessionComposerText', () => {
     });
   });
 
+  it('resends a blocked voice turn through the voice adapter and retires the stuck row', async () => {
+    const store = createVoiceSessionBindingStore();
+    store.getState().bind({
+      adapterId: 'local_conversation',
+      controlSessionId: 'voice-global',
+      conversationSessionId: 'carrier-s1',
+      transcriptMode: 'native_session',
+      targetSessionId: null,
+      updatedAt: 123,
+    });
+    const dispatchTextTurn = vi.fn(async () => {});
+    const pendingPort = {
+      ...createAcceptedPendingPort(),
+      dismissPendingDelivery: vi.fn(async () => undefined),
+      deleteDiscardedPendingDelivery: vi.fn(async () => undefined),
+    };
+    const { resendBlockedVoiceTurn } = await import('./sendVoiceSessionComposerText');
+
+    const result = await resendBlockedVoiceTurn({
+      conversationSessionId: 'carrier-s1',
+      blockedLocalId: 'stuck-1',
+      text: 'kiểm tra một hai ba',
+      store,
+      pendingPort,
+      getAdapter: () => ({ id: 'local_conversation', prepareTextTurn: () => dispatchTextTurn }) as any,
+    });
+
+    expect(result).toMatchObject({ ok: true, disposition: 'handoff_acknowledged' });
+    expect(pendingPort.enqueuePendingMessage).toHaveBeenCalledWith(expect.objectContaining({
+      conversationSessionId: 'carrier-s1',
+      text: 'kiểm tra một hai ba',
+    }));
+    expect(dispatchTextTurn).toHaveBeenCalledTimes(1);
+    expect(pendingPort.dismissPendingDelivery).toHaveBeenCalledWith({ conversationSessionId: 'carrier-s1', localId: 'stuck-1' });
+    expect(pendingPort.deleteDiscardedPendingDelivery).toHaveBeenCalledWith({ conversationSessionId: 'carrier-s1', localId: 'stuck-1' });
+  });
+
+  it('keeps the blocked voice turn when the resend fails, and ignores non-voice sessions', async () => {
+    const store = createVoiceSessionBindingStore();
+    store.getState().bind({
+      adapterId: 'local_conversation',
+      controlSessionId: 'voice-global',
+      conversationSessionId: 'carrier-s1',
+      transcriptMode: 'native_session',
+      targetSessionId: null,
+      updatedAt: 123,
+    });
+    const pendingPort = {
+      ...createAcceptedPendingPort(),
+      enqueuePendingMessage: vi.fn(async () => { throw new Error('offline'); }),
+      dismissPendingDelivery: vi.fn(async () => undefined),
+    };
+    const { resendBlockedVoiceTurn } = await import('./sendVoiceSessionComposerText');
+
+    const failed = await resendBlockedVoiceTurn({
+      conversationSessionId: 'carrier-s1',
+      blockedLocalId: 'stuck-1',
+      text: 'hello',
+      store,
+      pendingPort,
+      getAdapter: () => ({ id: 'local_conversation', prepareTextTurn: () => vi.fn(async () => {}) }) as any,
+    });
+    const notVoice = await resendBlockedVoiceTurn({
+      conversationSessionId: 'ordinary-session',
+      blockedLocalId: 'p1',
+      text: 'hello',
+      store,
+      pendingPort,
+      getAdapter: () => null,
+    });
+
+    expect(failed).toMatchObject({ ok: false, reason: 'send_failed' });
+    expect(pendingPort.dismissPendingDelivery).not.toHaveBeenCalled();
+    expect(notVoice).toBeNull();
+  });
+
   it('keeps an unconfirmed durable row pending without adapter dispatch', async () => {
     const store = createVoiceSessionBindingStore();
     store.getState().bind({

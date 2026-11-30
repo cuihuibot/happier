@@ -240,3 +240,42 @@ export async function sendVoiceSessionComposerText(params: Readonly<{
     dispatch,
   });
 }
+
+/**
+ * "Send as new" for a blocked turn in a voice conversation session. A plain send-as-new would hand
+ * the text to the carrier session's own provider instead of the voice agent, so resend it through
+ * the voice adapter and retire the stuck row only after the new turn is accepted.
+ * Returns null when the session is not a voice conversation session.
+ */
+export async function resendBlockedVoiceTurn(params: Readonly<{
+  conversationSessionId: string;
+  blockedLocalId: string;
+  text: string;
+  store?: typeof voiceSessionBindingStore;
+  sessionMetadata?: unknown;
+  getAdapter: (adapterId: string) => VoiceAdapterController | null;
+  pendingPort?: VoiceTextTurnPendingPort;
+}>): Promise<Awaited<ReturnType<typeof sendVoiceSessionComposerText>> | null> {
+  const routing = resolveVoiceSessionComposerRouting({
+    conversationSessionId: params.conversationSessionId,
+    store: params.store,
+    sessionMetadata: params.sessionMetadata,
+  });
+  if (!routing) return null;
+
+  const result = await sendVoiceSessionComposerText({
+    conversationSessionId: params.conversationSessionId,
+    text: params.text,
+    store: params.store,
+    sessionMetadata: params.sessionMetadata,
+    getAdapter: params.getAdapter,
+    pendingPort: params.pendingPort,
+  });
+  if (!result.ok) return result;
+
+  const pendingPort = params.pendingPort ?? voiceTextTurnPendingPort;
+  const conversationSessionId = routing.binding.conversationSessionId;
+  await pendingPort.dismissPendingDelivery?.({ conversationSessionId, localId: params.blockedLocalId }).catch(() => {});
+  await pendingPort.deleteDiscardedPendingDelivery?.({ conversationSessionId, localId: params.blockedLocalId }).catch(() => {});
+  return result;
+}
