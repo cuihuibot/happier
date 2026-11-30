@@ -56,6 +56,8 @@ let inFlight: Promise<void> | null = null;
 // Input startup can be awaiting native permission/preparation before status becomes recording.
 let inputStartup: Promise<void> | null = null;
 let inputShutdown: Promise<unknown> | null = null;
+// Bumped by every stop so a recorder still opening the mic knows to release it instead of recording.
+let inputEpoch = 0;
 let activeTurnAbortController: AbortController | null = null;
 let activeTurnAbortSessionId: string | null = null;
 // Hands-free for recorder-based STT: the web PCM recorder's energy VAD ends the turn.
@@ -158,7 +160,9 @@ async function runVoiceTurnWithSendFailureHandling(
 }
 
 async function startRecording(sessionId: string): Promise<void> {
+  const epoch = inputEpoch;
   const permission = await requestMicrophonePermission();
+  if (epoch !== inputEpoch) return;
   if (!permission.granted) {
     showMicrophonePermissionDeniedAlert(permission.canAskAgain);
     return;
@@ -182,6 +186,10 @@ async function startRecording(sessionId: string): Promise<void> {
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
+    if (epoch !== inputEpoch) {
+      await nextRecorder.stop?.();
+      return;
+    }
     nextRecorder.record();
     recorder = nextRecorder;
     patchLocalVoiceState({ status: 'recording', sessionId, error: null });
@@ -291,6 +299,7 @@ async function startLocalVoiceInput(sessionId: string, provider: ReturnType<type
 }
 
 async function stopLocalVoiceInput(sessionId: string): Promise<void> {
+  inputEpoch += 1;
   // Disable endpointing before stopping recognition so discarded input cannot submit or re-arm.
   deviceSttController.clearHandsFreeSession(sessionId);
   sherpaSttController.clearHandsFreeSession(sessionId);
@@ -666,6 +675,7 @@ if (Platform.OS === 'web') {
 }
 
 export async function stopLocalVoiceSession(): Promise<void> {
+  inputEpoch += 1;
   const current = getLocalVoiceState();
   if (!current.sessionId) return;
 
