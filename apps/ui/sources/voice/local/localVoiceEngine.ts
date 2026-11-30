@@ -15,6 +15,8 @@ import { installAutoBargeIn } from '@/voice/input/autoBargeIn';
 import { startBargeInMonitor } from '@/voice/input/bargeInMonitor';
 import { setWebPlaybackDucked } from '@/voice/output/webAudioContext';
 import { createWebPcmRecorder, isWebPcmRecordingSupported, type WebPcmRecorder } from '@/voice/input/webPcmRecorder';
+import { encodeMonoPcm16Wav, normalizePeak } from '@/voice/input/wavEncoding';
+import { buildVoiceHeardInput } from '@happier-dev/protocol';
 import { findVoiceConversationSessionId } from '@/voice/sessionBinding/voiceConversationSession';
 import { voiceAgentSessions } from '@/voice/agent/voiceAgentSessions';
 import { speakAssistantText } from '@/voice/output/speakAssistantText';
@@ -41,7 +43,9 @@ import {
   resolveHandsFreeTurnEndpointPolicy,
   resolveLocalSttProvider,
   resolveLocalVoiceAdapterSettings,
+  shouldCollectPhraseTranscripts,
 } from './localVoiceSettings';
+import { createPhraseTranscriptCollector, type PhraseTranscriptCollector } from './phraseTranscriptCollector';
 import { prepareVoiceTextTurn, sendVoiceTextTurn as sendVoiceTextTurnImpl } from './sendVoiceTextTurn';
 import { stopReadAloud } from './readAloudState';
 
@@ -52,6 +56,8 @@ type LocalVoiceRecorder = Pick<InstanceType<typeof AudioModule.AudioRecorder>, '
   | WebPcmRecorder;
 
 let recorder: LocalVoiceRecorder | null = null;
+// Phrase-by-phrase transcripts of the active web recording, a second opinion for the voice agent.
+let recorderPhrases: PhraseTranscriptCollector | null = null;
 let inFlight: Promise<void> | null = null;
 // Input startup can be awaiting native permission/preparation before status becomes recording.
 let inputStartup: Promise<void> | null = null;
@@ -159,6 +165,19 @@ async function runVoiceTurnWithSendFailureHandling(
   }
 }
 
+const PHRASE_PAD_SAMPLES = 3_200; // 200 ms of silence on each side so Whisper hears clean word edges
+
+async function transcribePhraseSamples(samples: Float32Array): Promise<string | null> {
+  const padded = new Float32Array(samples.length + PHRASE_PAD_SAMPLES * 2);
+  padded.set(normalizePeak(samples), PHRASE_PAD_SAMPLES);
+  const uri = URL.createObjectURL(new Blob([encodeMonoPcm16Wav(padded, 16_000)], { type: 'audio/wav' }));
+  try {
+    return await transcribeRecordedAudioWithProvider({ uri, settings: storage.getState().settings as any });
+  } finally {
+    URL.revokeObjectURL(uri);
+  }
+}
+
 async function startRecording(sessionId: string): Promise<void> {
   const epoch = inputEpoch;
   const permission = await requestMicrophonePermission();
@@ -173,16 +192,23 @@ async function startRecording(sessionId: string): Promise<void> {
     AudioRecorderWeb?: typeof AudioModule.AudioRecorder;
   };
   const Recorder = audioModule.AudioRecorderWeb ?? audioModule.AudioRecorder;
+  const useWebPcm = Platform.OS === 'web' && isWebPcmRecordingSupported();
+  const phrases = useWebPcm && shouldCollectPhraseTranscripts(storage.getState().settings)
+    ? createPhraseTranscriptCollector(transcribePhraseSamples)
+    : null;
   // WKWebView's MediaRecorder garbles WebM/Opus, so web capture records PCM and uploads WAV.
-  const nextRecorder: LocalVoiceRecorder = Platform.OS === 'web' && isWebPcmRecordingSupported()
-    ? createWebPcmRecorder(webHandsFreeSessionId === sessionId
-      ? {
-          endpointing: {
-            policy: resolveHandsFreeTurnEndpointPolicy(storage.getState().settings),
-            onEndpoint: () => onWebHandsFreeEndpoint(sessionId),
-          },
-        }
-      : undefined)
+  const nextRecorder: LocalVoiceRecorder = useWebPcm
+    ? createWebPcmRecorder({
+        ...(webHandsFreeSessionId === sessionId
+          ? {
+              endpointing: {
+                policy: resolveHandsFreeTurnEndpointPolicy(storage.getState().settings),
+                onEndpoint: () => onWebHandsFreeEndpoint(sessionId),
+              },
+            }
+          : {}),
+        ...(phrases ? { onPhrase: (samples: Float32Array) => phrases.add(samples) } : {}),
+      })
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
@@ -192,6 +218,7 @@ async function startRecording(sessionId: string): Promise<void> {
     }
     nextRecorder.record();
     recorder = nextRecorder;
+    recorderPhrases = phrases;
     patchLocalVoiceState({ status: 'recording', sessionId, error: null });
   } catch (error) {
     try {
@@ -200,6 +227,7 @@ async function startRecording(sessionId: string): Promise<void> {
       // best-effort
     }
     recorder = null;
+    recorderPhrases = null;
     patchLocalVoiceState({ status: 'idle', sessionId: null, error: 'recording_start_failed' });
     throw error;
   }
@@ -232,6 +260,8 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
   }
 
   const dispatch = prepareLocalVoiceTextTurn(sessionId);
+  const phrases = recorderPhrases;
+  recorderPhrases = null;
   patchLocalVoiceState({ status: 'transcribing', error: null });
   let uri: string | null = null;
   try {
@@ -243,6 +273,8 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
     return;
   }
   recorder = null;
+  // Started right after stop so the last phrase transcribes alongside the full pass.
+  const phraseTexts = phrases ? phrases.results() : Promise.resolve([] as string[]);
 
   if (!uri) {
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
@@ -267,7 +299,8 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
     return;
   }
 
-  if (!text) {
+  const heard = buildVoiceHeardInput({ full: text ?? '', phrases: await phraseTexts });
+  if (!heard.displayText) {
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
     await rearmWebHandsFree(sessionId);
     return;
@@ -276,7 +309,8 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
   await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
     dispatch({
       settings,
-      userText: text,
+      userText: heard.displayText,
+      ...(heard.agentText !== heard.displayText ? { agentUserText: heard.agentText } : {}),
       signal,
     }),
   );
@@ -305,6 +339,7 @@ async function stopLocalVoiceInput(sessionId: string): Promise<void> {
   sherpaSttController.clearHandsFreeSession(sessionId);
   clearWebHandsFreeSession(sessionId);
   const activeRecorder = recorder;
+  recorderPhrases = null;
   const stopRecorder = async () => {
     if (!activeRecorder) return;
     await activeRecorder.stop();

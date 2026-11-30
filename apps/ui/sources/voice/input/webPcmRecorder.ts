@@ -1,6 +1,7 @@
 import { encodeMonoPcm16Wav, highPassRumble, normalizePeak, resampleLinear } from './wavEncoding';
 import { compactSilence } from './silenceCompaction';
 import { createSileroEndpointDetector } from './sileroEndpointDetector';
+import { createPhraseCutter } from './phraseCutter';
 import type { TurnEndpointPolicy } from './TurnEndpointDetector';
 
 const STT_SAMPLE_RATE = 16_000;
@@ -33,11 +34,14 @@ export function createWebPcmRecorder(opts?: Readonly<{
   firstFrameTimeoutMs?: number;
   /** Hands-free: called once when speech is followed by the policy's silence. */
   endpointing?: Readonly<{ policy: TurnEndpointPolicy; onEndpoint: () => void }>;
+  /** Receives 16 kHz phrases cut at natural pauses while recording, plus the open phrase at stop. */
+  onPhrase?: (samples: Float32Array) => void;
 }>): WebPcmRecorder {
   const firstFrameTimeoutMs = opts?.firstFrameTimeoutMs ?? 2_000;
   const endpointDetector = opts?.endpointing
     ? createSileroEndpointDetector({ policy: opts.endpointing.policy, onEndpoint: opts.endpointing.onEndpoint })
     : null;
+  const phraseCutter = opts?.onPhrase ? createPhraseCutter({ onPhrase: opts.onPhrase }) : null;
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
@@ -98,6 +102,7 @@ export function createWebPcmRecorder(opts?: Readonly<{
             const mono = new Float32Array(first);
             chunks.push(mono);
             endpointDetector?.push(mono, sampleRate);
+            phraseCutter?.push(resampleLinear(mono, sampleRate, STT_SAMPLE_RATE));
             return;
           }
           const mono = new Float32Array(first.length);
@@ -107,6 +112,7 @@ export function createWebPcmRecorder(opts?: Readonly<{
           }
           chunks.push(mono);
           endpointDetector?.push(mono, sampleRate);
+          phraseCutter?.push(resampleLinear(mono, sampleRate, STT_SAMPLE_RATE));
         };
 
         source.connect(processor);
@@ -136,6 +142,7 @@ export function createWebPcmRecorder(opts?: Readonly<{
       const hadRecording = recording || chunks.length > 0;
       await release();
       if (!hadRecording) return;
+      phraseCutter?.finish();
 
       const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
       const samples = new Float32Array(total);

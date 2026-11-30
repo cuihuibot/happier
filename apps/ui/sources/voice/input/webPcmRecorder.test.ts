@@ -96,6 +96,25 @@ describe('webPcmRecorder', () => {
     expect(fake.contexts[0].close).toHaveBeenCalled();
   });
 
+  it('hands 16 kHz phrases to onPhrase while recording, including the open phrase at stop', async () => {
+    const fake = installFakeAudio({ sampleRate: 48_000 });
+    const phrases: Float32Array[] = [];
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000, onPhrase: (samples) => phrases.push(samples) });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame(new Array(480).fill(0));
+    await preparing;
+    recorder.record();
+    const voice = Array.from({ length: 4_800 }, (_, i) => 0.25 * Math.sin((2 * Math.PI * 400 * i) / 48_000));
+    await fake.emitFrame(new Array(14_400).fill(0)); // 0.3 s room silence sets the noise floor
+    for (let i = 0; i < 10; i += 1) await fake.emitFrame(voice); // 1 s of speech, no pause yet
+    expect(phrases).toHaveLength(0);
+
+    await recorder.stop();
+
+    expect(phrases).toHaveLength(1);
+    expect(phrases[0]!.length).toBe(20_800); // 1.3 s at 16 kHz
+  });
+
   it('normalizes quiet raw capture so STT gets a consistent level', async () => {
     const fake = installFakeAudio({ sampleRate: 16_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });

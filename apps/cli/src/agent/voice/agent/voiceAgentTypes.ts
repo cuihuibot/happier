@@ -114,6 +114,7 @@ export type VoiceAgentTurnStreamState = {
   cancelled: boolean;
   deltaHold: string;
   suppressActionDeltas: boolean;
+  replyFilter: Readonly<{ push: (delta: string) => string; flush: () => string }>;
 };
 
 export type VoiceAgentInstance = {

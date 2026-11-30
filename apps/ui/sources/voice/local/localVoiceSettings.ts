@@ -113,3 +113,11 @@ export function isReadAloudAvailable(settings: LocalVoiceSettingsInput): boolean
   const parsed = VoiceLocalTtsSchema.safeParse(config?.tts ?? {});
   return parsed.success && isVoiceLocalTtsConfigured(parsed.data);
 }
+
+/** Phrase transcripts are only useful where the daemon voice agent is prompted to reconcile them with the full one. */
+export function shouldCollectPhraseTranscripts(settings: LocalVoiceSettingsInput): boolean {
+  const { adapterId, config } = resolveLocalVoiceAdapterSettings(settings);
+  return adapterId === 'local_conversation'
+    && config?.conversationMode === 'agent'
+    && (config?.agent?.backend ?? 'daemon') === 'daemon';
+}

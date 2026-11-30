@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 
 import type { AgentBackend, SessionId } from '@/agent/core/AgentBackend';
 import { logger } from '@/ui/logger';
-import { extractVoiceActionsFromAssistantText, type ExecutionRunResumeHandle, type VoiceAssistantAction } from '@happier-dev/protocol';
+import {
+  createVoiceReplyStreamFilter,
+  extractVoiceActionsFromAssistantText,
+  sanitizeVoiceAssistantReply,
+  type ExecutionRunResumeHandle, type VoiceAssistantAction } from '@happier-dev/protocol';
 
 import { appendVoiceAgentHistoryTurn } from './voiceAgentHistory';
 import {
@@ -76,6 +80,18 @@ async function awaitWithinVoiceAgentBootstrapBudget<T>(promise: Promise<T>, budg
   }
 }
 
+function ingestFilteredStreamDelta(stream: VoiceAgentTurnStreamState, textDelta: string): void {
+  if (!textDelta) return;
+  ingestVoiceAgentStreamingDelta(
+    stream,
+    (next) => {
+      if (typeof next.deltaHold === 'string') stream.deltaHold = next.deltaHold;
+      if (typeof next.suppressActionDeltas === 'boolean') stream.suppressActionDeltas = next.suppressActionDeltas;
+    },
+    textDelta,
+  );
+}
+
 export class VoiceAgentManager {
   private static readonly MAX_HISTORY_TURNS = 48;
   private static readonly MAX_TURN_TEXT_CHARS = 4_000;
@@ -100,7 +116,7 @@ export class VoiceAgentManager {
     assistantText: string,
     actions: readonly VoiceAssistantAction[],
   ): string {
-    const trimmed = assistantText.trim();
+    const trimmed = sanitizeVoiceAssistantReply(assistantText).text;
     if (actions.some((action) => action?.t === 'sendSessionMessage')) {
       return 'I sent that to the coding assistant and am waiting for its update.';
     }
@@ -312,16 +328,7 @@ export class VoiceAgentManager {
         if (typeof msg.textDelta === 'string') {
           if (instanceRef) instanceRef.chatBuffer += msg.textDelta;
           const stream = instanceRef?.activeTurnStream ?? null;
-          if (stream && !stream.done) {
-            ingestVoiceAgentStreamingDelta(
-              stream,
-              (next) => {
-                if (typeof next.deltaHold === 'string') stream.deltaHold = next.deltaHold;
-                if (typeof next.suppressActionDeltas === 'boolean') stream.suppressActionDeltas = next.suppressActionDeltas;
-              },
-              msg.textDelta,
-            );
-          }
+          if (stream && !stream.done) ingestFilteredStreamDelta(stream, stream.replyFilter.push(msg.textDelta));
         }
         if (typeof msg.fullText === 'string') {
           if (instanceRef) instanceRef.chatBuffer = msg.fullText;
@@ -545,6 +552,7 @@ export class VoiceAgentManager {
       cancelled: false,
       deltaHold: '',
       suppressActionDeltas: false,
+      replyFilter: createVoiceReplyStreamFilter(),
     };
     voiceAgent.activeTurnStream = stream;
 
@@ -567,6 +575,7 @@ export class VoiceAgentManager {
 		        }
             voiceAgent.bootstrapped = true;
 
+        ingestFilteredStreamDelta(stream, stream.replyFilter.flush());
         // Flush any held chars that were buffered for action-tag detection.
         if (!stream.suppressActionDeltas && stream.deltaHold) {
           stream.events.push({ t: 'delta', textDelta: stream.deltaHold });

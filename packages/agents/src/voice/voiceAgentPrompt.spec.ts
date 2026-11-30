@@ -5,6 +5,13 @@ import { listVoiceActionBlockSpecs, listVoiceToolActionSpecs } from '@happier-de
 import { buildElevenLabsVoiceAgentPrompt, buildLocalVoiceAgentSystemPrompt } from './voiceAgentPrompt.js';
 
 describe('voiceAgentPrompt', () => {
+  it('tells the local voice agent how to reconcile the two speech transcripts', () => {
+    const prompt = buildLocalVoiceAgentSystemPrompt();
+    expect(prompt).toContain('<heard><full>');
+    expect(prompt).toContain('begin your reply with <heard_as>');
+    expect(prompt).toContain('A turn that arrives as plain text needs no <heard_as>');
+  });
+
   it('prioritizes discovery and hot-path tools in the ElevenLabs prompt instead of inlining the full catalog', () => {
     const prompt = buildElevenLabsVoiceAgentPrompt({
       initialConversationContextPlaceholder: '{{initialConversationContext}}',

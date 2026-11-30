@@ -2437,6 +2437,14 @@ export {
 } from './voiceActions.js';
 
 export {
+  VOICE_HEARD_AS_BLOCK,
+  VOICE_PHRASE_SEPARATOR,
+  buildVoiceHeardInput,
+  createVoiceReplyStreamFilter,
+  sanitizeVoiceAssistantReply,
+} from './voiceHeardInput.js';
+
+export {
   HAPPIER_SKILL_MENTIONS_METADATA_KEY,
   HAPPIER_STRUCTURED_INPUT_METADATA_KEY_V1,
   HAPPIER_VENDOR_PLUGIN_MENTIONS_METADATA_KEY,

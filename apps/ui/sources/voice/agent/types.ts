@@ -14,6 +14,8 @@ export type VoiceAgentSendTurnOptions = Readonly<{
   onTextDelta?: (textDelta: string) => void | Promise<void>;
   signal?: AbortSignal;
   userTranscript?: ExecutionRunUserTranscriptDirective;
+  /** Transcript text when the model receives a different payload (e.g. both speech transcripts). */
+  displayUserText?: string;
 }>;
 
 export type VoiceAgentStartParams = Readonly<{

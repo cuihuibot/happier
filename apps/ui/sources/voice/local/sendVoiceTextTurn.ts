@@ -44,6 +44,7 @@ type VoiceAgentSessionsLike = Readonly<{
           onTextDelta?: (delta: string) => void;
           signal?: AbortSignal;
           userTranscript?: import('@happier-dev/protocol').ExecutionRunUserTranscriptDirective;
+          displayUserText?: string;
         }
       | undefined,
   ) => Promise<{ assistantText: string; actions?: ReadonlyArray<unknown> }>;
@@ -53,6 +54,8 @@ export async function sendVoiceTextTurn(params: {
   sessionId: string;
   settings: any;
   userText: string;
+  /** Model-only payload (e.g. both speech transcripts); userText is what the chat shows. */
+  agentUserText?: string;
   playbackController: VoicePlaybackControllerLike;
   voiceAgentSessions: VoiceAgentSessionsLike;
   signal?: AbortSignal;
@@ -239,6 +242,7 @@ async function dispatchVoiceTextTurn(
       await runVoiceAgentTurnWithTools({
         sessionId,
         userText,
+        ...(params.agentUserText ? { agentUserText: params.agentUserText } : {}),
         durableLocalId,
         currentToolSessionId,
         voiceAgentSessions: params.voiceAgentSessions,

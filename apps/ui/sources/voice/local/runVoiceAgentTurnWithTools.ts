@@ -3,6 +3,7 @@ import { resolveToolSessionId } from '@/voice/tools/resolveToolSessionId';
 import { resolveVoiceToolResultHumanSummary } from '@/voice/context/resolveVoiceToolResultHumanSummary';
 import {
   extractVoiceActionsFromAssistantText,
+  sanitizeVoiceAssistantReply,
   VOICE_ACTIONS_BLOCK,
   type ExecutionRunUserTranscriptDirective,
 } from '@happier-dev/protocol';
@@ -19,6 +20,7 @@ type VoiceAgentSessionsLike = Readonly<{
           onTextDelta?: (delta: string) => void;
           signal?: AbortSignal;
           userTranscript?: ExecutionRunUserTranscriptDirective;
+          displayUserText?: string;
         }
       | undefined,
   ) => Promise<{ assistantText: string; actions?: ReadonlyArray<unknown> }>;
@@ -315,7 +317,7 @@ function normalizeAssistantTextForActions(
   turnIndex: number,
   userText = '',
 ): string {
-  const trimmed = String(assistantText ?? '').trim();
+  const trimmed = sanitizeVoiceAssistantReply(String(assistantText ?? '')).text;
   if (turnIndex !== 0) return trimmed;
 
   const actionNames = actions
@@ -337,6 +339,8 @@ function normalizeAssistantTextForActions(
 export async function runVoiceAgentTurnWithTools(params: Readonly<{
   sessionId: string;
   userText: string;
+  /** What the model receives instead of userText, e.g. both speech transcripts; userText stays the transcript. */
+  agentUserText?: string;
   durableLocalId: string;
   currentToolSessionId?: string | null;
   voiceAgentSessions: VoiceAgentSessionsLike;
@@ -518,7 +522,7 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
   const assistantTurns: string[] = [];
   const toolResultBatches: Array<ReadonlyArray<LocalVoiceAgentToolResultEntry>> = [];
   let totalActions = 0;
-  let nextPrompt = params.userText;
+  let nextPrompt = params.agentUserText ?? params.userText;
 
   for (let turnIndex = 0; turnIndex <= maxToolRounds; turnIndex += 1) {
     throwIfAborted(params.signal);
@@ -530,6 +534,7 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
         ? {
             ...(params.onTextDelta ? { onTextDelta: params.onTextDelta } : {}),
             ...(params.signal ? { signal: params.signal } : {}),
+            ...(params.agentUserText ? { displayUserText: params.userText } : {}),
             userTranscript: {
               ...(outerTranscriptCommitted
                 ? { mode: 'suppress' as const }

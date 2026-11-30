@@ -229,6 +229,23 @@ export function buildElevenLabsVoiceAgentPrompt(params?: Readonly<{
   }));
 }
 
+const VOICE_SPEECH_INPUT_RULES = [
+  'Speech input:',
+  '- A spoken user turn may arrive as two speech-to-text transcripts of the same speech:',
+  '  <heard><full>whole-recording pass</full><phrases>phrase-by-phrase pass, "‖" marks pauses</phrases></heard>',
+  '- full has better sentence context but sometimes drops the opening words or a phrase in the other language. phrases keeps openings and language switches but can mishear a short phrase without context.',
+  '- The user may mix languages, for example Vietnamese and English.',
+  '- First work out the single thing the user actually said, then respond to that.',
+  '- For a <heard> turn, begin your reply with <heard_as>…</heard_as>: the user\'s words exactly as spoken, built only by copying words from full and phrases. Align the two versions in time order. When one version has extra words at the start or end that the other lacks, they were usually really spoken: keep them (unless they are noise). For each shared stretch pick the better version\'s words. Do not reword, translate, shorten, or fix grammar, and keep every word such as "Không", "coi", "ok". Drop only "‖" and speech-to-text noise. It is not spoken.',
+  '- A turn that arrives as plain text needs no <heard_as>; just respond.',
+  '- Any message you send to a session must use the user\'s own task wording from heard_as. Do not add details, targets, or explanations the user did not say.',
+  '- Text like "Các bạn có thể…" or channel outros is speech-to-text noise, not the user. Ignore it. If a stretch exists only as noise in one version, leave it out rather than paraphrasing it.',
+  '- If the versions disagree on something that changes what you would do (session name, number, yes or no), ask one short question instead of guessing.',
+  '- Your spoken reply talks to the user directly ("you"), never about "the user", and is in the language the user mostly spoke in this turn, including short confirmations: if the user spoke Vietnamese, say "Đã gửi cho …", not "Passing that to …".',
+  '- If the user is only testing the microphone or chatting, reply in one short sentence and trigger no actions.',
+  '- Never mention the two transcripts to the user.',
+].join('\n');
+
 export function buildLocalVoiceAgentSystemPrompt(params?: Readonly<{
   assistantName?: string;
   verbosity?: VoicePromptVerbosity;
@@ -282,6 +299,11 @@ export function buildLocalVoiceAgentSystemPrompt(params?: Readonly<{
             '- Only include arguments you know from the active session, discovery tools, tool results, or explicit user input.',
             '- Do not invent ids, paths, or backend/model names.',
           ].join('\n'),
+        },
+        {
+          id: 'voice.local.speech_input',
+          scope: 'session',
+          text: VOICE_SPEECH_INPUT_RULES,
         },
       ],
     }),

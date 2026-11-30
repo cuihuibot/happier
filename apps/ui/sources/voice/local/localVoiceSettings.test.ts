@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isReadAloudAvailable, isVoiceBargeInEnabled } from './localVoiceSettings';
+import { isReadAloudAvailable, isVoiceBargeInEnabled, shouldCollectPhraseTranscripts } from './localVoiceSettings';
 import { voiceSettingsParse } from '@/sync/domains/settings/voiceSettings';
 
 describe('isVoiceBargeInEnabled', () => {
@@ -42,5 +42,20 @@ describe('isReadAloudAvailable', () => {
         expect(isReadAloudAvailable(withTts('local_conversation', { provider: 'google_cloud' }))).toBe(false);
         expect(isReadAloudAvailable(withTts('local_conversation', { provider: 'google_cloud', googleCloud: { apiKey: { _isSecretValue: true, value: '   ' } } }))).toBe(false);
         expect(isReadAloudAvailable(withTts('local_conversation', { provider: 'google_cloud', googleCloud: { apiKey: { _isSecretValue: true, value: 'k' } } }))).toBe(true);
+    });
+});
+
+describe('shouldCollectPhraseTranscripts', () => {
+    const settingsFor = (local_conversation: Record<string, unknown>) => ({
+        voice: voiceSettingsParse({ providerId: 'local_conversation', adapters: { local_conversation } }),
+    });
+
+    it('is on for the daemon voice agent, which reconciles both transcripts', () => {
+        expect(shouldCollectPhraseTranscripts(settingsFor({ conversationMode: 'agent' }))).toBe(true);
+    });
+
+    it('is off when speech goes straight to the coding session or to another agent backend', () => {
+        expect(shouldCollectPhraseTranscripts(settingsFor({ conversationMode: 'direct_session' }))).toBe(false);
+        expect(shouldCollectPhraseTranscripts(settingsFor({ conversationMode: 'agent', agent: { backend: 'openai_compat' } }))).toBe(false);
     });
 });
