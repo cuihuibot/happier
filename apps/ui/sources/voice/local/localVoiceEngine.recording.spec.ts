@@ -1,21 +1,25 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+    expoSpeechSpeak,
+    expoSpeechStop,
     getStorage,
     registerLocalVoiceEngineHarnessHooks,
     setNextRecorderPrepareError,
     setPlatformOs,
+    submitMessage,
 } from './localVoiceEngine.testHarness';
 
 const webPcm = vi.hoisted(() => ({
     supported: false,
-    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null }>,
+    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null; options?: any }>,
 }));
 
 vi.mock('@/voice/input/webPcmRecorder', () => ({
     isWebPcmRecordingSupported: () => webPcm.supported,
-    createWebPcmRecorder: () => {
+    createWebPcmRecorder: (options?: any) => {
         const recorder = {
+            options,
             prepared: false,
             recording: false,
             stopped: false,
@@ -45,6 +49,69 @@ describe('local voice engine recording lifecycle', () => {
 
             await stopLocalVoiceSession();
             expect(webPcm.created[0]!.stopped).toBe(true);
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('keeps a single microphone recorder when the user barges in on a hands-free reply', async () => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        try {
+            const storage = await getStorage();
+            const settings = storage.getState().settings;
+            const adapter = settings.voice.adapters.local_conversation;
+            storage.__setState({
+                settings: {
+                    ...settings,
+                    voice: {
+                        ...settings.voice,
+                        adapters: {
+                            ...settings.voice.adapters,
+                            local_conversation: {
+                                ...adapter,
+                                handsFree: { ...adapter.handsFree, enabled: true },
+                                tts: {
+                                    ...adapter.tts,
+                                    autoSpeakReplies: true,
+                                    provider: 'device',
+                                    bargeInEnabled: true,
+                                },
+                            },
+                        },
+                    },
+                },
+            });
+            (globalThis.fetch as any).mockImplementation(async (url: string) =>
+                String(url).startsWith('blob:')
+                    ? { blob: async () => new Blob([], { type: 'audio/wav' }) }
+                    : { ok: true, json: async () => ({ text: 'first turn' }) });
+            const onStoppedRef: { current: (() => void) | undefined } = { current: undefined };
+            expoSpeechSpeak.mockImplementation((_text: string, opts: any) => {
+                onStoppedRef.current = typeof opts?.onStopped === 'function' ? opts.onStopped : undefined;
+            });
+            expoSpeechStop.mockImplementation(() => onStoppedRef.current?.());
+            submitMessage.mockImplementationOnce(() => {
+                storage.__setState({
+                    sessionMessages: {
+                        s1: { messages: [{ id: 'm1', kind: 'agent-text', text: 'Hi there', createdAt: Date.now() + 60_000 }] },
+                    },
+                });
+                storage.__notify();
+            });
+
+            const { toggleLocalVoiceTurn, stopLocalVoiceSession, getLocalVoiceState } = await import('./localVoiceEngine');
+            await toggleLocalVoiceTurn('s1');
+            webPcm.created[0]!.options.endpointing.onEndpoint();
+            await vi.waitFor(() => expect(getLocalVoiceState().status).toBe('speaking'));
+
+            await toggleLocalVoiceTurn('s1');
+            const live = () => webPcm.created.filter((r) => r.recording && !r.stopped);
+            expect(live()).toHaveLength(1);
+
+            await stopLocalVoiceSession();
+            expect(live()).toHaveLength(0);
         } finally {
             webPcm.supported = false;
         }

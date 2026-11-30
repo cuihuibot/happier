@@ -212,7 +212,8 @@ async function startRecording(sessionId: string): Promise<void> {
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
-    if (epoch !== inputEpoch) {
+    // A second recorder would be orphaned by `recorder = nextRecorder` and hold the mic past stop.
+    if (epoch !== inputEpoch || recorder) {
       await nextRecorder.stop?.();
       return;
     }
@@ -633,6 +634,8 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     playbackController.interrupt();
     if (inFlight) {
       await inFlight.catch(() => {});
+      // The interrupted hands-free turn may have already re-armed the microphone.
+      if (getLocalVoiceState().status === 'recording') return;
     }
   }
 
