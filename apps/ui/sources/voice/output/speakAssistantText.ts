@@ -34,9 +34,8 @@ export async function speakAssistantText(params: {
     providerLabel = tts.provider;
     await speakWithLocalTtsProvider({
       text: spoken,
-      readAloudChunkChars: params.purpose === 'read-aloud'
-        ? resolveStreamingTtsChunkChars(config?.streaming?.ttsChunkChars)
-        : undefined,
+      // Replies chunk like read-aloud: the first sentence is synthesized alone so speech starts early.
+      readAloudChunkChars: resolveStreamingTtsChunkChars(config?.streaming?.ttsChunkChars),
       settings: params.settings,
       tts,
       networkTimeoutMs: params.networkTimeoutMs,
