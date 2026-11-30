@@ -113,6 +113,25 @@ describe('webPcmRecorder', () => {
     expect(peak / 32_767).toBeGreaterThan(0.5);
   });
 
+  it('keeps quiet raw-mic speech instead of compacting it away as silence', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    recorder.record();
+    const alternating = (amplitude: number) => Array.from({ length: 16_000 }, (_, i) => (i % 2 ? amplitude : -amplitude));
+    await fake.emitFrame(alternating(0.0003));
+    await fake.emitFrame(alternating(0.003));
+    await fake.emitFrame(alternating(0.0003));
+
+    await recorder.stop();
+
+    expect(recorder.uri).not.toBeNull();
+    const blob = fake.createObjectURL.mock.calls[0]![0] as Blob;
+    expect((blob.size - 44) / 2).toBeGreaterThanOrEqual(16_000);
+  });
+
   it('releases the microphone when stopped before recording starts', async () => {
     const fake = installFakeAudio({ sampleRate: 48_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });

@@ -145,11 +145,12 @@ export function createWebPcmRecorder(opts?: Readonly<{
         offset += chunk.length;
       }
       chunks.length = 0;
-      const speech = compactSilence(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE), STT_SAMPLE_RATE);
+      // Browser auto-gain is off (raw capture), so level the audio first: compaction's speech thresholds are
+      // tuned for auto-gained levels and would otherwise discard quiet speech as silence.
+      const speech = compactSilence(normalizePeak(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE)), STT_SAMPLE_RATE);
       // Nothing to transcribe: leaving uri null skips STT instead of letting Whisper hallucinate over silence.
       if (speech.length === 0) return;
-      // Browser auto-gain is off (raw capture), so level the speech here.
-      const wav = encodeMonoPcm16Wav(normalizePeak(speech), STT_SAMPLE_RATE);
+      const wav = encodeMonoPcm16Wav(speech, STT_SAMPLE_RATE);
       uri = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
     },
   };
