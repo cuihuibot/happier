@@ -137,6 +137,12 @@ function withClaude1mContextVariant(model: AgentModelDescriptor): AgentModelDesc
 
 const CLAUDE_STATIC_MODELS = Object.freeze(([
   {
+    id: 'claude-fable-5-2',
+    name: 'Fable 5.2',
+    description: 'Newest Claude model for the toughest reasoning and long-running agentic work.',
+    contextWindowTokens: 1_000_000,
+  },
+  {
     id: 'claude-fable-5-1',
     name: 'Fable 5.1',
     description: 'Latest Claude model for demanding reasoning and long-running agentic work.',
@@ -193,6 +199,11 @@ const CLAUDE_STATIC_MODELS = Object.freeze(([
     id: 'claude-sonnet-4-6',
     name: 'Sonnet 4.6',
     description: 'Balanced Claude model for everyday coding, editing, and analysis.',
+  },
+  {
+    id: 'claude-haiku-5-5',
+    name: 'Haiku 5.5',
+    description: 'Fastest current Claude model for quick answers and low-latency replies.',
   },
   {
     id: 'claude-haiku-4-5',

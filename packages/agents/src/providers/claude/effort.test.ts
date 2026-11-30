@@ -17,6 +17,13 @@ describe('claude effort support', () => {
     expect(isClaudeUltracodeSupportedModelId('claude-fable-5-1')).toBe(true);
     expect(isClaudeUltracodeSupportedModelId('claude-opus-5-5')).toBe(true);
   });
+  it('uses the account-catalog effort controls for Fable 5.2 and Haiku 5.5', () => {
+    for (const modelId of ['claude-fable-5-2', 'claude-haiku-5-5']) {
+      expect(resolveClaudeEffortLevelsForModelId(modelId)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+      expect(isClaudeUltracodeSupportedModelId(modelId)).toBe(true);
+    }
+  });
+
   it('marks Fable 5 as effort+max capable with xhigh support and high default effort', () => {
     expect(isClaudeEffortSupportedModelId('claude-fable-5')).toBe(true);
     expect(isClaudeEffortMaxSupportedModelId('claude-fable-5')).toBe(true);

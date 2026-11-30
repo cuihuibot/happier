@@ -27,10 +27,18 @@ describe('agent model config', () => {
     const claudeModels = getAgentStaticModels('claude');
     const geminiModels = getAgentStaticModels('gemini');
 
-    expect(claude.staticModels?.slice(0, 2)).toMatchObject([
+    expect(claude.staticModels?.slice(0, 3)).toMatchObject([
+      { id: 'claude-fable-5-2', name: 'Fable 5.2', contextWindowTokens: 1_000_000 },
       { id: 'claude-fable-5-1', name: 'Fable 5.1', contextWindowTokens: 1_000_000 },
       { id: 'claude-opus-5-5', name: 'Opus 5.5', contextWindowTokens: 1_000_000 },
     ]);
+
+    expect(claude.staticModels?.find((model) => model.id === 'claude-haiku-5-5')).toMatchObject({
+      id: 'claude-haiku-5-5',
+      name: 'Haiku 5.5',
+      description: expect.any(String),
+    });
+    expect(claude.allowedModes).toEqual(expect.arrayContaining(['claude-fable-5-2', 'claude-haiku-5-5']));
 
     expect(claude.staticModels?.find((model) => model.id === 'claude-sonnet-5-5')).toMatchObject({
       id: 'claude-sonnet-5-5',
@@ -136,8 +144,8 @@ describe('agent model config', () => {
     expect(claude.staticModels?.map((model) => model.id)).toEqual(claude.allowedModes);
     expect(gemini.staticModels?.map((model) => model.id)).toEqual(gemini.allowedModes);
     expect(claudeModels[0]).toMatchObject({
-      id: 'claude-fable-5-1',
-      name: 'Fable 5.1',
+      id: 'claude-fable-5-2',
+      name: 'Fable 5.2',
       description: expect.any(String),
       contextWindowTokens: 1_000_000,
     });
