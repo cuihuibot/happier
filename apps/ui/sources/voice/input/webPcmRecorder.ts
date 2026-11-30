@@ -70,8 +70,12 @@ export function createWebPcmRecorder(opts?: Readonly<{
     async prepareToRecordAsync() {
       const Ctor = resolveAudioContextCtor();
       if (!Ctor) throw new Error('web_pcm_recording_unsupported');
+      // Raw capture: on macOS, WebKit routes echo cancellation through Apple's voice-processing unit
+      // (Voice Isolation), which strips 2–4 kHz consonant energy and wrecks STT in noisy rooms.
+      // The mic is never open during TTS playback (hands-free re-arms after the reply; barge-in stops
+      // playback first) and the STT server denoises, so the browser DSP only hurts accuracy here.
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
       try {
         context = new Ctor();

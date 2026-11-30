@@ -70,7 +70,7 @@ describe('webPcmRecorder', () => {
     await preparing;
     expect(prepared).toBe(true);
     expect(fake.getUserMedia).toHaveBeenCalledWith({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     });
   });
 
