@@ -30,6 +30,8 @@ describe('createBargeInDetector', () => {
     feed(0.9, 96);
     expect(events).toEqual(['duck']);
     feed(0.9, 320);
+    expect(events).toEqual(['duck']);
+    feed(0.9, 320);
     expect(events).toEqual(['duck', 'barge-in']);
   });
 
@@ -56,5 +58,32 @@ describe('createBargeInDetector', () => {
       feed(0.1, CHUNK_MS * 3);
     }
     expect(events).toEqual([]);
+  });
+
+  it('does not add up separate short noises into a barge-in', () => {
+    const { events, feed } = setup();
+    feed(0.1, 400);
+    for (let i = 0; i < 8; i += 1) {
+      feed(0.9, 224);
+      feed(0.1, 256);
+    }
+    expect(events).not.toContain('barge-in');
+  });
+
+  it('ignores borderline noise that Silero only half believes is speech', () => {
+    const { events, feed } = setup();
+    feed(0.1, 400);
+    feed(0.6, 2000);
+    expect(events).toEqual([]);
+  });
+
+  it('tolerates the brief dips inside a real sentence', () => {
+    const { events, feed } = setup();
+    feed(0.1, 400);
+    for (let i = 0; i < 6; i += 1) {
+      feed(0.9, 160);
+      feed(0.2, 64);
+    }
+    expect(events).toEqual(['duck', 'barge-in']);
   });
 });

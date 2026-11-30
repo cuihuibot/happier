@@ -4,12 +4,16 @@ export type BargeInDetector = Readonly<{
 }>;
 
 const CHUNK_MS = 32;
-const SPEECH_ON = 0.5;
-const SPEECH_OFF = 0.35;
+// Room noise (keyboard, chair, fan) often scores 0.5-0.6 on Silero; real speech sits well above 0.8.
+const SPEECH_ON = 0.7;
+const SPEECH_OFF = 0.4;
 // Echo cancellation needs a moment to converge after playback starts; residual echo then looks like speech.
 const WARMUP_MS = 320;
 const ONSET_MS = 64;
-const CONFIRM_MS = 300;
+// Continuous speech needed to interrupt; a speaker talking over the reply easily clears this, clicks do not.
+const CONFIRM_MS = 700;
+// Dips between syllables up to this long stay part of the same utterance; a longer gap starts the count over.
+const GAP_TOLERANCE_MS = 160;
 const RELEASE_MS = 400;
 
 /**
@@ -56,6 +60,7 @@ export function createBargeInDetector(params: Readonly<{
       runMs = 0;
       if (!ducked) return;
       silenceMs += CHUNK_MS;
+      if (silenceMs > GAP_TOLERANCE_MS) speechMs = 0;
       if (silenceMs >= RELEASE_MS) {
         ducked = false;
         speechMs = 0;
