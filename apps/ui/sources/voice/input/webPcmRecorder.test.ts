@@ -81,8 +81,9 @@ describe('webPcmRecorder', () => {
     await fake.emitFrame(new Array(480).fill(0));
     await preparing;
     recorder.record();
-    await fake.emitFrame(new Array(4_800).fill(0.25));
-    await fake.emitFrame(new Array(4_800).fill(-0.25));
+    const voice = (offset: number) => Array.from({ length: 4_800 }, (_, i) => 0.25 * Math.sin((2 * Math.PI * 400 * (i + offset)) / 48_000));
+    await fake.emitFrame(voice(0));
+    await fake.emitFrame(voice(4_800));
 
     await recorder.stop();
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { encodeMonoPcm16Wav, normalizePeak, resampleLinear } from './wavEncoding';
+import { encodeMonoPcm16Wav, highPassRumble, normalizePeak, resampleLinear } from './wavEncoding';
 
 function readAscii(view: DataView, offset: number, length: number): string {
   let out = '';
@@ -62,5 +62,20 @@ describe('normalizePeak', () => {
   it('never attenuates audio that is already loud enough', () => {
     const input = new Float32Array([0.95, -0.5]);
     expect(normalizePeak(input, { targetPeak: 0.8, maxGain: 10 })).toBe(input);
+  });
+});
+
+describe('highPassRumble', () => {
+  const sr = 16_000;
+  const tone = (hz: number, amp: number) => Float32Array.from({ length: sr }, (_, i) => amp * Math.sin((2 * Math.PI * hz * i) / sr));
+  const rms = (x: Float32Array, from = sr / 2) => Math.sqrt(x.slice(from).reduce((s, v) => s + v * v, 0) / (x.length - from));
+
+  it('removes low rumble below speech', () => {
+    expect(rms(highPassRumble(tone(45, 0.5), sr))).toBeLessThan(rms(tone(45, 0.5)) * 0.05);
+  });
+
+  it('keeps the speech band', () => {
+    const out = highPassRumble(tone(300, 0.5), sr);
+    expect(rms(out)).toBeGreaterThan(rms(tone(300, 0.5)) * 0.95);
   });
 });

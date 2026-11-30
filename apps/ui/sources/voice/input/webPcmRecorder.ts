@@ -1,4 +1,4 @@
-import { encodeMonoPcm16Wav, normalizePeak, resampleLinear } from './wavEncoding';
+import { encodeMonoPcm16Wav, highPassRumble, normalizePeak, resampleLinear } from './wavEncoding';
 import { compactSilence } from './silenceCompaction';
 import { createSileroEndpointDetector } from './sileroEndpointDetector';
 import type { TurnEndpointPolicy } from './TurnEndpointDetector';
@@ -146,8 +146,10 @@ export function createWebPcmRecorder(opts?: Readonly<{
       }
       chunks.length = 0;
       // Browser auto-gain is off (raw capture), so level the audio first: compaction's speech thresholds are
-      // tuned for auto-gained levels and would otherwise discard quiet speech as silence.
-      const speech = compactSilence(normalizePeak(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE)), STT_SAMPLE_RATE);
+      // tuned for auto-gained levels and would otherwise discard quiet speech as silence. Rumble goes first so it
+      // does not set the peak the gain is computed from.
+      const resampled = resampleLinear(samples, sampleRate, STT_SAMPLE_RATE);
+      const speech = compactSilence(normalizePeak(highPassRumble(resampled, STT_SAMPLE_RATE)), STT_SAMPLE_RATE);
       // Nothing to transcribe: leaving uri null skips STT instead of letting Whisper hallucinate over silence.
       if (speech.length === 0) return;
       const wav = encodeMonoPcm16Wav(speech, STT_SAMPLE_RATE);
