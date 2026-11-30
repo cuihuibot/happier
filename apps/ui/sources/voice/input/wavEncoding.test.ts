@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { encodeMonoPcm16Wav, resampleLinear } from './wavEncoding';
+import { encodeMonoPcm16Wav, normalizePeak, resampleLinear } from './wavEncoding';
 
 function readAscii(view: DataView, offset: number, length: number): string {
   let out = '';
@@ -44,5 +44,23 @@ describe('resampleLinear', () => {
   it('returns the input unchanged when rates match', () => {
     const input = new Float32Array([0.1, 0.2]);
     expect(resampleLinear(input, 16_000, 16_000)).toBe(input);
+  });
+});
+
+describe('normalizePeak', () => {
+  it('boosts quiet speech to the target peak', () => {
+    const out = normalizePeak(new Float32Array([0.01, -0.02, 0.015]), { targetPeak: 0.8, maxGain: 100 });
+    expect(Math.max(...Array.from(out, Math.abs))).toBeCloseTo(0.8, 5);
+    expect(out[0]).toBeCloseTo(0.4, 5);
+  });
+
+  it('caps the gain so near-silence is not blown up into noise', () => {
+    const out = normalizePeak(new Float32Array([0.001, -0.001]), { targetPeak: 0.8, maxGain: 10 });
+    expect(out[0]).toBeCloseTo(0.01, 6);
+  });
+
+  it('never attenuates audio that is already loud enough', () => {
+    const input = new Float32Array([0.95, -0.5]);
+    expect(normalizePeak(input, { targetPeak: 0.8, maxGain: 10 })).toBe(input);
   });
 });

@@ -1,4 +1,4 @@
-import { encodeMonoPcm16Wav, resampleLinear } from './wavEncoding';
+import { encodeMonoPcm16Wav, normalizePeak, resampleLinear } from './wavEncoding';
 import { compactSilence } from './silenceCompaction';
 import { createEnergyEndpointDetector } from './energyEndpointDetector';
 import type { TurnEndpointPolicy } from './TurnEndpointDetector';
@@ -148,7 +148,8 @@ export function createWebPcmRecorder(opts?: Readonly<{
       const speech = compactSilence(resampleLinear(samples, sampleRate, STT_SAMPLE_RATE), STT_SAMPLE_RATE);
       // Nothing to transcribe: leaving uri null skips STT instead of letting Whisper hallucinate over silence.
       if (speech.length === 0) return;
-      const wav = encodeMonoPcm16Wav(speech, STT_SAMPLE_RATE);
+      // Browser auto-gain is off (raw capture), so level the speech here.
+      const wav = encodeMonoPcm16Wav(normalizePeak(speech), STT_SAMPLE_RATE);
       uri = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
     },
   };

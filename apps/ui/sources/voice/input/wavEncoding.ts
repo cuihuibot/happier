@@ -14,6 +14,25 @@ export function resampleLinear(input: Float32Array, fromRate: number, toRate: nu
   return output;
 }
 
+/**
+ * Software gain for raw (non-AGC) capture: scales quiet speech up to `targetPeak`, never attenuates,
+ * and caps the gain so near-silent input is not amplified into noise.
+ */
+export function normalizePeak(
+  samples: Float32Array,
+  opts: Readonly<{ targetPeak?: number; maxGain?: number }> = {},
+): Float32Array {
+  const targetPeak = opts.targetPeak ?? 0.8;
+  const maxGain = opts.maxGain ?? 10;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) peak = Math.max(peak, Math.abs(samples[i]!));
+  if (peak === 0 || peak >= targetPeak) return samples;
+  const gain = Math.min(maxGain, targetPeak / peak);
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i += 1) out[i] = samples[i]! * gain;
+  return out;
+}
+
 export function encodeMonoPcm16Wav(samples: Float32Array, sampleRate: number): ArrayBuffer {
   const dataBytes = samples.length * 2;
   const buffer = new ArrayBuffer(44 + dataBytes);
