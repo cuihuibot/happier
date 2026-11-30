@@ -454,7 +454,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
 
     sessionTargetPrimarySet: async ({ sessionId }) => await setPrimaryActionSessionId({ sessionId }),
     sessionTargetTrackedSet: async ({ sessionIds }) => await setTrackedSessionIds({ sessionIds }),
-    sessionList: async ({ limit, cursor, includeLastMessagePreview }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview }),
+    sessionList: async ({ limit, cursor, includeLastMessagePreview, query }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview, query }),
     sessionActivityGet: async ({ sessionId, windowSeconds }) => await getSessionActivityForVoiceTool({ sessionId, windowSeconds }),
     sessionBriefGet: async (args) => await getSessionBriefForVoiceTool(args, {
       ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },

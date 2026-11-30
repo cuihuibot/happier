@@ -996,6 +996,7 @@ const SessionListInputSchema = lazySchema(() => z.object({
   includeSystem: z.boolean().optional(),
   resumableOnly: z.boolean().optional(),
   includeRows: z.boolean().optional(),
+  query: z.string().max(200).nullable().optional(),
 }).passthrough());
 
 const SessionActivityInputSchema = lazySchema(() => z.object({
@@ -3451,7 +3452,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
   {
     id: 'session.list',
     title: 'List sessions',
-    description: 'List recent sessions the user can target.',
+    description: 'List recent sessions the user can target, or find sessions by title words with query.',
     safety: 'safe',
     approval: APPROVAL_RESULT_REQUIRED,
     placements: ['voice_panel'],
@@ -3476,6 +3477,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
         { path: 'cursor', title: 'Cursor', widget: 'text' },
         { path: 'includeLastMessagePreview', title: 'Include last message preview', widget: 'toggle' },
         { path: 'includeRows', title: 'Include rows', widget: 'toggle' },
+        { path: 'query', title: 'Title search', widget: 'text' },
       ],
     },
     inputSchema: SessionListInputSchema,

@@ -289,6 +289,12 @@ describe('voiceAgentPrompt', () => {
     }
   });
 
+  it('tells the voice agent to find a loosely named session with listSessions query instead of paging', () => {
+    const localPrompt = buildLocalVoiceAgentSystemPrompt({ actionsTag: 'voice_actions', sessionId: 's1' });
+
+    expect(localPrompt).toContain('call listSessions with query set to the words they used');
+  });
+
   it('uses a longer length rule for balanced verbosity in the chief-of-staff role', () => {
     const shortPrompt = buildLocalVoiceAgentSystemPrompt({ verbosity: 'short' });
     const balancedPrompt = buildLocalVoiceAgentSystemPrompt({ verbosity: 'balanced' });

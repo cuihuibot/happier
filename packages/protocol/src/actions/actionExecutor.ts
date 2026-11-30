@@ -463,6 +463,7 @@ export type ActionExecutorDeps = Readonly<{
     includeSystem?: boolean;
     resumableOnly?: boolean;
     includeRows?: boolean;
+    query?: string | null;
   }>) => Promise<unknown>;
   sessionActivityGet: (args: Readonly<{ sessionId: string; windowSeconds?: number }>) => Promise<unknown>;
   sessionBriefGet?: (args: Readonly<{ sessionId?: string; sessionTitle?: string; fresh?: boolean }>) => Promise<unknown>;
@@ -2913,6 +2914,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             ...(typeof (parsed.data as any).includeSystem === 'boolean' ? { includeSystem: (parsed.data as any).includeSystem } : {}),
             ...(typeof (parsed.data as any).resumableOnly === 'boolean' ? { resumableOnly: (parsed.data as any).resumableOnly } : {}),
             ...(typeof (parsed.data as any).includeRows === 'boolean' ? { includeRows: (parsed.data as any).includeRows } : {}),
+            ...(typeof (parsed.data as any).query === 'string' ? { query: (parsed.data as any).query } : {}),
           });
           return { ok: true, result: res };
         }

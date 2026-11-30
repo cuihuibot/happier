@@ -31,6 +31,7 @@ const SHARED_LABEL_AND_DISCOVERY_RULES: readonly string[] = [
   '- When you know a session title, workspace name, backend name, machine label, or model label, say that explicit human-readable label instead of saying "the current session" or reading the raw id aloud.',
   '- When an action accepts a human-readable session title, prefer that session title directly instead of forcing yourself to speak or remember a raw session id.',
   '- If the user already gave you an exact session title for openSession or setPrimaryActionSession, call that action with sessionTitle first before paging through listSessions.',
+  '- When the user names a session loosely or speech recognition may have garbled the name, call listSessions with query set to the words they used; it matches partial titles without accents and returns the best matches first. Do not page through every session.',
   '- When you do not already know the right tool or valid input values, start with searchActionSpecs, then getActionSpec, then resolveActionOptions before calling the final action.',
   '- Never read raw JSON, raw tool payloads, or raw ids aloud to the user. Summarize tool results in plain language.',
   '- Do not add greeting filler like "Hi there" or restart your answer unless the human explicitly greeted you first.',
