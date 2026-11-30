@@ -11,6 +11,9 @@ import { MissingGeminiApiKeyError, MissingSttBaseUrlError, transcribeRecordedAud
 import { resolveSttFailureCode } from '@/voice/input/sttRequestError';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { resolveBoundTargetSessionId, supportsDaemonVoiceAgentTargetSession } from '@/voice/agent/voiceAgentRunState';
+import { installAutoBargeIn } from '@/voice/input/autoBargeIn';
+import { startBargeInMonitor } from '@/voice/input/bargeInMonitor';
+import { setWebPlaybackDucked } from '@/voice/output/webAudioContext';
 import { createWebPcmRecorder, isWebPcmRecordingSupported, type WebPcmRecorder } from '@/voice/input/webPcmRecorder';
 import { findVoiceConversationSessionId } from '@/voice/sessionBinding/voiceConversationSession';
 import { voiceAgentSessions } from '@/voice/agent/voiceAgentSessions';
@@ -30,6 +33,7 @@ import {
   getLocalVoiceState,
   patchLocalVoiceState,
   resolveLocalVoiceError,
+  subscribeLocalVoiceState,
 } from './localVoiceState';
 import {
   isHandsFreeSttEnabled,
@@ -645,6 +649,20 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     });
     await inFlight;
   }
+}
+
+// Talking over a reply interrupts it (web only). Kill switch: localStorage['happier.voice.autoBargeIn'] = 'off'.
+if (Platform.OS === 'web') {
+  installAutoBargeIn({
+    subscribe: subscribeLocalVoiceState,
+    getState: getLocalVoiceState,
+    isEnabled: () =>
+      isVoiceBargeInEnabled(storage.getState().settings) &&
+      (globalThis as any).localStorage?.getItem?.('happier.voice.autoBargeIn') !== 'off',
+    startMonitor: startBargeInMonitor,
+    setDucked: setWebPlaybackDucked,
+    bargeIn: (sessionId) => fireAndForget(toggleLocalVoiceTurn(sessionId), { tag: 'localVoiceEngine.autoBargeIn' }),
+  });
 }
 
 export async function stopLocalVoiceSession(): Promise<void> {

@@ -47,3 +47,31 @@ export function primeWebAudioPlayback(): void {
   }
 }
 
+
+const DUCKED_GAIN = 0.2;
+let playbackGain: any | null = null;
+let playbackGainContext: any | null = null;
+
+/** Where local voice playback connects: a shared gain node so barge-in can dip the reply volume. */
+export function getWebPlaybackOutput(ctx: any): any {
+  if (typeof ctx?.createGain !== 'function') return ctx.destination;
+  if (!playbackGain || playbackGainContext !== ctx) {
+    playbackGain = ctx.createGain();
+    playbackGain.connect(ctx.destination);
+    playbackGainContext = ctx;
+  }
+  return playbackGain;
+}
+
+export function setWebPlaybackDucked(ducked: boolean): void {
+  const gain = playbackGain?.gain;
+  if (!gain) return;
+  const target = ducked ? DUCKED_GAIN : 1;
+  const now = playbackGainContext?.currentTime ?? 0;
+  try {
+    gain.cancelScheduledValues?.(now);
+    gain.setTargetAtTime(target, now, 0.04);
+  } catch {
+    gain.value = target;
+  }
+}

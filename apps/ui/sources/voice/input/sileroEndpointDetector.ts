@@ -28,7 +28,7 @@ const SILERO_MODEL_URL = '/vendor/silero/silero_vad.onnx';
 let cachedModel: Promise<() => VadModel> | null = null;
 
 /** Loads Silero VAD v5 via the onnxruntime-web build vendored for Kokoro; each call gets fresh recurrent state. */
-async function loadSileroVad(): Promise<VadModel> {
+export async function loadSileroVad(): Promise<VadModel> {
   cachedModel ??= (async () => {
     const ortUrl = `${ORT_BASE}ort.wasm.min.mjs`;
     const ort = await import(/* @metro-ignore */ ortUrl);
