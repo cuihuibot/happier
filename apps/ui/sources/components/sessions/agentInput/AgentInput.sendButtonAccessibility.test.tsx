@@ -294,7 +294,6 @@ describe('AgentInput (send button accessibility)', () => {
     });
 
     it.each([
-        { value: '', onMicPress: () => {} },
         { value: '', showAbortButton: true, onAbort: () => {} },
         { value: 'draft', disabled: true },
         { value: 'draft', isSending: true },
@@ -313,28 +312,6 @@ describe('AgentInput (send button accessibility)', () => {
         />);
         expect(screen.findByTestId('session-composer-send')?.props.onLongPress).toBeUndefined();
         expect(screen.findByTestId('agent-input-send-option-server_pending')).toBeNull();
-        await screen.unmount();
-    });
-
-    it.each([
-        { value: '', expectSpinner: true },
-        { value: 'draft', expectSpinner: false },
-    ])('shows a busy mic while voice is transcribing only when the mic holds the button: %j', async ({ value, expectSpinner }) => {
-        const { AgentInput } = await import('./AgentInput');
-        const screen = await renderScreen(<AgentInput
-            value={value}
-            sessionId="session-1"
-            placeholder="Type"
-            onChangeText={() => {}}
-            onSend={() => {}}
-            onMicPress={() => {}}
-            isMicActive={true}
-            isMicBusy={true}
-            autocompleteKinds={[]}
-            autocompleteSuggestions={async () => []}
-        />);
-        const button = screen.root.findAll((node) => node.props?.testID === 'session-composer-send' && 'loading' in (node.props ?? {}))[0];
-        expect(button?.props.loading).toBe(expectSpinner);
         await screen.unmount();
     });
 
@@ -636,35 +613,6 @@ describe('AgentInput (send button accessibility)', () => {
         await screen.unmount();
     });
 
-    it('submits an armed switch instead of starting voice on an empty composer', async () => {
-        const { AgentInput } = await import('./AgentInput');
-        const onMicPress = vi.fn();
-        const onSend = vi.fn();
-
-        const screen = await renderScreen(<AgentInput
-                    sessionId="session-1"
-                    value=""
-                    placeholder="Type"
-                    onChangeText={() => {}}
-                    onSend={onSend}
-                    onMicPress={onMicPress}
-                    isMicActive={false}
-                    armedContinuationTarget={{ agentId: 'codex', label: 'Codex' }}
-                    autocompleteKinds={[]}
-                    autocompleteSuggestions={async () => []}
-                />);
-
-        const send = screen.findByTestId('session-composer-send');
-        if (!send) throw new Error('session-composer-send not found');
-        expect(send.props.accessibilityLabel).toBe('session.agentContinuation.sendLabel');
-
-        await screen.pressByTestIdAsync('session-composer-send');
-        expect(onMicPress).not.toHaveBeenCalled();
-        expect(onSend).toHaveBeenCalled();
-
-        await screen.unmount();
-    });
-
     it('submits an armed switch instead of stopping from an empty composer', async () => {
         featureEnabledState.voice = false;
         const { AgentInput } = await import('./AgentInput');
@@ -814,8 +762,8 @@ describe('AgentInput (send button accessibility)', () => {
         await screen.unmount();
     });
 
-    it('hides the voice icon when voice is disabled (no text)', async () => {
-        featureEnabledState.voice = false;
+    it('keeps an empty composer as a disabled send, never a voice button, while voice is enabled', async () => {
+        featureEnabledState.voice = true;
         const { AgentInput } = await import('./AgentInput');
 
         const screen = await renderScreen(<AgentInput
@@ -824,24 +772,17 @@ describe('AgentInput (send button accessibility)', () => {
                     placeholder="Type"
                     onChangeText={() => {}}
                     onSend={() => {}}
-                    onMicPress={() => {}}
-                    isMicActive={false}
                     autocompleteKinds={[]}
                     autocompleteSuggestions={async () => []}
                 />);
 
         const send = screen.findByTestId('session-composer-send');
-        expect(send).toBeTruthy();
         if (!send) throw new Error('session-composer-send not found');
-
-        const images = send.findAllByType('Image' as any);
-        expect(images.length).toBe(0);
-
-        const glyphs = send.findAllByType('Icon' as any);
-        expect(glyphs.some((n) => n.props?.name === 'arrow-up')).toBe(true);
+        expect(send.props.accessibilityState?.disabled).toBe(true);
+        expect(send.findAllByType('Image' as any)).toHaveLength(0);
+        expect(send.findAllByType('Icon' as any).some((n) => n.props?.name === 'arrow-up')).toBe(true);
 
         await screen.unmount();
-        featureEnabledState.voice = true;
     });
 
     it('shows a stop icon when the session can be aborted and the composer is empty', async () => {
@@ -904,32 +845,6 @@ describe('AgentInput (send button accessibility)', () => {
 
         await screen.unmount();
         featureEnabledState.voice = true;
-    });
-
-    it('prefers stop over voice on an empty composer while the session can be aborted', async () => {
-        const { AgentInput } = await import('./AgentInput');
-        const onAbort = vi.fn();
-        const onMicPress = vi.fn();
-
-        const screen = await renderScreen(<AgentInput
-                    sessionId="session-1"
-                    value=""
-                    placeholder="Type"
-                    onChangeText={() => {}}
-                    onSend={() => {}}
-                    onAbort={onAbort}
-                    showAbortButton={true}
-                    onMicPress={onMicPress}
-                    autocompleteKinds={[]}
-                    autocompleteSuggestions={async () => []}
-                />);
-
-        await screen.pressByTestIdAsync('session-composer-send');
-
-        expect(onAbort).toHaveBeenCalledTimes(1);
-        expect(onMicPress).not.toHaveBeenCalled();
-
-        await screen.unmount();
     });
 
     it('sets an accessible label for session creation context (no sessionId)', async () => {
@@ -1091,61 +1006,6 @@ describe('AgentInput (send button accessibility)', () => {
         if (!send) throw new Error('session-composer-send not found');
         expect(send.props.accessibilityRole).toBe('button');
         expect(send.props.accessibilityLabel).toBe('common.send');
-        await screen.unmount();
-    });
-
-    it('keeps the voice icon visible while mic is enabled and inactive (no text)', async () => {
-        const { AgentInput } = await import('./AgentInput');
-
-        const screen = await renderScreen(<AgentInput
-                    sessionId="session-1"
-                    value=""
-                    placeholder="Type"
-                    onChangeText={() => {}}
-                    onSend={() => {}}
-                    onMicPress={() => {}}
-                    isMicActive={false}
-                    autocompleteKinds={[]}
-                    autocompleteSuggestions={async () => []}
-                />);
-
-        const send = screen.findByTestId('session-composer-send');
-        expect(send).toBeTruthy();
-        if (!send) throw new Error('session-composer-send not found');
-        const images = send.findAllByType('Image' as any);
-        expect(images.length).toBe(1);
-
-        const glyphs = send.findAllByType('Icon' as any);
-        expect(glyphs.some((n) => n.props?.name === 'arrow-up')).toBe(false);
-
-        await screen.unmount();
-    });
-
-    it('shows a stop control while mic is enabled and active (no text)', async () => {
-        const { AgentInput } = await import('./AgentInput');
-
-        const screen = await renderScreen(<AgentInput
-                    sessionId="session-1"
-                    value=""
-                    placeholder="Type"
-                    onChangeText={() => {}}
-                    onSend={() => {}}
-                    onMicPress={() => {}}
-                    isMicActive={true}
-                    autocompleteKinds={[]}
-                    autocompleteSuggestions={async () => []}
-                />);
-
-        const send = screen.findByTestId('session-composer-send');
-        expect(send).toBeTruthy();
-        if (!send) throw new Error('session-composer-send not found');
-        const images = send.findAllByType('Image' as any);
-        expect(images.length).toBe(0);
-
-        const glyphs = send.findAllByType('Icon' as any);
-        expect(glyphs.some((n) => n.props?.name === 'stop-circle')).toBe(true);
-        expect(glyphs.some((n) => n.props?.name === 'arrow-up')).toBe(false);
-
         await screen.unmount();
     });
 

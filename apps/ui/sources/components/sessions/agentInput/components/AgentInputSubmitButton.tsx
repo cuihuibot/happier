@@ -1,4 +1,3 @@
-import { Image } from 'expo-image';
 import * as React from 'react';
 import { Platform, View } from 'react-native';
 import Animated, { LinearTransition, ReduceMotion } from 'react-native-reanimated';
@@ -117,10 +116,6 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
     isStopping?: boolean;
     hasSendableContent: boolean;
     canStop?: boolean;
-    micPressHandler?: (() => void) | undefined;
-    micActive: boolean;
-    /** Voice input stopped and is still being transcribed. */
-    micBusy?: boolean;
     /**
      * The Agent the in-session picker has armed, or null for an ordinary send.
      *
@@ -147,26 +142,20 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
     };
 
     React.useEffect(() => { setSendMenuOpen(false); }, [props.sessionId, sendMenuEnabled]);
-    // A running session keeps its Stop control; the voice surface in the sidebar still drives voice.
-    const micPressHandler = props.canStop === true ? undefined : props.micPressHandler;
-    const showStopWhenEmpty = !hasSendIntent && !micPressHandler && props.canStop === true;
-    /*
-     * With nothing to send and no run to stop, a composer that has Voice hands this
-     * button to the microphone. A stoppable run keeps Stop. Text takes the button back.
-     */
-    const micHoldsSubmit = Boolean(micPressHandler) && !hasSendIntent;
-    const disabled = props.disabled || (!hasSendIntent && !micHoldsSubmit && !showStopWhenEmpty);
+    // The composer only sends or stops a run; voice lives in the voice surface.
+    const showStopWhenEmpty = !hasSendIntent && props.canStop === true;
+    const disabled = props.disabled || (!hasSendIntent && !showStopWhenEmpty);
 
     // The armed switch only reaches the button while the button is actually a
-    // send. The mic and Stop are other actions, and labelling either
-    // "Continue with {Agent}" would promise something that press does not do.
+    // send. Stop is another action, and labelling it "Continue with {Agent}"
+    // would promise something that press does not do.
     // An armed continuation is sendable even without text, and takes precedence
-    // over the empty composer's microphone and Stop actions.
+    // over the empty composer's Stop action.
     // The composer's engine chip reads the SAME armed target and only skips this
     // narrowing, so the two cannot name different Agents.
     const armedTarget = resolveArmedSubmitContinuation({
         armedContinuationTarget: props.armedContinuationTarget,
-        otherActionHoldsSubmit: micHoldsSubmit || showStopWhenEmpty,
+        otherActionHoldsSubmit: showStopWhenEmpty,
     });
     const armedContinuation = armedTarget
         ? resolveAgentContinuationSubmitPresentation({
@@ -179,12 +168,10 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
         hapticsLight();
         if (hasSendIntent) {
             props.onSend();
-        } else if (micPressHandler) {
-            micPressHandler();
         } else if (showStopWhenEmpty) {
             props.onStop?.();
         }
-    }, [hasSendIntent, micPressHandler, props.onSend, props.onStop, showStopWhenEmpty]);
+    }, [hasSendIntent, props.onSend, props.onStop, showStopWhenEmpty]);
 
     if (armedContinuation) {
         const mark = armedContinuation.markAgentId ? (
@@ -242,22 +229,18 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
           <AgentInputSubmitShape>
             <PrimaryCircleIconButton
                 testID={props.testID}
-                active={props.hasSendableContent || props.isSending || Boolean(micPressHandler) || showStopWhenEmpty}
-                loading={props.isSending || (micHoldsSubmit && props.micBusy === true) || (showStopWhenEmpty && props.isStopping)}
+                active={props.hasSendableContent || props.isSending || showStopWhenEmpty}
+                loading={props.isSending || (showStopWhenEmpty && props.isStopping)}
                 disabled={disabled}
                 accessibilityLabel={
                     props.hasSendableContent
                         ? (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
-                        : (
-                            micPressHandler
-                                ? t('voiceAssistant.label')
-                                : showStopWhenEmpty
-                                    ? t('runs.stop.stopRunA11y')
-                                : (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
-                        )
+                        : showStopWhenEmpty
+                            ? t('runs.stop.stopRunA11y')
+                            : (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
                 }
                 accessibilityHint={
-                    (!props.hasSendableContent && !micPressHandler && !showStopWhenEmpty)
+                    (!props.hasSendableContent && !showStopWhenEmpty)
                         ? t('session.inputPlaceholder')
                         : sendMenuEnabled ? t('agentInput.sendOptions.hint') : undefined
                 }
@@ -284,16 +267,6 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
                         color={theme.colors.button.primary.tint}
                         style={{ marginTop: Platform.OS === 'web' ? 2 : 0 }}
                     />
-                ) : micPressHandler ? (
-                    props.micActive ? (
-                        <Icon name="stop-circle" size={20} color={theme.colors.button.primary.tint} />
-                    ) : (
-                        <Image
-                            source={require('@/assets/images/icon-voice-white.png')}
-                            style={{ width: 24, height: 24 }}
-                            tintColor={theme.colors.button.primary.tint}
-                        />
-                    )
                 ) : showStopWhenEmpty ? (
                     <Icon name="stop" size={16} weight="fill" color={theme.colors.button.primary.tint} />
                 ) : (

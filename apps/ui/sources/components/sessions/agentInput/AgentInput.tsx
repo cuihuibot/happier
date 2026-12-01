@@ -72,7 +72,6 @@ import {
     resolveAgentInputActionBarLayout,
     shouldShowSecondaryControlRow,
 } from './layout/actionBarLogic';
-import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
 import {
     clampNumber,
     computeAgentInputDefaultMaxHeight,
@@ -275,10 +274,6 @@ interface AgentInputProps {
     canSendNextQueued?: boolean;
     submitAccessibilityLabel?: string;
     sendIcon?: React.ReactNode;
-    onMicPress?: () => void;
-    isMicActive?: boolean;
-    /** Voice input stopped and is still being transcribed. */
-    isMicBusy?: boolean;
     permissionMode?: PermissionMode;
     onPermissionModeChange?: (mode: PermissionMode) => void;
     onPermissionClick?: () => void;
@@ -1149,7 +1144,6 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     const styles = stylesheet;
     const { theme } = useUnistyles();
     const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-    const voiceEnabled = useFeatureEnabled('voice');
     const uiBackdropBlurEnabled = useLocalSetting('uiBackdropBlurEnabled') !== false;
     const keyboardShortcutsV2Enabled = useSetting('keyboardShortcutsV2Enabled') === true;
     const keyboardSingleKeyShortcutsEnabled = useSetting('keyboardSingleKeyShortcutsEnabled') === true;
@@ -1279,9 +1273,6 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         newSessionAfterSendMode: props.newSessionAfterSendMode,
         afterSendShortcut: props.newSessionAfterSendMode ? afterSendShortcut : undefined,
     }), [afterSendShortcut, props.newSessionAfterSendMode, props.sendMenuModes, sendMenuShortcuts]);
-    const micPressHandler = voiceEnabled ? props.onMicPress : undefined;
-    const micActive = voiceEnabled && props.isMicActive === true;
-    const micBusy = voiceEnabled && props.isMicBusy === true;
     const [fileDragActive, setFileDragActive] = React.useState(false);
 
     const pendingPermissionRequests = props.permissionRequests ?? [];
@@ -3182,9 +3173,6 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         isStopping={isAborting}
                         hasSendableContent={hasSendableContent}
                         canStop={canStopFromComposer}
-                        micPressHandler={micPressHandler}
-                        micActive={micActive}
-                        micBusy={micBusy}
                         armedContinuationTarget={props.armedContinuationTarget ?? null}
                         onSend={handleSend}
                         sendMenuItems={sendMenuItems}

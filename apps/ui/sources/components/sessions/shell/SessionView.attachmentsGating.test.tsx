@@ -23,6 +23,7 @@ const sessionState = vi.hoisted(() => ({
     canApprovePermissions: true,
     agentState: { controlledByUser: true },
   } as any,
+  voiceSetting: null as { providerId: string } | null,
 }));
 
 const attachmentsTransferAvailableState = vi.hoisted(() => ({ value: true }));
@@ -135,7 +136,7 @@ installSessionShellCommonModuleMocks({
       useSessionUsage: () => null,
       useProfile: () => null,
       useActiveServerAccountScope: () => ({ serverId: 'server-1', accountId: 'account-1' }),
-      useSetting: () => null,
+      useSetting: (key: string) => (key === 'voice' ? sessionState.voiceSetting : null),
       useSettings: () => ({ experiments: true, featureToggles: {} }),
       useAutomations: () => [],
       useSessionAutomationsEnabledCount: () => 0,
@@ -407,6 +408,22 @@ describe('SessionView attachments gating', () => {
     resolveAbort();
     await expect(returnedAbort).resolves.toBeUndefined();
     expect(settled).toBe(true);
+  });
+
+  it('keeps voice in the voice panel and never hands the composer submit button to the microphone', async () => {
+    sessionState.voiceSetting = { providerId: 'local_conversation' };
+    featureEnabledState.voice = true;
+    try {
+      const tree = (await renderScreen(<AppPaneProvider>
+            <SessionView id="s1" />
+          </AppPaneProvider>)).tree;
+
+      const agentInput = tree.findByType('AgentInput' as any);
+      expect(agentInput.props.onMicPress).toBeUndefined();
+    } finally {
+      sessionState.voiceSetting = null;
+      featureEnabledState.voice = false;
+    }
   });
 
   it('does not wire drag/drop/paste attachments when attachments.uploads is disabled', async () => {
