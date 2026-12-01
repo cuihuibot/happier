@@ -1215,7 +1215,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ui_button: false,
       ui_slash_command: false,
       voice_tool: true,
-      voice_action_block: false,
+      voice_action_block: true,
       session_agent: true,
       mcp: true,
       cli: false,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { extractVoiceActionsFromAssistantText } from './voiceActions.js';
+import { describeVoiceActionsBlockRejection, extractVoiceActionsFromAssistantText } from './voiceActions.js';
 
 describe('extractVoiceActionsFromAssistantText', () => {
   it('returns the original text and no actions when no action block is present', () => {
@@ -252,4 +252,33 @@ describe('extractVoiceActionsFromAssistantText', () => {
     expect(result.assistantText).toBe('Sending now.');
     expect(result.actions).toEqual([{ t: 'sendSessionMessage', args: { sessionId: 's1', message: 'Say {hi} "now"' } }]);
   });
+
+  it('accepts action spec search, the first step of action discovery', () => {
+    const result = extractVoiceActionsFromAssistantText(
+      'Looking that up.\n<voice_actions>{"actions":[{"t":"searchActionSpecs","args":{"query":"session transcript"}}]}</voice_actions>',
+    );
+    expect(result.actions).toEqual([{ t: 'searchActionSpecs', args: { query: 'session transcript' } }]);
+  });
 });
+
+describe('describeVoiceActionsBlockRejection', () => {
+  it('reports malformed JSON', () => {
+    expect(describeVoiceActionsBlockRejection('Ok.\n<voice_actions>{actions: [}</voice_actions>')).toEqual({ reason: 'invalid_json' });
+  });
+
+  it('names actions that parsed as JSON but were rejected', () => {
+    const text = 'Ok.\n<voice_actions>{"actions":[{"t":"frobnicate","args":{}},{"t":"sendSessionMessage","args":{"message":42}}]}</voice_actions>';
+    expect(describeVoiceActionsBlockRejection(text)).toEqual({
+      reason: 'rejected_actions',
+      rejected: [
+        { t: 'frobnicate', problem: 'unknown_action' },
+        { t: 'sendSessionMessage', problem: 'invalid_args' },
+      ],
+    });
+  });
+
+  it('returns null when there is no block', () => {
+    expect(describeVoiceActionsBlockRejection('Hello.')).toBeNull();
+  });
+});
+

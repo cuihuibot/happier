@@ -2432,7 +2432,9 @@ export {
 export {
   VOICE_ACTIONS_BLOCK,
   VoiceAssistantActionSchema,
+  describeVoiceActionsBlockRejection,
   extractVoiceActionsFromAssistantText,
+  type VoiceActionsBlockRejection,
   type VoiceAssistantAction,
 } from './voiceActions.js';
 

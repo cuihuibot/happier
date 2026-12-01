@@ -26,4 +26,28 @@ describe('runVoiceAgentTurnWithTools invalid action blocks', () => {
     expect(sendTurn.mock.calls[1][1]).toContain('VOICE_ACTIONS_PARSE_ERROR');
     expect(result.assistantTurns).toEqual(['Em đang thử lại thao tác đó.', 'Em chưa gửi được, anh nói lại giúp em nhé.']);
   });
+
+  it('names a rejected action instead of calling well-formed JSON invalid', async () => {
+    const sendTurn = vi
+      .fn()
+      .mockResolvedValueOnce({
+        assistantText: 'Checking.\n<voice_actions>{"actions":[{"t":"frobnicate","args":{}}]}</voice_actions>',
+        actions: [],
+      })
+      .mockResolvedValueOnce({ assistantText: 'I cannot do that one.', actions: [] });
+    const { runVoiceAgentTurnWithTools } = await import('./runVoiceAgentTurnWithTools');
+
+    await runVoiceAgentTurnWithTools({
+      sessionId: 'voice-hidden-s1',
+      userText: 'do the thing',
+      durableLocalId: 'invalid-actions-test-2',
+      voiceAgentSessions: { sendTurn },
+    });
+
+    const followUp = String(sendTurn.mock.calls[1][1]);
+    expect(followUp).toContain('VOICE_ACTIONS_REJECTED');
+    expect(followUp).toContain('frobnicate');
+    expect(followUp).not.toContain('not valid JSON');
+  });
 });
+

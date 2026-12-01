@@ -2,6 +2,7 @@ import { createVoiceToolHandlers } from '@/voice/tools/handlers';
 import { resolveToolSessionId } from '@/voice/tools/resolveToolSessionId';
 import { resolveVoiceToolResultHumanSummary } from '@/voice/context/resolveVoiceToolResultHumanSummary';
 import {
+  describeVoiceActionsBlockRejection,
   extractVoiceActionsFromAssistantText,
   sanitizeVoiceAssistantReply,
   VOICE_ACTIONS_BLOCK,
@@ -289,6 +290,19 @@ const INVALID_VOICE_ACTIONS_PROMPT =
   + 'Re-emit the same intended actions in one <voice_actions> block containing only valid JSON. '
   + 'Do not say the action is done until you receive VOICE_TOOL_RESULTS_JSON.';
 
+/** Well-formed JSON whose actions were refused: retrying the same block cannot work, so say why. */
+function buildRejectedVoiceActionsPrompt(
+  rejected: ReadonlyArray<Readonly<{ t: string; problem: 'unknown_action' | 'invalid_args' }>>,
+): string {
+  const details = rejected
+    .map(({ t, problem }) => `${t} (${problem === 'unknown_action' ? 'not an available action' : 'arguments do not match its schema'})`)
+    .join(', ');
+  return `VOICE_ACTIONS_REJECTED: Your previous <voice_actions> block was valid JSON, but NOTHING was executed: ${details}. `
+    + 'Do not retry an unavailable action; use only the listed actions (searchActionSpecs finds others). '
+    + 'Fix arguments using getActionSpec. If nothing fits, tell the user briefly. '
+    + 'Do not say the action is done until you receive VOICE_TOOL_RESULTS_JSON.';
+}
+
 /**
  * The daemon parser drops action blocks it cannot parse and returns the raw text. Re-parse here so a
  * recoverable block still runs, and flag an unrecoverable one instead of letting the reply claim success.
@@ -297,6 +311,7 @@ function recoverVoiceActions(response: Readonly<{ assistantText?: string; action
   assistantText: string;
   actions: ReadonlyArray<unknown>;
   invalidActionBlock: boolean;
+  retryPrompt?: string;
 }> {
   const assistantText = String(response.assistantText ?? '');
   const actions = Array.isArray(response.actions) ? response.actions : [];
@@ -308,7 +323,11 @@ function recoverVoiceActions(response: Readonly<{ assistantText?: string; action
     return { assistantText: extracted.assistantText, actions: extracted.actions, invalidActionBlock: false };
   }
   const startIndex = assistantText.lastIndexOf(VOICE_ACTIONS_BLOCK.startTag);
-  return { assistantText: assistantText.slice(0, startIndex).trim(), actions: [], invalidActionBlock: true };
+  const rejection = describeVoiceActionsBlockRejection(assistantText);
+  const retryPrompt = rejection?.reason === 'rejected_actions' && rejection.rejected.length > 0
+    ? buildRejectedVoiceActionsPrompt(rejection.rejected)
+    : INVALID_VOICE_ACTIONS_PROMPT;
+  return { assistantText: assistantText.slice(0, startIndex).trim(), actions: [], invalidActionBlock: true, retryPrompt };
 }
 
 function normalizeAssistantTextForActions(
@@ -567,7 +586,7 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
     });
 
     if (recovered.invalidActionBlock && turnIndex < maxToolRounds) {
-      nextPrompt = INVALID_VOICE_ACTIONS_PROMPT;
+      nextPrompt = recovered.retryPrompt ?? INVALID_VOICE_ACTIONS_PROMPT;
       continue;
     }
 
