@@ -44,4 +44,14 @@ describe('createPhraseCutter', () => {
   it('drops a segment without enough voiced audio', () => {
     expect(feed([silence(300), tone(300), silence(600)])).toEqual([]);
   });
+
+  it('detects quiet but clean speech', () => {
+    const hush = (ms: number) => {
+      const out = new Float32Array((RATE * ms) / 1000);
+      for (let i = 0; i < out.length; i += 1) out[i] = 0.00005 * Math.sin(i * 12.9898);
+      return out;
+    };
+    expect(feed([hush(300), tone(1500, 0.002), hush(500), tone(1500, 0.002), hush(500)])).toHaveLength(2);
+  });
 });
+

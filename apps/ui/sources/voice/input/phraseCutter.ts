@@ -101,7 +101,7 @@ export function createPhraseCutter(opts: Readonly<{ onPhrase: (samples: Float32A
 
       const recent = rms.slice(-FLOOR_WINDOW_FRAMES).sort((a, b) => a - b);
       const floor = recent[Math.floor(recent.length / 10)] ?? 0;
-      threshold = Math.max(floor * 4, peak * 0.025, 0.002);
+      threshold = Math.max(floor * 4, peak * 0.025, 0.0005);
 
       for (let i = Math.max(Math.floor(cutAt / FRAME_SAMPLES), lastVoiced + 1); i <= last; i += 1) {
         if (rms[i]! > threshold) {

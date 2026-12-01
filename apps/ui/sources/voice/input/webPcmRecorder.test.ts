@@ -145,6 +145,24 @@ describe('webPcmRecorder', () => {
     expect(peak / 32_767).toBeGreaterThan(0.5);
   });
 
+  it('lifts very quiet but clean capture to a usable level', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    recorder.record();
+    await fake.emitFrame(Array.from({ length: 16_000 }, (_, i) => (i % 2 ? 0.005 : -0.005)));
+
+    await recorder.stop();
+
+    const blob = fake.createObjectURL.mock.calls[0]![0] as Blob;
+    const view = new DataView(await blob.arrayBuffer());
+    let peak = 0;
+    for (let offset = 44; offset < view.byteLength; offset += 2) peak = Math.max(peak, Math.abs(view.getInt16(offset, true)));
+    expect(peak / 32_767).toBeGreaterThan(0.15);
+  });
+
   it('keeps quiet raw-mic speech instead of compacting it away as silence', async () => {
     const fake = installFakeAudio({ sampleRate: 16_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });

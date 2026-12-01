@@ -51,7 +51,8 @@ export function normalizePeak(
   opts: Readonly<{ targetPeak?: number; maxGain?: number }> = {},
 ): Float32Array {
   const targetPeak = opts.targetPeak ?? 0.8;
-  const maxGain = opts.maxGain ?? 10;
+  // Raw capture (no browser AGC) can arrive ~10x below normal in WebKit; clean audio survives a 40x lift.
+  const maxGain = opts.maxGain ?? 40;
   let peak = 0;
   for (let i = 0; i < samples.length; i += 1) peak = Math.max(peak, Math.abs(samples[i]!));
   if (peak === 0 || peak >= targetPeak) return samples;
