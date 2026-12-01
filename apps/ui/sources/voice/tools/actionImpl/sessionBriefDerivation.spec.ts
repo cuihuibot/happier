@@ -108,6 +108,100 @@ describe('deriveSessionBrief', () => {
     expect(brief.pendingQuestion).toBe('Which branch should I target?');
   });
 
+  it('keeps the full latest reply, every offered option, and the reasons for them', () => {
+    const reply = [
+      "I haven't clicked anything: the dialog has no OK button.",
+      '',
+      'Which one should the session press?',
+      '',
+      '- **Load Once:** the plugin loads now, but the prompt returns whenever AutoCAD starts.',
+      '- **Always Load:** the plugin loads now and AutoCAD trusts it from then on.',
+      '- **Do Not Load:** the plugin stays unloaded, so the AutoCAD tests cannot finish.',
+      '',
+      '<options>',
+      '<option>Press Load Once and finish the testing</option>',
+      '<option>Press Always Load and finish the testing</option>',
+      '<option>Press Do Not Load and stop</option>',
+      '</options>',
+    ].join('\n');
+
+    const brief = deriveSessionBrief(input({ messages: [user('Finish the install'), agent(reply)] }));
+
+    expect(brief.state).toBe('needs_you');
+    expect(brief.pendingQuestion).toBe('Which one should the session press?');
+    expect(brief.options).toEqual([
+      { label: 'Press Load Once and finish the testing', description: null },
+      { label: 'Press Always Load and finish the testing', description: null },
+      { label: 'Press Do Not Load and stop', description: null },
+    ]);
+    expect(brief.latestMessage).toMatchObject({ role: 'assistant' });
+    expect(brief.latestMessage?.text).toContain('Always Load: the plugin loads now and AutoCAD trusts it from then on.');
+    expect(brief.latestMessage?.text).toContain('Do Not Load: the plugin stays unloaded, so the AutoCAD tests cannot finish.');
+    expect(brief.latestMessage?.text).not.toContain('<option');
+    expect(brief.lastResult).not.toContain('<option');
+    expect(brief.spoken).toContain('Press Load Once and finish the testing');
+    expect(brief.spoken).toContain('Press Always Load and finish the testing');
+    expect(brief.spoken).toContain('Press Do Not Load and stop');
+  });
+
+  it('treats options without a question as waiting for a choice and speaks every option', () => {
+    const longExplanation = Array.from({ length: 12 }, (_, index) => `Finding ${index + 1} explains the tradeoff in detail.`).join(' ');
+    const brief = deriveSessionBrief(input({
+      messages: [
+        user('Investigate this'),
+        agent(`${longExplanation}\n\n<options>\n<option>Implement the fix</option>\n<option>Remove the paused edits</option>\n<option>Announce finished sessions</option>\n</options>`),
+      ],
+    }));
+
+    expect(brief.state).toBe('needs_you');
+    expect(brief.suggestedNext).toBe('Choose one of its options');
+    expect(brief.latestMessage?.text).toContain('Finding 12 explains the tradeoff in detail.');
+    expect(brief.spoken).toContain('Implement the fix');
+    expect(brief.spoken).toContain('Remove the paused edits');
+    expect(brief.spoken).toContain('Announce finished sessions');
+  });
+
+  it('reports AskUserQuestion choices with their descriptions', () => {
+    const brief = deriveSessionBrief(input({
+      working: true,
+      userActionRequests: [{
+        id: 'q1',
+        tool: 'AskUserQuestion',
+        arguments: {
+          questions: [{
+            question: 'Which cache?',
+            options: [
+              { label: 'Redis', description: 'Shared across instances' },
+              { label: 'Memory', description: 'Fastest for one process' },
+            ],
+          }],
+        },
+      }],
+    }));
+
+    expect(brief.options).toEqual([
+      { label: 'Redis', description: 'Shared across instances' },
+      { label: 'Memory', description: 'Fastest for one process' },
+    ]);
+    expect(brief.spoken).toContain('Redis');
+    expect(brief.spoken).toContain('Memory');
+  });
+
+  it('always reports the newest message in full, even when it is the user waiting on a reply', () => {
+    const latest = `Please check this carefully. ${'Keep every detail. '.repeat(30)}Final detail.`;
+    const brief = deriveSessionBrief(input({
+      working: true,
+      messages: [
+        user('First request', 30),
+        agent('Pick one:\n<options>\n<option>Old choice</option>\n</options>', 20),
+        user(latest, 1),
+      ],
+    }));
+
+    expect(brief.latestMessage).toMatchObject({ role: 'user', text: latest });
+    expect(brief.options).toEqual([]);
+  });
+
   it('reports a stopped session whose last tool failed as an error with a short reason (E4)', () => {
     const brief = deriveSessionBrief(input({
       latestTurnStatus: 'failed',

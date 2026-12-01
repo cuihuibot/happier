@@ -44,4 +44,14 @@ describe('actionInputVoiceGuidance', () => {
     expect(attentionNotes).toContain('what needs me');
     expect(attentionNotes).toContain('name at most three sessions');
   });
+
+  it('tells voice to use the full latest message and options before reading the transcript', () => {
+    const briefNotes = getActionVoiceWorkflowNotes('session.brief.get').join(' ');
+    const transcriptNotes = getActionVoiceWorkflowNotes('session.transcript.get').join(' ');
+
+    expect(briefNotes).toContain('latestMessage');
+    expect(briefNotes).toContain('every option');
+    expect(transcriptNotes).toContain('whole transcript');
+    expect(transcriptNotes).toContain('nextCursor');
+  });
 });

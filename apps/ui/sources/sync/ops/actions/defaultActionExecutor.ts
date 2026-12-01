@@ -472,6 +472,9 @@ export function createDefaultActionExecutor(opts?: Readonly<{
         includeUser: roleSet ? roleSet.has('user') : true,
         includeAssistant: roleSet ? roleSet.has('assistant') : true,
         maxCharsPerMessage,
+      }, {
+        refreshMessages: (id) => sync.refreshSessionMessages(id),
+        loadOlderMessages: (id) => sync.loadOlderMessages(id),
       });
       if (!res.ok) return res;
       return {
@@ -485,7 +488,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
           text: String(message.text ?? ''),
         })),
         nextCursor: res.nextCursor,
-        hasMore: Boolean(res.nextCursor),
+        hasMore: res.hasMore,
       };
     },
     sessionRecentMessagesGet: async ({ sessionId, defaultSessionId, limit, cursor, includeUser, includeAssistant, maxCharsPerMessage }) =>

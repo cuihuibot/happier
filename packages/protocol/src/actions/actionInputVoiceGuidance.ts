@@ -217,13 +217,15 @@ const WORKFLOW_NOTES_BY_ACTION_ID: Readonly<Record<string, readonly VoiceGuidanc
   ],
   'session.brief.get': [
     { text: 'Pass sessionTitle when the user named a session; otherwise omit both sessionTitle and sessionId to use the primary session' },
-    { text: "Say the brief's spoken field, shortened if needed; answer follow-ups from its structured fields without another call" },
+    { text: "Say the brief's spoken field, shortened if needed, but never drop an option; answer follow-ups from its structured fields without another call" },
+    { text: 'latestMessage is the newest session message in full; use it for details and for the reasons behind every option' },
     { text: 'If the user says the report is wrong, call again with fresh=true' },
   ],
   'session.attention.list': [
     { text: 'Use for "what needs me", "anything waiting", "status of everything"; name at most three sessions' },
   ],
   'session.transcript.get': [
+    { text: 'Use when the user wants earlier discussion or the whole transcript; read newest first, then pass nextCursor until hasMore is false' },
     { text: 'Use listSessions before choosing sessionId internally', requiresActionIds: ['session.list'] },
     { text: 'If the exact session title is not in the first listSessions page, continue with its next cursor or use spawnSessionPicker', requiresActionIds: ['session.list'] },
   ],

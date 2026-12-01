@@ -1452,6 +1452,7 @@ describe('Action Spec Registry', () => {
     expect(hotPathIds).toContain('session.mode.set');
     expect(hotPathIds).toContain('subagents.plan.start');
     expect(hotPathIds).toContain('subagents.delegate.start');
+    expect(hotPathIds).toContain('session.transcript.get');
     expect(hotPathIds).not.toContain('memory.get_window');
   });
 

@@ -3069,6 +3069,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
     safety: 'safe',
     approval: APPROVAL_RESULT_REQUIRED,
     placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
     bindings: { voiceClientToolName: 'getSessionTranscript', mcpToolName: 'session_transcript_get' },
     examples: {
       mcp: { argsExample: '{"sessionId":"{{sessionId}}","limit":20,"roles":["user","assistant"],"maxCharsPerMessage":null}' },

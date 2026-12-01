@@ -1,7 +1,9 @@
 import type { PrimaryTurnStatusV1 } from '@happier-dev/protocol';
 
+import { parseMarkdownBlock } from '@/components/markdown/parseMarkdownBlock';
 import type { SessionWorkStateSnapshot } from '@/components/sessions/workState/sessionWorkStateTypes';
 import type { Message, ToolCallMessage } from '@/sync/domains/messages/messageTypes';
+import { redactVoicePathLikeString } from '@/voice/shared/redactVoicePathLikeData';
 
 export type SessionBriefState = 'needs_you' | 'error' | 'done_unreviewed' | 'working' | 'idle';
 
@@ -15,6 +17,15 @@ export type SessionBriefPermission = Readonly<{ tool: string; target: string; re
 
 export type SessionBriefProgress = Readonly<{ done: number; total: number; current: string | null }>;
 
+export type SessionBriefOption = Readonly<{ label: string; description: string | null }>;
+
+export type SessionBriefLatestMessage = Readonly<{
+  role: 'user' | 'assistant';
+  /** Full message text without its interactive options block, so reasons and details stay available. */
+  text: string;
+  createdAt: number;
+}>;
+
 export type SessionBrief = Readonly<{
   ok: true;
   sessionId: string;
@@ -27,6 +38,9 @@ export type SessionBrief = Readonly<{
   lastResult: string | null;
   progress: SessionBriefProgress | null;
   pendingQuestion: string | null;
+  /** Choices the session is waiting on, from its latest reply or a pending question request. */
+  options: readonly SessionBriefOption[];
+  latestMessage: SessionBriefLatestMessage | null;
   pendingPermission: SessionBriefPermission | null;
   lastError: string | null;
   filesChanged: number | null;
@@ -53,6 +67,8 @@ export type DeriveSessionBriefInput = Readonly<{
   workState: SessionWorkStateSnapshot | null;
   legacyTodos?: readonly SessionBriefLegacyTodo[] | null;
   fallbackActivityAtMs?: number | null;
+  /** Voice privacy: full message text keeps file paths only when this is true. */
+  shareFilePaths?: boolean;
   nowMs: number;
 }>;
 
@@ -114,6 +130,48 @@ function clipWords(text: string, maxWords: number): string {
 function readUserText(message: Message): string {
   if (message.kind !== 'user-text') return '';
   return String(message.displayText ?? message.text ?? '');
+}
+
+/** Separates the interactive options the transcript renders as buttons from the explanatory reply text. */
+function splitReplyOptions(text: string): Readonly<{ body: string; options: readonly string[] }> {
+  const options: string[] = [];
+  const optionLines = new Set<number>();
+  for (const block of parseMarkdownBlock(text, { includeSourceRanges: true })) {
+    if (block.type !== 'options') continue;
+    options.push(...block.items.map((item) => item.trim()).filter(Boolean));
+    if (!block.sourceRange) continue;
+    for (let line = block.sourceRange.startLine; line <= block.sourceRange.endLine; line += 1) optionLines.add(line - 1);
+  }
+  if (optionLines.size === 0) return { body: text.trim(), options };
+  const body = text
+    .split('\n')
+    .filter((_, index) => !optionLines.has(index))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { body, options };
+}
+
+function readableMessageText(text: string, shareFilePaths: boolean): string {
+  const plain = text.replace(/(\*\*|__)(.+?)\1/g, '$2');
+  return shareFilePaths ? plain : redactVoicePathLikeString(plain);
+}
+
+function readUserActionOptions(request: SessionBriefPendingRequest | null): readonly SessionBriefOption[] {
+  const args = readRecord(request?.arguments);
+  const questions = Array.isArray(args?.questions) ? args.questions : [];
+  const options = readRecord(questions[0])?.options;
+  if (!Array.isArray(options)) return [];
+  return options.flatMap((option) => {
+    const record = readRecord(option);
+    const label = readString(record?.label) ?? readString(option);
+    return label ? [{ label, description: readString(record?.description) }] : [];
+  });
+}
+
+function joinSpokenChoices(labels: readonly string[]): string {
+  if (labels.length <= 1) return labels[0] ?? '';
+  return `${labels.slice(0, -1).join('; ')}; or ${labels[labels.length - 1]}`;
 }
 
 function messageSeq(message: Message | null): number | null {
@@ -264,9 +322,11 @@ function deriveSuggestedNext(input: Readonly<{
   state: SessionBriefState;
   pendingPermission: SessionBriefPermission | null;
   pendingQuestion: string | null;
+  hasOptions: boolean;
   lastError: string | null;
 }>): string | null {
   if (input.pendingPermission) return `Approve or deny: ${input.pendingPermission.target}`;
+  if (input.hasOptions) return 'Choose one of its options';
   if (input.pendingQuestion) return 'Answer its question';
   if (input.state === 'error') return 'Ask it to fix the error';
   if (input.state === 'done_unreviewed') return 'Review what it finished';
@@ -281,6 +341,7 @@ function buildSpoken(input: Readonly<{
   lastResult: string | null;
   progress: SessionBriefProgress | null;
   pendingQuestion: string | null;
+  options: readonly SessionBriefOption[];
   pendingPermission: SessionBriefPermission | null;
   lastError: string | null;
   age: string | null;
@@ -291,6 +352,8 @@ function buildSpoken(input: Readonly<{
     parts.push(`${input.title} needs your permission to ${input.pendingPermission.target}.`, 'Approve or deny?');
   } else if (input.pendingQuestion) {
     parts.push(`${input.title} is waiting on you. It's asking: ${input.pendingQuestion}`);
+  } else if (input.options.length > 0) {
+    parts.push(`${input.title} is waiting on you to choose an option.`);
   } else if (input.state === 'error') {
     parts.push(`${input.title} hit an error: ${withoutTrailingPunctuation(input.lastError ?? 'the last step failed')}.`, 'Want me to ask it to fix that?');
   } else if (input.state === 'working') {
@@ -306,7 +369,10 @@ function buildSpoken(input: Readonly<{
   } else {
     parts.push(result ? `${input.title} is idle. Last thing it said: ${result}` : `${input.title} is idle with nothing pending.`);
   }
-  return clipWords(parts.join(' '), SPOKEN_MAX_WORDS);
+  const spoken = clipWords(parts.join(' '), SPOKEN_MAX_WORDS);
+  if (input.pendingPermission || input.options.length === 0) return spoken;
+  // Choices are the decision itself, so the summary limit never drops one.
+  return `${spoken} Options: ${joinSpokenChoices(input.options.map((option) => withoutTrailingPunctuation(option.label)))}.`;
 }
 
 export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief {
@@ -330,7 +396,8 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
       break;
     }
   }
-  const lastAgentRaw = lastAgentText?.kind === 'agent-text' ? sanitizeForSpeech(lastAgentText.text) : null;
+  const lastAgentReply = lastAgentText?.kind === 'agent-text' ? splitReplyOptions(lastAgentText.text) : null;
+  const lastAgentRaw = lastAgentReply ? sanitizeForSpeech(lastAgentReply.body) : null;
   const lastResult = lastAgentRaw ? clipText(lastAgentRaw, TEXT_MAX_CHARS) : null;
 
   const toolCalls = sinceLastUser.filter((message): message is ToolCallMessage => message.kind === 'tool-call');
@@ -364,6 +431,11 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
     : !input.working && lastAgentRaw
       ? lastQuestionSentence(lastAgentRaw)
       : null;
+  const options: readonly SessionBriefOption[] = userActionRequest
+    ? readUserActionOptions(userActionRequest)
+    : !input.working && lastAgentReply
+      ? lastAgentReply.options.map((label) => ({ label, description: null }))
+      : [];
 
   const lastAgentSeq = messageSeq(lastAgentText)
     ?? (messages.length === 0 && input.latestTurnStatus === 'completed' ? input.sessionSeq ?? null : null);
@@ -371,7 +443,7 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
     && typeof input.lastViewedSeq === 'number'
     && lastAgentSeq > input.lastViewedSeq;
 
-  const state: SessionBriefState = pendingPermission || pendingQuestion
+  const state: SessionBriefState = pendingPermission || pendingQuestion || options.length > 0
     ? 'needs_you'
     : input.working
       ? 'working'
@@ -382,6 +454,20 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
           : 'idle';
 
   const lastMessage = messages[messages.length - 1] ?? null;
+  let latestMessage: SessionBriefLatestMessage | null = null;
+  for (let index = messages.length - 1; index >= 0 && !latestMessage; index -= 1) {
+    const message = messages[index];
+    const text = message.kind === 'agent-text' && message.isThinking !== true
+      ? splitReplyOptions(message.text).body
+      : message.kind === 'user-text' ? readUserText(message).trim() : '';
+    if (text) {
+      latestMessage = {
+        role: message.kind === 'user-text' ? 'user' : 'assistant',
+        text: readableMessageText(text, input.shareFilePaths === true),
+        createdAt: message.createdAt,
+      };
+    }
+  }
   const stateSinceMs = lastMessage?.createdAt ?? input.fallbackActivityAtMs ?? null;
   const stateAgeSeconds = typeof stateSinceMs === 'number' && stateSinceMs > 0
     ? Math.max(0, Math.round((input.nowMs - stateSinceMs) / 1000))
@@ -389,7 +475,7 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
 
   const progress = deriveProgress(input.workState, input.legacyTodos);
   const task = deriveTask(input.workState, lastUserRequest);
-  const suggestedNext = deriveSuggestedNext({ state, pendingPermission, pendingQuestion, lastError });
+  const suggestedNext = deriveSuggestedNext({ state, pendingPermission, pendingQuestion, hasOptions: options.length > 0, lastError });
 
   return {
     ok: true,
@@ -403,6 +489,8 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
     lastResult,
     progress,
     pendingQuestion,
+    options,
+    latestMessage,
     pendingPermission,
     // A failed tool mid-run is usually retried; only report it once the session has stopped.
     lastError: state === 'working' ? null : lastError,
@@ -416,6 +504,7 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
       lastResult,
       progress,
       pendingQuestion,
+      options,
       pendingPermission,
       lastError,
       age: formatSpokenAge(stateAgeSeconds),
@@ -452,6 +541,7 @@ function numberWord(count: number): string {
 function attentionClause(brief: SessionBrief): string {
   if (brief.pendingPermission) return `${brief.title} wants permission to ${brief.pendingPermission.target}`;
   if (brief.pendingQuestion) return `${brief.title} is asking ${withoutTrailingPunctuation(lowerFirst(brief.pendingQuestion))}`;
+  if (brief.options.length > 0) return `${brief.title} is waiting for you to choose an option`;
   if (brief.state === 'error') return `${brief.title} hit an error`;
   if (brief.state === 'done_unreviewed') return `${brief.title} finished`;
   return `${brief.title} is still working`;

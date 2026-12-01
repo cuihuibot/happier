@@ -119,6 +119,34 @@ describe('getSessionBriefForVoiceTool', () => {
     expect(result).toMatchObject({ ok: true, state: 'done_unreviewed', spoken: 'Docs site finished just now: Docs build cleanly now.' });
   });
 
+  it('refreshes an already loaded transcript so the brief includes the newest message', async () => {
+    setStore([createSession('s1', 'Docs site')], {
+      s1: loadedMessages([
+        { id: 'u1', seq: 6, kind: 'user-text', localId: null, createdAt: NOW - 60_000, text: 'Build the docs' },
+      ]),
+    });
+    const ensureMessagesLoaded = vi.fn(async (sessionId: string) => {
+      storage.setState((current) => ({
+        ...current,
+        sessionMessages: {
+          [sessionId]: loadedMessages([
+            { id: 'u1', seq: 6, kind: 'user-text', localId: null, createdAt: NOW - 60_000, text: 'Build the docs' },
+            { id: 'a1', seq: 7, kind: 'agent-text', localId: null, createdAt: NOW - 1_000, text: 'Docs are ready.\n<options>\n<option>Publish</option>\n</options>' },
+          ]),
+        },
+      }));
+    });
+
+    const result = await getSessionBriefForVoiceTool({ sessionId: 's1' }, { ensureMessagesLoaded, nowMs: () => NOW });
+
+    expect(ensureMessagesLoaded).toHaveBeenCalledWith('s1');
+    expect(result).toMatchObject({
+      ok: true,
+      latestMessage: { role: 'assistant', text: 'Docs are ready.' },
+      options: [{ label: 'Publish', description: null }],
+    });
+  });
+
   it('reports when nothing is specified or in focus', async () => {
     setStore([createSession('s1', 'Docs site')]);
     expect(await getSessionBriefForVoiceTool({})).toMatchObject({ ok: false, errorCode: 'session_not_specified' });

@@ -27,6 +27,22 @@ export function resolveVoiceUpdatesPrefs(settings: Settings): VoiceUpdatesPrefs 
   } as const;
 }
 
+/** Bound for fetching session messages during a voice tool call, so a slow sync still answers from loaded state. */
+export const VOICE_MESSAGE_LOAD_TIMEOUT_MS = 1_500;
+
+/** Returns the task result, or null when it fails or the wait ends first. */
+export async function resolveWithin<T>(task: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      task.catch(() => null),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function clampInt(value: unknown, { min, max, fallback }: { min: number; max: number; fallback: number }): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   const rounded = Math.floor(value);

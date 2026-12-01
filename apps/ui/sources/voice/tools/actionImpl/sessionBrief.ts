@@ -19,12 +19,13 @@ import {
   type SessionAttentionSummary,
   type SessionBrief,
 } from './sessionBriefDerivation';
+import { resolveWithin, resolveVoiceUpdatesPrefs, VOICE_MESSAGE_LOAD_TIMEOUT_MS } from './shared';
 import { collectVoiceSessionRows, type VoiceSessionRow } from './voiceSessionRows';
 
 export type SessionBriefDeps = Readonly<{
   /** Loads or refreshes the full session record; loaded records outside the active working set can be stale. */
   ensureSessionHydrated?: (sessionId: string) => Promise<void>;
-  /** Loads the session transcript if it is not loaded yet. Resolves once loaded or after giving up. */
+  /** Loads or refreshes the session transcript so the brief includes the newest message. */
   ensureMessagesLoaded?: (sessionId: string) => Promise<void>;
   nowMs?: () => number;
 }>;
@@ -36,7 +37,6 @@ export type SessionBriefFailure = Readonly<{
   candidates?: readonly Readonly<{ sessionId: string; title: string }>[];
 }>;
 
-const MESSAGE_LOAD_TIMEOUT_MS = 1_500;
 const MAX_HYDRATED_FOR_TRIAGE = 12;
 
 function normalizeTitle(value: string): string {
@@ -138,36 +138,20 @@ function buildBriefForSession(session: Session, row: VoiceSessionRow | undefined
     workState: readSessionWorkStateFromMetadata(session.metadata),
     legacyTodos: session.todos ?? null,
     fallbackActivityAtMs: session.meaningfulActivityAt ?? session.updatedAt ?? null,
+    shareFilePaths: resolveVoiceUpdatesPrefs(state.settings).shareFilePaths,
     nowMs,
   });
 }
 
-async function withTimeout(task: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([task.catch(() => undefined), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
 async function ensureHydrated(sessionId: string, deps: SessionBriefDeps): Promise<void> {
   if (!deps.ensureSessionHydrated) return;
-  await withTimeout(deps.ensureSessionHydrated(sessionId), MESSAGE_LOAD_TIMEOUT_MS * 2);
+  await resolveWithin(deps.ensureSessionHydrated(sessionId), VOICE_MESSAGE_LOAD_TIMEOUT_MS * 2);
 }
 
 async function ensureLoaded(sessionId: string, deps: SessionBriefDeps): Promise<void> {
-  const state = storage.getState() as { sessionMessages?: Record<string, { isLoaded?: boolean } | undefined> };
-  if (state.sessionMessages?.[sessionId]?.isLoaded || !deps.ensureMessagesLoaded) return;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([
-      deps.ensureMessagesLoaded(sessionId).catch(() => undefined),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, MESSAGE_LOAD_TIMEOUT_MS); }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  // A loaded transcript can still be missing the session's newest reply.
+  if (!deps.ensureMessagesLoaded) return;
+  await resolveWithin(deps.ensureMessagesLoaded(sessionId), VOICE_MESSAGE_LOAD_TIMEOUT_MS);
 }
 
 export async function getSessionBriefForVoiceTool(

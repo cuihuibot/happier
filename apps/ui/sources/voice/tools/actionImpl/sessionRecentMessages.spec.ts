@@ -84,6 +84,7 @@ describe('getSessionRecentMessagesForVoiceTool', () => {
                 },
             ],
             nextCursor: '1:m1',
+            hasMore: false,
         });
     });
 
@@ -143,6 +144,7 @@ describe('getSessionRecentMessagesForVoiceTool', () => {
                 },
             ],
             nextCursor: '3:m_tool',
+            hasMore: false,
         });
     });
 
@@ -187,6 +189,54 @@ describe('getSessionRecentMessagesForVoiceTool', () => {
             messages: [
                 { id: 'm1', text: 'oldest', createdAt: 1 },
                 { id: 'm2', text: 'same-ts-a', createdAt: 2 },
+            ],
+        });
+    });
+
+    it('refreshes the newest messages and loads older history until the requested page is full', async () => {
+        const longReply = `Full reply ${'with every detail '.repeat(80)}end.`;
+        const refreshMessages = vi.fn(async () => {
+            storage.setState((current) => ({
+                ...current,
+                sessionMessages: {
+                    s1: createTestSessionMessages([
+                        { id: 'm1', kind: 'user-text', localId: null, text: 'hello', createdAt: 1 },
+                        { id: 'm2', kind: 'agent-text', localId: null, text: 'assistant reply', createdAt: 2 },
+                        { id: 'm3', kind: 'agent-text', localId: null, text: longReply, createdAt: 3 },
+                    ]),
+                },
+            }));
+        });
+        const loadOlderMessages = vi.fn(async () => {
+            const loaded = storage.getState().sessionMessages.s1;
+            storage.setState((current) => ({
+                ...current,
+                sessionMessages: {
+                    s1: createTestSessionMessages([
+                        { id: 'm0', kind: 'user-text', localId: null, text: 'start of transcript', createdAt: 0 },
+                        ...loaded.messageIdsOldestFirst.map((id) => loaded.messagesById[id]!),
+                    ]),
+                },
+            }));
+            return { loaded: 1, hasMore: false };
+        });
+
+        const { getSessionRecentMessagesForVoiceTool } = await import('./sessionRecentMessages');
+        const result = await getSessionRecentMessagesForVoiceTool(
+            { sessionId: 's1', defaultSessionId: 's1', limit: 10 },
+            { refreshMessages, loadOlderMessages },
+        );
+
+        expect(refreshMessages).toHaveBeenCalledWith('s1');
+        expect(loadOlderMessages).toHaveBeenCalledWith('s1');
+        expect(result).toMatchObject({
+            ok: true,
+            hasMore: false,
+            messages: [
+                { id: 'm0', text: 'start of transcript' },
+                { id: 'm1', text: 'hello' },
+                { id: 'm2', text: 'assistant reply' },
+                { id: 'm3', text: longReply },
             ],
         });
     });
