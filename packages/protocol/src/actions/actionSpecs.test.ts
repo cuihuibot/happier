@@ -20,6 +20,7 @@ it('accepts the existing empty mode id to clear a native override', () => {
 
 const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'action.spec.search',
+  'screen.capture',
   'action.spec.get',
   'action.options.resolve',
   'execution.run.list',
@@ -1502,4 +1503,11 @@ describe('Action Spec Registry', () => {
       expect((spec.inputSchema as any).safeParse(parsedJson).success).toBe(true);
     }
   });
+
+  it('exposes screen capture to the voice agent only', () => {
+    const spec = getActionSpec('screen.capture');
+    expect(spec.bindings?.voiceClientToolName).toBe('captureScreen');
+    expect(spec.surfaces).toMatchObject({ voice_action_block: true, voice_tool: true, session_agent: false, mcp: false, cli: false });
+  });
 });
+

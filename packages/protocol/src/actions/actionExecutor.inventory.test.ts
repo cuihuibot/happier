@@ -1484,3 +1484,36 @@ describe('createActionExecutor (inventory/discovery)', () => {
     });
   });
 });
+
+describe('createActionExecutor (screen.capture)', () => {
+  it('captures for the voice agent itself without falling back to the current session', async () => {
+    const deps = createDeps();
+    deps.screenCapture = vi.fn(async () => ({ path: '/tmp/screen.png' }));
+    const executor = createActionExecutor(deps);
+
+    const res = await executor.execute('screen.capture', {}, { defaultSessionId: 'session_current', surface: 'voice_action_block' });
+
+    expect(res).toEqual({ ok: true, result: { path: '/tmp/screen.png' } });
+    expect(deps.screenCapture).toHaveBeenCalledWith({});
+  });
+
+  it('sends the capture to a session named by title, with the spoken message', async () => {
+    const deps = createDeps();
+    deps.sessionList = vi.fn(async () => ({ sessions: [{ id: 's2', title: 'Revit helper' }], nextCursor: null }));
+    deps.screenCapture = vi.fn(async () => ({ sent: true }));
+    const executor = createActionExecutor(deps);
+
+    const res = await executor.execute('screen.capture', { sessionTitle: 'Revit helper', message: 'What is wrong here?' }, { surface: 'voice_action_block' });
+
+    expect(res.ok).toBe(true);
+    expect(deps.screenCapture).toHaveBeenCalledWith({ sessionId: 's2', message: 'What is wrong here?' });
+  });
+
+  it('reports capture as unavailable where the app cannot take screenshots', async () => {
+    const executor = createActionExecutor(createDeps());
+
+    const res = await executor.execute('screen.capture', {}, { surface: 'voice_action_block' });
+
+    expect(res).toEqual({ ok: false, errorCode: 'screen_capture_unavailable', error: 'screen_capture_unavailable' });
+  });
+});

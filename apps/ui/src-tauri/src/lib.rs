@@ -26,6 +26,9 @@ mod system_tasks;
 mod desktop_notification;
 
 #[cfg(desktop)]
+mod screen_capture;
+
+#[cfg(desktop)]
 mod window_chrome;
 
 #[cfg(desktop)]
@@ -158,7 +161,8 @@ pub fn run() {
                 window_chrome::desktop_start_window_dragging,
                 shutdown::desktop_finish_shutdown,
                 app_icon::desktop_get_app_icon,
-                app_icon::desktop_set_app_icon
+                app_icon::desktop_set_app_icon,
+                screen_capture::desktop_capture_screen
             ]);
     }
 

@@ -42,6 +42,7 @@ import type { ArtifactHeader } from '@/sync/domains/artifacts/artifactTypes';
 import { openSessionForVoiceTool } from '@/voice/tools/actionImpl/openSession';
 import { spawnSessionForVoiceTool } from '@/voice/tools/actionImpl/spawnSession';
 import { spawnSessionWithPickerForVoiceTool } from '@/voice/tools/actionImpl/spawnSessionPicker';
+import { captureScreenForVoiceTool } from '@/voice/tools/actionImpl/captureScreen';
 import { setPrimaryActionSessionId, setTrackedSessionIds } from '@/voice/tools/actionImpl/sessionTargets';
 import { listSessionsForVoiceTool } from '@/voice/tools/actionImpl/sessionList';
 import { getSessionActivityForVoiceTool } from '@/voice/tools/actionImpl/sessionActivity';
@@ -456,6 +457,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
     sessionTargetTrackedSet: async ({ sessionIds }) => await setTrackedSessionIds({ sessionIds }),
     sessionList: async ({ limit, cursor, includeLastMessagePreview, query }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview, query }),
     sessionActivityGet: async ({ sessionId, windowSeconds }) => await getSessionActivityForVoiceTool({ sessionId, windowSeconds }),
+    screenCapture: async (args) => await captureScreenForVoiceTool(args),
     sessionBriefGet: async (args) => await getSessionBriefForVoiceTool(args, {
       ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
       ensureMessagesLoaded: (sessionId) => sync.refreshSessionMessages(sessionId),

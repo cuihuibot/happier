@@ -737,6 +737,12 @@ const SessionSpawnPickerInputSchema = lazySchema(() => z.object({
   initialMessage: z.string().min(1).optional(),
 }).passthrough());
 
+const ScreenCaptureInputSchema = lazySchema(() => z.object({
+  sessionId: z.string().min(1).optional(),
+  sessionTitle: z.string().min(1).optional(),
+  message: z.string().min(1).optional(),
+}).passthrough());
+
 const PathsListRecentInputSchema = lazySchema(() => z.object({
   machineId: z.string().min(1).optional(),
   limit: z.number().int().min(1).max(50).optional(),
@@ -2042,6 +2048,38 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ],
     },
     inputSchema: SessionSpawnPickerInputSchema,
+  },
+  {
+    id: 'screen.capture',
+    title: 'Capture screen',
+    description:
+      'Take a screenshot of the desktop the user is looking at. Without a session, returns a local image path for you to open and look at; with sessionId or sessionTitle, attaches the screenshot to a message sent to that session.',
+    safety: 'safe',
+    approval: APPROVAL_RESULT_REQUIRED,
+    placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
+    bindings: { voiceClientToolName: 'captureScreen' },
+    examples: {
+      voice: { argsExample: '{"sessionTitle":"Revit helper","message":"What is wrong in this view?"}' },
+    },
+    surfaces: {
+      ui_button: false,
+      ui_slash_command: false,
+      voice_tool: true,
+      voice_action_block: true,
+      session_agent: false,
+      mcp: false,
+      cli: false,
+    },
+    inputHints: {
+      title: 'Capture screen',
+      fields: [
+        { path: 'sessionId', title: 'Session id', description: 'Send the screenshot to this session instead of looking at it yourself.', widget: 'text' },
+        { path: 'sessionTitle', title: 'Session title', description: 'Exact title of the session to send the screenshot to.', widget: 'text' },
+        { path: 'message', title: 'Message', description: "The user's question or instruction to send with the screenshot.", widget: 'textarea' },
+      ],
+    },
+    inputSchema: ScreenCaptureInputSchema,
   },
   {
     id: 'paths.list_recent',

@@ -13,6 +13,8 @@ export const ACTION_IDS = [
   'session.handoff',
   'session.spawn_new',
   'session.spawn_picker',
+  // Desktop screen capture (voice)
+  'screen.capture',
   // Local inventory + discovery (voice)
   'paths.list_recent',
   'machines.list',

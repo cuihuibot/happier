@@ -193,6 +193,11 @@ const WORKFLOW_NOTES_BY_ACTION_ID: Readonly<Record<string, readonly VoiceGuidanc
     { text: 'Use listAgentBackends before setting agentId internally', requiresActionIds: ['agents.backends.list'] },
     { text: 'Use listAgentModels before setting modelId internally', requiresActionIds: ['agents.models.list'] },
   ],
+  'screen.capture': [
+    { text: 'When the user asks you to look at their screen, call captureScreen without a session, then open the returned path with your Read tool and look at it before answering', requiresActionIds: ['screen.capture'] },
+    { text: "To show the screen to a coding session, pass its sessionTitle or sessionId and the user's own question as message", requiresActionIds: ['screen.capture'] },
+    { text: 'Capture only when the user asks; a screenshot can contain private content', requiresActionIds: ['screen.capture'] },
+  ],
   'session.spawn_picker': [
     { text: 'Use spawnSessionPicker when the user needs to choose a machine or directory in the UI', requiresActionIds: ['session.spawn_picker'] },
     {
