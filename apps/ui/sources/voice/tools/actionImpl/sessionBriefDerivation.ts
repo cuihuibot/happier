@@ -169,11 +169,6 @@ function readUserActionOptions(request: SessionBriefPendingRequest | null): read
   });
 }
 
-function joinSpokenChoices(labels: readonly string[]): string {
-  if (labels.length <= 1) return labels[0] ?? '';
-  return `${labels.slice(0, -1).join('; ')}; or ${labels[labels.length - 1]}`;
-}
-
 function messageSeq(message: Message | null): number | null {
   return message && typeof message.seq === 'number' ? message.seq : null;
 }
@@ -353,7 +348,9 @@ function buildSpoken(input: Readonly<{
   } else if (input.pendingQuestion) {
     parts.push(`${input.title} is waiting on you. It's asking: ${input.pendingQuestion}`);
   } else if (input.options.length > 0) {
-    parts.push(`${input.title} is waiting on you to choose an option.`);
+    parts.push(input.options.length === 1
+      ? `${input.title} is waiting on you to confirm its option.`
+      : `${input.title} is waiting on you to choose between ${spokenOptionCount(input.options.length)}.`);
   } else if (input.state === 'error') {
     parts.push(`${input.title} hit an error: ${withoutTrailingPunctuation(input.lastError ?? 'the last step failed')}.`, 'Want me to ask it to fix that?');
   } else if (input.state === 'working') {
@@ -370,9 +367,9 @@ function buildSpoken(input: Readonly<{
     parts.push(result ? `${input.title} is idle. Last thing it said: ${result}` : `${input.title} is idle with nothing pending.`);
   }
   const spoken = clipWords(parts.join(' '), SPOKEN_MAX_WORDS);
-  if (input.pendingPermission || input.options.length === 0) return spoken;
-  // Choices are the decision itself, so the summary limit never drops one.
-  return `${spoken} Options: ${joinSpokenChoices(input.options.map((option) => withoutTrailingPunctuation(option.label)))}.`;
+  if (!input.pendingQuestion || input.pendingPermission || input.options.length === 0) return spoken;
+  // The agent recommends one choice from the structured options; speech only signals that choices exist.
+  return `${spoken} It offers ${spokenOptionCount(input.options.length)}.`;
 }
 
 export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief {
@@ -531,6 +528,10 @@ export type SessionAttentionSummary = Readonly<{
 function joinClauses(clauses: readonly string[]): string {
   if (clauses.length <= 1) return clauses.join('');
   return `${clauses.slice(0, -1).join(', ')} and ${clauses[clauses.length - 1]}`;
+}
+
+function spokenOptionCount(count: number): string {
+  return `${numberWord(count).toLowerCase()} option${count === 1 ? '' : 's'}`;
 }
 
 function numberWord(count: number): string {

@@ -217,8 +217,8 @@ const WORKFLOW_NOTES_BY_ACTION_ID: Readonly<Record<string, readonly VoiceGuidanc
   ],
   'session.brief.get': [
     { text: 'Pass sessionTitle when the user named a session; otherwise omit both sessionTitle and sessionId to use the primary session' },
-    { text: "Say the brief's spoken field, shortened if needed, but never drop an option; answer follow-ups from its structured fields without another call" },
-    { text: 'latestMessage is the newest session message in full; use it for details and for the reasons behind every option' },
+    { text: "Say the brief's spoken field, shortened if needed; answer follow-ups from its structured fields without another call" },
+    { text: 'When options are present, use options and the full latestMessage to recommend the best one for the user without giving a reason, then briefly mention that others exist; do not read every option or its reasons unless the user asks' },
     { text: 'If the user says the report is wrong, call again with fresh=true' },
   ],
   'session.attention.list': [

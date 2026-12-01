@@ -139,12 +139,12 @@ describe('deriveSessionBrief', () => {
     expect(brief.latestMessage?.text).toContain('Do Not Load: the plugin stays unloaded, so the AutoCAD tests cannot finish.');
     expect(brief.latestMessage?.text).not.toContain('<option');
     expect(brief.lastResult).not.toContain('<option');
-    expect(brief.spoken).toContain('Press Load Once and finish the testing');
-    expect(brief.spoken).toContain('Press Always Load and finish the testing');
-    expect(brief.spoken).toContain('Press Do Not Load and stop');
+    expect(brief.spoken).toContain('It offers three options.');
+    expect(brief.spoken).not.toContain('Press Load Once');
+    expect(brief.spoken).not.toContain('trusts it from then on');
   });
 
-  it('treats options without a question as waiting for a choice and speaks every option', () => {
+  it('treats options without a question as waiting for a choice without reading every option', () => {
     const longExplanation = Array.from({ length: 12 }, (_, index) => `Finding ${index + 1} explains the tradeoff in detail.`).join(' ');
     const brief = deriveSessionBrief(input({
       messages: [
@@ -156,9 +156,7 @@ describe('deriveSessionBrief', () => {
     expect(brief.state).toBe('needs_you');
     expect(brief.suggestedNext).toBe('Choose one of its options');
     expect(brief.latestMessage?.text).toContain('Finding 12 explains the tradeoff in detail.');
-    expect(brief.spoken).toContain('Implement the fix');
-    expect(brief.spoken).toContain('Remove the paused edits');
-    expect(brief.spoken).toContain('Announce finished sessions');
+    expect(brief.spoken).toBe('Auth refactor is waiting on you to choose between three options.');
   });
 
   it('reports AskUserQuestion choices with their descriptions', () => {
@@ -183,8 +181,7 @@ describe('deriveSessionBrief', () => {
       { label: 'Redis', description: 'Shared across instances' },
       { label: 'Memory', description: 'Fastest for one process' },
     ]);
-    expect(brief.spoken).toContain('Redis');
-    expect(brief.spoken).toContain('Memory');
+    expect(brief.spoken).toBe("Auth refactor is waiting on you. It's asking: Which cache? It offers two options.");
   });
 
   it('always reports the newest message in full, even when it is the user waiting on a reply', () => {

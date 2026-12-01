@@ -228,6 +228,25 @@ describe('voiceAgentPrompt', () => {
     expect(elevenLabsPrompt).toContain('answer that question first');
   });
 
+  it('tells voice agents to recommend one session option and keep the rest for follow-up questions', () => {
+    const localPrompt = buildLocalVoiceAgentSystemPrompt({ actionsTag: 'voice_actions', sessionId: 's1' });
+    const directPrompt = buildLocalVoiceAgentSystemPrompt({ actionsTag: 'voice_actions', sessionId: 's1', role: 'direct_assistant' });
+    const elevenLabsPrompt = buildElevenLabsVoiceAgentPrompt({
+      initialConversationContextPlaceholder: '{{initialConversationContext}}',
+      sessionIdPlaceholder: '{{sessionId}}',
+    });
+
+    for (const prompt of [localPrompt, directPrompt, elevenLabsPrompt]) {
+      expect(prompt).toContain('say only the option you recommend for the user');
+      expect(prompt).toContain('briefly mention that there are other options');
+      expect(prompt).toContain('without giving a reason');
+      expect(prompt).toContain('always briefly mention that there are other options');
+      expect(prompt).toContain('Do not read the other options or any reasons aloud unless the user asks');
+      expect(prompt).toContain('use the full options and reasons to answer follow-up questions');
+      expect(prompt).not.toContain('briefly present the choices');
+    }
+  });
+
   it('tells voice agents to summarize tool results in plain language instead of reading raw JSON', () => {
     const localPrompt = buildLocalVoiceAgentSystemPrompt({
       actionsTag: 'voice_actions',

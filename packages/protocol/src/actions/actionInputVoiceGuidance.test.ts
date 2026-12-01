@@ -50,7 +50,8 @@ describe('actionInputVoiceGuidance', () => {
     const transcriptNotes = getActionVoiceWorkflowNotes('session.transcript.get').join(' ');
 
     expect(briefNotes).toContain('latestMessage');
-    expect(briefNotes).toContain('every option');
+    expect(briefNotes).toContain('recommend');
+    expect(briefNotes).toContain('do not read every option or its reasons');
     expect(transcriptNotes).toContain('whole transcript');
     expect(transcriptNotes).toContain('nextCursor');
   });
