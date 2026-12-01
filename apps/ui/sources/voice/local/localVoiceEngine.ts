@@ -178,7 +178,7 @@ async function transcribePhraseSamples(samples: Float32Array): Promise<string | 
   }
 }
 
-async function startRecording(sessionId: string): Promise<void> {
+async function startRecording(sessionId: string, opts?: Readonly<{ afterBargeIn?: boolean }>): Promise<void> {
   const epoch = inputEpoch;
   const permission = await requestMicrophonePermission();
   if (epoch !== inputEpoch) return;
@@ -208,6 +208,7 @@ async function startRecording(sessionId: string): Promise<void> {
             }
           : {}),
         ...(phrases ? { onPhrase: (samples: Float32Array) => phrases.add(samples) } : {}),
+        ...(opts?.afterBargeIn ? { echoCancellation: true } : {}),
       })
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
@@ -321,10 +322,14 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
   }
 }
 
-async function startLocalVoiceInput(sessionId: string, provider: ReturnType<typeof resolveLocalSttProvider>): Promise<void> {
+async function startLocalVoiceInput(
+  sessionId: string,
+  provider: ReturnType<typeof resolveLocalSttProvider>,
+  opts?: Readonly<{ afterBargeIn?: boolean }>,
+): Promise<void> {
   stopReadAloud();
   const starting = provider === 'device' ? deviceSttController.start(sessionId)
-    : provider === 'local_neural' ? sherpaSttController.start(sessionId) : startRecording(sessionId);
+    : provider === 'local_neural' ? sherpaSttController.start(sessionId) : startRecording(sessionId, opts);
   inputStartup = starting;
   try {
     await starting;
@@ -658,7 +663,9 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     deviceSttController.setHandsFreeSession(useDeviceStt && config?.handsFree?.enabled === true ? sessionId : null);
     sherpaSttController.setHandsFreeSession(useSherpaStt && config?.handsFree?.enabled === true ? sessionId : null);
     webHandsFreeSessionId = !useDeviceStt && !useSherpaStt && isHandsFreeSttEnabled(settings) ? sessionId : null;
-    inFlight = startLocalVoiceInput(sessionId, sttProvider).finally(() => {
+    // Interrupting a reply: the barge-in monitor held an echo-cancelled mic until just now.
+    const afterBargeIn = current.status === 'speaking';
+    inFlight = startLocalVoiceInput(sessionId, sttProvider, { afterBargeIn }).finally(() => {
       inFlight = null;
     });
     await inFlight;

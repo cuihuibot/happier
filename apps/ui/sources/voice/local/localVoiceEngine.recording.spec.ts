@@ -117,6 +117,63 @@ describe('local voice engine recording lifecycle', () => {
         }
     });
 
+    it('records a barge-in turn with echo cancellation, since raw capture right after the monitor comes out muted', async () => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        try {
+            const storage = await getStorage();
+            const settings = storage.getState().settings;
+            const adapter = settings.voice.adapters.local_conversation;
+            storage.__setState({
+                settings: {
+                    ...settings,
+                    voice: {
+                        ...settings.voice,
+                        adapters: {
+                            ...settings.voice.adapters,
+                            local_conversation: {
+                                ...adapter,
+                                tts: { ...adapter.tts, autoSpeakReplies: true, provider: 'device', bargeInEnabled: true },
+                            },
+                        },
+                    },
+                },
+            });
+            (globalThis.fetch as any).mockImplementation(async (url: string) =>
+                String(url).startsWith('blob:')
+                    ? { blob: async () => new Blob([], { type: 'audio/wav' }) }
+                    : { ok: true, json: async () => ({ text: 'first turn' }) });
+            const onStoppedRef: { current: (() => void) | undefined } = { current: undefined };
+            expoSpeechSpeak.mockImplementation((_text: string, opts: any) => {
+                onStoppedRef.current = typeof opts?.onStopped === 'function' ? opts.onStopped : undefined;
+            });
+            expoSpeechStop.mockImplementation(() => onStoppedRef.current?.());
+            submitMessage.mockImplementationOnce(() => {
+                storage.__setState({
+                    sessionMessages: {
+                        s1: { messages: [{ id: 'm1', kind: 'agent-text', text: 'Hi there', createdAt: Date.now() + 60_000 }] },
+                    },
+                });
+                storage.__notify();
+            });
+
+            const { toggleLocalVoiceTurn, stopLocalVoiceSession, getLocalVoiceState } = await import('./localVoiceEngine');
+            await toggleLocalVoiceTurn('s1');
+            const sendTurn = toggleLocalVoiceTurn('s1');
+            await vi.waitFor(() => expect(getLocalVoiceState().status).toBe('speaking'));
+            await toggleLocalVoiceTurn('s1');
+            await sendTurn;
+
+            expect(webPcm.created).toHaveLength(2);
+            expect(webPcm.created[0]!.options?.echoCancellation).not.toBe(true);
+            expect(webPcm.created[1]!.options?.echoCancellation).toBe(true);
+            await stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
     it('rejects an agent-mode target without local voice control before opening the microphone', async () => {
         webPcm.created.length = 0;
         const storage = await getStorage();

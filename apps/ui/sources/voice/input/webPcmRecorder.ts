@@ -36,7 +36,13 @@ export function createWebPcmRecorder(opts?: Readonly<{
   endpointing?: Readonly<{ policy: TurnEndpointPolicy; onEndpoint: () => void }>;
   /** Receives 16 kHz phrases cut at natural pauses while recording, plus the open phrase at stop. */
   onPhrase?: (samples: Float32Array) => void;
+  /**
+   * Capture through the browser's voice processing. Used right after the barge-in monitor: WebKit's
+   * shared capture unit leaves raw capture opened just after an echo-cancelled one about 7x quieter.
+   */
+  echoCancellation?: boolean;
 }>): WebPcmRecorder {
+  const processed = opts?.echoCancellation === true;
   const firstFrameTimeoutMs = opts?.firstFrameTimeoutMs ?? 2_000;
   const endpointDetector = opts?.endpointing
     ? createSileroEndpointDetector({ policy: opts.endpointing.policy, onEndpoint: opts.endpointing.onEndpoint })
@@ -74,12 +80,12 @@ export function createWebPcmRecorder(opts?: Readonly<{
     async prepareToRecordAsync() {
       const Ctor = resolveAudioContextCtor();
       if (!Ctor) throw new Error('web_pcm_recording_unsupported');
-      // Raw capture: on macOS, WebKit routes echo cancellation through Apple's voice-processing unit
+      // Raw capture by default: on macOS, WebKit routes echo cancellation through Apple's voice-processing unit
       // (Voice Isolation), which strips 2–4 kHz consonant energy and wrecks STT in noisy rooms.
       // The mic is never open during TTS playback (hands-free re-arms after the reply; barge-in stops
       // playback first) and the STT server denoises, so the browser DSP only hurts accuracy here.
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        audio: { channelCount: 1, echoCancellation: processed, noiseSuppression: processed, autoGainControl: processed },
       });
       try {
         context = new Ctor();

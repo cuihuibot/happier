@@ -74,6 +74,18 @@ describe('webPcmRecorder', () => {
     });
   });
 
+  it('captures through the browser voice processing when echo cancellation is requested', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const recorder = createWebPcmRecorder({ echoCancellation: true });
+    const preparing = recorder.prepareToRecordAsync();
+    await Promise.resolve();
+    await fake.emitFrame([0, 0]);
+    await preparing;
+    expect(fake.getUserMedia).toHaveBeenCalledWith({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  });
+
   it('produces a 16 kHz WAV blob covering every recorded frame and releases the microphone', async () => {
     const fake = installFakeAudio({ sampleRate: 48_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });
