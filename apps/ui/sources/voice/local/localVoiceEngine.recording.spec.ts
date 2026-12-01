@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { patchLocalVoiceState } from './localVoiceState';
 import {
     enqueuePendingMessage,
     expoSpeechSpeak,
@@ -14,6 +13,7 @@ import {
 
 const webPcm = vi.hoisted(() => ({
     supported: false,
+    prepareGate: null as Promise<void> | null,
     created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null; options?: any; prepended: Float32Array | null; heard: boolean }>,
 }));
 
@@ -44,7 +44,7 @@ vi.mock('@/voice/input/webPcmRecorder', () => ({
             heard: false,
             heardSpeech() { return recorder.heard; },
             prependAudio(samples: Float32Array) { recorder.prepended = samples; },
-            async prepareToRecordAsync() { recorder.prepared = true; },
+            async prepareToRecordAsync() { await webPcm.prepareGate; recorder.prepared = true; },
             record() { recorder.recording = true; },
             async stop() { recorder.stopped = true; recorder.uri = 'blob:pcm-wav'; },
         };
@@ -387,6 +387,12 @@ describe('local voice engine recording lifecycle', () => {
         return engine;
     }
 
+    /** The harness resets modules per test, so state is patched through the engine's own module instance. */
+    async function patchLocalVoiceState(patch: Record<string, unknown>) {
+        const { patchLocalVoiceState: patchState } = await import('./localVoiceState');
+        patchState(patch);
+    }
+
     const liveRecorders = () => webPcm.created.filter((r) => r.recording && !r.stopped);
 
     it('listens again only after a queued update reply has finished speaking', async () => {
@@ -397,12 +403,12 @@ describe('local voice engine recording lifecycle', () => {
             await new Promise((resolve) => setTimeout(resolve, 20));
             expect(liveRecorders()).toHaveLength(0);
 
-            patchLocalVoiceState({ status: 'sending' });
-            patchLocalVoiceState({ status: 'speaking' });
+            await patchLocalVoiceState({ status: 'sending' });
+            await patchLocalVoiceState({ status: 'speaking' });
             await new Promise((resolve) => setTimeout(resolve, 20));
             expect(liveRecorders()).toHaveLength(0);
 
-            patchLocalVoiceState({ status: 'idle' });
+            await patchLocalVoiceState({ status: 'idle' });
             await updating;
             await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('recording'));
             expect(liveRecorders()).toHaveLength(1);
@@ -436,6 +442,46 @@ describe('local voice engine recording lifecycle', () => {
             await new Promise((resolve) => setTimeout(resolve, 80));
 
             expect(liveRecorders()).toHaveLength(1);
+            await engine.stopLocalVoiceSession();
+            expect(liveRecorders()).toHaveLength(0);
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('holds a session update while hands-free is still reopening the mic after a reply', async () => {
+        let openMic!: () => void;
+        try {
+            const engine = await listenHandsFreeInAgentMode();
+            await engine.stopLocalVoiceSession();
+            webPcm.prepareGate = new Promise<void>((resolve) => { openMic = resolve; });
+            const reopening = engine.toggleLocalVoiceTurn('s1');
+            await vi.waitFor(() => expect(webPcm.created).toHaveLength(2));
+
+            expect(engine.canSpeakLocalVoiceUpdateNow()).toBe(false);
+            openMic();
+            await reopening;
+            expect(engine.canSpeakLocalVoiceUpdateNow()).toBe(true);
+            await engine.stopLocalVoiceSession();
+        } finally {
+            openMic?.();
+            webPcm.prepareGate = null;
+            webPcm.supported = false;
+        }
+    });
+
+    it('lets the voice button start listening again when an earlier recorder lost its recording state', async () => {
+        try {
+            const engine = await listenHandsFreeInAgentMode();
+            // A reply that spoke over the open mic left the state idle while that recorder kept running.
+            await patchLocalVoiceState({ status: 'idle' });
+
+            await engine.toggleLocalVoiceTurn('s1');
+
+            expect(webPcm.created[0]!.stopped).toBe(true);
+            expect(liveRecorders()).toHaveLength(1);
+            expect(liveRecorders()[0]).toBe(webPcm.created[1]);
+            expect(engine.getLocalVoiceState().status).toBe('recording');
             await engine.stopLocalVoiceSession();
             expect(liveRecorders()).toHaveLength(0);
         } finally {

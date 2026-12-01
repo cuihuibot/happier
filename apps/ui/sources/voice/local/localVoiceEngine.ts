@@ -135,8 +135,12 @@ function isWebHandsFreeWaitingForSpeech(): boolean {
 
 /** True when a session update can be spoken without cutting off the user or the assistant. */
 export function canSpeakLocalVoiceUpdateNow(): boolean {
+  if (isWebHandsFreeWaitingForSpeech()) return true;
+  // Idle between a reply and the hands-free mic reopening is not free: an update spoken then would
+  // play into the mic that is about to open.
+  if (inFlight || inputStartup) return false;
   const { status } = getLocalVoiceState();
-  return status === 'idle' || status === 'error' || isWebHandsFreeWaitingForSpeech();
+  return status === 'idle' || status === 'error';
 }
 
 const deviceSttController = createDeviceSttController({
@@ -221,6 +225,15 @@ async function transcribePhraseSamples(samples: Float32Array): Promise<string | 
   }
 }
 
+async function releaseUntrackedRecorder(untracked: LocalVoiceRecorder): Promise<void> {
+  if (recorder === untracked) {
+    recorder = null;
+    recorderPhrases = null;
+  }
+  await untracked.stop().catch(() => {});
+  if (Platform.OS === 'web' && untracked.uri?.startsWith('blob:')) URL.revokeObjectURL(untracked.uri);
+}
+
 async function startRecording(sessionId: string): Promise<void> {
   const epoch = inputEpoch;
   const permission = await requestMicrophonePermission();
@@ -256,6 +269,10 @@ async function startRecording(sessionId: string): Promise<void> {
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
+    if (recorder && getLocalVoiceState().status !== 'recording' && getLocalVoiceState().status !== 'transcribing') {
+      // The state stopped tracking this recorder (a reply spoke over it), so it only holds the mic now.
+      await releaseUntrackedRecorder(recorder);
+    }
     // A second recorder would be orphaned by `recorder = nextRecorder` and hold the mic past stop.
     if (epoch !== inputEpoch || recorder) {
       await nextRecorder.stop?.();
