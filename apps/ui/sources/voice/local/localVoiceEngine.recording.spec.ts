@@ -109,6 +109,8 @@ describe('local voice engine recording lifecycle', () => {
             await toggleLocalVoiceTurn('s1');
             const live = () => webPcm.created.filter((r) => r.recording && !r.stopped);
             expect(live()).toHaveLength(1);
+            // The re-armed recorder opens while the user is still talking over the reply.
+            expect(live()[0]!.options?.echoCancellation).toBe(true);
 
             await stopLocalVoiceSession();
             expect(live()).toHaveLength(0);

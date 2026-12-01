@@ -68,6 +68,11 @@ let activeTurnAbortController: AbortController | null = null;
 let activeTurnAbortSessionId: string | null = null;
 // Hands-free for recorder-based STT: the web PCM recorder's energy VAD ends the turn.
 let webHandsFreeSessionId: string | null = null;
+// WebKit leaves raw capture opened just after the echo-cancelled barge-in monitor ~10x quieter while
+// the user is talking, so a recorder opened right after an interruption (by the barge-in itself or by
+// the interrupted hands-free turn re-arming) captures through voice processing instead.
+const BARGE_IN_ECHO_CANCELLED_CAPTURE_MS = 3_000;
+let lastBargeInAt = Number.NEGATIVE_INFINITY;
 
 function clearWebHandsFreeSession(sessionId?: string): void {
   if (!sessionId || webHandsFreeSessionId === sessionId) webHandsFreeSessionId = null;
@@ -178,7 +183,7 @@ async function transcribePhraseSamples(samples: Float32Array): Promise<string | 
   }
 }
 
-async function startRecording(sessionId: string, opts?: Readonly<{ afterBargeIn?: boolean }>): Promise<void> {
+async function startRecording(sessionId: string): Promise<void> {
   const epoch = inputEpoch;
   const permission = await requestMicrophonePermission();
   if (epoch !== inputEpoch) return;
@@ -208,7 +213,7 @@ async function startRecording(sessionId: string, opts?: Readonly<{ afterBargeIn?
             }
           : {}),
         ...(phrases ? { onPhrase: (samples: Float32Array) => phrases.add(samples) } : {}),
-        ...(opts?.afterBargeIn ? { echoCancellation: true } : {}),
+        ...(Date.now() - lastBargeInAt < BARGE_IN_ECHO_CANCELLED_CAPTURE_MS ? { echoCancellation: true } : {}),
       })
     : new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
@@ -322,14 +327,10 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
   }
 }
 
-async function startLocalVoiceInput(
-  sessionId: string,
-  provider: ReturnType<typeof resolveLocalSttProvider>,
-  opts?: Readonly<{ afterBargeIn?: boolean }>,
-): Promise<void> {
+async function startLocalVoiceInput(sessionId: string, provider: ReturnType<typeof resolveLocalSttProvider>): Promise<void> {
   stopReadAloud();
   const starting = provider === 'device' ? deviceSttController.start(sessionId)
-    : provider === 'local_neural' ? sherpaSttController.start(sessionId) : startRecording(sessionId, opts);
+    : provider === 'local_neural' ? sherpaSttController.start(sessionId) : startRecording(sessionId);
   inputStartup = starting;
   try {
     await starting;
@@ -636,6 +637,7 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
       return;
     }
 
+    lastBargeInAt = Date.now();
     playbackController.interrupt();
     if (inFlight) {
       await inFlight.catch(() => {});
@@ -663,9 +665,7 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     deviceSttController.setHandsFreeSession(useDeviceStt && config?.handsFree?.enabled === true ? sessionId : null);
     sherpaSttController.setHandsFreeSession(useSherpaStt && config?.handsFree?.enabled === true ? sessionId : null);
     webHandsFreeSessionId = !useDeviceStt && !useSherpaStt && isHandsFreeSttEnabled(settings) ? sessionId : null;
-    // Interrupting a reply: the barge-in monitor held an echo-cancelled mic until just now.
-    const afterBargeIn = current.status === 'speaking';
-    inFlight = startLocalVoiceInput(sessionId, sttProvider, { afterBargeIn }).finally(() => {
+    inFlight = startLocalVoiceInput(sessionId, sttProvider).finally(() => {
       inFlight = null;
     });
     await inFlight;
