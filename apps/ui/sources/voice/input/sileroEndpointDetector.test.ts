@@ -49,6 +49,17 @@ describe('createSileroEndpointDetector', () => {
     expect([...model.chunkLengths]).toEqual([512]);
   });
 
+  it('measures the turn limit from when speech starts, not from when the mic opened', async () => {
+    const onEndpoint = vi.fn();
+    const detector = createSileroEndpointDetector({ policy, onEndpoint, loadModel: async () => fakeModel() });
+    feed(detector, noise(40_000), speech(2_000));
+    await detector.idle();
+    expect(onEndpoint).not.toHaveBeenCalled();
+    feed(detector, speech(29_000));
+    await detector.idle();
+    expect(onEndpoint).toHaveBeenCalledTimes(1);
+  });
+
   it('never ends a turn that has only noise', async () => {
     const onEndpoint = vi.fn();
     const detector = createSileroEndpointDetector({ policy, onEndpoint, loadModel: async () => fakeModel() });

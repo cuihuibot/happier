@@ -32,6 +32,15 @@ describe('createEnergyEndpointDetector', () => {
     expect(onEndpoint).toHaveBeenCalledTimes(1);
   });
 
+  it('does not cut off speech that starts after a long silent wait', () => {
+    const onEndpoint = vi.fn();
+    const detector = createEnergyEndpointDetector({ policy, onEndpoint });
+    feed(detector, tone(40_000, 0.001), tone(2_000, 0.2));
+    expect(onEndpoint).not.toHaveBeenCalled();
+    feed(detector, tone(1_000, 0.001));
+    expect(onEndpoint).toHaveBeenCalledTimes(1);
+  });
+
   it('does not fire on silence or on speech shorter than minSpeechMs', () => {
     const onEndpoint = vi.fn();
     feed(createEnergyEndpointDetector({ policy, onEndpoint }), tone(3_000, 0.001));

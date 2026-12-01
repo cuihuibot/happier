@@ -79,7 +79,8 @@ export function createSileroEndpointDetector(params: Readonly<{
   let inSpeech = false;
   let speechMs = 0;
   let trailingSilenceMs = 0;
-  let elapsedMs = 0;
+  // The turn limit starts with the user's speech; hands-free can wait silently for any length of time.
+  let turnMs = 0;
 
   const fire = () => {
     if (fired) return;
@@ -108,7 +109,6 @@ export function createSileroEndpointDetector(params: Readonly<{
   );
 
   const observe = (probability: number) => {
-    elapsedMs += CHUNK_MS;
     inSpeech = inSpeech ? probability >= SPEECH_OFF : probability >= SPEECH_ON;
     if (inSpeech) {
       speechMs += CHUNK_MS;
@@ -117,7 +117,8 @@ export function createSileroEndpointDetector(params: Readonly<{
       trailingSilenceMs += CHUNK_MS;
     }
     if (speechMs === 0) return;
-    if ((speechMs >= minSpeechMs && trailingSilenceMs >= silenceMs) || elapsedMs >= MAX_TURN_MS) fire();
+    turnMs += CHUNK_MS;
+    if ((speechMs >= minSpeechMs && trailingSilenceMs >= silenceMs) || turnMs >= MAX_TURN_MS) fire();
   };
 
   return {
