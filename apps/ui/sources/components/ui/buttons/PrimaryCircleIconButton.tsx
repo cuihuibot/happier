@@ -22,6 +22,12 @@ const stylesheet = StyleSheet.create((theme) => ({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  // The gradient is absolutely positioned; on web an unpositioned SVG glyph would be painted beneath it.
+  glyphLayer: {
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 }));
 
 export const PrimaryCircleIconButton = React.memo(
@@ -98,11 +104,13 @@ export const PrimaryCircleIconButton = React.memo(
               style={StyleSheet.absoluteFillObject}
             />
           ) : null}
-          {props.loading ? (
-            <ActivitySpinner size="small" color={tintColor} />
-          ) : (
-            content
-          )}
+          <View style={styles.glyphLayer}>
+            {props.loading ? (
+              <ActivitySpinner size="small" color={tintColor} />
+            ) : (
+              content
+            )}
+          </View>
         </Pressable>
       </View>
     );
