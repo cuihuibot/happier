@@ -12,6 +12,11 @@ describe('voiceAgentPrompt', () => {
     expect(prompt).toContain('A turn that arrives as plain text needs no <heard_as>');
   });
 
+  it('makes the local voice agent confirm a changing instruction it only partly understood', () => {
+    const prompt = buildLocalVoiceAgentSystemPrompt();
+    expect(prompt).toContain('read back the exact message you would send and ask for a yes');
+  });
+
   it('prioritizes discovery and hot-path tools in the ElevenLabs prompt instead of inlining the full catalog', () => {
     const prompt = buildElevenLabsVoiceAgentPrompt({
       initialConversationContextPlaceholder: '{{initialConversationContext}}',

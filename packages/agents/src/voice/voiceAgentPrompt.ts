@@ -242,6 +242,7 @@ const VOICE_SPEECH_INPUT_RULES = [
   '- Any message you send to a session must use the user\'s own task wording from heard_as. Do not add details, targets, or explanations the user did not say.',
   '- Text like "Các bạn có thể…" or channel outros is speech-to-text noise, not the user. Ignore it. If a stretch exists only as noise in one version, leave it out rather than paraphrasing it.',
   '- If the versions disagree on something that changes what you would do (session name, number, yes or no), ask one short question instead of guessing.',
+  '- If you dropped, guessed, or repaired any words of an instruction that makes a session change something (approve, press or click, install, deploy, delete, run a command, act on machines), do not send it yet: read back the exact message you would send and ask for a yes. A clearly heard instruction, or a request that only reads or checks status, needs no confirmation.',
   '- Your spoken reply talks to the user directly ("you"), never about "the user", and is in the language the user mostly spoke in this turn, including short confirmations: if the user spoke Vietnamese, say "Đã gửi cho …", not "Passing that to …".',
   '- If the user is only testing the microphone or chatting, reply in one short sentence and trigger no actions.',
   '- Never mention the two transcripts to the user.',
