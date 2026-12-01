@@ -11,7 +11,7 @@ import { MissingGeminiApiKeyError, MissingSttBaseUrlError, transcribeRecordedAud
 import { resolveSttFailureCode } from '@/voice/input/sttRequestError';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { resolveBoundTargetSessionId, supportsDaemonVoiceAgentTargetSession } from '@/voice/agent/voiceAgentRunState';
-import { installAutoBargeIn } from '@/voice/input/autoBargeIn';
+import { installAutoBargeIn, type BargeInMonitor } from '@/voice/input/autoBargeIn';
 import { startBargeInMonitor } from '@/voice/input/bargeInMonitor';
 import { setWebPlaybackDucked } from '@/voice/output/webAudioContext';
 import { createWebPcmRecorder, isWebPcmRecordingSupported, type WebPcmRecorder } from '@/voice/input/webPcmRecorder';
@@ -73,6 +73,30 @@ let webHandsFreeSessionId: string | null = null;
 // the interrupted hands-free turn re-arming) captures through voice processing instead.
 const BARGE_IN_ECHO_CANCELLED_CAPTURE_MS = 3_000;
 let lastBargeInAt = Number.NEGATIVE_INFINITY;
+// The barge-in monitor stays open after an interruption so the recording that replaces it can start with
+// the words already spoken. Whoever does not take it within the window closes it, so the mic never leaks.
+let bargeInHandoff: { monitor: BargeInMonitor; timer: ReturnType<typeof setTimeout> } | null = null;
+
+function releaseBargeInHandoff(): void {
+  const handoff = bargeInHandoff;
+  if (!handoff) return;
+  bargeInHandoff = null;
+  clearTimeout(handoff.timer);
+  handoff.monitor.stop();
+}
+
+function adoptBargeInHandoff(monitor: BargeInMonitor): void {
+  releaseBargeInHandoff();
+  bargeInHandoff = { monitor, timer: setTimeout(releaseBargeInHandoff, BARGE_IN_ECHO_CANCELLED_CAPTURE_MS) };
+}
+
+function takeBargeInHandoffAudio(): Float32Array | null {
+  const handoff = bargeInHandoff;
+  if (!handoff) return null;
+  const audio = handoff.monitor.takeAudio?.() ?? null;
+  releaseBargeInHandoff();
+  return audio && audio.length > 0 ? audio : null;
+}
 
 function clearWebHandsFreeSession(sessionId?: string): void {
   if (!sessionId || webHandsFreeSessionId === sessionId) webHandsFreeSessionId = null;
@@ -223,6 +247,10 @@ async function startRecording(sessionId: string): Promise<void> {
       await nextRecorder.stop?.();
       return;
     }
+    if ('prependAudio' in nextRecorder) {
+      const heard = takeBargeInHandoffAudio();
+      if (heard) nextRecorder.prependAudio(heard);
+    }
     nextRecorder.record();
     recorder = nextRecorder;
     recorderPhrases = phrases;
@@ -341,6 +369,7 @@ async function startLocalVoiceInput(sessionId: string, provider: ReturnType<type
 
 async function stopLocalVoiceInput(sessionId: string): Promise<void> {
   inputEpoch += 1;
+  releaseBargeInHandoff();
   // Disable endpointing before stopping recognition so discarded input cannot submit or re-arm.
   deviceSttController.clearHandsFreeSession(sessionId);
   sherpaSttController.clearHandsFreeSession(sessionId);
@@ -715,12 +744,16 @@ if (Platform.OS === 'web') {
       (globalThis as any).localStorage?.getItem?.('happier.voice.autoBargeIn') !== 'off',
     startMonitor: startBargeInMonitor,
     setDucked: setWebPlaybackDucked,
-    bargeIn: (sessionId) => fireAndForget(toggleLocalVoiceTurn(sessionId), { tag: 'localVoiceEngine.autoBargeIn' }),
+    bargeIn: (sessionId, monitor) => {
+      adoptBargeInHandoff(monitor);
+      fireAndForget(toggleLocalVoiceTurn(sessionId), { tag: 'localVoiceEngine.autoBargeIn' });
+    },
   });
 }
 
 export async function stopLocalVoiceSession(): Promise<void> {
   inputEpoch += 1;
+  releaseBargeInHandoff();
   const current = getLocalVoiceState();
   if (!current.sessionId) return;
 

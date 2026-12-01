@@ -163,6 +163,26 @@ describe('webPcmRecorder', () => {
     expect(peak / 32_767).toBeGreaterThan(0.15);
   });
 
+  it('puts handed-over audio in front of the recording and its phrases', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const phrases: Float32Array[] = [];
+    const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000, onPhrase: (samples) => phrases.push(samples) });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    const speech = (n: number) => Array.from({ length: n }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 300 * i) / 16_000));
+    recorder.prependAudio(Float32Array.from(speech(16_000)));
+    recorder.record();
+    await fake.emitFrame(speech(16_000));
+    await fake.emitFrame(Array.from({ length: 8_000 }, () => 0));
+
+    await recorder.stop();
+
+    const blob = fake.createObjectURL.mock.calls[0]![0] as Blob;
+    expect((blob.size - 44) / 2).toBeGreaterThanOrEqual(32_000);
+    expect(phrases.reduce((n, p) => n + p.length, 0)).toBeGreaterThanOrEqual(30_000);
+  });
+
   it('keeps quiet raw-mic speech instead of compacting it away as silence', async () => {
     const fake = installFakeAudio({ sampleRate: 16_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });

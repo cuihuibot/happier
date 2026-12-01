@@ -12,7 +12,21 @@ import {
 
 const webPcm = vi.hoisted(() => ({
     supported: false,
-    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null; options?: any }>,
+    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null; options?: any; prepended: Float32Array | null }>,
+}));
+
+const bargeInMonitors = vi.hoisted(() => [] as Array<{ handlers: any; stop: any; takeAudio: any }>);
+
+vi.mock('@/voice/input/bargeInMonitor', () => ({
+    startBargeInMonitor: (handlers: any) => {
+        const monitor = {
+            handlers,
+            stop: vi.fn(),
+            takeAudio: vi.fn(() => new Float32Array([0.1, 0.2, 0.3])),
+        };
+        bargeInMonitors.push(monitor);
+        return monitor;
+    },
 }));
 
 vi.mock('@/voice/input/webPcmRecorder', () => ({
@@ -24,6 +38,8 @@ vi.mock('@/voice/input/webPcmRecorder', () => ({
             recording: false,
             stopped: false,
             uri: null as string | null,
+            prepended: null as Float32Array | null,
+            prependAudio(samples: Float32Array) { recorder.prepended = samples; },
             async prepareToRecordAsync() { recorder.prepared = true; },
             record() { recorder.recording = true; },
             async stop() { recorder.stopped = true; recorder.uri = 'blob:pcm-wav'; },
@@ -175,6 +191,91 @@ describe('local voice engine recording lifecycle', () => {
             webPcm.supported = false;
         }
     });
+
+    async function speakReplyOverWebRecorder(opts: { handsFree?: boolean } = {}) {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        bargeInMonitors.length = 0;
+        const storage = await getStorage();
+        const settings = storage.getState().settings;
+        const adapter = settings.voice.adapters.local_conversation;
+        storage.__setState({
+            settings: {
+                ...settings,
+                voice: {
+                    ...settings.voice,
+                    adapters: {
+                        ...settings.voice.adapters,
+                        local_conversation: {
+                            ...adapter,
+                            ...(opts.handsFree ? { handsFree: { ...adapter.handsFree, enabled: true } } : {}),
+                            tts: { ...adapter.tts, autoSpeakReplies: true, provider: 'device', bargeInEnabled: true },
+                        },
+                    },
+                },
+            },
+        });
+        (globalThis.fetch as any).mockImplementation(async (url: string) =>
+            String(url).startsWith('blob:')
+                ? { blob: async () => new Blob([], { type: 'audio/wav' }) }
+                : { ok: true, json: async () => ({ text: 'first turn' }) });
+        const onStoppedRef: { current: (() => void) | undefined } = { current: undefined };
+        expoSpeechSpeak.mockImplementation((_text: string, o: any) => {
+            onStoppedRef.current = typeof o?.onStopped === 'function' ? o.onStopped : undefined;
+        });
+        expoSpeechStop.mockImplementation(() => onStoppedRef.current?.());
+        submitMessage.mockImplementationOnce(() => {
+            storage.__setState({
+                sessionMessages: {
+                    s1: { messages: [{ id: 'm1', kind: 'agent-text', text: 'Hi there', createdAt: Date.now() + 60_000 }] },
+                },
+            });
+            storage.__notify();
+        });
+        const engine = await import('./localVoiceEngine');
+        await engine.toggleLocalVoiceTurn('s1');
+        if (opts.handsFree) webPcm.created[0]!.options.endpointing.onEndpoint();
+        const sendTurn = opts.handsFree ? Promise.resolve() : engine.toggleLocalVoiceTurn('s1');
+        await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('speaking'));
+        await vi.waitFor(() => expect(bargeInMonitors).toHaveLength(1));
+        return { engine, sendTurn, storage };
+    }
+
+    it('starts an interrupted turn with the audio the barge-in monitor already heard', async () => {
+        try {
+            const { engine, sendTurn } = await speakReplyOverWebRecorder({ handsFree: true });
+            const monitor = bargeInMonitors[0]!;
+            monitor.handlers.onBargeIn();
+            await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('recording'));
+            await vi.waitFor(() => expect(monitor.stop).toHaveBeenCalled());
+            await sendTurn;
+
+            const live = webPcm.created.filter((r) => r.recording && !r.stopped);
+            expect(live).toHaveLength(1);
+            expect(Array.from(live[0]!.prepended ?? [])).toEqual([
+                expect.closeTo(0.1, 5), expect.closeTo(0.2, 5), expect.closeTo(0.3, 5),
+            ]);
+            await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('closes a handed-over barge-in monitor when no recording claims it', async () => {
+        try {
+            const { engine, storage } = await speakReplyOverWebRecorder();
+            const monitor = bargeInMonitors[0]!;
+            storage.__setState({ realtimeStatus: 'connected' });
+            monitor.handlers.onBargeIn();
+            await vi.waitFor(() => expect(monitor.stop).toHaveBeenCalled(), { timeout: 5_000 });
+            expect(monitor.takeAudio).not.toHaveBeenCalled();
+            storage.__setState({ realtimeStatus: 'disconnected' });
+            await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    }, 10_000);
 
     it('rejects an agent-mode target without local voice control before opening the microphone', async () => {
         webPcm.created.length = 0;

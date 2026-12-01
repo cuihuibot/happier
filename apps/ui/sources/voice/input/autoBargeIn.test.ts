@@ -48,12 +48,14 @@ describe('installAutoBargeIn', () => {
     expect(duck).toHaveBeenLastCalledWith(false);
   });
 
-  it('stops listening and interrupts the speaking session on barge-in', () => {
-    const { set, monitors, bargeIn } = setup();
+  it('interrupts the speaking session and hands it the still-open monitor so the first words are kept', () => {
+    const { set, monitors, bargeIn, duck } = setup();
     set('speaking', 's7');
     monitors[0]!.handlers.onBargeIn();
-    expect(monitors[0]!.stop).toHaveBeenCalled();
-    expect(bargeIn).toHaveBeenCalledWith('s7');
+    expect(bargeIn).toHaveBeenCalledWith('s7', monitors[0]);
+    expect(duck).toHaveBeenLastCalledWith(false);
+    set('idle');
+    expect(monitors[0]!.stop).not.toHaveBeenCalled();
   });
 
   it('does nothing when barge-in is disabled', () => {

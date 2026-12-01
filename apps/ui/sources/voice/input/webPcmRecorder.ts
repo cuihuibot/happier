@@ -10,6 +10,7 @@ const PROCESSOR_BUFFER_SIZE = 4096;
 export type WebPcmRecorder = {
   readonly uri: string | null;
   prepareToRecordAsync(): Promise<void>;
+  prependAudio(samples: Float32Array): void;
   record(): void;
   stop(): Promise<void>;
 };
@@ -56,6 +57,7 @@ export function createWebPcmRecorder(opts?: Readonly<{
   let recording = false;
   let released = false;
   let uri: string | null = null;
+  let leadIn: Float32Array | null = null;
   const chunks: Float32Array[] = [];
 
   const release = async () => {
@@ -139,13 +141,21 @@ export function createWebPcmRecorder(opts?: Readonly<{
       }
     },
 
+    /** 16 kHz audio heard before this recorder opened (a barge-in hand-off); call before record(). */
+    prependAudio(samples: Float32Array) {
+      if (released || recording || samples.length === 0) return;
+      leadIn = samples;
+      endpointDetector?.push(samples, STT_SAMPLE_RATE);
+      phraseCutter?.push(samples);
+    },
+
     record() {
       if (!released) recording = true;
     },
 
     async stop() {
       const sampleRate = context?.sampleRate ?? STT_SAMPLE_RATE;
-      const hadRecording = recording || chunks.length > 0;
+      const hadRecording = recording || chunks.length > 0 || leadIn !== null;
       await release();
       if (!hadRecording) return;
       phraseCutter?.finish();
@@ -161,7 +171,9 @@ export function createWebPcmRecorder(opts?: Readonly<{
       // Browser auto-gain is off (raw capture), so level the audio first: compaction's speech thresholds are
       // tuned for auto-gained levels and would otherwise discard quiet speech as silence. Rumble goes first so it
       // does not set the peak the gain is computed from.
-      const resampled = resampleLinear(samples, sampleRate, STT_SAMPLE_RATE);
+      const recorded = resampleLinear(samples, sampleRate, STT_SAMPLE_RATE);
+      const resampled = leadIn ? concatSamples(leadIn, recorded) : recorded;
+      leadIn = null;
       const speech = compactSilence(normalizePeak(highPassRumble(resampled, STT_SAMPLE_RATE)), STT_SAMPLE_RATE);
       // Nothing to transcribe: leaving uri null skips STT instead of letting Whisper hallucinate over silence.
       if (speech.length === 0) return;
@@ -169,4 +181,11 @@ export function createWebPcmRecorder(opts?: Readonly<{
       uri = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
     },
   };
+}
+
+function concatSamples(a: Float32Array, b: Float32Array): Float32Array {
+  const out = new Float32Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
 }
