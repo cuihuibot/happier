@@ -9,7 +9,8 @@ import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 const trackPermissionResponse = vi.fn();
 const sendMessage = vi.fn();
 const ensureSessionVisibleForMessageRoute = vi.fn();
-const refreshSessionMessages = vi.fn();
+const refreshSessionMessages = vi.fn(async (_sessionId: string) => {});
+const loadOlderMessages = vi.fn(async (_sessionId: string) => ({ loaded: 0, hasMore: false, status: 'no_more' as const }));
 const getSessionEncryption = vi.fn<(sessionId: string) => unknown>((_sessionId) => ({}));
 const executionRunStart = vi.fn();
 const executionRunList = vi.fn();
@@ -207,6 +208,7 @@ vi.mock('@/sync/sync', () => ({
     ensureSessionVisibleForMessageRoute: (sessionId: string, options?: { forceRefresh?: boolean }) =>
       ensureSessionVisibleForMessageRoute(sessionId, options),
     refreshSessionMessages: (sessionId: string) => refreshSessionMessages(sessionId),
+    loadOlderMessages: (sessionId: string) => loadOlderMessages(sessionId),
     encryption: {
       getSessionEncryption: (sessionId: string) => getSessionEncryption(sessionId),
     },
