@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { patchLocalVoiceState } from './localVoiceState';
 import {
+    enqueuePendingMessage,
     expoSpeechSpeak,
     expoSpeechStop,
     getStorage,
@@ -343,6 +345,99 @@ describe('local voice engine recording lifecycle', () => {
             await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('recording'));
             expect(webPcm.created.filter((r) => r.recording && !r.stopped)).toHaveLength(1);
             await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    async function listenHandsFreeInAgentMode(networkTimeoutMs = 15_000) {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        const storage = await getStorage();
+        const settings = storage.getState().settings;
+        const adapter = settings.voice.adapters.local_conversation;
+        storage.__setState({
+            settings: {
+                ...settings,
+                voice: {
+                    ...settings.voice,
+                    adapters: {
+                        ...settings.voice.adapters,
+                        local_conversation: {
+                            ...adapter,
+                            conversationMode: 'agent',
+                            networkTimeoutMs,
+                            handsFree: { ...adapter.handsFree, enabled: true },
+                            agent: { ...adapter.agent, backend: 'daemon' },
+                        },
+                    },
+                },
+            },
+            sessions: { s1: { id: 's1', active: true, presence: 'online', metadata: { flavor: 'claude' } } },
+        });
+        // The queue already delivers this update elsewhere, so sending returns before its reply is spoken.
+        enqueuePendingMessage.mockImplementationOnce(async (_s: string, _t: string, _d: unknown, _m: unknown, options: { localId?: string }) => ({
+            localId: String(options?.localId ?? ''),
+            settled: true,
+        }));
+        const engine = await import('./localVoiceEngine');
+        await engine.toggleLocalVoiceTurn('s1');
+        expect(engine.canSpeakLocalVoiceUpdateNow()).toBe(true);
+        return engine;
+    }
+
+    const liveRecorders = () => webPcm.created.filter((r) => r.recording && !r.stopped);
+
+    it('listens again only after a queued update reply has finished speaking', async () => {
+        try {
+            const engine = await listenHandsFreeInAgentMode();
+            const updating = engine.sendLocalVoiceAgentTextUpdate('s1', 'Docs site finished.');
+            await vi.waitFor(() => expect(webPcm.created[0]!.stopped).toBe(true));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(liveRecorders()).toHaveLength(0);
+
+            patchLocalVoiceState({ status: 'sending' });
+            patchLocalVoiceState({ status: 'speaking' });
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(liveRecorders()).toHaveLength(0);
+
+            patchLocalVoiceState({ status: 'idle' });
+            await updating;
+            await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('recording'));
+            expect(liveRecorders()).toHaveLength(1);
+            await engine.stopLocalVoiceSession();
+            expect(liveRecorders()).toHaveLength(0);
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('listens again when a queued update never produces a reply', async () => {
+        try {
+            const engine = await listenHandsFreeInAgentMode(50);
+            await engine.sendLocalVoiceAgentTextUpdate('s1', 'Docs site finished.');
+
+            await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('recording'));
+            expect(liveRecorders()).toHaveLength(1);
+            await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('leaves the mic to the user when they start talking before a queued update reply', async () => {
+        try {
+            const engine = await listenHandsFreeInAgentMode(50);
+            const updating = engine.sendLocalVoiceAgentTextUpdate('s1', 'Docs site finished.');
+            await vi.waitFor(() => expect(webPcm.created[0]!.stopped).toBe(true));
+            await engine.toggleLocalVoiceTurn('s1');
+            await updating;
+            await new Promise((resolve) => setTimeout(resolve, 80));
+
+            expect(liveRecorders()).toHaveLength(1);
+            await engine.stopLocalVoiceSession();
+            expect(liveRecorders()).toHaveLength(0);
         } finally {
             webPcm.supported = false;
         }

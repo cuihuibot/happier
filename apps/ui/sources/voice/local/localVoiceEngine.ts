@@ -513,25 +513,68 @@ export async function sendLocalVoiceAgentTextUpdate(sessionId: string, update: s
   }
   // Close the waiting mic so the spoken update is not recorded as the user's next turn, then listen again.
   const listeningSessionId = getLocalVoiceState().sessionId!;
-  const speaking = (async () => {
-    const waitingRecorder = recorder!;
-    recorder = null;
-    recorderPhrases = null;
-    inputEpoch += 1;
-    await trackInputShutdown(waitingRecorder.stop()).catch(() => {});
-    if (Platform.OS === 'web' && waitingRecorder.uri?.startsWith('blob:')) URL.revokeObjectURL(waitingRecorder.uri);
-    patchLocalVoiceState({ status: 'idle', sessionId: listeningSessionId, error: null });
-    await speakLocalVoiceAgentTextUpdate(sessionId, text);
-    const state = getLocalVoiceState();
-    if (state.status === 'idle' && state.sessionId === listeningSessionId && !state.error) {
-      await rearmWebHandsFree(listeningSessionId);
-    }
-  })();
-  const tracked: Promise<void> = speaking.finally(() => {
-    if (inFlight === tracked) inFlight = null;
+  // Sending can return once the update is queued, before its reply is spoken; follow the reply itself.
+  let replyStarted = false;
+  const stopWatchingReply = subscribeLocalVoiceState(() => {
+    const { status } = getLocalVoiceState();
+    if (status === 'sending' || status === 'speaking') replyStarted = true;
   });
-  inFlight = tracked;
-  await tracked;
+  try {
+    const pausing = (async () => {
+      const waitingRecorder = recorder!;
+      recorder = null;
+      recorderPhrases = null;
+      inputEpoch += 1;
+      await trackInputShutdown(waitingRecorder.stop()).catch(() => {});
+      if (Platform.OS === 'web' && waitingRecorder.uri?.startsWith('blob:')) URL.revokeObjectURL(waitingRecorder.uri);
+      patchLocalVoiceState({ status: 'idle', sessionId: listeningSessionId, error: null });
+      await speakLocalVoiceAgentTextUpdate(sessionId, text);
+    })();
+    const tracked: Promise<void> = pausing.finally(() => {
+      if (inFlight === tracked) inFlight = null;
+    });
+    inFlight = tracked;
+    await tracked;
+
+    const { config } = resolveLocalVoiceAdapterSettings(storage.getState().settings as any);
+    const replyStartTimeoutMs = resolveVoiceNetworkTimeoutMs(config?.networkTimeoutMs, 15_000);
+    if (!(await waitForUpdateReplyToFinish(() => replyStarted, replyStartTimeoutMs))) return;
+  } finally {
+    stopWatchingReply();
+  }
+  if (!recorder && !inFlight && !inputStartup) await rearmWebHandsFree(listeningSessionId);
+}
+
+/**
+ * Resolves true once the update's reply has finished, or when no reply starts within the voice network
+ * timeout. Resolves false when voice stops or someone else opens the mic first (a tap or a barge-in).
+ */
+function waitForUpdateReplyToFinish(replyStarted: () => boolean, replyStartTimeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let unsubscribe: (() => void) | null = null;
+    const settle = (value: boolean) => {
+      if (settled) return;
+      settled = true;
+      unsubscribe?.();
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    const check = () => {
+      const state = getLocalVoiceState();
+      if (!state.sessionId || state.status === 'recording') return settle(false);
+      if (replyStarted() && (state.status === 'idle' || state.status === 'error')) settle(state.status === 'idle' && !state.error);
+    };
+    unsubscribe = subscribeLocalVoiceState(check);
+    timer = setTimeout(() => {
+      timer = null;
+      if (replyStarted()) return;
+      const state = getLocalVoiceState();
+      settle(Boolean(state.sessionId) && state.status === 'idle');
+    }, replyStartTimeoutMs);
+    check();
+  });
 }
 
 async function speakLocalVoiceAgentTextUpdate(sessionId: string, text: string): Promise<void> {
