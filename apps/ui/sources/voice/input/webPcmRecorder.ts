@@ -56,7 +56,11 @@ export function createWebPcmRecorder(opts?: Readonly<{
         ...(opts.endpointing.loadVadModel ? { loadModel: opts.endpointing.loadVadModel } : {}),
       })
     : null;
-  const phraseCutter = opts?.onPhrase ? createPhraseCutter({ onPhrase: opts.onPhrase }) : null;
+  const onPhrase = opts?.onPhrase;
+  // Hands-free hears background sound while it waits; only phrases after the user starts speaking are theirs.
+  const phraseCutter = onPhrase
+    ? createPhraseCutter({ onPhrase: (samples) => { if (!endpointDetector || endpointDetector.heardSpeech()) onPhrase(samples); } })
+    : null;
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;
   let source: MediaStreamAudioSourceNode | null = null;

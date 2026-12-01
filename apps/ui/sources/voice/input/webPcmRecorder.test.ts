@@ -259,6 +259,36 @@ describe('webPcmRecorder', () => {
     await recorder.stop();
   });
 
+  it.each([
+    { label: 'skips noise phrases before hands-free hears speech', speechProbability: 0.05, expected: 0 },
+    { label: 'keeps phrases once hands-free hears speech', speechProbability: 0.95, expected: 1 },
+  ])('$label', async ({ speechProbability, expected }) => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const phrases: Float32Array[] = [];
+    const recorder = createWebPcmRecorder({
+      firstFrameTimeoutMs: 5_000,
+      onPhrase: (samples) => phrases.push(samples),
+      endpointing: {
+        policy: { silenceMs: 800, minSpeechMs: 200 },
+        onEndpoint: () => {},
+        loadVadModel: async () => ({ process: async () => speechProbability }),
+      },
+    });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    recorder.record();
+    const loud = Array.from({ length: 4_000 }, (_, i) => 0.25 * Math.sin((2 * Math.PI * 300 * i) / 16_000));
+    await fake.emitFrame(new Array(4_800).fill(0));
+    for (let i = 0; i < 6; i += 1) await fake.emitFrame(loud); // 1.5 s of sound
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await fake.emitFrame(new Array(8_000).fill(0)); // pause long enough to cut a phrase
+
+    await recorder.stop();
+
+    expect(phrases).toHaveLength(expected);
+  });
+
   it('treats push-to-talk and handed-over barge-in audio as speech', async () => {
     installFakeAudio({ sampleRate: 16_000 });
     expect(createWebPcmRecorder().heardSpeech()).toBe(true);
