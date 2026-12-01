@@ -36,6 +36,8 @@ export type LocalVoiceAgentToolResultEntry = Readonly<{
 const FOLLOW_UP_RESULT_MAX_ITEMS = 10;
 const FOLLOW_UP_RESULT_MAX_STRING_LENGTH = 160;
 const FOLLOW_UP_RESULT_OMITTED_KEYS = new Set(['uiConnectedService', 'flavorAliases']);
+// These tools exist to show the agent what a session said; their own limit and cursor bound the payload.
+const FOLLOW_UP_FULL_CONTENT_TOOL_NAMES = new Set(['getSessionBrief', 'getSessionTranscript']);
 
 function compactToolResultValue(value: unknown): unknown {
   if (value == null) return value;
@@ -125,7 +127,7 @@ function compactToolResultsForFollowUp(toolResults: ReadonlyArray<LocalVoiceAgen
       t: entry.t,
       args: compactToolResultValue(entry.args),
       result: (() => {
-        const compacted = compactToolResultValue(entry.result);
+        const compacted = FOLLOW_UP_FULL_CONTENT_TOOL_NAMES.has(entry.t) ? entry.result : compactToolResultValue(entry.result);
         if (!humanSummary) {
           return compacted;
         }

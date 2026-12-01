@@ -243,6 +243,7 @@ vi.mock('@/sync/sync', () => ({
         enqueuePendingMessage,
         ensureSessionVisibleForMessageRoute: vi.fn(async () => {}),
         refreshSessionMessages: vi.fn(async () => {}),
+        loadOlderMessages: vi.fn(async () => ({ loaded: 0, hasMore: false, status: 'no_more' })),
         patchSessionMetadataWithRetry: async (sessionId: string, patch: (metadata: any) => any) => {
             (patchSessionMetadataWithRetry as any)(sessionId, patch);
             const { storage } = await import('@/sync/domains/state/storage');
