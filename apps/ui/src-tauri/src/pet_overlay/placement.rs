@@ -214,9 +214,67 @@ pub(crate) fn resolve_pet_overlay_parking_position(monitor: Rect) -> DesktopPetO
     }
 }
 
+/// The monitor minus the Dock, menu bar or taskbar; falls back to the monitor when the areas do not overlap.
+pub(crate) fn constrain_pet_overlay_rect_to_usable_area(
+    monitor: Rect,
+    usable: Option<Rect>,
+) -> Rect {
+    let Some(usable) = usable else {
+        return monitor;
+    };
+    let left = monitor.x.max(usable.x);
+    let top = monitor.y.max(usable.y);
+    let right = (monitor.x + monitor.width).min(usable.x + usable.width);
+    let bottom = (monitor.y + monitor.height).min(usable.y + usable.height);
+    if right - left < 1.0 || bottom - top < 1.0 {
+        return monitor;
+    }
+    Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usable_area_keeps_the_overlay_clear_of_the_dock_and_menu_bar() {
+        let monitor = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        let usable = Rect {
+            x: 0.0,
+            y: 33.0,
+            width: 1512.0,
+            height: 869.0,
+        };
+
+        assert_eq!(
+            constrain_pet_overlay_rect_to_usable_area(monitor, Some(usable)),
+            usable
+        );
+        assert_eq!(
+            constrain_pet_overlay_rect_to_usable_area(monitor, None),
+            monitor
+        );
+        let elsewhere = Rect {
+            x: 2000.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(
+            constrain_pet_overlay_rect_to_usable_area(monitor, Some(elsewhere)),
+            monitor
+        );
+    }
 
     #[test]
     fn placement_clamps_drag_offset_to_visible_monitor_bounds() {

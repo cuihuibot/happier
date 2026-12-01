@@ -27,9 +27,10 @@ use self::native_mouse::{
     DesktopPetOverlayNativeMousePoint, DesktopPetOverlayNativeWindowFrame,
 };
 use self::placement::{
-    normalize_pet_overlay_drag_offset, resolve_pet_overlay_monitor_for_position,
-    resolve_pet_overlay_offset_from_position, resolve_pet_overlay_placement,
-    DesktopPetOverlayMonitorRect, DesktopPetOverlayPosition, Rect, Size,
+    constrain_pet_overlay_rect_to_usable_area, normalize_pet_overlay_drag_offset,
+    resolve_pet_overlay_monitor_for_position, resolve_pet_overlay_offset_from_position,
+    resolve_pet_overlay_placement, DesktopPetOverlayMonitorRect, DesktopPetOverlayPosition, Rect,
+    Size,
 };
 use self::storage::{
     clear_persisted_drag_offset_path, persist_drag_offset_to_path, read_persisted_drag_offset,
@@ -38,8 +39,8 @@ use self::storage::{
 use self::window_lifecycle::{
     ensure_pet_overlay_window, park_pet_overlay_window_offscreen,
     resolve_pet_overlay_available_monitor_rects, resolve_pet_overlay_ignore_cursor_events,
-    resolve_pet_overlay_monitor_rect_with_id, set_pet_overlay_window_frame,
-    show_pet_overlay_window_if_hidden,
+    resolve_pet_overlay_monitor_rect_with_id, resolve_pet_overlay_usable_area_for_monitor,
+    set_pet_overlay_window_frame, show_pet_overlay_window_if_hidden,
 };
 
 pub(crate) const PET_OVERLAY_WINDOW_LABEL: &str = "pet_overlay";
@@ -1185,7 +1186,15 @@ fn apply_desktop_pet_overlay_payload<R: Runtime>(
     let window = ensure_pet_overlay_window(app, payload.policy.always_on_top)?;
     let target_monitor =
         resolve_pet_overlay_monitor_rect_with_id(app, &window, drag_offset.monitor_id.as_deref());
-    let monitor = target_monitor.rect;
+    // The voice bar is a strip at the screen edge; keep it out from under the Dock or taskbar.
+    let monitor = if payload.voice_bar.is_some() {
+        constrain_pet_overlay_rect_to_usable_area(
+            target_monitor.rect,
+            resolve_pet_overlay_usable_area_for_monitor(app, &window, &target_monitor.id),
+        )
+    } else {
+        target_monitor.rect
+    };
     let normalized_drag_offset = if let Some(metrics) = element_metrics {
         let layout =
             resolve_desktop_pet_overlay_measured_layout(DesktopPetOverlayMeasuredLayoutInput {

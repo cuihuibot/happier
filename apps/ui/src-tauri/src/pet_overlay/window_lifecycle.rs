@@ -142,6 +142,34 @@ pub(crate) fn resolve_pet_overlay_available_monitor_rects<R: Runtime>(
         .collect()
 }
 
+/// The logical usable area (without Dock, menu bar or taskbar) of the monitor with this id.
+pub(crate) fn resolve_pet_overlay_usable_area_for_monitor<R: Runtime>(
+    app: &AppHandle<R>,
+    overlay_window: &WebviewWindow<R>,
+    monitor_id: &str,
+) -> Option<Rect> {
+    let overlay_scale_factor = overlay_window.scale_factor().unwrap_or(1.0).max(0.000_1);
+    let monitors = overlay_window
+        .available_monitors()
+        .or_else(|_| app.available_monitors())
+        .unwrap_or_default();
+    let monitor = monitors
+        .iter()
+        .find(|monitor| resolve_pet_overlay_monitor_id(monitor) == monitor_id)?;
+    let scale_factor = if monitor.scale_factor().is_finite() && monitor.scale_factor() > 0.000_1 {
+        monitor.scale_factor()
+    } else {
+        overlay_scale_factor
+    };
+    let area = monitor.work_area();
+    Some(Rect {
+        x: area.position.x as f64 / scale_factor,
+        y: area.position.y as f64 / scale_factor,
+        width: area.size.width as f64 / scale_factor,
+        height: area.size.height as f64 / scale_factor,
+    })
+}
+
 pub(crate) fn resolve_pet_overlay_monitor_rect_with_id<R: Runtime>(
     app: &AppHandle<R>,
     overlay_window: &WebviewWindow<R>,

@@ -18,6 +18,21 @@ vi.mock('@/sync/domains/state/storage', () => ({
   useSetting: (key: string) => (key === 'voice' ? { providerId: state.providerId } : null),
 }));
 vi.mock('@/voice/session/voiceSession', () => ({ useVoiceSessionSnapshot: () => state.snapshot }));
+const nativeWindow = vi.hoisted(() => ({
+  tauri: false,
+  focused: true,
+  focusListener: null as ((event: { payload: boolean }) => void) | null,
+}));
+vi.mock('@/utils/platform/tauri', () => ({ isTauriDesktop: () => nativeWindow.tauri }));
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    isFocused: async () => nativeWindow.focused,
+    onFocusChanged: async (handler: (event: { payload: boolean }) => void) => {
+      nativeWindow.focusListener = handler;
+      return () => { nativeWindow.focusListener = null; };
+    },
+  }),
+}));
 
 type Bar = Readonly<{ visible: boolean; model: Record<string, unknown> | null }>;
 
@@ -36,6 +51,9 @@ describe('useDesktopVoiceBar', () => {
   afterEach(async () => {
     state.providerId = 'local_conversation';
     state.feature = true;
+    nativeWindow.tauri = false;
+    nativeWindow.focused = true;
+    nativeWindow.focusListener = null;
     const { useVoiceActivityStore } = await import('@/voice/activity/voiceActivityStore');
     useVoiceActivityStore.getState().clearSession('voice-1');
     const { setDesktopVoiceShortcutAccelerator } = await import('./useDesktopVoiceBar');
@@ -65,6 +83,19 @@ describe('useDesktopVoiceBar', () => {
     hasFocus.mockReturnValue(false);
     await act(async () => { window.dispatchEvent(new Event('blur')); });
     expect(bar.current?.visible).toBe(true);
+  });
+
+  it('trusts the desktop window focus when the webview still reports focus', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    nativeWindow.tauri = true;
+    nativeWindow.focused = false;
+
+    const bar = await renderBar();
+    await act(async () => { await Promise.resolve(); });
+    expect(bar.current?.visible).toBe(true);
+
+    await act(async () => { nativeWindow.focusListener?.({ payload: true }); });
+    expect(bar.current?.visible).toBe(false);
   });
 
   it('stays hidden while voice is off', async () => {

@@ -1,8 +1,10 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import * as React from 'react';
 import { create } from 'zustand';
 
 import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
 import { useSetting } from '@/sync/domains/state/storage';
+import { isTauriDesktop } from '@/utils/platform/tauri';
 import type { VoiceActivityEvent } from '@/voice/activity/voiceActivityEvents';
 import { useVoiceActivityStore } from '@/voice/activity/voiceActivityStore';
 import { useVoiceSessionSnapshot } from '@/voice/session/voiceSession';
@@ -31,10 +33,34 @@ function readWindowFocused(): boolean {
   return typeof document === 'undefined' || document.hasFocus();
 }
 
+/** The desktop window's own focus events are authoritative; the webview can miss a blur during startup. */
+function useNativeWindowFocus(setFocused: (focused: boolean) => void): void {
+  React.useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    const nativeWindow = getCurrentWindow();
+    void nativeWindow.isFocused().then((focused) => {
+      if (active) setFocused(focused);
+    }).catch(() => undefined);
+    void nativeWindow.onFocusChanged(({ payload }) => {
+      if (active) setFocused(payload);
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [setFocused]);
+}
+
 function useMainWindowFocused(): boolean {
   const [focused, setFocused] = React.useState(readWindowFocused);
+  useNativeWindowFocus(setFocused);
   React.useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || isTauriDesktop()) return;
     const update = () => setFocused(readWindowFocused());
     window.addEventListener('focus', update);
     window.addEventListener('blur', update);
