@@ -13,6 +13,8 @@ export type WebPcmRecorder = {
   prependAudio(samples: Float32Array): void;
   record(): void;
   stop(): Promise<void>;
+  /** Hands-free: whether the user has started speaking in this recording. */
+  heardSpeech(): boolean;
 };
 
 const IDLE_KEEP_SECONDS = 3;
@@ -165,6 +167,10 @@ export function createWebPcmRecorder(opts?: Readonly<{
 
     record() {
       if (!released) recording = true;
+    },
+
+    heardSpeech() {
+      return leadIn !== null || (endpointDetector ? endpointDetector.heardSpeech() : true);
     },
 
     async stop() {

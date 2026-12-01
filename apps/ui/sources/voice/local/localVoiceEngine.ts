@@ -125,6 +125,20 @@ async function rearmWebHandsFree(sessionId: string): Promise<void> {
   await startLocalVoiceInput(sessionId, resolveLocalSttProvider(storage.getState().settings as any));
 }
 
+/** Hands-free has the mic open but has not heard the user start talking. */
+function isWebHandsFreeWaitingForSpeech(): boolean {
+  const state = getLocalVoiceState();
+  if (inFlight || inputStartup || state.status !== 'recording' || !state.sessionId) return false;
+  if (!isWebHandsFreeSession(state.sessionId)) return false;
+  return Boolean(recorder && 'heardSpeech' in recorder && !recorder.heardSpeech());
+}
+
+/** True when a session update can be spoken without cutting off the user or the assistant. */
+export function canSpeakLocalVoiceUpdateNow(): boolean {
+  const { status } = getLocalVoiceState();
+  return status === 'idle' || status === 'error' || isWebHandsFreeWaitingForSpeech();
+}
+
 const deviceSttController = createDeviceSttController({
   setState: patchLocalVoiceState,
   getSettings: () => storage.getState().settings as any,
@@ -493,6 +507,34 @@ export async function sendLocalVoiceAgentTextUpdate(sessionId: string, update: s
   const text = update.trim();
   if (!text) return;
 
+  if (!isWebHandsFreeWaitingForSpeech()) {
+    await speakLocalVoiceAgentTextUpdate(sessionId, text);
+    return;
+  }
+  // Close the waiting mic so the spoken update is not recorded as the user's next turn, then listen again.
+  const listeningSessionId = getLocalVoiceState().sessionId!;
+  const speaking = (async () => {
+    const waitingRecorder = recorder!;
+    recorder = null;
+    recorderPhrases = null;
+    inputEpoch += 1;
+    await trackInputShutdown(waitingRecorder.stop()).catch(() => {});
+    if (Platform.OS === 'web' && waitingRecorder.uri?.startsWith('blob:')) URL.revokeObjectURL(waitingRecorder.uri);
+    patchLocalVoiceState({ status: 'idle', sessionId: listeningSessionId, error: null });
+    await speakLocalVoiceAgentTextUpdate(sessionId, text);
+    const state = getLocalVoiceState();
+    if (state.status === 'idle' && state.sessionId === listeningSessionId && !state.error) {
+      await rearmWebHandsFree(listeningSessionId);
+    }
+  })();
+  const tracked: Promise<void> = speaking.finally(() => {
+    if (inFlight === tracked) inFlight = null;
+  });
+  inFlight = tracked;
+  await tracked;
+}
+
+async function speakLocalVoiceAgentTextUpdate(sessionId: string, text: string): Promise<void> {
   const settings = storage.getState().settings as any;
   await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
     sendVoiceTextTurnImpl({

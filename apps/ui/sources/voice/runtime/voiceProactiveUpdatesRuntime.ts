@@ -1,6 +1,6 @@
 import { storage } from '@/sync/domains/state/storage';
 import { resolveActiveLocalVoiceAgentBinding } from '@/voice/context/resolveActiveLocalVoiceAgentBinding';
-import { getLocalVoiceState } from '@/voice/local/localVoiceState';
+import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 
 import {
@@ -41,8 +41,7 @@ function speak(text: string): void {
 }
 
 function isUserOrAssistantBusy(): boolean {
-  const { status } = getLocalVoiceState();
-  return status !== 'idle' && status !== 'error';
+  return !canSpeakLocalVoiceUpdateNow();
 }
 
 let announcer: VoiceProactiveAnnouncer | null = null;

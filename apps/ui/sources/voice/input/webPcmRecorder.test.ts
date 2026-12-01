@@ -240,6 +240,33 @@ describe('webPcmRecorder', () => {
     expect(fake.track.stop).toHaveBeenCalled();
     expect(fake.contexts[0].close).toHaveBeenCalled();
   });
+  it('reports whether hands-free capture has heard the user start speaking', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const model = { process: async (chunk: Float32Array) => (chunk.some((sample) => sample > 0.2) ? 0.95 : 0.05) };
+    const recorder = createWebPcmRecorder({
+      firstFrameTimeoutMs: 5_000,
+      endpointing: { policy: { silenceMs: 800, minSpeechMs: 200 }, onEndpoint: () => {}, loadVadModel: async () => model },
+    });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    recorder.record();
+    await fake.emitFrame(new Array(4_096).fill(0.001));
+    await vi.waitFor(() => expect(recorder.heardSpeech()).toBe(false));
+
+    await fake.emitFrame(new Array(4_096).fill(0.5));
+    await vi.waitFor(() => expect(recorder.heardSpeech()).toBe(true));
+    await recorder.stop();
+  });
+
+  it('treats push-to-talk and handed-over barge-in audio as speech', async () => {
+    installFakeAudio({ sampleRate: 16_000 });
+    expect(createWebPcmRecorder().heardSpeech()).toBe(true);
+    const handedOver = createWebPcmRecorder({ endpointing: { policy: { silenceMs: 800, minSpeechMs: 200 }, onEndpoint: () => {} } });
+    handedOver.prependAudio(new Float32Array([0.2]));
+    expect(handedOver.heardSpeech()).toBe(true);
+  });
+
   it('skips the upload when the recording holds no speech', async () => {
     const fake = installFakeAudio({ sampleRate: 48_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });

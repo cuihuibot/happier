@@ -12,7 +12,7 @@ import {
 
 const webPcm = vi.hoisted(() => ({
     supported: false,
-    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null; options?: any; prepended: Float32Array | null }>,
+    created: [] as Array<{ prepared: boolean; recording: boolean; stopped: boolean; uri: string | null; options?: any; prepended: Float32Array | null; heard: boolean }>,
 }));
 
 const bargeInMonitors = vi.hoisted(() => [] as Array<{ handlers: any; stop: any; takeAudio: any }>);
@@ -39,6 +39,8 @@ vi.mock('@/voice/input/webPcmRecorder', () => ({
             stopped: false,
             uri: null as string | null,
             prepended: null as Float32Array | null,
+            heard: false,
+            heardSpeech() { return recorder.heard; },
             prependAudio(samples: Float32Array) { recorder.prepended = samples; },
             async prepareToRecordAsync() { recorder.prepared = true; },
             record() { recorder.recording = true; },
@@ -285,6 +287,89 @@ describe('local voice engine recording lifecycle', () => {
             expect(Array.from(live[0]!.prepended ?? [])).toEqual([
                 expect.closeTo(0.1, 5), expect.closeTo(0.2, 5), expect.closeTo(0.3, 5),
             ]);
+            await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('speaks a session update while hands-free is only listening, with the mic closed, then listens again', async () => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        try {
+            const storage = await getStorage();
+            const settings = storage.getState().settings;
+            const adapter = settings.voice.adapters.local_conversation;
+            storage.__setState({
+                settings: {
+                    ...settings,
+                    voice: {
+                        ...settings.voice,
+                        adapters: {
+                            ...settings.voice.adapters,
+                            local_conversation: {
+                                ...adapter,
+                                handsFree: { ...adapter.handsFree, enabled: true },
+                                tts: { ...adapter.tts, autoSpeakReplies: true, provider: 'device', bargeInEnabled: true },
+                            },
+                        },
+                    },
+                },
+            });
+            const liveWhileSpeaking: number[] = [];
+            expoSpeechSpeak.mockImplementation((_text: string, opts: any) => {
+                liveWhileSpeaking.push(webPcm.created.filter((r) => r.recording && !r.stopped).length);
+                opts?.onDone?.();
+            });
+            submitMessage.mockImplementationOnce(() => {
+                storage.__setState({
+                    sessionMessages: {
+                        s1: { messages: [{ id: 'm1', kind: 'agent-text', text: 'Docs site finished.', createdAt: Date.now() + 60_000 }] },
+                    },
+                });
+                storage.__notify();
+            });
+
+            const engine = await import('./localVoiceEngine');
+            await engine.toggleLocalVoiceTurn('s1');
+            expect(engine.canSpeakLocalVoiceUpdateNow()).toBe(true);
+
+            await engine.sendLocalVoiceAgentTextUpdate('s1', 'Docs site finished.');
+
+            expect(liveWhileSpeaking).toEqual([0]);
+            expect(webPcm.created[0]!.stopped).toBe(true);
+            expect(globalThis.fetch).not.toHaveBeenCalled();
+            await vi.waitFor(() => expect(engine.getLocalVoiceState().status).toBe('recording'));
+            expect(webPcm.created.filter((r) => r.recording && !r.stopped)).toHaveLength(1);
+            await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it('holds a session update while the user is speaking into the hands-free mic', async () => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        try {
+            const storage = await getStorage();
+            const settings = storage.getState().settings;
+            const adapter = settings.voice.adapters.local_conversation;
+            storage.__setState({
+                settings: {
+                    ...settings,
+                    voice: {
+                        ...settings.voice,
+                        adapters: { ...settings.voice.adapters, local_conversation: { ...adapter, handsFree: { ...adapter.handsFree, enabled: true } } },
+                    },
+                },
+            });
+            const engine = await import('./localVoiceEngine');
+            await engine.toggleLocalVoiceTurn('s1');
+            webPcm.created[0]!.heard = true;
+
+            expect(engine.canSpeakLocalVoiceUpdateNow()).toBe(false);
             await engine.stopLocalVoiceSession();
         } finally {
             webPcm.supported = false;
