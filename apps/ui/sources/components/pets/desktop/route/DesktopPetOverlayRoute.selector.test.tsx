@@ -80,6 +80,7 @@ type TestDesktopPetOverlayWindowStatePayload = Readonly<{
     lastPlacementRecoveryCode: string | null;
     layout?: unknown;
     activity?: unknown;
+    voiceBar?: unknown;
 }>;
 const serverFetchMock = vi.hoisted(() => vi.fn());
 const machineRpcWithServerScopeMock = vi.hoisted(() => vi.fn());
@@ -89,6 +90,7 @@ const releaseDesktopPetOverlayDragVelocityMock = vi.hoisted(() => vi.fn());
 const endDesktopPetOverlayDragSessionMock = vi.hoisted(() => vi.fn());
 const showMainWindowFromDesktopPetOverlayMock = vi.hoisted(() => vi.fn());
 const syncDesktopPetOverlayElementMetricsMock = vi.hoisted(() => vi.fn());
+const requestDesktopVoiceToggleFromOverlayMock = vi.hoisted(() => vi.fn(async () => {}));
 const getDesktopPetOverlayWindowStateMock = vi.hoisted(() => vi.fn(async () => null));
 const listenDesktopPetOverlayWindowStateMock = vi.hoisted(() =>
     vi.fn(async (_handler: (payload: TestDesktopPetOverlayWindowStatePayload) => void) => () => {}),
@@ -178,6 +180,7 @@ vi.mock('@/components/pets/desktop/bridge/desktopPetOverlayBridge', async (impor
         endDesktopPetOverlayDragSession: endDesktopPetOverlayDragSessionMock,
         showMainWindowFromDesktopPetOverlay: showMainWindowFromDesktopPetOverlayMock,
         syncDesktopPetOverlayElementMetrics: syncDesktopPetOverlayElementMetricsMock,
+        requestDesktopVoiceToggleFromOverlay: requestDesktopVoiceToggleFromOverlayMock,
         getDesktopPetOverlayWindowState: getDesktopPetOverlayWindowStateMock,
         listenDesktopPetOverlayWindowState: listenDesktopPetOverlayWindowStateMock,
         listenDesktopPetOverlayNativeMouse: listenDesktopPetOverlayNativeMouseMock,
@@ -387,6 +390,7 @@ describe('DesktopPetOverlayRoute selectors', () => {
         endDesktopPetOverlayDragSessionMock.mockReset();
         showMainWindowFromDesktopPetOverlayMock.mockReset();
         syncDesktopPetOverlayElementMetricsMock.mockReset();
+        requestDesktopVoiceToggleFromOverlayMock.mockClear();
         getDesktopPetOverlayWindowStateMock.mockReset();
         getDesktopPetOverlayWindowStateMock.mockResolvedValue(null);
         listenDesktopPetOverlayWindowStateMock.mockReset();
@@ -459,6 +463,57 @@ describe('DesktopPetOverlayRoute selectors', () => {
 
         expect(screen.findByTestId('pet-companion-state')?.props['data-pet-state']).toBe('waiting');
         expect(screen.findByTestId('desktop-pet-overlay-tray-item-session-native')).not.toBeNull();
+    });
+
+    function emitVoiceBarWindowState(voiceBar: unknown) {
+        listenDesktopPetOverlayWindowStateMock.mockImplementation(async (handler) => {
+            handler({
+                visible: true,
+                inputLocked: false,
+                monitorId: null,
+                logicalPosition: { x: 100, y: 200 },
+                logicalSize: { width: 320, height: 56 },
+                scaleFactor: 2,
+                lastPlacementRecoveryCode: null,
+                activity: { state: 'idle', reason: 'idle', sessionId: null, trayItems: [] },
+                voiceBar,
+            });
+            return () => {};
+        });
+    }
+
+    it('shows the voice bar instead of the pet when the main window sends one', async () => {
+        emitVoiceBarWindowState({ status: 'speaking', line: 'The build passed.', shortcutLabel: '⌥ Space' });
+        const { DesktopPetOverlayRoute } = await import('./DesktopPetOverlayRoute');
+
+        const screen = await renderScreen(<DesktopPetOverlayRoute activitySource="native" />);
+        await flushHookEffects();
+
+        expect(screen.findByTestId('desktop-voice-bar')).not.toBeNull();
+        expect(screen.findByTestId('desktop-pet-overlay-sprite')).toBeNull();
+        const text = screen.getTextContent();
+        expect(text).toContain('The build passed.');
+        expect(text).toContain('⌥ Space');
+        expect(syncDesktopPetOverlayElementMetricsMock).not.toHaveBeenCalled();
+    });
+
+    it('toggles voice from the bar button and opens Happier from the bar', async () => {
+        emitVoiceBarWindowState({ status: 'listening', line: null, shortcutLabel: null });
+        const { DesktopPetOverlayRoute } = await import('./DesktopPetOverlayRoute');
+
+        const screen = await renderScreen(<DesktopPetOverlayRoute activitySource="native" />);
+        await flushHookEffects();
+
+        const toggle = screen.findByTestId('desktop-voice-bar-toggle');
+        const bar = screen.findByTestId('desktop-voice-bar');
+        expect(toggle).not.toBeNull();
+        if (!toggle || !bar) return;
+        await act(async () => { invokeTestInstanceHandler(toggle, 'onPress'); });
+        expect(requestDesktopVoiceToggleFromOverlayMock).toHaveBeenCalledTimes(1);
+        expect(showMainWindowFromDesktopPetOverlayMock).not.toHaveBeenCalled();
+
+        await act(async () => { invokeTestInstanceHandler(bar, 'onPress'); });
+        expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledTimes(1);
     });
 
     it('keeps rendering the pet when the native window-state event bridge is not ready yet', async () => {

@@ -35,6 +35,8 @@ import { useReducedMotionPreference } from '@/hooks/ui/useReducedMotionPreferenc
 import { useLocalSettings } from '@/sync/domains/state/storage';
 import { t } from '@/text';
 import { fireAndForget } from '@/utils/system/fireAndForget';
+import { DesktopVoiceBar } from '@/voice/desktop/DesktopVoiceBar';
+import { DESKTOP_VOICE_BAR_WINDOW, type DesktopVoiceBarModel } from '@/voice/desktop/desktopVoiceBarModel';
 
 import { applyDesktopPetOverlayTransparentDocumentBackground } from './DesktopPetOverlayTransparentDocumentBackground';
 import {
@@ -44,6 +46,7 @@ import {
     listenDesktopPetOverlayNativeMouse,
     listenDesktopPetOverlayWindowState,
     releaseDesktopPetOverlayDragVelocity,
+    requestDesktopVoiceToggleFromOverlay,
     showMainWindowFromDesktopPetOverlay,
     startDesktopPetOverlayDragSession,
     syncDesktopPetOverlayElementMetrics,
@@ -187,11 +190,26 @@ function readActivityFromWindowStatePayload(payload: unknown): PetCompanionActiv
     return isPetCompanionActivityModel(activity) ? activity : null;
 }
 
+function readVoiceBarFromWindowStatePayload(payload: unknown): DesktopVoiceBarModel | null {
+    if (!payload || typeof payload !== 'object') return null;
+    const voiceBar = (payload as { voiceBar?: unknown }).voiceBar;
+    if (!voiceBar || typeof voiceBar !== 'object') return null;
+    const record = voiceBar as Record<string, unknown>;
+    if (typeof record.status !== 'string') return null;
+    return {
+        status: record.status as DesktopVoiceBarModel['status'],
+        line: typeof record.line === 'string' ? record.line : null,
+        shortcutLabel: typeof record.shortcutLabel === 'string' ? record.shortcutLabel : null,
+    };
+}
+
 function useNativeDesktopPetOverlayWindowState(): Readonly<{
     activity: PetCompanionActivityModel | null;
+    voiceBar: DesktopVoiceBarModel | null;
     layout: DesktopPetOverlayNativeLayoutState | null;
 }> {
     const [activity, setActivity] = React.useState<PetCompanionActivityModel | null>(null);
+    const [voiceBar, setVoiceBar] = React.useState<DesktopVoiceBarModel | null>(null);
     const [layout, setLayout] = React.useState<DesktopPetOverlayNativeLayoutState | null>(null);
 
     React.useEffect(() => {
@@ -200,6 +218,9 @@ function useNativeDesktopPetOverlayWindowState(): Readonly<{
         const applyPayload = (payload: unknown) => {
             if (!active) return;
             setLayout(normalizeNativeLayoutState((payload as { layout?: unknown } | null)?.layout));
+            if (payload && typeof payload === 'object') {
+                setVoiceBar(readVoiceBarFromWindowStatePayload(payload));
+            }
             const nextActivity = readActivityFromWindowStatePayload(payload);
             if (nextActivity) {
                 setActivity(nextActivity);
@@ -225,7 +246,7 @@ function useNativeDesktopPetOverlayWindowState(): Readonly<{
         };
     }, []);
 
-    return { activity, layout };
+    return { activity, voiceBar, layout };
 }
 
 function DesktopPetOverlayRouteWithNativeActivity(props: DesktopPetOverlayRouteProps): React.ReactElement {
@@ -237,6 +258,9 @@ function DesktopPetOverlayRouteWithNativeActivity(props: DesktopPetOverlayRouteP
         [localSettings.petsCompanionSizeScale],
     );
     const activity = props.activityModel ?? native.activity;
+    if (native.voiceBar) {
+        return <DesktopPetOverlayVoiceBar model={native.voiceBar} />;
+    }
     if (!activity) {
         return (
             <View
@@ -259,6 +283,28 @@ function DesktopPetOverlayRouteWithNativeActivity(props: DesktopPetOverlayRouteP
     );
 }
 
+function DesktopPetOverlayVoiceBar(props: Readonly<{ model: DesktopVoiceBarModel }>): React.ReactElement {
+    const { drag, handleActivate } = useDesktopPetOverlayWindowDrag();
+    const handleToggle = React.useCallback(() => {
+        fireAndForget(requestDesktopVoiceToggleFromOverlay(), { tag: 'DesktopPetOverlayVoiceBar.toggle' });
+    }, []);
+    return (
+        <View
+            style={[styles.root, { width: DESKTOP_VOICE_BAR_WINDOW.width, height: DESKTOP_VOICE_BAR_WINDOW.height }]}
+            testID="desktop-pet-overlay-root"
+        >
+            <DesktopVoiceBar
+                model={props.model}
+                onToggle={handleToggle}
+                onOpen={handleActivate}
+                dragTargetRef={drag.dragTargetRef}
+                pointerHandlers={drag.pointerHandlers}
+                shouldSuppressPress={drag.shouldSuppressPress}
+            />
+        </View>
+    );
+}
+
 function DesktopPetOverlayRouteWithLocalActivity(props: DesktopPetOverlayRouteProps): React.ReactElement {
     const { dismissedTrayItemKeys, dismissTrayItem } = usePetCompanionTrayDismissals();
     const localActivity = usePetCompanionActivityModel({ dismissedTrayItemKeys });
@@ -270,6 +316,63 @@ function DesktopPetOverlayRouteWithLocalActivity(props: DesktopPetOverlayRoutePr
             onDismissTrayItem={dismissTrayItem}
         />
     );
+}
+
+/** Native window drags shared by the pet and the voice bar; a click without movement activates. */
+function useDesktopPetOverlayWindowDrag() {
+    // Rust validates drag commands against an active pointer, so preserve IPC order across async Tauri invokes.
+    const dragCommandQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+    const enqueueDragCommand = React.useCallback((command: () => Promise<void>) => {
+        const queuedCommand = dragCommandQueueRef.current
+            .catch(() => undefined)
+            .then(command);
+        dragCommandQueueRef.current = queuedCommand.catch(() => undefined);
+    }, []);
+    const handleDragStart = React.useCallback((start: PetPointerDragStart) => {
+        enqueueDragCommand(() => startDesktopPetOverlayDragSession({
+            pointerId: start.pointerId,
+            screenX: start.screenX,
+            screenY: start.screenY,
+            startedAtMs: start.startedAtMs,
+        }));
+    }, [enqueueDragCommand]);
+    const handleDragMove = React.useCallback((move: PetPointerDragMove) => {
+        if (move.coordinateSpace !== 'screen') return;
+        enqueueDragCommand(() => applyDesktopPetOverlayDragDelta({
+            pointerId: move.pointerId,
+            dx: move.deltaX,
+            dy: move.deltaY,
+            coordinateSpace: 'screen',
+        }));
+    }, [enqueueDragCommand]);
+    const handleDragEnd = React.useCallback((end: PetPointerDragEnd) => {
+        enqueueDragCommand(() => endDesktopPetOverlayDragSession({
+            pointerId: end.pointerId,
+            cancelled: end.cancelled,
+            screenX: end.screenX,
+            screenY: end.screenY,
+        }));
+    }, [enqueueDragCommand]);
+    const handleDragRelease = React.useCallback((release: PetPointerDragRelease) => {
+        enqueueDragCommand(() => releaseDesktopPetOverlayDragVelocity({
+            pointerId: release.pointerId,
+            vx: release.velocityX,
+            vy: release.velocityY,
+            sampleWindowMs: PET_VELOCITY_SAMPLE_WINDOW_MS,
+        }));
+    }, [enqueueDragCommand]);
+    const handleActivate = React.useCallback(() => {
+        void showMainWindowFromDesktopPetOverlay({ reason: 'mascot-click' });
+    }, []);
+    const drag = usePetPointerDragSession({
+        coordinateSpace: 'screen',
+        onDragStart: handleDragStart,
+        onDragMove: handleDragMove,
+        onDragEnd: handleDragEnd,
+        onDragRelease: handleDragRelease,
+        onActivate: handleActivate,
+    });
+    return { drag, handleActivate };
 }
 
 function DesktopPetOverlayRouteContent(props: DesktopPetOverlayRouteContentProps): React.ReactElement {
@@ -316,62 +419,11 @@ function DesktopPetOverlayRouteContent(props: DesktopPetOverlayRouteContentProps
         DEFAULT_BUILT_IN_PET_ID,
         { fallbackWhileLoading: false },
     ).source;
-    // Rust validates drag commands against an active pointer, so preserve IPC order across async Tauri invokes.
-    const dragCommandQueueRef = React.useRef<Promise<void>>(Promise.resolve());
-    const enqueueDragCommand = React.useCallback((command: () => Promise<void>) => {
-        const queuedCommand = dragCommandQueueRef.current
-            .catch(() => undefined)
-            .then(command);
-        dragCommandQueueRef.current = queuedCommand.catch(() => undefined);
-    }, []);
+    const { drag, handleActivate } = useDesktopPetOverlayWindowDrag();
     const geometry = React.useMemo(
         () => resolveDesktopPetOverlayGeometry(localSettings.petsCompanionSizeScale),
         [localSettings.petsCompanionSizeScale],
     );
-    const handleDragStart = React.useCallback((start: PetPointerDragStart) => {
-        enqueueDragCommand(() => startDesktopPetOverlayDragSession({
-            pointerId: start.pointerId,
-            screenX: start.screenX,
-            screenY: start.screenY,
-            startedAtMs: start.startedAtMs,
-        }));
-    }, [enqueueDragCommand]);
-    const handleDragMove = React.useCallback((move: PetPointerDragMove) => {
-        if (move.coordinateSpace !== 'screen') return;
-        enqueueDragCommand(() => applyDesktopPetOverlayDragDelta({
-            pointerId: move.pointerId,
-            dx: move.deltaX,
-            dy: move.deltaY,
-            coordinateSpace: 'screen',
-        }));
-    }, [enqueueDragCommand]);
-    const handleDragEnd = React.useCallback((end: PetPointerDragEnd) => {
-        enqueueDragCommand(() => endDesktopPetOverlayDragSession({
-            pointerId: end.pointerId,
-            cancelled: end.cancelled,
-            screenX: end.screenX,
-            screenY: end.screenY,
-        }));
-    }, [enqueueDragCommand]);
-    const handleDragRelease = React.useCallback((release: PetPointerDragRelease) => {
-        enqueueDragCommand(() => releaseDesktopPetOverlayDragVelocity({
-            pointerId: release.pointerId,
-            vx: release.velocityX,
-            vy: release.velocityY,
-            sampleWindowMs: PET_VELOCITY_SAMPLE_WINDOW_MS,
-        }));
-    }, [enqueueDragCommand]);
-    const handleActivate = React.useCallback(() => {
-        void showMainWindowFromDesktopPetOverlay({ reason: 'mascot-click' });
-    }, []);
-    const drag = usePetPointerDragSession({
-        coordinateSpace: 'screen',
-        onDragStart: handleDragStart,
-        onDragMove: handleDragMove,
-        onDragEnd: handleDragEnd,
-        onDragRelease: handleDragRelease,
-        onActivate: handleActivate,
-    });
     const hasTrayItems = petVisible && trayItemCount > 0;
     React.useEffect(() => {
         setTrayOpen((current) => {

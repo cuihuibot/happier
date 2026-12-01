@@ -57,6 +57,7 @@ describe('DesktopPetOverlayRuntime', () => {
             window: { width: 192, height: 208 },
             nativeMouseTrackingEnabled: false,
             activity: idleActivity,
+            voiceBar: null,
             policy: {
                 enabled: false,
                 alwaysOnTop: true,

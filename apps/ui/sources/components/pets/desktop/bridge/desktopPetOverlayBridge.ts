@@ -1,5 +1,6 @@
 import { invokeTauri, isTauriDesktop, listenTauriEvent } from '@/utils/platform/tauri';
 import type { PetCompanionActivityModel } from '@/components/pets/activity';
+import type { DesktopVoiceBarModel } from '@/voice/desktop/desktopVoiceBarModel';
 
 export const DESKTOP_PET_OVERLAY_COMMANDS = {
     readWindowState: 'desktop_pet_overlay_read_window_state',
@@ -12,6 +13,7 @@ export const DESKTOP_PET_OVERLAY_COMMANDS = {
     endDragSession: 'desktop_pet_overlay_end_drag_session',
     resetPosition: 'desktop_pet_overlay_reset_position',
     showMainWindow: 'desktop_pet_overlay_show_main_window',
+    requestVoiceToggle: 'desktop_pet_overlay_request_voice_toggle',
 } as const;
 
 export const DESKTOP_PET_OVERLAY_EVENTS = {
@@ -68,6 +70,7 @@ export type DesktopPetOverlaySyncPayload = Readonly<{
     window: DesktopPetOverlaySize;
     nativeMouseTrackingEnabled: boolean;
     activity: PetCompanionActivityModel;
+    voiceBar: DesktopVoiceBarModel | null;
     policy: DesktopPetOverlayPolicy;
 }>;
 
@@ -85,6 +88,7 @@ export type DesktopPetOverlayWindowStatePayload = Readonly<{
     scaleFactor: number;
     lastPlacementRecoveryCode: string | null;
     activity?: PetCompanionActivityModel | null;
+    voiceBar?: DesktopVoiceBarModel | null;
     layout?: DesktopPetOverlayLayoutPayload | null;
 }>;
 
@@ -256,6 +260,11 @@ export async function showMainWindowFromDesktopPetOverlay(
     payload: DesktopPetOverlayShowMainWindow = { reason: 'mascot-click' },
 ): Promise<void> {
     await invokeTauri<void>(DESKTOP_PET_OVERLAY_COMMANDS.showMainWindow, { payload });
+}
+
+/** The floating voice bar's mic button; the main window treats it as a shortcut tap. */
+export async function requestDesktopVoiceToggleFromOverlay(): Promise<void> {
+    await invokeTauri<void>(DESKTOP_PET_OVERLAY_COMMANDS.requestVoiceToggle);
 }
 
 export async function listenDesktopPetOverlayWindowState(

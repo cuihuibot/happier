@@ -152,6 +152,7 @@ pub fn run() {
                 pet_overlay::desktop_pet_overlay_reset_position,
                 pet_overlay::emit_desktop_pet_overlay_interaction_result,
                 pet_overlay::desktop_pet_overlay_show_main_window,
+                pet_overlay::desktop_pet_overlay_request_voice_toggle,
                 system_tasks::start_system_task,
                 system_tasks::cancel_system_task,
                 system_tasks::get_system_task_snapshot,

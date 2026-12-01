@@ -31,6 +31,8 @@ vi.mock('@/sync/domains/state/storage', () => ({
   useSetting: (key: string) => (key === 'voice' ? { providerId: voiceState.providerId } : null),
 }));
 vi.mock('@/voice/local/localVoiceEngine', () => ({ toggleLocalVoiceTurn }));
+const setAccelerator = vi.hoisted(() => vi.fn());
+vi.mock('./useDesktopVoiceBar', () => ({ setDesktopVoiceShortcutAccelerator: setAccelerator }));
 vi.mock('@/voice/session/voiceSession', () => ({ voiceSessionManager: manager }));
 vi.mock('react-native', async () => {
   const { createReactNativeWebMock } = await import('@/dev/testkit/mocks/reactNative');
@@ -63,6 +65,22 @@ describe('DesktopVoiceShortcutMount', () => {
     await screen.unmount();
     expect(tauri.invoke).toHaveBeenLastCalledWith('desktop_set_voice_shortcut_enabled', { enabled: false });
     expect(tauri.listeners.has('desktop_voice_shortcut')).toBe(false);
+  });
+
+  it('treats the floating bar button as a shortcut tap and remembers the key for the bar', async () => {
+    tauri.invoke.mockImplementation(async () => ({ enabled: true, accelerator: 'Alt+Space' }) as any);
+    const { DesktopVoiceShortcutMount } = await import('./DesktopVoiceShortcutMount');
+    const screen = await renderScreen(<DesktopVoiceShortcutMount />);
+    await flush();
+
+    await act(async () => { tauri.listeners.get('desktop_voice_toggle_requested')?.(null); });
+    await flush();
+    expect(toggleLocalVoiceTurn).toHaveBeenCalledWith('voice-1');
+    expect(setAccelerator).toHaveBeenCalledWith('Alt+Space');
+
+    await screen.unmount();
+    expect(tauri.listeners.has('desktop_voice_toggle_requested')).toBe(false);
+    expect(setAccelerator).toHaveBeenLastCalledWith(null);
   });
 
   it('leaves the shortcut free for other apps while voice is off', async () => {

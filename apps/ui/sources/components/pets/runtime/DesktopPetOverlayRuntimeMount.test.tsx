@@ -36,6 +36,9 @@ const createDefaultActionExecutorMock = vi.hoisted(() =>
 const featureState = vi.hoisted(() => ({
     companionEnabled: true,
 }));
+const voiceBarState = vi.hoisted(() => ({
+    current: { visible: false, model: null } as { visible: boolean; model: Record<string, unknown> | null },
+}));
 const platformState = vi.hoisted(() => ({
     os: 'web',
     tauri: true,
@@ -123,6 +126,10 @@ vi.mock('@/hooks/server/useFeatureEnabled', () => ({
     useFeatureEnabled: (featureId: string) => featureId === 'pets.companion' && featureState.companionEnabled,
 }));
 
+vi.mock('@/voice/desktop/useDesktopVoiceBar', () => ({
+    useDesktopVoiceBar: () => voiceBarState.current,
+}));
+
 vi.mock('@/components/pets/state/usePetCompanionActivityState', () => ({
     usePetCompanionActivityState: () => activityState.current,
 }));
@@ -195,6 +202,7 @@ describe('DesktopPetOverlayRuntimeMount', () => {
         executePetOverlayMainWindowActionMock.mockReset();
         createDefaultActionExecutorMock.mockClear();
         featureState.companionEnabled = true;
+        voiceBarState.current = { visible: false, model: null };
         activityState.current = {
             state: 'running',
             reason: 'running',
@@ -383,6 +391,35 @@ describe('DesktopPetOverlayRuntimeMount', () => {
                 visibilityMode: 'attentionOrActive',
             },
         });
+    });
+
+    it('runs the overlay as the voice bar when no pet is shown and Happier is in the background', async () => {
+        accountSettingsState.current = { ...accountSettingsState.current, petsEnabled: false };
+        const model = { status: 'listening', line: null, shortcutLabel: '⌥ Space' };
+        voiceBarState.current = { visible: true, model };
+        const { DesktopPetOverlayRuntimeMount } = await import('./DesktopPetOverlayRuntimeMount');
+        const { DESKTOP_VOICE_BAR_WINDOW } = await import('@/voice/desktop/desktopVoiceBarModel');
+
+        await renderScreen(<DesktopPetOverlayRuntimeMount />);
+
+        expect(desktopRuntimeProps.calls.at(-1)).toMatchObject({
+            visible: true,
+            expanded: false,
+            nativeMouseTrackingEnabled: false,
+            window: { width: DESKTOP_VOICE_BAR_WINDOW.width, height: DESKTOP_VOICE_BAR_WINDOW.height },
+            voiceBar: model,
+            policy: { enabled: true, alwaysOnTop: true, inputLocked: false, anchor: 'bottomRight' },
+        });
+    });
+
+    it('keeps the overlay hidden without a pet while the voice bar has nothing to show', async () => {
+        accountSettingsState.current = { ...accountSettingsState.current, petsEnabled: false };
+        const { DesktopPetOverlayRuntimeMount } = await import('./DesktopPetOverlayRuntimeMount');
+
+        await renderScreen(<DesktopPetOverlayRuntimeMount />);
+
+        expect(desktopRuntimeProps.calls.at(-1)).toMatchObject({ visible: false });
+        expect(desktopRuntimeProps.calls.at(-1)?.voiceBar ?? null).toBeNull();
     });
 
     it('does not sync overlay state from inside the pet overlay window route', async () => {

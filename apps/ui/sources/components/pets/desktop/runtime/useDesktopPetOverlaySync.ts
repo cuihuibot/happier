@@ -6,6 +6,7 @@ import { fireAndForget } from '@/utils/system/fireAndForget';
 import { syncDesktopPetOverlayState } from '../bridge/desktopPetOverlayBridge';
 import type { DesktopPetOverlayPolicy } from '../policy/resolveDesktopPetOverlayPolicy';
 import type { PetCompanionActivityModel } from '@/components/pets/activity';
+import type { DesktopVoiceBarModel } from '@/voice/desktop/desktopVoiceBarModel';
 
 export type DesktopPetOverlaySyncWindow = Readonly<{
     width: number;
@@ -18,6 +19,8 @@ export type DesktopPetOverlaySyncInput = Readonly<{
     window: DesktopPetOverlaySyncWindow;
     nativeMouseTrackingEnabled: boolean;
     activity: PetCompanionActivityModel;
+    /** Set when the overlay runs as the voice bar instead of showing a pet. */
+    voiceBar?: DesktopVoiceBarModel | null;
     policy: DesktopPetOverlayPolicy;
 }>;
 
@@ -33,6 +36,7 @@ export function useDesktopPetOverlaySync(input: DesktopPetOverlaySyncInput): voi
             window: input.window,
             nativeMouseTrackingEnabled: input.nativeMouseTrackingEnabled,
             activity: input.activity,
+            voiceBar: input.voiceBar ?? null,
             policy: {
                 enabled: input.policy.enabled,
                 alwaysOnTop: input.policy.alwaysOnTop,
@@ -45,6 +49,9 @@ export function useDesktopPetOverlaySync(input: DesktopPetOverlaySyncInput): voi
     }, [
         input.expanded,
         input.activity,
+        input.voiceBar?.status,
+        input.voiceBar?.line,
+        input.voiceBar?.shortcutLabel,
         input.nativeMouseTrackingEnabled,
         input.policy.alwaysOnTop,
         input.policy.anchor,

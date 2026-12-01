@@ -12,9 +12,12 @@ import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 import { voiceSessionManager } from '@/voice/session/voiceSession';
 
 import { createDesktopVoiceShortcutController } from './desktopVoiceShortcutController';
+import { setDesktopVoiceShortcutAccelerator } from './useDesktopVoiceBar';
 
 export const DESKTOP_VOICE_SHORTCUT_COMMAND = 'desktop_set_voice_shortcut_enabled';
 export const DESKTOP_VOICE_SHORTCUT_EVENT = 'desktop_voice_shortcut';
+/** Sent by the floating voice bar's mic button; behaves like a shortcut tap. */
+export const DESKTOP_VOICE_TOGGLE_REQUESTED_EVENT = 'desktop_voice_toggle_requested';
 
 type VoiceSettings = Readonly<{
   providerId?: string;
@@ -56,23 +59,35 @@ function DesktopVoiceShortcutRuntime(): null {
       toggleSession: voiceSessionManager.toggle,
     });
     let active = true;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
     fireAndForget((async () => {
-      const stopListening = await listenTauriEvent<{ state?: string }>(DESKTOP_VOICE_SHORTCUT_EVENT, (payload) => {
+      const stopShortcut = await listenTauriEvent<{ state?: string }>(DESKTOP_VOICE_SHORTCUT_EVENT, (payload) => {
         if (payload?.state === 'pressed') fireAndForget(controller.pressed(), { tag: 'DesktopVoiceShortcut.pressed' });
         else if (payload?.state === 'released') fireAndForget(controller.released(), { tag: 'DesktopVoiceShortcut.released' });
       });
+      const stopBarToggle = await listenTauriEvent(DESKTOP_VOICE_TOGGLE_REQUESTED_EVENT, () => {
+        fireAndForget((async () => {
+          await controller.pressed();
+          await controller.released();
+        })(), { tag: 'DesktopVoiceShortcut.barToggle' });
+      });
       if (!active) {
-        stopListening();
+        stopShortcut();
+        stopBarToggle();
         return;
       }
-      unlisten = stopListening;
-      await invokeTauri(DESKTOP_VOICE_SHORTCUT_COMMAND, { enabled: true });
+      unlisteners.push(stopShortcut, stopBarToggle);
+      const registration = await invokeTauri<{ accelerator?: string | null; error?: string | null } | null>(
+        DESKTOP_VOICE_SHORTCUT_COMMAND,
+        { enabled: true },
+      );
+      if (active) setDesktopVoiceShortcutAccelerator(registration?.error ? null : registration?.accelerator ?? null);
     })(), { tag: 'DesktopVoiceShortcut.enable' });
 
     return () => {
       active = false;
-      unlisten?.();
+      for (const stop of unlisteners) stop();
+      setDesktopVoiceShortcutAccelerator(null);
       fireAndForget(invokeTauri(DESKTOP_VOICE_SHORTCUT_COMMAND, { enabled: false }), { tag: 'DesktopVoiceShortcut.disable' });
     };
   }, [enabled]);
