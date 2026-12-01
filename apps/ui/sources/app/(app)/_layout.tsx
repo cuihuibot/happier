@@ -24,6 +24,7 @@ import { NavigatorSafeAreaBleed } from '@/components/navigation/safeArea/Horizon
 import { MobileBottomChromeHost } from '@/components/navigation/mobile/chrome/MobileBottomChromeHost';
 import { AppHeaderCloseButton } from '@/components/navigation/AppHeaderCloseButton';
 import { DesktopPetOverlayRuntimeMount } from '@/components/pets/runtime/DesktopPetOverlayRuntimeMount';
+import { DesktopVoiceShortcutMount } from '@/voice/desktop/DesktopVoiceShortcutMount';
 import { PetAppShellCompanionMount } from '@/components/pets/runtime/PetAppShellCompanionMount';
 import { isDesktopPetOverlayWindowContext } from '@/components/pets/desktop/runtime/isDesktopPetOverlayWindowContext';
 import { SessionCockpitChromeRegistryProvider } from '@/components/workspaceCockpit/session/SessionCockpitChromeRegistry';
@@ -110,6 +111,7 @@ const AuthenticatedAppShellRuntimes = React.memo(function AuthenticatedAppShellR
     return (
         <>
             <DesktopPetOverlayRuntimeMount />
+            <DesktopVoiceShortcutMount />
             <PetAppShellCompanionMount />
             <ReleaseNotesAutoShowMount />
             <PushNotificationPermissionPrimingRuntime />
