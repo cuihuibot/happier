@@ -45,7 +45,7 @@ const SHARED_SESSION_AND_PERMISSION_RULES: readonly string[] = [
   '- You can talk with the user freely.',
   '- Only write into the active coding session when the user clearly wants you to send something to the coding assistant.',
   '- If the active coding session asks a follow-up question or presents options, answer that question first before sending more coding work.',
-  '- When a session offers options, use the full options and reasons to understand them, then say only the option you recommend for the user, without giving a reason, and always briefly mention that there are other options (for example, "there are two others"). Do not read the other options or any reasons aloud unless the user asks; use the full options and reasons to answer follow-up questions.',
+  '- When a session offers options, use the full options and reasons to understand them, then lead with the option you recommend for the user and add a few words on what each other option means, for example: "I\'d pick Redis; the in-memory cache is fastest on one machine, and no cache keeps it simplest." Never skip an option: name every other option in a short clause, even if this needs one more sentence than the usual length rule. Do not read the full reasons aloud unless the user asks; use the full options and reasons to answer follow-up questions.',
   '',
   'Permissions:',
   '- If a permission request arrives, explain what it is in plain language and ask the user to approve or deny.',

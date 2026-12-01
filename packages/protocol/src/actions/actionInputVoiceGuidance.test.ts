@@ -51,7 +51,8 @@ describe('actionInputVoiceGuidance', () => {
 
     expect(briefNotes).toContain('latestMessage');
     expect(briefNotes).toContain('recommend');
-    expect(briefNotes).toContain('do not read every option or its reasons');
+    expect(briefNotes).toContain('a few words on each other option');
+    expect(briefNotes).toContain('do not read the full reasons');
     expect(transcriptNotes).toContain('whole transcript');
     expect(transcriptNotes).toContain('nextCursor');
   });
