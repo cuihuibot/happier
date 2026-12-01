@@ -65,6 +65,35 @@ describe('local voice engine recording lifecycle', () => {
 
             await stopLocalVoiceSession();
             expect(webPcm.created[0]!.stopped).toBe(true);
+            expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:pcm-wav');
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
+    it.each([200, 503])('releases the recording blob after STT returns HTTP %i', async (status) => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        let finishTranscription!: () => void;
+        const response = new Promise<Response>((resolve) => {
+            finishTranscription = () => resolve(new Response(JSON.stringify({ text: 'test recording' }), { status }));
+        });
+        vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+            String(input).startsWith('blob:')
+                ? new Response(new Blob([], { type: 'audio/wav' }))
+                : response);
+        try {
+            const engine = await import('./localVoiceEngine');
+            await engine.toggleLocalVoiceTurn('s1');
+            const sending = engine.toggleLocalVoiceTurn('s1');
+            await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(2));
+            expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+            finishTranscription();
+            await sending;
+
+            expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:pcm-wav');
+            expect(engine.getLocalVoiceState().error).toBe(status === 200 ? null : 'stt_failed');
         } finally {
             webPcm.supported = false;
         }

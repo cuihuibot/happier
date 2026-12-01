@@ -57,6 +57,57 @@ describe('createSileroEndpointDetector', () => {
     expect(onEndpoint).not.toHaveBeenCalled();
   });
 
+  it('ignores an in-flight classification after the recording stops', async () => {
+    const onEndpoint = vi.fn();
+    let finishClassification!: (probability: number) => void;
+    let blockClassification = false;
+    let probability = 0.95;
+    const process = vi.fn(async () => {
+      if (blockClassification) {
+        return new Promise<number>((resolve) => { finishClassification = resolve; });
+      }
+      return probability;
+    });
+    const detector = createSileroEndpointDetector({
+      policy: { silenceMs: 96, minSpeechMs: 32 },
+      onEndpoint,
+      loadModel: async () => ({ process }),
+    });
+    detector.push(new Float32Array(512), 16_000);
+    await detector.idle();
+    blockClassification = true;
+    detector.push(new Float32Array(512 * 3), 16_000);
+    await vi.waitFor(() => expect(finishClassification).toBeTypeOf('function'));
+
+    detector.stop();
+    blockClassification = false;
+    probability = 0;
+    finishClassification(0);
+    await detector.idle();
+    detector.push(new Float32Array(512 * 3), 16_000);
+    await detector.idle();
+
+    expect(onEndpoint).not.toHaveBeenCalled();
+    expect(process).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a failed model load after the recording stops', async () => {
+    const onEndpoint = vi.fn();
+    let rejectLoad!: (error: Error) => void;
+    const detector = createSileroEndpointDetector({
+      policy: { silenceMs: 500, minSpeechMs: 200 },
+      onEndpoint,
+      loadModel: () => new Promise((_resolve, reject) => { rejectLoad = reject; }),
+    });
+    const loud = Float32Array.from({ length: RATE / 2 }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 220 * i) / RATE));
+    feed(detector, new Float32Array(RATE), loud, new Float32Array(RATE));
+    detector.stop();
+    rejectLoad(new Error('model unavailable'));
+    await detector.idle();
+
+    expect(onEndpoint).not.toHaveBeenCalled();
+  });
+
   it('falls back to the energy detector when the model cannot load', async () => {
     const onEndpoint = vi.fn();
     const detector = createSileroEndpointDetector({
@@ -71,4 +122,16 @@ describe('createSileroEndpointDetector', () => {
     await detector.idle();
     expect(onEndpoint).toHaveBeenCalledTimes(1);
   });
+
+  it('reports whether any speech has been heard yet', async () => {
+    const detector = createSileroEndpointDetector({ policy, onEndpoint: vi.fn(), loadModel: async () => fakeModel() });
+    await detector.idle();
+    feed(detector, noise(2_000));
+    await detector.idle();
+    expect(detector.heardSpeech()).toBe(false);
+    feed(detector, speech(300));
+    await detector.idle();
+    expect(detector.heardSpeech()).toBe(true);
+  });
 });
+

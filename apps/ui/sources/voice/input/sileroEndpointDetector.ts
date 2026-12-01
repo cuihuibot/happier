@@ -8,6 +8,7 @@ export type VadModel = Readonly<{
 }>;
 
 export type SileroEndpointDetector = EnergyEndpointDetector & Readonly<{
+  stop: () => void;
   /** Resolves once all pushed audio has been classified (for tests). */
   idle: () => Promise<void>;
 }>;
@@ -96,6 +97,7 @@ export function createSileroEndpointDetector(params: Readonly<{
 
   let chain: Promise<void> = (params.loadModel ?? loadSileroVad)().then(
     (loaded) => {
+      if (fired) return;
       model = loaded;
       mode = 'silero';
     },
@@ -119,6 +121,8 @@ export function createSileroEndpointDetector(params: Readonly<{
   };
 
   return {
+    // While the model loads, the energy detector is the only opinion; keep everything until it decides.
+    heardSpeech: () => (mode === 'silero' ? speechMs > 0 : mode === 'energy' ? energy.heardSpeech() : true),
     push(samples, sampleRate) {
       if (fired) return;
       if (mode !== 'silero') energy.push(samples, sampleRate);
@@ -140,6 +144,11 @@ export function createSileroEndpointDetector(params: Readonly<{
       }).catch(() => {
         mode = 'energy';
       });
+    },
+    stop() {
+      fired = true;
+      model = null;
+      pending = new Float32Array(0);
     },
     idle: () => chain,
   };

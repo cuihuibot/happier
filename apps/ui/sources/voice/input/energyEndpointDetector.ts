@@ -3,6 +3,8 @@ import type { TurnEndpointPolicy } from './TurnEndpointDetector';
 export type EnergyEndpointDetector = Readonly<{
   /** Feeds raw mono samples; fires `onEndpoint` at most once per detector. */
   push: (samples: Float32Array, sampleRate: number) => void;
+  /** True once any frame counted as speech. */
+  heardSpeech: () => boolean;
 }>;
 
 const FRAME_MS = 20;
@@ -71,6 +73,7 @@ export function createEnergyEndpointDetector(params: Readonly<{
   };
 
   return {
+    heardSpeech: () => speechMs > 0,
     push(samples, sampleRate) {
       if (fired) return;
       const frameLength = Math.max(1, Math.round((sampleRate * FRAME_MS) / 1000));

@@ -332,6 +332,8 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
     }
     patchLocalVoiceState({ status: 'idle', sessionId, error: resolveSttFailureCode(error) });
     return;
+  } finally {
+    if (Platform.OS === 'web' && uri.startsWith('blob:')) URL.revokeObjectURL(uri);
   }
 
   const heard = buildVoiceHeardInput({ full: text ?? '', phrases: await phraseTexts });
@@ -379,6 +381,9 @@ async function stopLocalVoiceInput(sessionId: string): Promise<void> {
   const stopRecorder = async () => {
     if (!activeRecorder) return;
     await activeRecorder.stop();
+    if (Platform.OS === 'web' && activeRecorder.uri?.startsWith('blob:')) {
+      URL.revokeObjectURL(activeRecorder.uri);
+    }
     if (recorder === activeRecorder) recorder = null;
   };
   await trackInputShutdown(Promise.all([

@@ -183,6 +183,31 @@ describe('webPcmRecorder', () => {
     expect(phrases.reduce((n, p) => n + p.length, 0)).toBeGreaterThanOrEqual(30_000);
   });
 
+  it('keeps only the last few seconds while hands-free has not heard speech yet', async () => {
+    const fake = installFakeAudio({ sampleRate: 16_000 });
+    const recorder = createWebPcmRecorder({
+      firstFrameTimeoutMs: 5_000,
+      endpointing: {
+        policy: { silenceMs: 450, minSpeechMs: 120 },
+        onEndpoint: () => {},
+        loadVadModel: async () => ({ process: async (chunk: Float32Array) => (chunk.every((v) => v === 0.3) ? 0.95 : 0.05) }),
+      },
+    });
+    const preparing = recorder.prepareToRecordAsync();
+    await fake.emitFrame([0]);
+    await preparing;
+    recorder.record();
+    const hum = (n: number) => Array.from({ length: n }, (_, i) => 0.01 * Math.sin(i * 1.3));
+    for (let second = 0; second < 20; second += 1) await fake.emitFrame(hum(16_000));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await fake.emitFrame(Array.from({ length: 16_000 }, () => 0.3));
+
+    await recorder.stop();
+
+    const blob = fake.createObjectURL.mock.calls[0]![0] as Blob;
+    expect((blob.size - 44) / 2 / 16_000).toBeLessThan(6);
+  });
+
   it('keeps quiet raw-mic speech instead of compacting it away as silence', async () => {
     const fake = installFakeAudio({ sampleRate: 16_000 });
     const recorder = createWebPcmRecorder({ firstFrameTimeoutMs: 5_000 });

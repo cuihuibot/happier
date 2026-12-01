@@ -1,6 +1,6 @@
 import { encodeMonoPcm16Wav, highPassRumble, normalizePeak, resampleLinear } from './wavEncoding';
 import { compactSilence } from './silenceCompaction';
-import { createSileroEndpointDetector } from './sileroEndpointDetector';
+import { createSileroEndpointDetector, type VadModel } from './sileroEndpointDetector';
 import { createPhraseCutter } from './phraseCutter';
 import type { TurnEndpointPolicy } from './TurnEndpointDetector';
 
@@ -14,6 +14,8 @@ export type WebPcmRecorder = {
   record(): void;
   stop(): Promise<void>;
 };
+
+const IDLE_KEEP_SECONDS = 3;
 
 type AudioContextCtor = new () => AudioContext;
 
@@ -34,7 +36,7 @@ export function isWebPcmRecordingSupported(): boolean {
 export function createWebPcmRecorder(opts?: Readonly<{
   firstFrameTimeoutMs?: number;
   /** Hands-free: called once when speech is followed by the policy's silence. */
-  endpointing?: Readonly<{ policy: TurnEndpointPolicy; onEndpoint: () => void }>;
+  endpointing?: Readonly<{ policy: TurnEndpointPolicy; onEndpoint: () => void; loadVadModel?: () => Promise<VadModel> }>;
   /** Receives 16 kHz phrases cut at natural pauses while recording, plus the open phrase at stop. */
   onPhrase?: (samples: Float32Array) => void;
   /**
@@ -46,7 +48,11 @@ export function createWebPcmRecorder(opts?: Readonly<{
   const processed = opts?.echoCancellation === true;
   const firstFrameTimeoutMs = opts?.firstFrameTimeoutMs ?? 2_000;
   const endpointDetector = opts?.endpointing
-    ? createSileroEndpointDetector({ policy: opts.endpointing.policy, onEndpoint: opts.endpointing.onEndpoint })
+    ? createSileroEndpointDetector({
+        policy: opts.endpointing.policy,
+        onEndpoint: opts.endpointing.onEndpoint,
+        ...(opts.endpointing.loadVadModel ? { loadModel: opts.endpointing.loadVadModel } : {}),
+      })
     : null;
   const phraseCutter = opts?.onPhrase ? createPhraseCutter({ onPhrase: opts.onPhrase }) : null;
   let stream: MediaStream | null = null;
@@ -59,11 +65,20 @@ export function createWebPcmRecorder(opts?: Readonly<{
   let uri: string | null = null;
   let leadIn: Float32Array | null = null;
   const chunks: Float32Array[] = [];
+  // Hands-free waits with the mic open; until speech starts, only a short lead-in is worth uploading.
+  // Otherwise a long wait becomes a long silent clip that Whisper spends seconds on (or hallucinates over).
+  const dropIdleAudio = (sampleRate: number) => {
+    const keep = Math.round(sampleRate * IDLE_KEEP_SECONDS);
+    let total = 0;
+    for (const chunk of chunks) total += chunk.length;
+    while (chunks.length > 1 && total - chunks[0]!.length >= keep) total -= chunks.shift()!.length;
+  };
 
   const release = async () => {
     if (released) return;
     released = true;
     recording = false;
+    endpointDetector?.stop();
     if (processor) processor.onaudioprocess = null;
     try { source?.disconnect(); } catch { /* best-effort */ }
     try { processor?.disconnect(); } catch { /* best-effort */ }
@@ -106,21 +121,20 @@ export function createWebPcmRecorder(opts?: Readonly<{
           const input = event.inputBuffer;
           const first = input.getChannelData(0);
           const sampleRate = context?.sampleRate ?? STT_SAMPLE_RATE;
+          let mono: Float32Array;
           if (input.numberOfChannels <= 1) {
-            const mono = new Float32Array(first);
-            chunks.push(mono);
-            endpointDetector?.push(mono, sampleRate);
-            phraseCutter?.push(resampleLinear(mono, sampleRate, STT_SAMPLE_RATE));
-            return;
-          }
-          const mono = new Float32Array(first.length);
-          for (let channel = 0; channel < input.numberOfChannels; channel += 1) {
-            const data = input.getChannelData(channel);
-            for (let i = 0; i < mono.length; i += 1) mono[i]! += data[i]! / input.numberOfChannels;
+            mono = new Float32Array(first);
+          } else {
+            mono = new Float32Array(first.length);
+            for (let channel = 0; channel < input.numberOfChannels; channel += 1) {
+              const data = input.getChannelData(channel);
+              for (let i = 0; i < mono.length; i += 1) mono[i]! += data[i]! / input.numberOfChannels;
+            }
           }
           chunks.push(mono);
           endpointDetector?.push(mono, sampleRate);
           phraseCutter?.push(resampleLinear(mono, sampleRate, STT_SAMPLE_RATE));
+          if (endpointDetector && !endpointDetector.heardSpeech()) dropIdleAudio(sampleRate);
         };
 
         source.connect(processor);
