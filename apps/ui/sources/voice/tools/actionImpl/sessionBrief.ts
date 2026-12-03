@@ -102,7 +102,12 @@ function resolveProject(session: Session): string | null {
   return path ? (path.split('/').filter(Boolean).at(-1) ?? null) : null;
 }
 
-function buildBriefForSession(session: Session, row: VoiceSessionRow | undefined, nowMs: number): SessionBrief {
+function buildBriefForSession(
+  session: Session,
+  row: VoiceSessionRow | undefined,
+  nowMs: number,
+  display?: Readonly<{ shareFilePaths: boolean }>,
+): SessionBrief {
   const state = storage.getState();
   const messagesNewestFirst = readStoredSessionMessages(state, session.id);
   const messages = messagesNewestFirst.slice().sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
@@ -138,7 +143,7 @@ function buildBriefForSession(session: Session, row: VoiceSessionRow | undefined
     workState: readSessionWorkStateFromMetadata(session.metadata),
     legacyTodos: session.todos ?? null,
     fallbackActivityAtMs: session.meaningfulActivityAt ?? session.updatedAt ?? null,
-    shareFilePaths: resolveVoiceUpdatesPrefs(state.settings).shareFilePaths,
+    shareFilePaths: display?.shareFilePaths ?? resolveVoiceUpdatesPrefs(state.settings).shareFilePaths,
     nowMs,
   });
 }
@@ -213,4 +218,29 @@ export async function listSessionsNeedingAttentionForVoiceTool(
     briefs.push(buildBriefForSession(session, row, nowMs));
   }
   return summarizeSessionsNeedingAttention(briefs, params);
+}
+
+/**
+ * Sessions waiting on you, for the floating voice bar. It is shown on your own screen and is not spoken
+ * or sent to the voice model, so file paths stay visible. Reads loaded state only; it never fetches.
+ */
+export function listSessionsNeedingYouForDesktop(params: Readonly<{ nowMs: number }>): readonly Readonly<{
+  brief: SessionBrief;
+  /** A permission or question request is open; its options are answered in Happier, not by a chat message. */
+  hasPendingRequest: boolean;
+}>[] {
+  const rows = collectVoiceSessionRows(storage.getState());
+  const sessions = readSessions();
+  const briefs: SessionBrief[] = [];
+  for (const row of rows) {
+    const session = sessions[row.id];
+    if (!isListedSession(session) || !session.active) continue;
+    briefs.push(buildBriefForSession(session, row, params.nowMs, { shareFilePaths: true }));
+  }
+  return summarizeSessionsNeedingAttention(briefs, { limit: 10 }).items
+    .filter((brief) => brief.state === 'needs_you')
+    .map((brief) => {
+      const flags = derivePendingRequestFlagsFromSession(sessions[brief.sessionId]!);
+      return { brief, hasPendingRequest: flags.hasPendingPermissionRequests || flags.hasPendingUserActionRequests };
+    });
 }

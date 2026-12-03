@@ -29,7 +29,7 @@ pub const APP_TAURI_COMMANDS: &[&str] = &[
     "desktop_pet_overlay_reset_position",
     "emit_desktop_pet_overlay_interaction_result",
     "desktop_pet_overlay_show_main_window",
-    "desktop_pet_overlay_request_voice_toggle",
+    "desktop_pet_overlay_request_voice_action",
     "start_system_task",
     "cancel_system_task",
     "get_system_task_snapshot",

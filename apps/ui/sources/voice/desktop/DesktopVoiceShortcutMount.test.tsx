@@ -67,20 +67,16 @@ describe('DesktopVoiceShortcutMount', () => {
     expect(tauri.listeners.has('desktop_voice_shortcut')).toBe(false);
   });
 
-  it('treats the floating bar button as a shortcut tap and remembers the key for the bar', async () => {
+  it('remembers the registered key so the floating bar can show it', async () => {
     tauri.invoke.mockImplementation(async () => ({ enabled: true, accelerator: 'Alt+Space' }) as any);
     const { DesktopVoiceShortcutMount } = await import('./DesktopVoiceShortcutMount');
     const screen = await renderScreen(<DesktopVoiceShortcutMount />);
     await flush();
-
-    await act(async () => { tauri.listeners.get('desktop_voice_toggle_requested')?.(null); });
-    await flush();
-    expect(toggleLocalVoiceTurn).toHaveBeenCalledWith('voice-1');
     expect(setAccelerator).toHaveBeenCalledWith('Alt+Space');
 
     await screen.unmount();
-    expect(tauri.listeners.has('desktop_voice_toggle_requested')).toBe(false);
     expect(setAccelerator).toHaveBeenLastCalledWith(null);
+    tauri.invoke.mockImplementation(async () => ({ enabled: true }));
   });
 
   it('leaves the shortcut free for other apps while voice is off', async () => {

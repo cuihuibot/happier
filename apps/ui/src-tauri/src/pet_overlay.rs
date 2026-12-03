@@ -52,7 +52,9 @@ pub(crate) const PET_OVERLAY_SHOW_MAIN_WINDOW_REQUESTED_EVENT: &str =
     "desktop_pet_overlay_show_main_window_requested";
 pub(crate) const PET_OVERLAY_NATIVE_MOUSE_EVENT: &str = "desktop_pet_overlay_native_mouse_changed";
 /// Voice runs in the main window; the voice bar asks it to toggle listening.
-pub(crate) const VOICE_TOGGLE_REQUESTED_EVENT: &str = "desktop_voice_toggle_requested";
+pub(crate) const VOICE_ACTION_REQUESTED_EVENT: &str = "desktop_voice_action_requested";
+/// Typed chat text is the largest action; this bounds what the overlay can push into the main window.
+pub(crate) const VOICE_ACTION_MAX_BYTES: usize = 16 * 1024;
 pub(crate) const PET_MOMENTUM_TICK_MS: u64 = 16;
 pub(crate) const PET_MOMENTUM_FRICTION: f64 = 0.88;
 pub(crate) const PET_MOMENTUM_STOP_SPEED_PX_PER_S: f64 = 65.0;
@@ -912,16 +914,36 @@ pub fn desktop_pet_overlay_show_main_window<R: Runtime>(
     Ok(())
 }
 
+fn validate_voice_action_payload(payload: &Value) -> Result<(), String> {
+    let has_kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| !kind.trim().is_empty());
+    if !has_kind {
+        return Err("Voice action needs a kind".to_string());
+    }
+    let size = serde_json::to_vec(payload)
+        .map_err(|error| error.to_string())?
+        .len();
+    if size > VOICE_ACTION_MAX_BYTES {
+        return Err("Voice action is too large".to_string());
+    }
+    Ok(())
+}
+
+/// The floating voice bar runs in the overlay window; the voice runtime lives in the main window.
 #[tauri::command]
-pub fn desktop_pet_overlay_request_voice_toggle<R: Runtime>(
+pub fn desktop_pet_overlay_request_voice_action<R: Runtime>(
     app: AppHandle<R>,
     caller_window: WebviewWindow<R>,
+    payload: Value,
 ) -> Result<(), String> {
     validate_pet_overlay_command_caller_for_command(
-        "desktop_pet_overlay_request_voice_toggle",
+        "desktop_pet_overlay_request_voice_action",
         caller_window.label(),
     )?;
-    app.emit_to(MAIN_WINDOW_LABEL, VOICE_TOGGLE_REQUESTED_EVENT, ())
+    validate_voice_action_payload(&payload)?;
+    app.emit_to(MAIN_WINDOW_LABEL, VOICE_ACTION_REQUESTED_EVENT, payload)
         .map_err(|error| error.to_string())
 }
 
@@ -1086,7 +1108,7 @@ fn validate_pet_overlay_command_caller_for_command(
         | "desktop_pet_overlay_end_drag_session"
         | "desktop_pet_overlay_sync_element_metrics"
         | "desktop_pet_overlay_show_main_window"
-        | "desktop_pet_overlay_request_voice_toggle" => &[PET_OVERLAY_WINDOW_LABEL],
+        | "desktop_pet_overlay_request_voice_action" => &[PET_OVERLAY_WINDOW_LABEL],
         "desktop_pet_overlay_read_window_state" => &[MAIN_WINDOW_LABEL, PET_OVERLAY_WINDOW_LABEL],
         _ => {
             return Err(format!(
@@ -1614,15 +1636,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_overlay_window_can_request_a_voice_toggle() {
+    fn only_the_overlay_window_can_request_a_voice_action() {
         assert!(validate_pet_overlay_command_caller_for_command(
-            "desktop_pet_overlay_request_voice_toggle",
+            "desktop_pet_overlay_request_voice_action",
             PET_OVERLAY_WINDOW_LABEL,
         )
         .is_ok());
         assert!(validate_pet_overlay_command_caller_for_command(
-            "desktop_pet_overlay_request_voice_toggle",
+            "desktop_pet_overlay_request_voice_action",
             "main",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn voice_actions_need_a_kind_and_a_bounded_size() {
+        assert!(validate_voice_action_payload(&serde_json::json!({ "kind": "primary" })).is_ok());
+        assert!(validate_voice_action_payload(&serde_json::json!({ "text": "hi" })).is_err());
+        assert!(validate_voice_action_payload(&serde_json::json!("primary")).is_err());
+        let oversized = "x".repeat(VOICE_ACTION_MAX_BYTES + 1);
+        assert!(validate_voice_action_payload(
+            &serde_json::json!({ "kind": "sendText", "text": oversized })
         )
         .is_err());
     }
@@ -1753,7 +1787,7 @@ mod tests {
             "allow-desktop-pet-overlay-end-drag-session",
             "allow-desktop-pet-overlay-sync-element-metrics",
             "allow-desktop-pet-overlay-show-main-window",
-            "allow-desktop-pet-overlay-request-voice-toggle",
+            "allow-desktop-pet-overlay-request-voice-action",
         ] {
             assert!(
                 permissions.contains(&Value::String(required_permission.to_string())),

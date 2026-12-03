@@ -15,7 +15,14 @@ const state = vi.hoisted(() => ({
 
 vi.mock('@/hooks/server/useFeatureEnabled', () => ({ useFeatureEnabled: () => state.feature }));
 vi.mock('@/sync/domains/state/storage', () => ({
-  useSetting: (key: string) => (key === 'voice' ? { providerId: state.providerId } : null),
+  useSetting: (key: string) => (key === 'voice'
+    ? { providerId: state.providerId, adapters: { local_conversation: { conversationMode: 'agent' } } }
+    : null),
+  useLocalSetting: (key: string) => (key === 'desktopPetOverlayAnchor' ? 'bottomRight' : null),
+}));
+const attention = vi.hoisted(() => ({ items: [] as unknown[] }));
+vi.mock('@/voice/tools/actionImpl/sessionBrief', () => ({
+  listSessionsNeedingYouForDesktop: () => attention.items,
 }));
 vi.mock('@/voice/session/voiceSession', () => ({ useVoiceSessionSnapshot: () => state.snapshot }));
 const nativeWindow = vi.hoisted(() => ({
@@ -34,7 +41,7 @@ vi.mock('@tauri-apps/api/window', () => ({
   }),
 }));
 
-type Bar = Readonly<{ visible: boolean; model: Record<string, unknown> | null }>;
+type Bar = Readonly<{ visible: boolean; model: Record<string, any> | null; window: { width: number; height: number } }>;
 
 async function renderBar(): Promise<{ current: Bar | null }> {
   const { useDesktopVoiceBar } = await import('./useDesktopVoiceBar');
@@ -54,6 +61,9 @@ describe('useDesktopVoiceBar', () => {
     nativeWindow.tauri = false;
     nativeWindow.focused = true;
     nativeWindow.focusListener = null;
+    attention.items = [];
+    const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
+    useDesktopVoiceBarStore.getState().reset();
     const { useVoiceActivityStore } = await import('@/voice/activity/voiceActivityStore');
     useVoiceActivityStore.getState().clearSession('voice-1');
     const { setDesktopVoiceShortcutAccelerator } = await import('./useDesktopVoiceBar');
@@ -96,6 +106,54 @@ describe('useDesktopVoiceBar', () => {
 
     await act(async () => { nativeWindow.focusListener?.({ payload: true }); });
     expect(bar.current?.visible).toBe(false);
+  });
+
+  it('shows a waiting session as a card until you close it', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    attention.items = [{
+      brief: {
+        sessionId: 's1',
+        title: 'AutoCAD MCP research',
+        latestMessage: { role: 'assistant', text: 'UBJN6NM is the last untested machine.', createdAt: 7 },
+        pendingQuestion: null,
+        lastResult: null,
+        options: [{ label: 'Wait for the user', description: null }, { label: 'Start AutoCAD now', description: null }],
+      },
+      hasPendingRequest: false,
+    }];
+
+    const bar = await renderBar();
+    expect(bar.current?.model?.panel).toEqual({
+      kind: 'attention',
+      attention: {
+        key: 's1:7',
+        sessionId: 's1',
+        title: 'AutoCAD MCP research',
+        message: 'UBJN6NM is the last untested machine.',
+        options: ['Wait for the user', 'Start AutoCAD now'],
+        canAnswer: true,
+      },
+    });
+    expect(bar.current?.window.height).toBeGreaterThan(56);
+
+    const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
+    await act(async () => { useDesktopVoiceBarStore.getState().dismissAttention('s1:7'); });
+    expect(bar.current?.model?.panel).toBeNull();
+    expect(bar.current?.window.height).toBe(56);
+  });
+
+  it('opens the chat panel and closes it when Happier comes back to the front', async () => {
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
+    const bar = await renderBar();
+    await act(async () => { useDesktopVoiceBarStore.getState().setChatOpen(true); });
+    expect(bar.current?.model?.panel?.kind).toBe('chat');
+    expect(bar.current?.model?.chatAvailable).toBe(true);
+
+    hasFocus.mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(bar.current?.visible).toBe(false);
+    expect(useDesktopVoiceBarStore.getState().chatOpen).toBe(false);
   });
 
   it('stays hidden while voice is off', async () => {

@@ -6278,6 +6278,7 @@ export const en = {
         transcribing: 'Transcribing…',
         waitingForReply: 'Waiting for reply…',
         speaking: 'Speaking…',
+        chatPlaceholder: 'Message the voice assistant…',
     },
 
     voiceSurface: {

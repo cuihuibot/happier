@@ -23,7 +23,7 @@ import { resolveServerIdForSessionIdFromLocalCache } from '@/sync/runtime/orches
 import { useLocalSettings, useSettings } from '@/sync/domains/state/storage';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { isTauriDesktop } from '@/utils/platform/tauri';
-import { DESKTOP_VOICE_BAR_WINDOW } from '@/voice/desktop/desktopVoiceBarModel';
+import { useDesktopVoiceBarActionRequests } from '@/voice/desktop/desktopVoiceBarRuntime';
 import { useDesktopVoiceBar } from '@/voice/desktop/useDesktopVoiceBar';
 
 const EMPTY_DESKTOP_PET_ACTIVITY: PetCompanionActivityState = {
@@ -130,6 +130,8 @@ function TauriDesktopVoiceBarOverlayRuntimeMount(props: Readonly<{
     hiddenWindow: Readonly<{ width: number; height: number }>;
 }>): React.ReactElement {
     const voiceBar = useDesktopVoiceBar();
+    useDesktopVoiceBarActionRequests();
+    useDesktopPetOverlayMainWindowRequests();
     const policy = React.useMemo(() => ({
         ...props.petPolicy,
         enabled: voiceBar.visible,
@@ -152,7 +154,7 @@ function TauriDesktopVoiceBarOverlayRuntimeMount(props: Readonly<{
         <DesktopPetOverlayRuntime
             visible
             expanded={false}
-            window={DESKTOP_VOICE_BAR_WINDOW}
+            window={voiceBar.window}
             nativeMouseTrackingEnabled={false}
             activity={EMPTY_DESKTOP_PET_ACTIVITY}
             voiceBar={voiceBar.model}

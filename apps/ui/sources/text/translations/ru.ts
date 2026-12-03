@@ -7170,6 +7170,7 @@ export const ru: TranslationStructure = {
       transcribing: "Распознаю речь…",
       waitingForReply: "Жду ответа…",
       speaking: "Говорю…",
+      chatPlaceholder: 'Сообщение голосовому ассистенту…',
     },
 
         voiceSurface: {

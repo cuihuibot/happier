@@ -6416,6 +6416,7 @@ export const zhHans: TranslationStructure = {
     transcribing: "正在转写…",
     waitingForReply: "正在等待回复…",
     speaking: "正在朗读…",
+    chatPlaceholder: '给语音助手发消息…',
   },
 
   voiceSurface: {

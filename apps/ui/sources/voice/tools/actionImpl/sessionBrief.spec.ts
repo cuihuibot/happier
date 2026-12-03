@@ -7,7 +7,7 @@ import { createReducer } from '@/sync/reducer/reducer';
 import type { SessionMessages } from '@/sync/store/domains/messages';
 import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 
-import { getSessionBriefForVoiceTool, listSessionsNeedingAttentionForVoiceTool } from './sessionBrief';
+import { getSessionBriefForVoiceTool, listSessionsNeedingAttentionForVoiceTool, listSessionsNeedingYouForDesktop } from './sessionBrief';
 
 const NOW = 1_700_000_000_000;
 
@@ -235,5 +235,34 @@ describe('sessions known only as list renderables', () => {
 
     expect(ensureSessionHydrated).toHaveBeenCalledWith('s1');
     expect(result.counts.working).toBe(1);
+  });
+});
+
+describe('listSessionsNeedingYouForDesktop', () => {
+  it('lists only sessions waiting on you, with the full reply and its options for the floating bar', () => {
+    setStore(
+      [createSession('s1', 'AutoCAD MCP research'), createSession('s2', 'Docs site'), createSession('s3', 'Old', { active: false })],
+      {
+        s1: loadedMessages([
+          { id: 'u1', seq: 6, kind: 'user-text', localId: null, createdAt: NOW - 20 * 60_000, text: 'Install on the last machine' },
+          {
+            id: 'a1', seq: 7, kind: 'agent-text', localId: null, createdAt: NOW - 60_000,
+            text: 'UBJN6NM is untested; the bundle is in /Users/me/dwg-mcp.\n\n<options>\n<option>Wait for the user</option>\n<option>Start AutoCAD now</option>\n</options>',
+          },
+        ]),
+        s2: loadedMessages([
+          { id: 'u2', seq: 6, kind: 'user-text', localId: null, createdAt: NOW - 20 * 60_000, text: 'Build the docs' },
+          { id: 'a2', seq: 7, kind: 'agent-text', localId: null, createdAt: NOW - 30_000, text: 'Docs build cleanly now.' },
+        ]),
+      },
+    );
+
+    const items = listSessionsNeedingYouForDesktop({ nowMs: NOW });
+
+    expect(items.map((item) => item.brief.sessionId)).toEqual(['s1']);
+    expect(items[0]?.hasPendingRequest).toBe(false);
+    expect(items[0]?.brief.options.map((option) => option.label)).toEqual(['Wait for the user', 'Start AutoCAD now']);
+    expect(items[0]?.brief.latestMessage?.text).toContain('/Users/me/dwg-mcp');
+    expect(items[0]?.brief.latestMessage?.text).not.toContain('<options>');
   });
 });

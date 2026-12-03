@@ -3,18 +3,24 @@ import * as React from 'react';
 import { create } from 'zustand';
 
 import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
-import { useSetting } from '@/sync/domains/state/storage';
+import { useLocalSetting, useSetting } from '@/sync/domains/state/storage';
 import { isTauriDesktop } from '@/utils/platform/tauri';
 import type { VoiceActivityEvent } from '@/voice/activity/voiceActivityEvents';
 import { useVoiceActivityStore } from '@/voice/activity/voiceActivityStore';
+import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { useVoiceSessionSnapshot } from '@/voice/session/voiceSession';
+import { listSessionsNeedingYouForDesktop } from '@/voice/tools/actionImpl/sessionBrief';
 
 import {
   formatDesktopVoiceShortcut,
   resolveDesktopVoiceBarModel,
+  resolveDesktopVoiceBarWindow,
   shouldShowDesktopVoiceBar,
+  type DesktopVoiceBarAttention,
   type DesktopVoiceBarModel,
 } from './desktopVoiceBarModel';
+import { useDesktopVoiceBarStore } from './desktopVoiceBarStore';
+import { isGlobalDesktopVoice, type DesktopVoiceSettings } from './desktopVoiceStart';
 
 const EMPTY_EVENTS: ReadonlyArray<VoiceActivityEvent> = [];
 
@@ -75,24 +81,102 @@ function useMainWindowFocused(): boolean {
   return focused;
 }
 
-export function useDesktopVoiceBar(): Readonly<{ visible: boolean; model: DesktopVoiceBarModel | null }> {
-  const voice = useSetting('voice') as Readonly<{ providerId?: string }> | null | undefined;
-  const voiceOn = useFeatureEnabled('voice') && (voice?.providerId ?? 'off') !== 'off';
+const ATTENTION_REFRESH_MS = 2_000;
+const ATTENTION_MESSAGE_MAX_CHARS = 1_500;
+const ATTENTION_OPTION_LIMIT = 4;
+
+function readFirstAttention(dismissedKeys: readonly string[]): DesktopVoiceBarAttention | null {
+  for (const { brief, hasPendingRequest } of listSessionsNeedingYouForDesktop({ nowMs: Date.now() })) {
+    const key = `${brief.sessionId}:${brief.latestMessage?.createdAt ?? 0}`;
+    if (dismissedKeys.includes(key)) continue;
+    const message = (brief.latestMessage?.text ?? brief.pendingQuestion ?? brief.lastResult ?? '').trim();
+    const options = brief.options.map((option) => option.label).slice(0, ATTENTION_OPTION_LIMIT);
+    return {
+      key,
+      sessionId: brief.sessionId,
+      title: brief.title,
+      message: message.length > ATTENTION_MESSAGE_MAX_CHARS ? `${message.slice(0, ATTENTION_MESSAGE_MAX_CHARS - 1)}…` : message,
+      options,
+      canAnswer: options.length > 0 && !hasPendingRequest,
+    };
+  }
+  return null;
+}
+
+function sameAttention(left: DesktopVoiceBarAttention | null, right: DesktopVoiceBarAttention | null): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.key === right.key
+    && left.title === right.title
+    && left.message === right.message
+    && left.canAnswer === right.canAnswer
+    && left.options.join('\n') === right.options.join('\n');
+}
+
+/** Reads loaded session state on a short timer while the bar is up, instead of on every store change. */
+function useWaitingSessionCard(enabled: boolean, dismissedKeys: readonly string[]): DesktopVoiceBarAttention | null {
+  const [attention, setAttention] = React.useState<DesktopVoiceBarAttention | null>(null);
+  React.useEffect(() => {
+    if (!enabled) {
+      setAttention(null);
+      return;
+    }
+    const refresh = () => {
+      const next = readFirstAttention(dismissedKeys);
+      setAttention((current) => (sameAttention(current, next) ? current : next));
+    };
+    refresh();
+    const timer = setInterval(refresh, ATTENTION_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [dismissedKeys, enabled]);
+  return attention;
+}
+
+export function useDesktopVoiceBar(): Readonly<{
+  visible: boolean;
+  model: DesktopVoiceBarModel | null;
+  window: Readonly<{ width: number; height: number }>;
+}> {
+  const voice = useSetting('voice') as DesktopVoiceSettings;
+  const providerId = voice?.providerId ?? 'off';
+  const voiceOn = useFeatureEnabled('voice') && providerId !== 'off';
+  const chatAvailable = isGlobalDesktopVoice(voice);
+  const anchor = useLocalSetting('desktopPetOverlayAnchor') as string | null | undefined;
   const mainWindowFocused = useMainWindowFocused();
   const snapshot = useVoiceSessionSnapshot();
-  const events = useVoiceActivityStore((state) => (snapshot.sessionId ? state.eventsBySessionId[snapshot.sessionId] : undefined) ?? EMPTY_EVENTS);
+  const eventsSessionId = snapshot.sessionId ?? (chatAvailable ? VOICE_AGENT_GLOBAL_SESSION_ID : null);
+  const events = useVoiceActivityStore((state) => (eventsSessionId ? state.eventsBySessionId[eventsSessionId] : undefined) ?? EMPTY_EVENTS);
   const accelerator = useDesktopVoiceShortcutStore((state) => state.accelerator);
+  const chatOpen = useDesktopVoiceBarStore((state) => state.chatOpen);
+  const chatSending = useDesktopVoiceBarStore((state) => state.chatSending);
+  const chatResult = useDesktopVoiceBarStore((state) => state.chatResult);
+  const dismissedKeys = useDesktopVoiceBarStore((state) => state.dismissedAttentionKeys);
+  const panelHeight = useDesktopVoiceBarStore((state) => state.panelHeight);
 
   const visible = shouldShowDesktopVoiceBar({ voiceOn, mainWindowFocused });
+  React.useEffect(() => {
+    if (!visible) useDesktopVoiceBarStore.getState().setChatOpen(false);
+  }, [visible]);
+  const attention = useWaitingSessionCard(visible, dismissedKeys);
+
   const model = React.useMemo(
     () => (visible
       ? resolveDesktopVoiceBarModel({
         snapshot,
+        providerId,
         events,
         shortcutLabel: formatDesktopVoiceShortcut(accelerator, isMacPlatform() ? 'mac' : 'other'),
+        chatAvailable,
+        chat: { open: chatOpen, sending: chatSending, result: chatResult },
+        attention,
+        panelSide: typeof anchor === 'string' && anchor.startsWith('top') ? 'below' : 'above',
       })
       : null),
-    [visible, snapshot, events, accelerator],
+    [accelerator, anchor, attention, chatAvailable, chatOpen, chatResult, chatSending, events, providerId, snapshot, visible],
   );
-  return { visible, model };
+  const window = React.useMemo(
+    () => resolveDesktopVoiceBarWindow({ hasPanel: Boolean(model?.panel), panelHeight }),
+    [model?.panel, panelHeight],
+  );
+  return { visible, model, window };
 }

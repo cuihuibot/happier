@@ -1,37 +1,41 @@
+import { Image } from 'expo-image';
 import * as React from 'react';
-import { Platform, Pressable, View, type GestureResponderEvent } from 'react-native';
+import { Platform, Pressable, View, type GestureResponderEvent, type LayoutChangeEvent } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 
-import { Icon } from '@/components/ui/icons/Icon';
+import { PrimaryCircleIconButton } from '@/components/ui/buttons/PrimaryCircleIconButton';
+import { Icon, type IconName } from '@/components/ui/icons/Icon';
+import { StatusDot } from '@/components/ui/status/StatusDot';
+import { VoiceBars } from '@/components/ui/status/VoiceBars';
 import { Text } from '@/components/ui/text/Text';
+import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 
-import { DESKTOP_VOICE_BAR_WINDOW, type DesktopVoiceBarModel, type DesktopVoiceBarStatus } from './desktopVoiceBarModel';
-
-const noDragProps = {
-  'data-pet-no-drag': 'true',
-  dataSet: { petNoDrag: 'true' },
-  className: 'no-drag',
-} as const;
+import type { DesktopVoiceBarAction } from './desktopVoiceBarActions';
+import { DesktopVoiceBarAttentionCard } from './DesktopVoiceBarAttentionCard';
+import { DesktopVoiceBarChatPanel } from './DesktopVoiceBarChatPanel';
+import {
+  DESKTOP_VOICE_BAR_WINDOW,
+  type DesktopVoiceBarModel,
+  type DesktopVoiceBarStatus,
+  type DesktopVoiceBarTone,
+} from './desktopVoiceBarModel';
+import { desktopVoiceBarNoDragProps } from './desktopVoiceBarNoDrag';
 
 const dragRegionProps = {
   dataSet: { tauriDragRegion: 'true' },
   'data-tauri-drag-region': 'true',
 } as const;
 
-const STATUS_DOT_COLORS: Readonly<Record<DesktopVoiceBarStatus, string>> = {
-  paused: '#8E8E93',
-  connecting: '#8E8E93',
-  listening: '#34C759',
-  transcribing: '#FF9F0A',
-  thinking: '#FF9F0A',
-  speaking: '#0A84FF',
-};
+const PANEL_GAP = 8;
 
+/** The voice panel's status labels. */
 function statusLabel(status: DesktopVoiceBarStatus): string {
   switch (status) {
     case 'connecting':
       return t('voiceAssistant.connecting');
+    case 'active':
+      return t('voiceAssistant.active');
     case 'listening':
       return t('voiceAssistant.listening');
     case 'transcribing':
@@ -40,6 +44,8 @@ function statusLabel(status: DesktopVoiceBarStatus): string {
       return t('voiceAssistant.waitingForReply');
     case 'speaking':
       return t('voiceAssistant.speaking');
+    case 'error':
+      return t('voiceAssistant.connectionError');
     default:
       return t('voiceAssistant.label');
   }
@@ -51,27 +57,28 @@ type PointerHandlers = Readonly<{
   onTouchStart?: (event: unknown) => void;
 }>;
 
-/** The floating voice pill: drag to move, click to open Happier, the button acts like the voice shortcut. */
+/**
+ * The floating voice bar: the voice panel's status and controls, a chat box, and the session that needs you.
+ * Drag the bar to move it and click it to open Happier.
+ */
 export function DesktopVoiceBar(props: Readonly<{
   model: DesktopVoiceBarModel;
-  onToggle: () => void;
+  onAction: (action: DesktopVoiceBarAction) => void;
   onOpen: () => void;
+  onOpenSession: (sessionId: string) => void;
   dragTargetRef?: React.Ref<View>;
   pointerHandlers?: PointerHandlers;
   shouldSuppressPress?: () => boolean;
 }>): React.ReactElement {
   const { theme } = useUnistyles();
-  const bubble = theme.colors.desktopPetOverlay?.bubble ?? {
-    background: theme.colors.surface.base,
-    backgroundPressed: theme.colors.surface.pressed,
-    text: theme.colors.text.primary,
-    textSecondary: theme.colors.text.secondary,
-    controlBackground: theme.colors.surface.base,
-    controlBackgroundPressed: theme.colors.surface.pressed,
-  };
-  const { model, onOpen, onToggle, shouldSuppressPress } = props;
-  const listening = model.status === 'listening';
+  const { model, onAction, onOpen, shouldSuppressPress } = props;
   useWebDomDragBinding('desktop-voice-bar', props.pointerHandlers);
+  const reportedPanelHeight = React.useRef(0);
+
+  const dotColor = toneColor(theme, model.tone);
+  const buttonTint = theme.colors.button?.primary?.tint ?? theme.colors.text.primary;
+  const chatOpen = model.panel?.kind === 'chat';
+  const secondaryLine = model.line ?? model.shortcutLabel;
 
   const handleOpen = React.useCallback((event?: GestureResponderEvent) => {
     if (shouldSuppressPress?.()) {
@@ -80,51 +87,136 @@ export function DesktopVoiceBar(props: Readonly<{
     }
     onOpen();
   }, [onOpen, shouldSuppressPress]);
-  const handleToggle = React.useCallback((event?: GestureResponderEvent) => {
-    event?.stopPropagation?.();
-    onToggle();
-  }, [onToggle]);
+  const handlePanelLayout = React.useCallback((event: LayoutChangeEvent) => {
+    const height = Math.ceil(event.nativeEvent.layout.height);
+    if (Math.abs(height - reportedPanelHeight.current) <= 1) return;
+    reportedPanelHeight.current = height;
+    onAction({ kind: 'panelHeight', height });
+  }, [onAction]);
   const webPointerHandlers = Platform.OS === 'web' && props.pointerHandlers ? props.pointerHandlers : {};
 
-  return (
+  const bar = (
     <Pressable
       {...dragRegionProps}
       {...webPointerHandlers}
       ref={props.dragTargetRef}
       testID="desktop-voice-bar"
       accessibilityRole="button"
-      accessibilityLabel={t('voiceAssistant.label')}
+      accessibilityLabel={t('common.open')}
       onPress={handleOpen}
-      style={[styles.bar, { backgroundColor: bubble.background, borderColor: bubble.controlBackgroundPressed }]}
+      style={[styles.bar, { backgroundColor: theme.colors.surface.base, borderColor: theme.colors.border.default }]}
     >
-      <View style={[styles.dot, { backgroundColor: STATUS_DOT_COLORS[model.status] }]} />
-      <View style={styles.texts}>
-        <Text style={[styles.status, { color: bubble.text }]} numberOfLines={1}>
-          {statusLabel(model.status)}
-        </Text>
-        {model.line ? (
-          <Text style={[styles.line, { color: bubble.textSecondary }]} numberOfLines={1}>
-            {model.line}
-          </Text>
-        ) : null}
-      </View>
-      {model.shortcutLabel ? (
-        <View style={[styles.shortcut, { borderColor: bubble.textSecondary }]}>
-          <Text style={[styles.shortcutText, { color: bubble.textSecondary }]} numberOfLines={1}>
-            {model.shortcutLabel}
-          </Text>
+      <View style={styles.statusLeft}>
+        <View style={[styles.micBadge, { backgroundColor: theme.colors.surface.inset, borderColor: theme.colors.border.default }]}>
+          <StatusDot color={dotColor} isPulsing={model.pulsing} size={7} style={styles.dot as any} />
+          <Icon name={model.listening ? 'microphone' : 'microphone-slash'} size={14} color={theme.colors.text.primary} style={styles.micIcon as any} />
         </View>
-      ) : null}
-      <Pressable
-        {...noDragProps}
-        testID="desktop-voice-bar-toggle"
-        accessibilityRole="button"
-        accessibilityLabel={listening ? t('voiceSurface.stop') : t('voiceSurface.start')}
-        onPress={handleToggle}
-        style={[styles.toggle, { backgroundColor: listening ? STATUS_DOT_COLORS.listening : bubble.controlBackgroundPressed }]}
-      >
-        <Icon name={listening ? 'square' : 'microphone'} size={16} color={listening ? '#FFFFFF' : bubble.text} />
-      </Pressable>
+        <View style={styles.statusTextCol}>
+          <Text style={[styles.statusText, { color: theme.colors.text.primary }]} numberOfLines={1}>
+            {statusLabel(model.status)}
+          </Text>
+          {secondaryLine ? (
+            <Text style={[styles.secondaryText, { color: theme.colors.text.secondary }]} numberOfLines={1}>
+              {secondaryLine}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+
+      <View style={styles.statusRight}>
+        {model.speaking ? <VoiceBars isActive color={theme.colors.text.secondary} size="small" /> : null}
+        {model.canDiscard ? (
+          <IconAction testID="desktop-voice-bar-discard" icon="x-circle" label={t('voiceSurface.a11y.discardRecording')} onPress={() => onAction({ kind: 'discard' })} />
+        ) : null}
+        {model.canEndVoice ? (
+          <IconAction testID="desktop-voice-bar-end" icon="stop-circle" label={t('voiceAssistant.tapToEnd')} onPress={() => onAction({ kind: 'endVoice' })} />
+        ) : null}
+        {model.canCancelTurn ? (
+          <IconAction testID="desktop-voice-bar-cancel-turn" icon="x-circle" label={t('voiceSurface.a11y.cancelTurn')} onPress={() => onAction({ kind: 'cancelTurn' })} />
+        ) : null}
+        {model.chatAvailable ? (
+          <IconAction
+            testID="desktop-voice-bar-chat"
+            icon="chat-circle-dots"
+            label={t('voiceAssistant.chatPlaceholder')}
+            active={chatOpen}
+            onPress={() => onAction({ kind: 'setChatOpen', open: !chatOpen })}
+          />
+        ) : null}
+        <View {...desktopVoiceBarNoDragProps}>
+          <PrimaryCircleIconButton
+            testID="desktop-voice-bar-primary"
+            onPress={() => onAction({ kind: 'primary' })}
+            active
+            accessibilityLabel={model.primaryAction === 'send_recording'
+              ? t('voiceSurface.a11y.sendRecording')
+              : model.primaryAction === 'stop' ? t('voiceAssistant.tapToEnd') : t('voiceAssistant.label')}
+          >
+            {model.primaryAction === 'send_recording' ? (
+              <Icon name="paper-plane-tilt" size={20} color={buttonTint} />
+            ) : model.primaryAction === 'stop' ? (
+              <Icon name="stop-circle" size={20} color={buttonTint} />
+            ) : (
+              <Image source={require('@/assets/images/icon-voice-white.png')} style={styles.voiceGlyph} tintColor={buttonTint} />
+            )}
+          </PrimaryCircleIconButton>
+        </View>
+      </View>
+    </Pressable>
+  );
+
+  const panel = model.panel ? (
+    <View {...desktopVoiceBarNoDragProps} onLayout={handlePanelLayout}>
+      {model.panel.kind === 'chat' ? (
+        <DesktopVoiceBarChatPanel panel={model.panel} onAction={onAction} />
+      ) : (
+        <DesktopVoiceBarAttentionCard attention={model.panel.attention} onAction={onAction} onOpenSession={props.onOpenSession} />
+      )}
+    </View>
+  ) : null;
+
+  return (
+    <View style={[styles.root, model.panelSide === 'above' ? styles.rootAbove : styles.rootBelow]}>
+      {model.panelSide === 'above' ? panel : null}
+      {bar}
+      {model.panelSide === 'below' ? panel : null}
+    </View>
+  );
+}
+
+function toneColor(theme: ReturnType<typeof useUnistyles>['theme'], tone: DesktopVoiceBarTone): string {
+  switch (tone) {
+    case 'connected':
+      return theme.colors.status.connected;
+    case 'connecting':
+      return theme.colors.status.connecting;
+    case 'error':
+      return theme.colors.status.error;
+    default:
+      return theme.colors.status.default;
+  }
+}
+
+function IconAction(props: Readonly<{ testID: string; icon: IconName; label: string; active?: boolean; onPress: () => void }>): React.ReactElement {
+  const { theme } = useUnistyles();
+  return (
+    <Pressable
+      {...desktopVoiceBarNoDragProps}
+      testID={props.testID}
+      accessibilityRole="button"
+      accessibilityLabel={props.label}
+      accessibilityState={props.active === undefined ? undefined : { selected: props.active }}
+      onPress={(event) => {
+        event?.stopPropagation?.();
+        props.onPress();
+      }}
+      style={({ pressed }) => [
+        styles.iconAction,
+        props.active ? { backgroundColor: theme.colors.surface.inset } : null,
+        { opacity: pressed ? 0.72 : 1 },
+      ]}
+    >
+      <Icon name={props.icon} size={16} color={props.active ? theme.colors.text.primary : theme.colors.text.secondary} />
     </Pressable>
   );
 }
@@ -148,49 +240,77 @@ function useWebDomDragBinding(testID: string, handlers: PointerHandlers | undefi
 }
 
 const styles = StyleSheet.create({
+  root: {
+    width: '100%',
+    height: '100%',
+    gap: PANEL_GAP,
+  },
+  rootAbove: {
+    justifyContent: 'flex-end',
+  },
+  rootBelow: {
+    justifyContent: 'flex-start',
+  },
   bar: {
     width: DESKTOP_VOICE_BAR_WINDOW.width,
     height: DESKTOP_VOICE_BAR_WINDOW.height,
-    borderRadius: DESKTOP_VOICE_BAR_WINDOW.height / 2,
-    borderWidth: 1,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingLeft: 18,
+    justifyContent: 'space-between',
+    overflow: 'hidden',
+  },
+  statusLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
     paddingRight: 10,
-    gap: 10,
+  },
+  micBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    height: 28,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   dot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
+    marginRight: 6,
   },
-  texts: {
-    flex: 1,
-    minWidth: 0,
+  micIcon: {
+    marginRight: 2,
   },
-  status: {
-    fontSize: 13,
-    fontWeight: '600',
+  statusTextCol: {
+    flexShrink: 1,
+    marginLeft: 10,
   },
-  line: {
+  statusText: {
+    fontSize: 14,
+    lineHeight: 16,
+    flexShrink: 1,
+  },
+  secondaryText: {
+    ...Typography.default(),
     fontSize: 12,
-    marginTop: 1,
+    lineHeight: 14,
+    marginTop: 2,
   },
-  shortcut: {
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    opacity: 0.8,
+  statusRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
-  shortcutText: {
-    fontSize: 11,
-  },
-  toggle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+  iconAction: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  voiceGlyph: {
+    width: 22,
+    height: 22,
   },
 });

@@ -6964,6 +6964,7 @@ export const it: TranslationStructure = {
     transcribing: "Trascrizione…",
     waitingForReply: "In attesa di risposta…",
     speaking: "Riproduzione…",
+    chatPlaceholder: "Scrivi all'assistente vocale…",
   },
 
   voiceSurface: {

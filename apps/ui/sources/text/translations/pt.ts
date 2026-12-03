@@ -6729,6 +6729,7 @@ export const pt: TranslationStructure = {
     transcribing: "Transcrevendo…",
     waitingForReply: "Aguardando resposta…",
     speaking: "Falando…",
+    chatPlaceholder: 'Escreva para o assistente de voz…',
   },
 
   voiceSurface: {

@@ -6257,6 +6257,7 @@ deps: {
         transcribing: 'Transcrivint…',
         waitingForReply: 'Esperant resposta…',
         speaking: 'Parlant…',
+        chatPlaceholder: "Escriu a l'assistent de veu…",
     },
 
       voiceSurface: {

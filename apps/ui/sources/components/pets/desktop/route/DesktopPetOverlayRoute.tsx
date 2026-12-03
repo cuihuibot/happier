@@ -36,7 +36,8 @@ import { useLocalSettings } from '@/sync/domains/state/storage';
 import { t } from '@/text';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { DesktopVoiceBar } from '@/voice/desktop/DesktopVoiceBar';
-import { DESKTOP_VOICE_BAR_WINDOW, type DesktopVoiceBarModel } from '@/voice/desktop/desktopVoiceBarModel';
+import type { DesktopVoiceBarAction } from '@/voice/desktop/desktopVoiceBarActions';
+import { parseDesktopVoiceBarModel, type DesktopVoiceBarModel } from '@/voice/desktop/desktopVoiceBarModel';
 
 import { applyDesktopPetOverlayTransparentDocumentBackground } from './DesktopPetOverlayTransparentDocumentBackground';
 import {
@@ -46,7 +47,7 @@ import {
     listenDesktopPetOverlayNativeMouse,
     listenDesktopPetOverlayWindowState,
     releaseDesktopPetOverlayDragVelocity,
-    requestDesktopVoiceToggleFromOverlay,
+    requestDesktopVoiceActionFromOverlay,
     showMainWindowFromDesktopPetOverlay,
     startDesktopPetOverlayDragSession,
     syncDesktopPetOverlayElementMetrics,
@@ -192,15 +193,7 @@ function readActivityFromWindowStatePayload(payload: unknown): PetCompanionActiv
 
 function readVoiceBarFromWindowStatePayload(payload: unknown): DesktopVoiceBarModel | null {
     if (!payload || typeof payload !== 'object') return null;
-    const voiceBar = (payload as { voiceBar?: unknown }).voiceBar;
-    if (!voiceBar || typeof voiceBar !== 'object') return null;
-    const record = voiceBar as Record<string, unknown>;
-    if (typeof record.status !== 'string') return null;
-    return {
-        status: record.status as DesktopVoiceBarModel['status'],
-        line: typeof record.line === 'string' ? record.line : null,
-        shortcutLabel: typeof record.shortcutLabel === 'string' ? record.shortcutLabel : null,
-    };
+    return parseDesktopVoiceBarModel((payload as { voiceBar?: unknown }).voiceBar);
 }
 
 function useNativeDesktopPetOverlayWindowState(): Readonly<{
@@ -285,18 +278,21 @@ function DesktopPetOverlayRouteWithNativeActivity(props: DesktopPetOverlayRouteP
 
 function DesktopPetOverlayVoiceBar(props: Readonly<{ model: DesktopVoiceBarModel }>): React.ReactElement {
     const { drag, handleActivate } = useDesktopPetOverlayWindowDrag();
-    const handleToggle = React.useCallback(() => {
-        fireAndForget(requestDesktopVoiceToggleFromOverlay(), { tag: 'DesktopPetOverlayVoiceBar.toggle' });
+    const handleAction = React.useCallback((action: DesktopVoiceBarAction) => {
+        fireAndForget(requestDesktopVoiceActionFromOverlay(action), { tag: `DesktopPetOverlayVoiceBar.${action.kind}` });
+    }, []);
+    const handleOpenSession = React.useCallback((sessionId: string) => {
+        fireAndForget(showMainWindowFromDesktopPetOverlay({ reason: 'tray-action', targetSessionId: sessionId }), {
+            tag: 'DesktopPetOverlayVoiceBar.openSession',
+        });
     }, []);
     return (
-        <View
-            style={[styles.root, { width: DESKTOP_VOICE_BAR_WINDOW.width, height: DESKTOP_VOICE_BAR_WINDOW.height }]}
-            testID="desktop-pet-overlay-root"
-        >
+        <View style={[styles.root, styles.voiceBarRoot]} testID="desktop-pet-overlay-root">
             <DesktopVoiceBar
                 model={props.model}
-                onToggle={handleToggle}
+                onAction={handleAction}
                 onOpen={handleActivate}
+                onOpenSession={handleOpenSession}
                 dragTargetRef={drag.dragTargetRef}
                 pointerHandlers={drag.pointerHandlers}
                 shouldSuppressPress={drag.shouldSuppressPress}
@@ -588,6 +584,10 @@ const styles = StyleSheet.create({
         backgroundColor: 'transparent',
         position: 'relative',
         overflow: 'hidden',
+    },
+    voiceBarRoot: {
+        width: '100%',
+        height: '100%',
     },
     state: {
         position: 'absolute',

@@ -6886,6 +6886,7 @@ localTailscale: {
     transcribing: "文字起こし中…",
     waitingForReply: "返信を待っています…",
     speaking: "読み上げ中…",
+    chatPlaceholder: '音声アシスタントにメッセージ…',
   },
 
   voiceSurface: {

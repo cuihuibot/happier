@@ -49,9 +49,7 @@ export function useDesktopPetOverlaySync(input: DesktopPetOverlaySyncInput): voi
     }, [
         input.expanded,
         input.activity,
-        input.voiceBar?.status,
-        input.voiceBar?.line,
-        input.voiceBar?.shortcutLabel,
+        input.voiceBar,
         input.nativeMouseTrackingEnabled,
         input.policy.alwaysOnTop,
         input.policy.anchor,

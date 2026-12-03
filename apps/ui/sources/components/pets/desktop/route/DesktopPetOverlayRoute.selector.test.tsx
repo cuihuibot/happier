@@ -90,7 +90,7 @@ const releaseDesktopPetOverlayDragVelocityMock = vi.hoisted(() => vi.fn());
 const endDesktopPetOverlayDragSessionMock = vi.hoisted(() => vi.fn());
 const showMainWindowFromDesktopPetOverlayMock = vi.hoisted(() => vi.fn());
 const syncDesktopPetOverlayElementMetricsMock = vi.hoisted(() => vi.fn());
-const requestDesktopVoiceToggleFromOverlayMock = vi.hoisted(() => vi.fn(async () => {}));
+const requestDesktopVoiceActionFromOverlayMock = vi.hoisted(() => vi.fn(async (_action: Record<string, unknown>) => {}));
 const getDesktopPetOverlayWindowStateMock = vi.hoisted(() => vi.fn(async () => null));
 const listenDesktopPetOverlayWindowStateMock = vi.hoisted(() =>
     vi.fn(async (_handler: (payload: TestDesktopPetOverlayWindowStatePayload) => void) => () => {}),
@@ -150,6 +150,10 @@ vi.mock('react-native', async (importOriginal) => {
     };
 });
 
+vi.mock('@/components/ui/status/VoiceBars', () => ({
+    VoiceBars: () => null,
+}));
+
 vi.mock('@/hooks/server/useFeatureDecision', () => ({
     useFeatureDecision: (featureId: string) => {
         if (featureId === 'pets.companion') return featureDecisionState.companion;
@@ -180,7 +184,7 @@ vi.mock('@/components/pets/desktop/bridge/desktopPetOverlayBridge', async (impor
         endDesktopPetOverlayDragSession: endDesktopPetOverlayDragSessionMock,
         showMainWindowFromDesktopPetOverlay: showMainWindowFromDesktopPetOverlayMock,
         syncDesktopPetOverlayElementMetrics: syncDesktopPetOverlayElementMetricsMock,
-        requestDesktopVoiceToggleFromOverlay: requestDesktopVoiceToggleFromOverlayMock,
+        requestDesktopVoiceActionFromOverlay: requestDesktopVoiceActionFromOverlayMock,
         getDesktopPetOverlayWindowState: getDesktopPetOverlayWindowStateMock,
         listenDesktopPetOverlayWindowState: listenDesktopPetOverlayWindowStateMock,
         listenDesktopPetOverlayNativeMouse: listenDesktopPetOverlayNativeMouseMock,
@@ -390,7 +394,7 @@ describe('DesktopPetOverlayRoute selectors', () => {
         endDesktopPetOverlayDragSessionMock.mockReset();
         showMainWindowFromDesktopPetOverlayMock.mockReset();
         syncDesktopPetOverlayElementMetricsMock.mockReset();
-        requestDesktopVoiceToggleFromOverlayMock.mockClear();
+        requestDesktopVoiceActionFromOverlayMock.mockClear();
         getDesktopPetOverlayWindowStateMock.mockReset();
         getDesktopPetOverlayWindowStateMock.mockResolvedValue(null);
         listenDesktopPetOverlayWindowStateMock.mockReset();
@@ -482,38 +486,112 @@ describe('DesktopPetOverlayRoute selectors', () => {
         });
     }
 
-    it('shows the voice bar instead of the pet when the main window sends one', async () => {
-        emitVoiceBarWindowState({ status: 'speaking', line: 'The build passed.', shortcutLabel: '⌥ Space' });
-        const { DesktopPetOverlayRoute } = await import('./DesktopPetOverlayRoute');
+    function voiceBarModel(overrides: Record<string, unknown> = {}) {
+        return {
+            status: 'listening',
+            line: null,
+            shortcutLabel: '⌥ Space',
+            tone: 'connected',
+            pulsing: false,
+            listening: true,
+            speaking: false,
+            primaryAction: 'send_recording',
+            canDiscard: true,
+            canEndVoice: false,
+            canCancelTurn: false,
+            chatAvailable: true,
+            panel: null,
+            panelSide: 'above',
+            ...overrides,
+        };
+    }
 
+    async function renderVoiceBar(model: Record<string, unknown>) {
+        emitVoiceBarWindowState(model);
+        const { DesktopPetOverlayRoute } = await import('./DesktopPetOverlayRoute');
         const screen = await renderScreen(<DesktopPetOverlayRoute activitySource="native" />);
         await flushHookEffects();
+        return screen;
+    }
+
+    it('shows the voice bar instead of the pet, with the voice panel status and controls', async () => {
+        const screen = await renderVoiceBar(voiceBarModel({
+            status: 'speaking', line: 'The build passed.', listening: false, speaking: true,
+            primaryAction: 'stop', canDiscard: false, canCancelTurn: true,
+        }));
 
         expect(screen.findByTestId('desktop-voice-bar')).not.toBeNull();
         expect(screen.findByTestId('desktop-pet-overlay-sprite')).toBeNull();
         const text = screen.getTextContent();
         expect(text).toContain('The build passed.');
-        expect(text).toContain('⌥ Space');
+        expect(screen.findByTestId('desktop-voice-bar-cancel-turn')).not.toBeNull();
+        expect(screen.findByTestId('desktop-voice-bar-discard')).toBeNull();
         expect(syncDesktopPetOverlayElementMetricsMock).not.toHaveBeenCalled();
     });
 
-    it('toggles voice from the bar button and opens Happier from the bar', async () => {
-        emitVoiceBarWindowState({ status: 'listening', line: null, shortcutLabel: null });
-        const { DesktopPetOverlayRoute } = await import('./DesktopPetOverlayRoute');
+    it('sends the voice controls to the main window and opens Happier from the bar', async () => {
+        const screen = await renderVoiceBar(voiceBarModel());
 
-        const screen = await renderScreen(<DesktopPetOverlayRoute activitySource="native" />);
-        await flushHookEffects();
-
-        const toggle = screen.findByTestId('desktop-voice-bar-toggle');
-        const bar = screen.findByTestId('desktop-voice-bar');
-        expect(toggle).not.toBeNull();
-        if (!toggle || !bar) return;
-        await act(async () => { invokeTestInstanceHandler(toggle, 'onPress'); });
-        expect(requestDesktopVoiceToggleFromOverlayMock).toHaveBeenCalledTimes(1);
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-primary'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-discard'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-chat'); });
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'primary' },
+            { kind: 'discard' },
+            { kind: 'setChatOpen', open: true },
+        ]);
         expect(showMainWindowFromDesktopPetOverlayMock).not.toHaveBeenCalled();
 
-        await act(async () => { invokeTestInstanceHandler(bar, 'onPress'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar'); });
         expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows the conversation in the chat panel and sends what you type', async () => {
+        const screen = await renderVoiceBar(voiceBarModel({
+            panel: {
+                kind: 'chat',
+                messages: [
+                    { id: 'm1', role: 'user', text: 'Is the build green?' },
+                    { id: 'm2', role: 'assistant', text: 'Yes, all checks passed.' },
+                ],
+                sending: false,
+                result: null,
+            },
+        }));
+
+        expect(screen.getTextContent()).toContain('Yes, all checks passed.');
+        await act(async () => { screen.changeTextByTestId('desktop-voice-bar-chat-input', 'Deploy it'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-chat-send'); });
+
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({
+            kind: 'sendText', text: 'Deploy it', requestId: expect.any(String),
+        });
+    });
+
+    it('answers a waiting session from its card, or closes or opens it', async () => {
+        const screen = await renderVoiceBar(voiceBarModel({
+            panel: {
+                kind: 'attention',
+                attention: {
+                    key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
+                    message: 'UBJN6NM is the last untested machine.',
+                    options: ['Wait for the user', 'Start AutoCAD now'], canAnswer: true,
+                },
+            },
+        }));
+
+        const text = screen.getTextContent();
+        expect(text).toContain('AutoCAD MCP research');
+        expect(text).toContain('UBJN6NM is the last untested machine.');
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-option-1'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention-close'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention-open'); });
+
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'answer', sessionId: 's1', option: 'Start AutoCAD now' },
+            { kind: 'dismissAttention', key: 's1:7' },
+        ]);
+        expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledWith({ reason: 'tray-action', targetSessionId: 's1' });
     });
 
     it('keeps rendering the pet when the native window-state event bridge is not ready yet', async () => {

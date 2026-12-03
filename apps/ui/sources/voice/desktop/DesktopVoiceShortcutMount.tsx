@@ -6,33 +6,15 @@ import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
 import { useSetting } from '@/sync/domains/state/storage';
 import { invokeTauri, isTauriDesktop, listenTauriEvent } from '@/utils/platform/tauri';
 import { fireAndForget } from '@/utils/system/fireAndForget';
-import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { toggleLocalVoiceTurn } from '@/voice/local/localVoiceEngine';
-import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 import { voiceSessionManager } from '@/voice/session/voiceSession';
 
 import { createDesktopVoiceShortcutController } from './desktopVoiceShortcutController';
+import { startDesktopVoice, type DesktopVoiceSettings } from './desktopVoiceStart';
 import { setDesktopVoiceShortcutAccelerator } from './useDesktopVoiceBar';
 
 export const DESKTOP_VOICE_SHORTCUT_COMMAND = 'desktop_set_voice_shortcut_enabled';
 export const DESKTOP_VOICE_SHORTCUT_EVENT = 'desktop_voice_shortcut';
-/** Sent by the floating voice bar's mic button; behaves like a shortcut tap. */
-export const DESKTOP_VOICE_TOGGLE_REQUESTED_EVENT = 'desktop_voice_toggle_requested';
-
-type VoiceSettings = Readonly<{
-  providerId?: string;
-  adapters?: Readonly<{ local_conversation?: Readonly<{ conversationMode?: string }> }>;
-}> | null | undefined;
-
-/** Global voice starts without a session; per-session voice starts on the session last in focus. */
-function resolveShortcutStartSessionId(voice: VoiceSettings): string | null {
-  const providerId = voice?.providerId ?? 'off';
-  const globalVoice = providerId === 'realtime_elevenlabs'
-    || (providerId === 'local_conversation' && voice?.adapters?.local_conversation?.conversationMode === 'agent');
-  if (globalVoice) return VOICE_AGENT_GLOBAL_SESSION_ID;
-  const target = useVoiceTargetStore.getState();
-  return target.primaryActionSessionId ?? target.lastFocusedSessionId ?? null;
-}
 
 export function DesktopVoiceShortcutMount(): React.ReactElement | null {
   if (Platform.OS !== 'web' || !isTauriDesktop() || isDesktopPetOverlayWindowContext()) return null;
@@ -40,7 +22,7 @@ export function DesktopVoiceShortcutMount(): React.ReactElement | null {
 }
 
 function DesktopVoiceShortcutRuntime(): null {
-  const voice = useSetting('voice') as VoiceSettings;
+  const voice = useSetting('voice') as DesktopVoiceSettings;
   const voiceFeatureEnabled = useFeatureEnabled('voice');
   const enabled = voiceFeatureEnabled && (voice?.providerId ?? 'off') !== 'off';
   const voiceRef = React.useRef(voice);
@@ -50,11 +32,7 @@ function DesktopVoiceShortcutRuntime(): null {
     if (!enabled) return;
     const controller = createDesktopVoiceShortcutController({
       getSnapshot: voiceSessionManager.getSnapshot,
-      startVoice: async () => {
-        const startSessionId = resolveShortcutStartSessionId(voiceRef.current);
-        if (startSessionId === null) return;
-        await voiceSessionManager.toggle(startSessionId === VOICE_AGENT_GLOBAL_SESSION_ID ? '' : startSessionId);
-      },
+      startVoice: () => startDesktopVoice(voiceRef.current),
       toggleLocalTurn: toggleLocalVoiceTurn,
       toggleSession: voiceSessionManager.toggle,
     });
@@ -65,18 +43,11 @@ function DesktopVoiceShortcutRuntime(): null {
         if (payload?.state === 'pressed') fireAndForget(controller.pressed(), { tag: 'DesktopVoiceShortcut.pressed' });
         else if (payload?.state === 'released') fireAndForget(controller.released(), { tag: 'DesktopVoiceShortcut.released' });
       });
-      const stopBarToggle = await listenTauriEvent(DESKTOP_VOICE_TOGGLE_REQUESTED_EVENT, () => {
-        fireAndForget((async () => {
-          await controller.pressed();
-          await controller.released();
-        })(), { tag: 'DesktopVoiceShortcut.barToggle' });
-      });
       if (!active) {
         stopShortcut();
-        stopBarToggle();
         return;
       }
-      unlisteners.push(stopShortcut, stopBarToggle);
+      unlisteners.push(stopShortcut);
       const registration = await invokeTauri<{ accelerator?: string | null; error?: string | null } | null>(
         DESKTOP_VOICE_SHORTCUT_COMMAND,
         { enabled: true },
