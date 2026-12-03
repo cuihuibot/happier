@@ -14,7 +14,7 @@ import type { DesktopVoiceBarAttention } from './desktopVoiceBarModel';
 
 /**
  * A session waiting on you. An option answers it like the transcript's option buttons; the first is the suggested one.
- * The title row folds the card to one line and opens it again.
+ * The title row folds it into the bar's bell button, which opens it again.
  */
 export function DesktopVoiceBarAttentionCard(props: Readonly<{
   attention: DesktopVoiceBarAttention;
@@ -27,64 +27,60 @@ export function DesktopVoiceBarAttentionCard(props: Readonly<{
   const primaryFill = theme.colors.text.primary;
   const primaryInk = theme.colors.surface.base;
 
-  const toggle = () => onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: !attention.collapsed });
+  const collapse = () => onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: true });
 
   return (
     <View style={[styles.card, { backgroundColor: theme.colors.surface.base, borderColor: theme.colors.border.default }]}>
       <Pressable
         testID="desktop-voice-bar-attention-toggle"
         accessibilityRole="button"
-        accessibilityLabel={attention.collapsed ? t('common.expand') : t('common.collapse')}
-        accessibilityState={{ expanded: !attention.collapsed }}
-        onPress={toggle}
+        accessibilityLabel={t('common.collapse')}
+        accessibilityState={{ expanded: true }}
+        onPress={collapse}
         style={({ pressed }) => [styles.header, { opacity: pressed ? 0.72 : 1 }]}
       >
         <StatusDot color={theme.colors.status.connecting} size={7} />
         <Text style={[styles.title, { color: theme.colors.text.primary }]} numberOfLines={1}>{attention.title}</Text>
-        {/* The card sits above the bar: up opens it, down folds it toward the bar. */}
-        <Icon name={attention.collapsed ? 'caret-up' : 'caret-down'} size={14} color={theme.colors.text.secondary} />
+        {/* Folds the card into the bar's bell button. */}
+        <Icon name="caret-down" size={14} color={theme.colors.text.secondary} />
       </Pressable>
-      {attention.collapsed ? null : (
-        <>
-          {attention.message ? (
-            <ScrollView style={styles.messageScroll}>
-              <MarkdownView markdown={attention.message} textStyle={styles.message} selectable />
-            </ScrollView>
-          ) : null}
-          <View style={styles.actions}>
-            {options.map((option, index) => (
-              <Pressable
-                key={`${index}:${option}`}
-                testID={`desktop-voice-bar-option-${index}`}
-                accessibilityRole="button"
-                accessibilityLabel={option}
-                onPress={() => onAction({ kind: 'answer', sessionId: attention.sessionId, option })}
-                style={({ pressed }) => [
-                  styles.option,
-                  index === 0
-                    ? { backgroundColor: primaryFill, borderColor: primaryFill }
-                    : { backgroundColor: theme.colors.surface.inset, borderColor: theme.colors.border.default },
-                  { opacity: pressed ? 0.72 : 1 },
-                ]}
-              >
-                {index === 0 ? <Icon name="star" size={12} color={primaryInk} /> : null}
-                <Text style={[styles.optionText, { color: index === 0 ? primaryInk : theme.colors.text.primary }]} numberOfLines={2}>
-                  {option}
-                </Text>
-              </Pressable>
-            ))}
-            <Pressable
-              testID="desktop-voice-bar-attention-open"
-              accessibilityRole="button"
-              accessibilityLabel={t('common.open')}
-              onPress={() => props.onOpenSession(attention.sessionId)}
-              style={({ pressed }) => [styles.option, styles.openButton, { opacity: pressed ? 0.72 : 1 }]}
-            >
-              <Text style={[styles.optionText, { color: theme.colors.text.secondary }]}>{t('common.open')}</Text>
-            </Pressable>
-          </View>
-        </>
-      )}
+      {attention.message ? (
+        <ScrollView style={styles.messageScroll}>
+          <MarkdownView markdown={attention.message} textStyle={styles.message} selectable />
+        </ScrollView>
+      ) : null}
+      <View style={styles.actions}>
+        {options.map((option, index) => (
+          <Pressable
+            key={`${index}:${option}`}
+            testID={`desktop-voice-bar-option-${index}`}
+            accessibilityRole="button"
+            accessibilityLabel={option}
+            onPress={() => onAction({ kind: 'answer', sessionId: attention.sessionId, option })}
+            style={({ pressed }) => [
+              styles.option,
+              index === 0
+                ? { backgroundColor: primaryFill, borderColor: primaryFill }
+                : { backgroundColor: theme.colors.surface.inset, borderColor: theme.colors.border.default },
+              { opacity: pressed ? 0.72 : 1 },
+            ]}
+          >
+            {index === 0 ? <Icon name="star" size={12} color={primaryInk} /> : null}
+            <Text style={[styles.optionText, { color: index === 0 ? primaryInk : theme.colors.text.primary }]} numberOfLines={2}>
+              {option}
+            </Text>
+          </Pressable>
+        ))}
+        <Pressable
+          testID="desktop-voice-bar-attention-open"
+          accessibilityRole="button"
+          accessibilityLabel={t('common.open')}
+          onPress={() => props.onOpenSession(attention.sessionId)}
+          style={({ pressed }) => [styles.option, styles.openButton, { opacity: pressed ? 0.72 : 1 }]}
+        >
+          <Text style={[styles.optionText, { color: theme.colors.text.secondary }]}>{t('common.open')}</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }

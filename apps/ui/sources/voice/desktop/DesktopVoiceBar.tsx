@@ -81,6 +81,18 @@ export function DesktopVoiceBar(props: Readonly<{
   const dotColor = toneColor(theme, model.tone);
   const buttonTint = theme.colors.button?.primary?.tint ?? theme.colors.text.primary;
   const chatOpen = model.panel?.kind === 'chat';
+  const attention = model.attention;
+  const attentionOpen = model.panel?.kind === 'attention';
+  const toggleAttention = React.useCallback(() => {
+    if (!attention) return;
+    if (attentionOpen) {
+      onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: true });
+      return;
+    }
+    // The chat takes the panel space; close it so the card can show.
+    if (chatOpen) onAction({ kind: 'setChatOpen', open: false });
+    onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: false });
+  }, [attention, attentionOpen, chatOpen, onAction]);
   const secondaryLine = model.line ?? model.shortcutLabel;
 
   const handleOpen = React.useCallback((event?: GestureResponderEvent) => {
@@ -136,6 +148,16 @@ export function DesktopVoiceBar(props: Readonly<{
         ) : null}
         {model.canCancelTurn ? (
           <IconAction testID="desktop-voice-bar-cancel-turn" icon="x-circle" label={t('voiceSurface.a11y.cancelTurn')} onPress={() => onAction({ kind: 'cancelTurn' })} />
+        ) : null}
+        {attention ? (
+          <IconAction
+            testID="desktop-voice-bar-attention"
+            icon="bell"
+            label={attention.title}
+            expanded={attentionOpen}
+            badgeColor={theme.colors.status.connecting}
+            onPress={toggleAttention}
+          />
         ) : null}
         {model.chatAvailable ? (
           <IconAction
@@ -201,26 +223,41 @@ function toneColor(theme: ReturnType<typeof useUnistyles>['theme'], tone: Deskto
   }
 }
 
-function IconAction(props: Readonly<{ testID: string; icon: IconName; label: string; active?: boolean; onPress: () => void }>): React.ReactElement {
+function IconAction(props: Readonly<{
+  testID: string;
+  icon: IconName;
+  label: string;
+  active?: boolean;
+  /** For buttons that open a panel; shown highlighted while it is open. */
+  expanded?: boolean;
+  badgeColor?: string;
+  onPress: () => void;
+}>): React.ReactElement {
   const { theme } = useUnistyles();
+  const highlighted = props.active === true || props.expanded === true;
   return (
     <Pressable
       {...desktopVoiceBarNoDragProps}
       testID={props.testID}
       accessibilityRole="button"
       accessibilityLabel={props.label}
-      accessibilityState={props.active === undefined ? undefined : { selected: props.active }}
+      accessibilityState={props.expanded !== undefined
+        ? { expanded: props.expanded }
+        : props.active === undefined ? undefined : { selected: props.active }}
       onPress={(event) => {
         event?.stopPropagation?.();
         props.onPress();
       }}
       style={({ pressed }) => [
         styles.iconAction,
-        props.active ? { backgroundColor: theme.colors.surface.inset } : null,
+        highlighted ? { backgroundColor: theme.colors.surface.inset } : null,
         { opacity: pressed ? 0.72 : 1 },
       ]}
     >
-      <Icon name={props.icon} size={16} color={props.active ? theme.colors.text.primary : theme.colors.text.secondary} />
+      <Icon name={props.icon} size={16} color={highlighted ? theme.colors.text.primary : theme.colors.text.secondary} />
+      {props.badgeColor ? (
+        <View style={[styles.badge, { backgroundColor: props.badgeColor, borderColor: theme.colors.surface.base }]} />
+      ) : null}
     </Pressable>
   );
 }
@@ -312,5 +349,14 @@ const styles = StyleSheet.create({
     borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  badge: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 1.5,
   },
 });

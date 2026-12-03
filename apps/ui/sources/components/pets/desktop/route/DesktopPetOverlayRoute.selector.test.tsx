@@ -500,6 +500,7 @@ describe('DesktopPetOverlayRoute selectors', () => {
             canEndVoice: false,
             canCancelTurn: false,
             chatAvailable: true,
+            attention: null,
             panel: null,
             panelSide: 'above',
             ...overrides,
@@ -653,16 +654,12 @@ describe('DesktopPetOverlayRoute selectors', () => {
     });
 
     it('answers a waiting session from its card, collapses it, or opens the session', async () => {
-        const screen = await renderVoiceBar(voiceBarModel({
-            panel: {
-                kind: 'attention',
-                attention: {
-                    key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
-                    message: 'UBJN6NM is the last untested machine.',
-                    options: ['Wait for the user', 'Start AutoCAD now'], canAnswer: true, collapsed: false,
-                },
-            },
-        }));
+        const attention = {
+            key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
+            message: 'UBJN6NM is the last untested machine.',
+            options: ['Wait for the user', 'Start AutoCAD now'], canAnswer: true, collapsed: false,
+        };
+        const screen = await renderVoiceBar(voiceBarModel({ attention, panel: { kind: 'attention', attention } }));
 
         const text = screen.getTextContent();
         expect(text).toContain('AutoCAD MCP research');
@@ -678,25 +675,45 @@ describe('DesktopPetOverlayRoute selectors', () => {
         expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledWith({ reason: 'tray-action', targetSessionId: 's1' });
     });
 
-    it('shows a collapsed card as one line that expands again', async () => {
-        const screen = await renderVoiceBar(voiceBarModel({
-            panel: {
-                kind: 'attention',
-                attention: {
-                    key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
-                    message: 'UBJN6NM is the last untested machine.',
-                    options: ['Wait for the user'], canAnswer: true, collapsed: true,
-                },
-            },
-        }));
+    it('folds a collapsed card into a bar button that opens it again', async () => {
+        const attention = {
+            key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
+            message: 'UBJN6NM is the last untested machine.',
+            options: ['Wait for the user'], canAnswer: true, collapsed: true,
+        };
+        const screen = await renderVoiceBar(voiceBarModel({ attention, panel: null }));
 
-        const text = screen.getTextContent();
-        expect(text).toContain('AutoCAD MCP research');
-        expect(text).not.toContain('UBJN6NM is the last untested machine.');
-        expect(screen.findByTestId('desktop-voice-bar-option-0')).toBeNull();
+        expect(screen.getTextContent()).not.toContain('UBJN6NM is the last untested machine.');
+        expect(screen.findByTestId('desktop-voice-bar-attention-toggle')).toBeNull();
+        const button = screen.findByTestId('desktop-voice-bar-attention');
+        expect(button?.props.accessibilityLabel).toBe('AutoCAD MCP research');
+        expect(button?.props.accessibilityState).toEqual({ expanded: false });
 
-        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention-toggle'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention'); });
         expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: false });
+    });
+
+    it('opens the card over the chat and collapses it from the same bar button', async () => {
+        const attention = {
+            key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
+            message: 'Pick one', options: ['Wait for the user'], canAnswer: true, collapsed: false,
+        };
+        const chat = await renderVoiceBar(voiceBarModel({
+            attention: { ...attention, collapsed: false },
+            panel: { kind: 'chat', messages: [], sending: false, result: null },
+        }));
+        await act(async () => { chat.pressByTestId('desktop-voice-bar-attention'); });
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'setChatOpen', open: false },
+            { kind: 'setAttentionCollapsed', key: 's1:7', collapsed: false },
+        ]);
+        await chat.unmount();
+        requestDesktopVoiceActionFromOverlayMock.mockClear();
+
+        const open = await renderVoiceBar(voiceBarModel({ attention, panel: { kind: 'attention', attention } }));
+        expect(open.findByTestId('desktop-voice-bar-attention')?.props.accessibilityState).toEqual({ expanded: true });
+        await act(async () => { open.pressByTestId('desktop-voice-bar-attention'); });
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true });
     });
 
     it('keeps rendering the pet when the native window-state event bridge is not ready yet', async () => {

@@ -77,11 +77,21 @@ describe('resolveDesktopVoiceBarModel', () => {
   });
 
   it('shows a waiting session when the chat is closed, and the chat wins when both apply', () => {
-    const attention = { key: 's1:7', sessionId: 's1', title: 'AutoCAD', message: 'Pick one', options: ['Wait'], canAnswer: true };
+    const attention = { key: 's1:7', sessionId: 's1', title: 'AutoCAD', message: 'Pick one', options: ['Wait'], canAnswer: true, collapsed: false };
 
     expect(model({ attention }).panel).toEqual({ kind: 'attention', attention });
+    expect(model({ attention }).attention).toEqual(attention);
     expect(model({ attention, chat: { open: true, sending: false, result: null } }).panel?.kind).toBe('chat');
     expect(model({ attention, chatAvailable: false, chat: { open: true, sending: false, result: null } }).panel?.kind).toBe('attention');
+  });
+
+  it('folds a collapsed card into the bar button', () => {
+    const attention = { key: 's1:7', sessionId: 's1', title: 'AutoCAD', message: 'Pick one', options: ['Wait'], canAnswer: true, collapsed: true };
+    const folded = model({ attention });
+
+    expect(folded.panel).toBeNull();
+    expect(folded.attention).toEqual(attention);
+    expect(model({}).attention).toBeNull();
   });
 });
 

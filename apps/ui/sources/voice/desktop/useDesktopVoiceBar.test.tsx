@@ -139,7 +139,9 @@ describe('useDesktopVoiceBar', () => {
 
     const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
     await act(async () => { useDesktopVoiceBarStore.getState().setAttentionCollapsed('s1:7', true); });
-    expect(bar.current?.model?.panel).toMatchObject({ kind: 'attention', attention: { key: 's1:7', collapsed: true } });
+    expect(bar.current?.model?.panel).toBeNull();
+    expect(bar.current?.model?.attention).toMatchObject({ key: 's1:7', collapsed: true });
+    expect(bar.current?.window.height).toBe(56);
 
     await act(async () => { useDesktopVoiceBarStore.getState().setAttentionCollapsed('s1:7', false); });
     expect(bar.current?.model?.panel).toMatchObject({ kind: 'attention', attention: { collapsed: false } });

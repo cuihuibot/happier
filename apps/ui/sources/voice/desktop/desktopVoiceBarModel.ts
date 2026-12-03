@@ -58,6 +58,8 @@ export type DesktopVoiceBarModel = Readonly<{
   canEndVoice: boolean;
   canCancelTurn: boolean;
   chatAvailable: boolean;
+  /** The session waiting on you; collapsed it is only the bar's bell button. */
+  attention: DesktopVoiceBarAttention | null;
   panel: DesktopVoiceBarPanel | null;
   /** The panel opens away from the screen edge the bar is anchored to. */
   panelSide: 'above' | 'below';
@@ -168,7 +170,7 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
   const connected = snapshot.status === 'connected';
   const panel: DesktopVoiceBarPanel | null = params.chatAvailable && params.chat.open
     ? { kind: 'chat', messages: recentChatMessages(params.events), sending: params.chat.sending, result: params.chat.result }
-    : params.attention
+    : params.attention && !params.attention.collapsed
       ? { kind: 'attention', attention: params.attention }
       : null;
   return {
@@ -184,6 +186,7 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
     canEndVoice: primaryAction === 'record',
     canCancelTurn: connected && sessionId.length > 0 && (snapshot.mode === 'thinking' || snapshot.mode === 'speaking'),
     chatAvailable: params.chatAvailable,
+    attention: params.attention,
     panel,
     panelSide: params.panelSide,
   };
@@ -239,22 +242,22 @@ function parsePanel(value: unknown): DesktopVoiceBarPanel | null {
         : null,
     };
   }
-  const attention = readRecord(panel?.attention);
-  if (panel?.kind === 'attention' && attention && typeof attention.key === 'string' && typeof attention.sessionId === 'string') {
-    return {
-      kind: 'attention',
-      attention: {
-        key: attention.key,
-        sessionId: attention.sessionId,
-        title: readNullableString(attention.title) ?? '',
-        message: readNullableString(attention.message) ?? '',
-        options: readStrings(attention.options),
-        canAnswer: attention.canAnswer === true,
-        collapsed: attention.collapsed === true,
-      },
-    };
-  }
-  return null;
+  const attention = parseAttention(panel?.attention);
+  return panel?.kind === 'attention' && attention ? { kind: 'attention', attention } : null;
+}
+
+function parseAttention(value: unknown): DesktopVoiceBarAttention | null {
+  const attention = readRecord(value);
+  if (!attention || typeof attention.key !== 'string' || typeof attention.sessionId !== 'string') return null;
+  return {
+    key: attention.key,
+    sessionId: attention.sessionId,
+    title: readNullableString(attention.title) ?? '',
+    message: readNullableString(attention.message) ?? '',
+    options: readStrings(attention.options),
+    canAnswer: attention.canAnswer === true,
+    collapsed: attention.collapsed === true,
+  };
 }
 
 /** The overlay receives the model as JSON through the native window state. */
@@ -276,6 +279,7 @@ export function parseDesktopVoiceBarModel(value: unknown): DesktopVoiceBarModel 
     canEndVoice: record.canEndVoice === true,
     canCancelTurn: record.canCancelTurn === true,
     chatAvailable: record.chatAvailable === true,
+    attention: parseAttention(record.attention),
     panel: parsePanel(record.panel),
     panelSide: record.panelSide === 'below' ? 'below' : 'above',
   };
