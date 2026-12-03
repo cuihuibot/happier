@@ -1048,6 +1048,24 @@ fn resolve_drag_offset_after_window_delta_for_monitors(
     }))
 }
 
+/// Drag offsets must be measured against the same rect the window is placed in, or every drag step drifts.
+fn resolve_pet_overlay_placement_monitors(
+    monitors: Vec<DesktopPetOverlayMonitorRect>,
+    payload: &DesktopPetOverlaySyncPayload,
+    usable_area: impl Fn(&str) -> Option<Rect>,
+) -> Vec<DesktopPetOverlayMonitorRect> {
+    if payload.voice_bar.is_none() {
+        return monitors;
+    }
+    monitors
+        .into_iter()
+        .map(|monitor| DesktopPetOverlayMonitorRect {
+            rect: constrain_pet_overlay_rect_to_usable_area(monitor.rect, usable_area(&monitor.id)),
+            id: monitor.id,
+        })
+        .collect()
+}
+
 fn resolve_drag_offset_after_window_delta<R: Runtime>(
     app: &AppHandle<R>,
     payload: &DesktopPetOverlaySyncPayload,
@@ -1063,20 +1081,19 @@ fn resolve_drag_offset_after_window_delta<R: Runtime>(
             monitor_id: current_drag_offset.monitor_id,
         });
     };
-    resolve_drag_offset_after_window_delta_for_monitors(
-        &resolve_pet_overlay_available_monitor_rects(app, &window),
+    let monitors = resolve_pet_overlay_placement_monitors(
+        resolve_pet_overlay_available_monitor_rects(app, &window),
         payload,
-        window_state,
-        dx,
-        dy,
-    )
-    .unwrap_or_else(|| {
-        sanitize_drag_offset(PersistedPetOverlayDragOffset {
-            x: current_drag_offset.x + dx,
-            y: current_drag_offset.y + dy,
-            monitor_id: current_drag_offset.monitor_id,
+        |monitor_id| resolve_pet_overlay_usable_area_for_monitor(app, &window, monitor_id),
+    );
+    resolve_drag_offset_after_window_delta_for_monitors(&monitors, payload, window_state, dx, dy)
+        .unwrap_or_else(|| {
+            sanitize_drag_offset(PersistedPetOverlayDragOffset {
+                x: current_drag_offset.x + dx,
+                y: current_drag_offset.y + dy,
+                monitor_id: current_drag_offset.monitor_id,
+            })
         })
-    })
 }
 
 fn validate_pet_overlay_command_caller(
@@ -2121,6 +2138,82 @@ mod tests {
         assert_eq!(next.monitor_id, Some("right".to_string()));
         assert_eq!(next.x, -652.0);
         assert_eq!(next.y, -120.0);
+    }
+
+    #[test]
+    fn dragging_the_voice_bar_moves_it_exactly_by_the_pointer_delta() {
+        let mut payload = sync_payload_with_input_lock(false);
+        payload.voice_bar = Some(serde_json::json!({ "status": "listening" }));
+        let monitor = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        let usable = Rect {
+            x: 0.0,
+            y: 33.0,
+            width: 1512.0,
+            height: 869.0,
+        };
+        let window = Size {
+            width: 380.0,
+            height: 56.0,
+        };
+        let window_state = DesktopPetOverlayWindowStatePayload {
+            visible: true,
+            input_locked: false,
+            monitor_id: Some("built-in".to_string()),
+            logical_position: LogicalPointPayload { x: 932.0, y: 400.0 },
+            logical_size: DesktopPetOverlaySizePayload {
+                width: window.width,
+                height: window.height,
+            },
+            scale_factor: 2.0,
+            last_placement_recovery_code: None,
+            placement_diagnostics: None,
+            activity: None,
+            voice_bar: payload.voice_bar.clone(),
+            layout: None,
+        };
+        let monitors = resolve_pet_overlay_placement_monitors(
+            vec![DesktopPetOverlayMonitorRect {
+                id: "built-in".to_string(),
+                rect: monitor,
+            }],
+            &payload,
+            |_| Some(usable),
+        );
+
+        let next = resolve_drag_offset_after_window_delta_for_monitors(
+            &monitors,
+            &payload,
+            Some(&window_state),
+            0.0,
+            100.0,
+        )
+        .expect("drag should resolve a monitor");
+        let placed = resolve_pet_overlay_placement(
+            constrain_pet_overlay_rect_to_usable_area(monitor, Some(usable)),
+            window,
+            payload.policy.anchor,
+            next.x,
+            next.y,
+            PET_OVERLAY_PLACEMENT_PADDING_PX,
+        );
+
+        assert_eq!((placed.x, placed.y), (932.0, 500.0));
+        // The pet keeps the whole screen.
+        payload.voice_bar = None;
+        let pet_monitors = resolve_pet_overlay_placement_monitors(
+            vec![DesktopPetOverlayMonitorRect {
+                id: "built-in".to_string(),
+                rect: monitor,
+            }],
+            &payload,
+            |_| Some(usable),
+        );
+        assert_eq!(pet_monitors[0].rect, monitor);
     }
 
     #[test]
