@@ -469,8 +469,20 @@ describe('DesktopPetOverlayRoute selectors', () => {
         expect(screen.findByTestId('desktop-pet-overlay-tray-item-session-native')).not.toBeNull();
     });
 
+    let pushVoiceBar: (voiceBar: unknown) => void = () => {};
     function emitVoiceBarWindowState(voiceBar: unknown) {
         listenDesktopPetOverlayWindowStateMock.mockImplementation(async (handler) => {
+            pushVoiceBar = (next) => handler({
+                visible: true,
+                inputLocked: false,
+                monitorId: null,
+                logicalPosition: { x: 100, y: 200 },
+                logicalSize: { width: 320, height: 56 },
+                scaleFactor: 2,
+                lastPlacementRecoveryCode: null,
+                activity: { state: 'idle', reason: 'idle', sessionId: null, trayItems: [] },
+                voiceBar: next,
+            });
             handler({
                 visible: true,
                 inputLocked: false,
@@ -651,6 +663,21 @@ describe('DesktopPetOverlayRoute selectors', () => {
         expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({
             kind: 'sendText', text: 'Deploy it', requestId: expect.any(String),
         });
+    });
+
+    it('clears the chat box as soon as you send, and puts the text back if sending fails', async () => {
+        const chatPanel = (result: unknown) => voiceBarModel({ panel: { kind: 'chat', messages: [], sending: false, result } });
+        const screen = await renderVoiceBar(chatPanel(null));
+        const input = () => screen.findByTestId('desktop-voice-bar-chat-input');
+
+        await act(async () => { screen.changeTextByTestId('desktop-voice-bar-chat-input', 'Deploy it'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-chat-send'); });
+        expect(input()?.props.value).toBe('');
+
+        const sent = requestDesktopVoiceActionFromOverlayMock.mock.calls.at(-1)?.[0] as { requestId: string };
+        await act(async () => { pushVoiceBar(chatPanel({ requestId: sent.requestId, ok: false, error: 'Voice is unavailable' })); });
+        expect(input()?.props.value).toBe('Deploy it');
+        expect(screen.getTextContent()).toContain('Voice is unavailable');
     });
 
     it('answers a waiting session from its card, collapses it, or opens the session', async () => {

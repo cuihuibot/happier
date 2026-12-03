@@ -34,23 +34,30 @@ export function DesktopVoiceBarChatPanel(props: Readonly<{
   const { theme } = useUnistyles();
   const { panel, onAction } = props;
   const [draft, setDraft] = React.useState('');
-  const [pendingRequestId, setPendingRequestId] = React.useState<string | null>(null);
+  // The last sent message, kept so a failed send can put it back in the box.
+  const [pending, setPending] = React.useState<Readonly<{ requestId: string; text: string }> | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
   const scrollRef = React.useRef<ScrollView>(null);
-  const result = panel.result && panel.result.requestId === pendingRequestId ? panel.result : null;
+  const result = panel.result && panel.result.requestId === pending?.requestId ? panel.result : null;
 
   React.useEffect(() => {
-    if (result?.ok) {
-      setDraft('');
-      setPendingRequestId(null);
+    if (!result || !pending) return;
+    if (!result.ok) {
+      setDraft((current) => (current.trim() ? current : pending.text));
+      setError(result.error);
     }
-  }, [result]);
+    setPending(null);
+  }, [pending, result]);
 
+  // A voice turn reports back only after the reply is spoken, so clear the box right away.
   const send = React.useCallback(() => {
     const text = draft.trim();
     if (!text || panel.sending) return;
     nextRequestNumber += 1;
     const requestId = `${Date.now()}-${nextRequestNumber}`;
-    setPendingRequestId(requestId);
+    setPending({ requestId, text });
+    setError(null);
+    setDraft('');
     onAction({ kind: 'sendText', text, requestId });
   }, [draft, onAction, panel.sending]);
 
@@ -103,9 +110,9 @@ export function DesktopVoiceBarChatPanel(props: Readonly<{
           </View>
         ))}
       </ScrollView>
-      {result && !result.ok && result.error ? (
+      {error ? (
         <Text accessibilityRole="alert" style={[styles.errorText, { color: theme.colors.status.error }]} selectable>
-          {result.error}
+          {error}
         </Text>
       ) : null}
       <View style={styles.inputRow}>
