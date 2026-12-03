@@ -3,6 +3,7 @@ import { resolveActiveLocalVoiceAgentBinding } from '@/voice/context/resolveActi
 import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 
+import { composeVoiceProactiveBriefText } from './voiceProactiveBriefText';
 import {
   createVoiceProactiveAnnouncer,
   type VoiceProactiveAnnouncer,
@@ -29,7 +30,7 @@ async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null>
     sessionId: brief.sessionId,
     title: brief.title,
     state: brief.state,
-    spoken: brief.spoken,
+    spoken: composeVoiceProactiveBriefText(brief),
     signature: [brief.state, brief.pendingPermission?.requestId ?? '', brief.lastError ?? '', brief.lastResult ?? ''].join('|'),
   };
 }
