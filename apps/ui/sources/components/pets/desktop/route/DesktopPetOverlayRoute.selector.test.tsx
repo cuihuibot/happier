@@ -582,6 +582,54 @@ describe('DesktopPetOverlayRoute selectors', () => {
         expect(startDesktopPetOverlayDragSessionMock).toHaveBeenCalledWith(expect.objectContaining({ pointerId: 7 }));
     });
 
+    it('stops the voice bar where you release it instead of throwing it', async () => {
+        class TestPointerEvent extends Event {
+            clientX: number;
+            clientY: number;
+            screenX: number;
+            screenY: number;
+            timeStamp: number;
+            constructor(type: string, init: { clientX: number; clientY: number; screenX: number; screenY: number; timeStamp: number }) {
+                super(type);
+                this.clientX = init.clientX;
+                this.clientY = init.clientY;
+                this.screenX = init.screenX;
+                this.screenY = init.screenY;
+                this.timeStamp = init.timeStamp;
+            }
+        }
+        const fakeWindow = Object.assign(new EventTarget(), { innerWidth: 380, innerHeight: 56 });
+        vi.stubGlobal('window', fakeWindow);
+        const screen = await renderVoiceBar(voiceBarModel());
+        const bar = screen.findByTestId('desktop-voice-bar');
+        if (!bar) throw new Error('bar missing');
+
+        await act(async () => {
+            invokeTestInstanceHandler(bar, 'onPointerDown', {
+                button: 0,
+                pointerId: 9,
+                clientX: 100, clientY: 20, screenX: 1200, screenY: 900,
+                currentTarget: { setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() },
+                target: { closest: (selector: string) => (selector.includes('data-avatar-overlay-hit-region') ? {} : null) },
+                timeStamp: 0,
+                preventDefault: vi.fn(),
+                stopPropagation: vi.fn(),
+            });
+        });
+        for (const [index, x] of [1150, 1100, 1050].entries()) {
+            await act(async () => {
+                fakeWindow.dispatchEvent(new TestPointerEvent('pointermove', { clientX: 100, clientY: 20, screenX: x, screenY: 800, timeStamp: (index + 1) * 16 }));
+            });
+        }
+        await act(async () => {
+            fakeWindow.dispatchEvent(new TestPointerEvent('pointerup', { clientX: 100, clientY: 20, screenX: 1050, screenY: 800, timeStamp: 64 }));
+        });
+
+        expect(applyDesktopPetOverlayDragDeltaMock).toHaveBeenCalled();
+        expect(endDesktopPetOverlayDragSessionMock).toHaveBeenCalled();
+        expect(releaseDesktopPetOverlayDragVelocityMock).not.toHaveBeenCalled();
+    });
+
     it('shows the conversation in the chat panel and sends what you type', async () => {
         const screen = await renderVoiceBar(voiceBarModel({
             panel: {

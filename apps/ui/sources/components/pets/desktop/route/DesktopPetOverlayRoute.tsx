@@ -277,7 +277,7 @@ function DesktopPetOverlayRouteWithNativeActivity(props: DesktopPetOverlayRouteP
 }
 
 function DesktopPetOverlayVoiceBar(props: Readonly<{ model: DesktopVoiceBarModel }>): React.ReactElement {
-    const { drag, handleActivate } = useDesktopPetOverlayWindowDrag();
+    const { drag, handleActivate } = useDesktopPetOverlayWindowDrag({ momentum: false });
     const handleAction = React.useCallback((action: DesktopVoiceBarAction) => {
         fireAndForget(requestDesktopVoiceActionFromOverlay(action), { tag: `DesktopPetOverlayVoiceBar.${action.kind}` });
     }, []);
@@ -314,8 +314,11 @@ function DesktopPetOverlayRouteWithLocalActivity(props: DesktopPetOverlayRoutePr
     );
 }
 
-/** Native window drags shared by the pet and the voice bar; a click without movement activates. */
-function useDesktopPetOverlayWindowDrag() {
+/**
+ * Native window drags shared by the pet and the voice bar; a click without movement activates.
+ * The pet keeps flying on release; the voice bar stays where you drop it.
+ */
+function useDesktopPetOverlayWindowDrag(options: Readonly<{ momentum: boolean }> = { momentum: true }) {
     // Rust validates drag commands against an active pointer, so preserve IPC order across async Tauri invokes.
     const dragCommandQueueRef = React.useRef<Promise<void>>(Promise.resolve());
     const enqueueDragCommand = React.useCallback((command: () => Promise<void>) => {
@@ -365,7 +368,7 @@ function useDesktopPetOverlayWindowDrag() {
         onDragStart: handleDragStart,
         onDragMove: handleDragMove,
         onDragEnd: handleDragEnd,
-        onDragRelease: handleDragRelease,
+        onDragRelease: options.momentum ? handleDragRelease : undefined,
         onActivate: handleActivate,
     });
     return { drag, handleActivate };
