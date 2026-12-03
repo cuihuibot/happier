@@ -214,26 +214,38 @@ pub(crate) fn resolve_pet_overlay_parking_position(monitor: Rect) -> DesktopPetO
     }
 }
 
-/// The monitor minus the Dock, menu bar or taskbar; falls back to the monitor when the areas do not overlap.
-pub(crate) fn constrain_pet_overlay_rect_to_usable_area(
+/// The anchor offset that puts the overlay just inside the usable area (clear of the Dock, menu bar or
+/// taskbar). Falls back to the screen edge when the areas do not overlap.
+pub(crate) fn resolve_pet_overlay_offset_inside_usable_area(
     monitor: Rect,
     usable: Option<Rect>,
-) -> Rect {
+    anchor: DesktopPetOverlayAnchor,
+) -> DesktopPetOverlayPosition {
     let Some(usable) = usable else {
-        return monitor;
+        return DesktopPetOverlayPosition { x: 0.0, y: 0.0 };
     };
-    let left = monitor.x.max(usable.x);
-    let top = monitor.y.max(usable.y);
-    let right = (monitor.x + monitor.width).min(usable.x + usable.width);
-    let bottom = (monitor.y + monitor.height).min(usable.y + usable.height);
-    if right - left < 1.0 || bottom - top < 1.0 {
-        return monitor;
+    let overlaps = usable.x < monitor.x + monitor.width
+        && monitor.x < usable.x + usable.width
+        && usable.y < monitor.y + monitor.height
+        && monitor.y < usable.y + usable.height;
+    if !overlaps {
+        return DesktopPetOverlayPosition { x: 0.0, y: 0.0 };
     }
-    Rect {
-        x: left,
-        y: top,
-        width: right - left,
-        height: bottom - top,
+    let left = (usable.x - monitor.x).max(0.0);
+    let top = (usable.y - monitor.y).max(0.0);
+    let right = ((monitor.x + monitor.width) - (usable.x + usable.width)).max(0.0);
+    let bottom = ((monitor.y + monitor.height) - (usable.y + usable.height)).max(0.0);
+    match anchor {
+        DesktopPetOverlayAnchor::BottomRight => DesktopPetOverlayPosition {
+            x: -right,
+            y: -bottom,
+        },
+        DesktopPetOverlayAnchor::BottomLeft => DesktopPetOverlayPosition {
+            x: left,
+            y: -bottom,
+        },
+        DesktopPetOverlayAnchor::TopRight => DesktopPetOverlayPosition { x: -right, y: top },
+        DesktopPetOverlayAnchor::TopLeft => DesktopPetOverlayPosition { x: left, y: top },
     }
 }
 
@@ -242,37 +254,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_usable_area_keeps_the_overlay_clear_of_the_dock_and_menu_bar() {
+    fn an_offset_inside_the_usable_area_clears_the_dock_on_any_side() {
         let monitor = Rect {
             x: 0.0,
             y: 0.0,
             width: 1512.0,
             height: 982.0,
         };
-        let usable = Rect {
+        let dock_bottom = Rect {
             x: 0.0,
             y: 33.0,
             width: 1512.0,
-            height: 869.0,
+            height: 860.0,
+        };
+        let dock_left = Rect {
+            x: 70.0,
+            y: 33.0,
+            width: 1442.0,
+            height: 949.0,
         };
 
+        let at =
+            |usable, anchor| resolve_pet_overlay_offset_inside_usable_area(monitor, usable, anchor);
         assert_eq!(
-            constrain_pet_overlay_rect_to_usable_area(monitor, Some(usable)),
-            usable
+            at(Some(dock_bottom), DesktopPetOverlayAnchor::BottomRight),
+            DesktopPetOverlayPosition { x: 0.0, y: -89.0 }
         );
         assert_eq!(
-            constrain_pet_overlay_rect_to_usable_area(monitor, None),
-            monitor
+            at(Some(dock_bottom), DesktopPetOverlayAnchor::TopLeft),
+            DesktopPetOverlayPosition { x: 0.0, y: 33.0 }
         );
-        let elsewhere = Rect {
-            x: 2000.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-        };
         assert_eq!(
-            constrain_pet_overlay_rect_to_usable_area(monitor, Some(elsewhere)),
-            monitor
+            at(Some(dock_left), DesktopPetOverlayAnchor::BottomLeft),
+            DesktopPetOverlayPosition { x: 70.0, y: 0.0 }
+        );
+        assert_eq!(
+            at(None, DesktopPetOverlayAnchor::BottomRight),
+            DesktopPetOverlayPosition { x: 0.0, y: 0.0 }
         );
     }
 
