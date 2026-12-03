@@ -504,7 +504,10 @@ export async function resetLocalVoiceAgentPersistence(): Promise<void> {
 }
 
 export function isLocalVoiceAgentActive(sessionId: string): boolean {
-  return voiceAgentSessions.isActive(sessionId);
+  if (voiceAgentSessions.isActive(sessionId)) return true;
+  // A live call whose agent run is not started yet (failed prewarm, idle release) still receives
+  // updates: sending one starts the run instead of dropping the update silently.
+  return Boolean(sessionId) && getLocalVoiceState().sessionId === sessionId;
 }
 
 export function appendLocalVoiceAgentContextUpdate(sessionId: string, update: string): void {
