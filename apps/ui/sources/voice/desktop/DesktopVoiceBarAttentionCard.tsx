@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Pressable, ScrollView, View } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 
+import { MarkdownView } from '@/components/markdown/MarkdownView';
 import { Icon } from '@/components/ui/icons/Icon';
 import { StatusDot } from '@/components/ui/status/StatusDot';
 import { Text } from '@/components/ui/text/Text';
@@ -40,7 +41,7 @@ export function DesktopVoiceBarAttentionCard(props: Readonly<{
       </View>
       {attention.message ? (
         <ScrollView style={styles.messageScroll}>
-          <Text style={[styles.message, { color: theme.colors.text.primary }]} selectable>{attention.message}</Text>
+          <MarkdownView markdown={attention.message} textStyle={styles.message} selectable />
         </ScrollView>
       ) : null}
       <View style={styles.actions}>

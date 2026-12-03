@@ -22,6 +22,8 @@ type KeyPressEvent = Readonly<{
 
 const webInputControlStyle = { outlineStyle: 'none', resize: 'none' } as unknown as TextStyle;
 
+const CHAT_INPUT_MAX_LINES = 4;
+
 let nextRequestNumber = 0;
 
 /** Type to the voice assistant when speaking is not an option; replies appear here and are still spoken. */
@@ -114,6 +116,7 @@ export function DesktopVoiceBarChatPanel(props: Readonly<{
           placeholderTextColor={theme.colors.text.secondary}
           autoFocus
           multiline
+          numberOfLines={Math.min(CHAT_INPUT_MAX_LINES, draft.split(/\r\n|\r|\n/).length)}
           blurOnSubmit={false}
           value={draft}
           onChangeText={setDraft}

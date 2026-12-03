@@ -28,6 +28,7 @@ const dragRegionProps = {
 } as const;
 
 const PANEL_GAP = 8;
+const VOICE_GLYPH_STYLE = { width: 22, height: 22 } as const;
 
 /** The voice panel's status labels. */
 function statusLabel(status: DesktopVoiceBarStatus): string {
@@ -157,7 +158,8 @@ export function DesktopVoiceBar(props: Readonly<{
             ) : model.primaryAction === 'stop' ? (
               <Icon name="stop-circle" size={20} color={buttonTint} />
             ) : (
-              <Image source={require('@/assets/images/icon-voice-white.png')} style={styles.voiceGlyph} tintColor={buttonTint} />
+              // expo-image does not take unistyles styles, so size it inline like the voice panel does.
+              <Image source={require('@/assets/images/icon-voice-white.png')} style={VOICE_GLYPH_STYLE} tintColor={buttonTint} />
             )}
           </PrimaryCircleIconButton>
         </View>
@@ -308,9 +310,5 @@ const styles = StyleSheet.create({
     borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  voiceGlyph: {
-    width: 22,
-    height: 22,
   },
 });
