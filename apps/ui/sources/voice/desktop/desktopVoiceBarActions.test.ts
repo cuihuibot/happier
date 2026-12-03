@@ -37,6 +37,9 @@ describe('desktop voice bar actions', () => {
     expect(parseDesktopVoiceBarAction({ kind: 'sendText', text: 'hi', requestId: 'r1' })).toEqual({ kind: 'sendText', text: 'hi', requestId: 'r1' });
     expect(parseDesktopVoiceBarAction({ kind: 'sendText', text: 3, requestId: 'r1' })).toBeNull();
     expect(parseDesktopVoiceBarAction({ kind: 'answer', sessionId: 's1' })).toBeNull();
+    expect(parseDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true }))
+      .toEqual({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true });
+    expect(parseDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:7' })).toBeNull();
     expect(parseDesktopVoiceBarAction({ kind: 'launchMissiles' })).toBeNull();
     expect(parseDesktopVoiceBarAction(null)).toBeNull();
   });
@@ -89,14 +92,17 @@ describe('desktop voice bar actions', () => {
     expect(deps.answerSession).toHaveBeenCalledWith('s1', 'Wait for the user');
   });
 
-  it('keeps chat, dismissal and panel size as bar state', async () => {
+  it('keeps chat, card collapse and panel size as bar state', async () => {
     const deps = createDeps({});
     await runDesktopVoiceBarAction({ kind: 'setChatOpen', open: true }, deps);
-    await runDesktopVoiceBarAction({ kind: 'dismissAttention', key: 's1:10' }, deps);
+    await runDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:10', collapsed: true }, deps);
     await runDesktopVoiceBarAction({ kind: 'panelHeight', height: 5000 }, deps);
     const state = useDesktopVoiceBarStore.getState();
     expect(state.chatOpen).toBe(true);
-    expect(state.dismissedAttentionKeys).toContain('s1:10');
+    expect(state.collapsedAttentionKeys).toContain('s1:10');
     expect(state.panelHeight).toBe(480);
+
+    await runDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:10', collapsed: false }, deps);
+    expect(useDesktopVoiceBarStore.getState().collapsedAttentionKeys).not.toContain('s1:10');
   });
 });

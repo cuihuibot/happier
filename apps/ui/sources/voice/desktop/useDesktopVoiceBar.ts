@@ -85,10 +85,9 @@ const ATTENTION_REFRESH_MS = 2_000;
 const ATTENTION_MESSAGE_MAX_CHARS = 1_500;
 const ATTENTION_OPTION_LIMIT = 4;
 
-function readFirstAttention(dismissedKeys: readonly string[]): DesktopVoiceBarAttention | null {
+function readFirstAttention(collapsedKeys: readonly string[]): DesktopVoiceBarAttention | null {
   for (const { brief, hasPendingRequest } of listSessionsNeedingYouForDesktop({ nowMs: Date.now() })) {
     const key = `${brief.sessionId}:${brief.latestMessage?.createdAt ?? 0}`;
-    if (dismissedKeys.includes(key)) continue;
     const message = (brief.latestMessage?.text ?? brief.pendingQuestion ?? brief.lastResult ?? '').trim();
     const options = brief.options.map((option) => option.label).slice(0, ATTENTION_OPTION_LIMIT);
     return {
@@ -98,6 +97,7 @@ function readFirstAttention(dismissedKeys: readonly string[]): DesktopVoiceBarAt
       message: message.length > ATTENTION_MESSAGE_MAX_CHARS ? `${message.slice(0, ATTENTION_MESSAGE_MAX_CHARS - 1)}…` : message,
       options,
       canAnswer: options.length > 0 && !hasPendingRequest,
+      collapsed: collapsedKeys.includes(key),
     };
   }
   return null;
@@ -110,11 +110,12 @@ function sameAttention(left: DesktopVoiceBarAttention | null, right: DesktopVoic
     && left.title === right.title
     && left.message === right.message
     && left.canAnswer === right.canAnswer
+    && left.collapsed === right.collapsed
     && left.options.join('\n') === right.options.join('\n');
 }
 
 /** Reads loaded session state on a short timer while the bar is up, instead of on every store change. */
-function useWaitingSessionCard(enabled: boolean, dismissedKeys: readonly string[]): DesktopVoiceBarAttention | null {
+function useWaitingSessionCard(enabled: boolean, collapsedKeys: readonly string[]): DesktopVoiceBarAttention | null {
   const [attention, setAttention] = React.useState<DesktopVoiceBarAttention | null>(null);
   React.useEffect(() => {
     if (!enabled) {
@@ -122,13 +123,13 @@ function useWaitingSessionCard(enabled: boolean, dismissedKeys: readonly string[
       return;
     }
     const refresh = () => {
-      const next = readFirstAttention(dismissedKeys);
+      const next = readFirstAttention(collapsedKeys);
       setAttention((current) => (sameAttention(current, next) ? current : next));
     };
     refresh();
     const timer = setInterval(refresh, ATTENTION_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [dismissedKeys, enabled]);
+  }, [collapsedKeys, enabled]);
   return attention;
 }
 
@@ -150,14 +151,14 @@ export function useDesktopVoiceBar(): Readonly<{
   const chatOpen = useDesktopVoiceBarStore((state) => state.chatOpen);
   const chatSending = useDesktopVoiceBarStore((state) => state.chatSending);
   const chatResult = useDesktopVoiceBarStore((state) => state.chatResult);
-  const dismissedKeys = useDesktopVoiceBarStore((state) => state.dismissedAttentionKeys);
+  const collapsedKeys = useDesktopVoiceBarStore((state) => state.collapsedAttentionKeys);
   const panelHeight = useDesktopVoiceBarStore((state) => state.panelHeight);
 
   const visible = shouldShowDesktopVoiceBar({ voiceOn, mainWindowFocused });
   React.useEffect(() => {
     if (!visible) useDesktopVoiceBarStore.getState().setChatOpen(false);
   }, [visible]);
-  const attention = useWaitingSessionCard(visible, dismissedKeys);
+  const attention = useWaitingSessionCard(visible, collapsedKeys);
 
   const model = React.useMemo(
     () => (visible

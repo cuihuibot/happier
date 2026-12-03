@@ -30,6 +30,8 @@ export type DesktopVoiceBarAttention = Readonly<{
   message: string;
   options: readonly string[];
   canAnswer: boolean;
+  /** Collapsed cards show only their title row. */
+  collapsed: boolean;
 }>;
 
 export type DesktopVoiceBarPanel =
@@ -248,6 +250,7 @@ function parsePanel(value: unknown): DesktopVoiceBarPanel | null {
         message: readNullableString(attention.message) ?? '',
         options: readStrings(attention.options),
         canAnswer: attention.canAnswer === true,
+        collapsed: attention.collapsed === true,
       },
     };
   }

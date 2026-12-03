@@ -22,9 +22,11 @@ import {
 } from './desktopVoiceBarModel';
 import { desktopVoiceBarNoDragProps } from './desktopVoiceBarNoDrag';
 
+// The shared drag hook only starts a window drag on the overlay's hit region, as with the pet.
 const dragRegionProps = {
-  dataSet: { tauriDragRegion: 'true' },
+  dataSet: { tauriDragRegion: 'true', avatarOverlayHitRegion: 'true' },
   'data-tauri-drag-region': 'true',
+  'data-avatar-overlay-hit-region': 'true',
 } as const;
 
 const PANEL_GAP = 8;

@@ -12,7 +12,7 @@ export type DesktopVoiceBarAction =
   | Readonly<{ kind: 'setChatOpen'; open: boolean }>
   | Readonly<{ kind: 'sendText'; text: string; requestId: string }>
   | Readonly<{ kind: 'answer'; sessionId: string; option: string }>
-  | Readonly<{ kind: 'dismissAttention'; key: string }>
+  | Readonly<{ kind: 'setAttentionCollapsed'; key: string; collapsed: boolean }>
   | Readonly<{ kind: 'panelHeight'; height: number }>;
 
 export type DesktopVoiceBarActionDeps = Readonly<{
@@ -52,9 +52,11 @@ export function parseDesktopVoiceBarAction(payload: unknown): DesktopVoiceBarAct
       const option = readString(record.option);
       return sessionId && option ? { kind: 'answer', sessionId, option } : null;
     }
-    case 'dismissAttention': {
+    case 'setAttentionCollapsed': {
       const key = readString(record.key);
-      return key ? { kind: 'dismissAttention', key } : null;
+      return key && typeof record.collapsed === 'boolean'
+        ? { kind: 'setAttentionCollapsed', key, collapsed: record.collapsed }
+        : null;
     }
     case 'panelHeight':
       return typeof record.height === 'number' ? { kind: 'panelHeight', height: record.height } : null;
@@ -131,8 +133,8 @@ export async function runDesktopVoiceBarAction(action: DesktopVoiceBarAction, de
     case 'answer':
       await deps.answerSession(action.sessionId, action.option);
       return;
-    case 'dismissAttention':
-      store.dismissAttention(action.key);
+    case 'setAttentionCollapsed':
+      store.setAttentionCollapsed(action.key, action.collapsed);
       return;
     case 'panelHeight':
       store.setPanelHeight(action.height);

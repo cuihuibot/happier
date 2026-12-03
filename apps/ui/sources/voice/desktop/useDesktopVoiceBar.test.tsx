@@ -108,7 +108,7 @@ describe('useDesktopVoiceBar', () => {
     expect(bar.current?.visible).toBe(false);
   });
 
-  it('shows a waiting session as a card until you close it', async () => {
+  it('shows a waiting session as a card you can collapse and expand again', async () => {
     vi.spyOn(document, 'hasFocus').mockReturnValue(false);
     attention.items = [{
       brief: {
@@ -132,14 +132,17 @@ describe('useDesktopVoiceBar', () => {
         message: 'UBJN6NM is the last untested machine.',
         options: ['Wait for the user', 'Start AutoCAD now'],
         canAnswer: true,
+        collapsed: false,
       },
     });
     expect(bar.current?.window.height).toBeGreaterThan(56);
 
     const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
-    await act(async () => { useDesktopVoiceBarStore.getState().dismissAttention('s1:7'); });
-    expect(bar.current?.model?.panel).toBeNull();
-    expect(bar.current?.window.height).toBe(56);
+    await act(async () => { useDesktopVoiceBarStore.getState().setAttentionCollapsed('s1:7', true); });
+    expect(bar.current?.model?.panel).toMatchObject({ kind: 'attention', attention: { key: 's1:7', collapsed: true } });
+
+    await act(async () => { useDesktopVoiceBarStore.getState().setAttentionCollapsed('s1:7', false); });
+    expect(bar.current?.model?.panel).toMatchObject({ kind: 'attention', attention: { collapsed: false } });
   });
 
   it('opens the chat panel and closes it when Happier comes back to the front', async () => {
