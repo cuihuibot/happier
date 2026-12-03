@@ -5,8 +5,8 @@ use crate::pet_overlay::placement::{
 };
 use tauri::utils::config::Color;
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Runtime,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,12 +296,23 @@ pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
 
 /// The overlay gets focus from a click (the chat box needs it) or because the app was switched to and it
 /// was the last focused window. In the second case Happier should come forward, which hides the voice bar.
+/// A click always has the pointer on the overlay; the mouse button state can already be released by the
+/// time the focus event arrives, so it cannot tell the two apart.
 pub(crate) fn should_return_focus_to_main_window(
-    mouse_button_pressed: bool,
+    cursor: Option<PhysicalPosition<f64>>,
+    overlay: (PhysicalPosition<i32>, PhysicalSize<u32>),
     main_visible: bool,
     main_minimized: bool,
 ) -> bool {
-    !mouse_button_pressed && main_visible && !main_minimized
+    let Some(cursor) = cursor else {
+        return false;
+    };
+    let (position, size) = overlay;
+    let pointer_on_overlay = cursor.x >= f64::from(position.x)
+        && cursor.x <= f64::from(position.x) + f64::from(size.width)
+        && cursor.y >= f64::from(position.y)
+        && cursor.y <= f64::from(position.y) + f64::from(size.height);
+    !pointer_on_overlay && main_visible && !main_minimized
 }
 
 fn return_focus_to_main_window_on_app_switch<R: Runtime>(
@@ -309,6 +320,7 @@ fn return_focus_to_main_window_on_app_switch<R: Runtime>(
     window: &WebviewWindow<R>,
 ) {
     let app = app.clone();
+    let overlay = window.clone();
     window.on_window_event(move |event| {
         if !matches!(event, tauri::WindowEvent::Focused(true)) {
             return;
@@ -316,25 +328,18 @@ fn return_focus_to_main_window_on_app_switch<R: Runtime>(
         let Some(main) = app.get_webview_window(super::MAIN_WINDOW_LABEL) else {
             return;
         };
+        let (Ok(position), Ok(size)) = (overlay.outer_position(), overlay.outer_size()) else {
+            return;
+        };
         if should_return_focus_to_main_window(
-            is_mouse_button_pressed(),
+            app.cursor_position().ok(),
+            (position, size),
             main.is_visible().unwrap_or(false),
             main.is_minimized().unwrap_or(false),
         ) {
             let _ = main.set_focus();
         }
     });
-}
-
-#[cfg(target_os = "macos")]
-fn is_mouse_button_pressed() -> bool {
-    objc2_app_kit::NSEvent::pressedMouseButtons() != 0
-}
-
-/// Other platforms do not restore focus to the taskbar-less overlay on app switch.
-#[cfg(not(target_os = "macos"))]
-fn is_mouse_button_pressed() -> bool {
-    true
 }
 
 #[cfg(target_os = "macos")]
@@ -470,13 +475,43 @@ mod tests {
 
     #[test]
     fn switching_to_happier_focuses_the_main_window_instead_of_the_overlay() {
+        let overlay = (
+            PhysicalPosition::new(2264, 1252),
+            PhysicalSize::new(760, 112),
+        );
+        let away = PhysicalPosition::new(400.0, 300.0);
+        let on_bar = PhysicalPosition::new(2900.0, 1300.0);
         // Cmd+Tab restores focus to the last focused window, which can be the overlay.
-        assert!(should_return_focus_to_main_window(false, true, false));
-        // Clicking the overlay focuses it on purpose, for the chat box.
-        assert!(!should_return_focus_to_main_window(true, true, false));
+        assert!(should_return_focus_to_main_window(
+            Some(away),
+            overlay,
+            true,
+            false
+        ));
+        // Clicking the overlay focuses it on purpose, for the chat box and its buttons.
+        assert!(!should_return_focus_to_main_window(
+            Some(on_bar),
+            overlay,
+            true,
+            false
+        ));
+        // Without a pointer reading, keep the overlay usable.
+        assert!(!should_return_focus_to_main_window(
+            None, overlay, true, false
+        ));
         // Without a main window to show, the overlay keeps focus.
-        assert!(!should_return_focus_to_main_window(false, false, false));
-        assert!(!should_return_focus_to_main_window(false, true, true));
+        assert!(!should_return_focus_to_main_window(
+            Some(away),
+            overlay,
+            false,
+            false
+        ));
+        assert!(!should_return_focus_to_main_window(
+            Some(away),
+            overlay,
+            true,
+            true
+        ));
     }
 
     #[test]
