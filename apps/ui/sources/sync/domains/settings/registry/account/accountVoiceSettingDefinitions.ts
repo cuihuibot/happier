@@ -80,6 +80,7 @@ function buildVoiceSummaryProperties(rawValue: VoiceSettings): Record<string, bo
         uiSurfaceLocation: value.ui.surfaceLocation,
         uiActivityFeedEnabled: value.ui.activityFeedEnabled,
         uiActivityFeedAutoExpandOnStart: value.ui.activityFeedAutoExpandOnStart,
+        uiShowSystemNotices: value.ui.showSystemNotices,
         uiUpdatesActiveSession: value.ui.updates.activeSession,
         uiUpdatesOtherSessions: value.ui.updates.otherSessions,
         uiUpdatesSnippetsMaxMessagesBucket: bucketCount(value.ui.updates.snippetsMaxMessages, 3, 6),

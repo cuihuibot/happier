@@ -6308,6 +6308,7 @@ deps: {
           format: {
               voiceAgent: 'Agent de veu',
               you: 'Tu',
+              systemNotice: 'Actualització de sessió',
               assistant: 'Assistent',
               assistantStreaming: 'Assistent…',
               action: 'Acció',
@@ -8923,6 +8924,8 @@ settingsSession: {
             activityFeedEnabledSubtitle: 'Mostra esdeveniments de veu recents a la pantalla',
             activityFeedAutoExpandOnStart: 'Expandeix automaticament en iniciar',
             activityFeedAutoExpandOnStartSubtitle: 'Expandeix el feed automaticament quan la veu s\'inicia',
+            showSystemNotices: 'Mostra els avisos del sistema',
+            showSystemNoticesSubtitle: 'Mostra les instruccions completes enviades a l\'assistent de veu per a les actualitzacions de sessió. Desactivat les mostra com una nota breu.',
             scopeTitle: 'Abast predeterminat de veu',
             scopeSubtitle: 'Tria si la veu es global (compte) o per sessio per defecte.',
             scopeGlobal: 'Global (compte)',

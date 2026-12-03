@@ -76,6 +76,18 @@ describe('resolveDesktopVoiceBarModel', () => {
     expect(chat.messages.at(-1)).toMatchObject({ role: 'assistant', text: 'message 11' });
   });
 
+  it('keeps system notices out of the chat and the thinking line unless they are shown', () => {
+    const notice = 'SYSTEM NOTICE, not from the user. Tell the user the following: Voice-fix needs you.';
+    const events = [text('user.text', 'Hi', 1), text('assistant.text', 'Hello', 2), text('user.text', notice, 3)];
+    const chat = model({ events, chat: { open: true, sending: false, result: null } }).panel;
+
+    expect(chat?.kind === 'chat' ? chat.messages.map((m) => m.text) : null).toEqual(['Hi', 'Hello']);
+    expect(model({ snapshot: snapshot({ mode: 'thinking' }), events }).line).toBe('Hi');
+
+    const shown = model({ events, showSystemNotices: true, chat: { open: true, sending: false, result: null } }).panel;
+    expect(shown?.kind === 'chat' ? shown.messages.at(-1)?.text : null).toBe(notice);
+  });
+
   it('shows a waiting session when the chat is closed, and the chat wins when both apply', () => {
     const attention = { key: 's1:7', sessionId: 's1', title: 'AutoCAD', message: 'Pick one', options: ['Wait'], canAnswer: true, collapsed: false };
 

@@ -574,6 +574,7 @@ function VoiceSurfaceActivityEventsList(props: Readonly<{
 }>): React.ReactElement {
   const { theme } = useUnistyles();
   const styles = stylesheet;
+  const showSystemNotices = useSetting('voice')?.ui?.showSystemNotices === true;
   const sessionEvents = useVoiceActivityStore((state) => props.sessionId !== null
     ? (state.eventsBySessionId[props.sessionId] ?? EMPTY_EVENTS) : EMPTY_EVENTS);
   const eventsBySessionId = useVoiceActivityStore((state) => props.sessionId === null ? state.eventsBySessionId : EMPTY_EVENT_GROUPS);
@@ -606,7 +607,7 @@ function VoiceSurfaceActivityEventsList(props: Readonly<{
       ) : (
         visibleEvents.map((event) => (
           <Text key={event.id} style={[styles.eventText, { color: theme.colors.text.primary }]} numberOfLines={3}>
-            {formatVoiceActivityEvent(event, sessionLabelById)}
+            {formatVoiceActivityEvent(event, sessionLabelById, { showSystemNotices })}
           </Text>
         ))
       )}

@@ -6660,6 +6660,7 @@ export const es: TranslationStructure = {
     format: {
       voiceAgent: "Agente de voz",
       you: "Tú",
+      systemNotice: "Actualización de sesión",
       assistant: "Asistente",
       assistantStreaming: "Asistente…",
       action: "Acción",
@@ -9435,6 +9436,8 @@ settingsSession: {
       activityFeedEnabledSubtitle: "Mostrar eventos recientes de voz en pantalla",
       activityFeedAutoExpandOnStart: "Expandir automaticamente al iniciar",
       activityFeedAutoExpandOnStartSubtitle: "Expandir el feed automaticamente cuando inicia la voz",
+      showSystemNotices: "Mostrar avisos del sistema",
+      showSystemNoticesSubtitle: "Muestra las instrucciones completas enviadas al asistente de voz para las actualizaciones de sesión. Desactivado las muestra como una nota breve.",
       scopeTitle: "Ambito predeterminado de voz",
       scopeSubtitle: "Elige si la voz es global (cuenta) o por sesion por defecto.",
       scopeGlobal: "Global (cuenta)",

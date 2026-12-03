@@ -63,6 +63,14 @@ export function VoiceUiSection(props: {
           />
         ) : null}
 
+        <Item
+          title={t('settingsVoice.ui.showSystemNotices')}
+          subtitle={t('settingsVoice.ui.showSystemNoticesSubtitle')}
+          rightElement={
+            <Switch value={ui.showSystemNotices} onValueChange={(v) => setUi({ showSystemNotices: v })} />
+          }
+        />
+
         <DropdownMenu
           open={openMenu === 'scopeDefault'}
           onOpenChange={(next) => setOpenMenu(next ? 'scopeDefault' : null)}

@@ -41,6 +41,7 @@ const VoiceUiSchema = z.object({
   surfaceLocation: z.enum(['sidebar', 'session', 'auto']).default('auto'),
   activityFeedEnabled: z.boolean().default(false),
   activityFeedAutoExpandOnStart: z.boolean().default(false),
+  showSystemNotices: z.boolean().default(false),
   updates: VoiceUiUpdatesSchema.prefault({}),
 });
 
@@ -308,6 +309,9 @@ export function voiceSettingsParse(input: unknown): VoiceSettings {
 
     const activityFeedAutoExpandOnStart = z.boolean().safeParse(u.activityFeedAutoExpandOnStart);
     if (activityFeedAutoExpandOnStart.success) base.ui.activityFeedAutoExpandOnStart = activityFeedAutoExpandOnStart.data;
+
+    const showSystemNotices = z.boolean().safeParse(u.showSystemNotices);
+    if (showSystemNotices.success) base.ui.showSystemNotices = showSystemNotices.data;
 
     if (u.updates && typeof u.updates === 'object') {
       const upd = u.updates as Record<string, unknown>;

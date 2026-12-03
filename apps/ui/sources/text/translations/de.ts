@@ -6309,6 +6309,7 @@ export const de: TranslationStructure = {
         format: {
             voiceAgent: 'Voice-Agent',
             you: 'Du',
+            systemNotice: 'Sitzungs-Update',
             assistant: 'Assistent',
             assistantStreaming: 'Assistent…',
             action: 'Aktion',
@@ -8974,6 +8975,8 @@ settingsSession: {
             activityFeedEnabledSubtitle: 'Während der Nutzung von Voice die letzten Voice-Ereignisse auf dem Bildschirm zeigen',
             activityFeedAutoExpandOnStart: 'Beim Start automatisch ausklappen',
             activityFeedAutoExpandOnStartSubtitle: 'Den Aktivitäts-Feed automatisch ausklappen, wenn Voice startet',
+            showSystemNotices: 'Systemhinweise anzeigen',
+            showSystemNoticesSubtitle: 'Zeigt die vollständigen Anweisungen an den Sprachassistenten für Sitzungs-Updates. Aus zeigt sie als kurze Notiz.',
             scopeTitle: 'Standard-Geltungsbereich für Voice',
             scopeSubtitle: 'Lege fest, ob Voice standardmäßig global (kontoweit) oder pro Session gilt.',
             scopeGlobal: 'Global (Konto)',

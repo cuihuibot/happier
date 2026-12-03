@@ -142,6 +142,7 @@ export function useDesktopVoiceBar(): Readonly<{
   const providerId = voice?.providerId ?? 'off';
   const voiceOn = useFeatureEnabled('voice') && providerId !== 'off';
   const chatAvailable = isGlobalDesktopVoice(voice);
+  const showSystemNotices = voice?.ui?.showSystemNotices === true;
   const anchor = useLocalSetting('desktopPetOverlayAnchor') as string | null | undefined;
   const mainWindowFocused = useMainWindowFocused();
   const snapshot = useVoiceSessionSnapshot();
@@ -171,9 +172,10 @@ export function useDesktopVoiceBar(): Readonly<{
         chat: { open: chatOpen, sending: chatSending, result: chatResult },
         attention,
         panelSide: typeof anchor === 'string' && anchor.startsWith('top') ? 'below' : 'above',
+        showSystemNotices,
       })
       : null),
-    [accelerator, anchor, attention, chatAvailable, chatOpen, chatResult, chatSending, events, providerId, snapshot, visible],
+    [accelerator, anchor, attention, chatAvailable, chatOpen, chatResult, chatSending, events, providerId, showSystemNotices, snapshot, visible],
   );
   const window = React.useMemo(
     () => resolveDesktopVoiceBarWindow({ hasPanel: Boolean(model?.panel), panelHeight }),

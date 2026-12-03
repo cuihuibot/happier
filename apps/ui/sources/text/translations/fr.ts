@@ -6296,6 +6296,7 @@ export const fr: TranslationStructure = {
         format: {
             voiceAgent: 'Agent vocal',
             you: 'Toi',
+            systemNotice: 'Mise à jour de session',
             assistant: 'Assistant',
             assistantStreaming: 'Assistant…',
             action: 'Action',
@@ -8961,6 +8962,8 @@ settingsSession: {
             activityFeedEnabledSubtitle: 'Afficher les événements vocaux récents à l’écran pendant l’usage de la voix',
             activityFeedAutoExpandOnStart: 'Déplier au démarrage',
             activityFeedAutoExpandOnStartSubtitle: 'Déplier automatiquement le flux d’activité quand la voix démarre',
+            showSystemNotices: 'Afficher les notifications système',
+            showSystemNoticesSubtitle: 'Affiche les instructions complètes envoyées à l\'assistant vocal pour les mises à jour de session. Désactivé, elles apparaissent comme une courte note.',
             scopeTitle: 'Portée vocale par défaut',
             scopeSubtitle: 'Choisis si la voix est traitée comme globale (liée au compte) ou liée à la session par défaut.',
             scopeGlobal: 'Globale (compte)',

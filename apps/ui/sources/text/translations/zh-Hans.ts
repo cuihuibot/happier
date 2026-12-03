@@ -6467,6 +6467,7 @@ export const zhHans: TranslationStructure = {
     format: {
       voiceAgent: "语音代理",
       you: "你",
+      systemNotice: "会话更新",
       assistant: "助手",
       assistantStreaming: "助手…",
       action: "操作",
@@ -9157,6 +9158,8 @@ settingsSession: {
       activityFeedEnabledSubtitle: "使用语音时显示最近的语音事件",
       activityFeedAutoExpandOnStart: "开始时自动展开",
       activityFeedAutoExpandOnStartSubtitle: "语音开始时自动展开活动流",
+      showSystemNotices: "显示系统通知",
+      showSystemNoticesSubtitle: "显示为会话更新发送给语音助手的完整指令。关闭时以简短备注显示。",
       scopeTitle: "默认语音范围",
       scopeSubtitle: "选择默认将语音视为全局（账号）或会话范围。",
       scopeGlobal: "全局（账号）",

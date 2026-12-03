@@ -93,7 +93,8 @@ import {
   deriveTranscriptInteractionFromSession,
   type TranscriptInteraction,
 } from '@/utils/sessions/deriveTranscriptInteraction';
-import { useSessionInteractionSource, useSessionReferenceTarget } from '@/sync/domains/state/storage';
+import { useSessionInteractionSource, useSessionReferenceTarget, useSetting } from '@/sync/domains/state/storage';
+import { readVoiceSystemNoticeBody } from '@/voice/runtime/voiceSystemNotice';
 import { Icon, ICON_SIZE } from '@/components/ui/icons/Icon';
 import { getSessionDisplayTitle } from '@/utils/sessions/sessionUtils';
 
@@ -416,8 +417,8 @@ function RenderBlock(props: {
   toolRouteCommon: TranscriptToolRouteCommon;
 }): React.ReactElement | null {
   switch (props.message.kind) {
-    case 'user-text':
-      return (
+    case 'user-text': {
+      const userTextBlock = (
         <UserTextBlock
           message={props.message}
           metadata={props.metadata}
@@ -437,6 +438,12 @@ function RenderBlock(props: {
           messageDisplayCommon={props.messageDisplayCommon}
         />
       );
+      const noticeBody = readVoiceSystemNoticeBody(
+        props.message.displayText ?? normalizeVoiceAgentTurnTranscriptText(props.message.text) ?? props.message.text,
+      );
+      if (noticeBody === null) return userTextBlock;
+      return <VoiceSystemNoticeRow messageId={props.message.id} body={noticeBody} fullMessage={userTextBlock} />;
+    }
 
     case 'agent-text':
       if (props.message.isThinking && props.messageDisplayCommon.sessionThinkingDisplayMode === 'hidden') return null;
@@ -509,6 +516,26 @@ function RenderBlock(props: {
       const _exhaustive: never = props.message;
       throw new Error(`Unknown message kind: ${_exhaustive}`);
   }
+}
+
+/** Updates the app sent to the voice assistant on its own: a short note unless the full notices are shown. */
+function VoiceSystemNoticeRow(props: Readonly<{
+  messageId: string;
+  body: string;
+  fullMessage: React.ReactElement;
+}>) {
+  const { theme } = useUnistyles();
+  const showSystemNotices = useSetting('voice')?.ui?.showSystemNotices === true;
+  if (showSystemNotices) return props.fullMessage;
+  const label = props.body ? `${t('voiceActivity.format.systemNotice')}: ${props.body}` : t('voiceActivity.format.systemNotice');
+  return (
+    <View testID={`transcript-voice-system-notice:${props.messageId}`} style={styles.voiceSystemNoticeRow}>
+      <Icon name="bell" size={ICON_SIZE.xs} color={theme.colors.text.secondary} />
+      <Text selectable numberOfLines={2} style={[styles.discardedCommittedMessageLabel, styles.voiceSystemNoticeText]}>
+        {label}
+      </Text>
+    </View>
+  );
 }
 
 function SessionMessageProvenanceAttribution(props: Readonly<{
@@ -1833,6 +1860,18 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: 'flex-end',
     justifyContent: 'flex-end',
     paddingHorizontal: 16,
+  },
+  voiceSystemNoticeRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+    marginVertical: 4,
+    paddingHorizontal: 16,
+    maxWidth: '100%',
+  },
+  voiceSystemNoticeText: {
+    marginTop: 0,
+    flexShrink: 1,
   },
   messageProvenanceAttributionRow: {
     flexDirection: 'row',

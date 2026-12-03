@@ -5,6 +5,7 @@ import { voiceSessionManager } from '@/voice/session/voiceSession';
 export type DesktopVoiceSettings = Readonly<{
   providerId?: string;
   adapters?: Readonly<{ local_conversation?: Readonly<{ conversationMode?: string }> }>;
+  ui?: Readonly<{ showSystemNotices?: boolean }>;
 }> | null | undefined;
 
 /** The voice assistant runs without a session (agent mode or realtime) instead of inside one session. */

@@ -6937,6 +6937,7 @@ localTailscale: {
     format: {
       voiceAgent: "音声エージェント",
       you: "あなた",
+      systemNotice: "セッションの更新",
       assistant: "アシスタント",
       assistantStreaming: "アシスタント…",
       action: "アクション",
@@ -9679,6 +9680,8 @@ settingsSession: {
       activityFeedEnabledSubtitle: "音声利用中に最近の音声イベントを表示",
       activityFeedAutoExpandOnStart: "開始時に自動で展開",
       activityFeedAutoExpandOnStartSubtitle: "音声開始時にフィードを自動で展開します",
+      showSystemNotices: "システム通知を表示",
+      showSystemNoticesSubtitle: "セッション更新のために音声アシスタントへ送られる指示全文を表示します。オフの場合は短いメモとして表示します。",
       scopeTitle: "デフォルトの音声スコープ",
       scopeSubtitle: "デフォルトで音声をグローバル（アカウント）にするか、セッションに紐づけるかを選択します。",
       scopeGlobal: "グローバル（アカウント）",

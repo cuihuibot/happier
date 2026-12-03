@@ -7221,6 +7221,7 @@ export const ru: TranslationStructure = {
         format: {
           voiceAgent: "Голосовой агент",
           you: "Вы",
+          systemNotice: "Обновление сессии",
           assistant: "Ассистент",
           assistantStreaming: "Ассистент…",
           action: "Действие",
@@ -9416,6 +9417,8 @@ settingsSession: {
       activityFeedEnabledSubtitle: "Показывать недавние голосовые события на экране",
       activityFeedAutoExpandOnStart: "Авто-раскрытие при старте",
       activityFeedAutoExpandOnStartSubtitle: "Автоматически раскрывать фид при запуске голоса",
+      showSystemNotices: "Показывать системные уведомления",
+      showSystemNoticesSubtitle: "Показывать полные инструкции, отправляемые голосовому ассистенту при обновлениях сессий. Если выключено, они показываются как короткая заметка.",
       scopeTitle: "Скоуп голоса по умолчанию",
       scopeSubtitle: "Выберите: глобально (аккаунт) или в рамках сессии по умолчанию.",
       scopeGlobal: "Глобально (аккаунт)",

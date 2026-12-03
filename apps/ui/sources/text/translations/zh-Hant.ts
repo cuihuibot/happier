@@ -1297,6 +1297,7 @@ const zhHantOverrides: DeepPartial<TranslationStructure> = {
         format: {
             voiceAgent: '語音代理',
             you: '你',
+            systemNotice: '工作階段更新',
             assistant: '助手',
             assistantStreaming: '助手…',
             action: '操作',
@@ -8089,6 +8090,8 @@ settingsSession: {
             activityFeedEnabledSubtitle: '使用語音時顯示最近的語音事件',
             activityFeedAutoExpandOnStart: '開始時自動展開',
             activityFeedAutoExpandOnStartSubtitle: '語音開始時自動展開活動流',
+            showSystemNotices: '顯示系統通知',
+            showSystemNoticesSubtitle: '顯示為工作階段更新傳送給語音助理的完整指示。關閉時以簡短備註顯示。',
             scopeTitle: '預設語音範圍',
             scopeSubtitle: '選擇預設將語音視為全域（帳號）或會話範圍。',
             scopeGlobal: '全域（帳號）',

@@ -6687,6 +6687,7 @@ export const pl: TranslationStructure = {
     format: {
       voiceAgent: "Agent głosowy",
       you: "Ty",
+      systemNotice: "Aktualizacja sesji",
       assistant: "Asystent",
       assistantStreaming: "Asystent…",
       action: "Akcja",
@@ -9437,6 +9438,8 @@ settingsSession: {
       activityFeedEnabledSubtitle: "Pokazuj ostatnie zdarzenia glosowe na ekranie",
       activityFeedAutoExpandOnStart: "Automatycznie rozwin na starcie",
       activityFeedAutoExpandOnStartSubtitle: "Rozwijaj feed automatycznie po starcie glosu",
+      showSystemNotices: "Pokazuj powiadomienia systemowe",
+      showSystemNoticesSubtitle: "Pokazuje pełne instrukcje wysyłane do asystenta głosowego przy aktualizacjach sesji. Wyłączone pokazuje je jako krótką notatkę.",
       scopeTitle: "Domyslny zakres glosu",
       scopeSubtitle: "Wybierz, czy glos jest globalny (konto) czy sesyjny domyslnie.",
       scopeGlobal: "Globalny (konto)",

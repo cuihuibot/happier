@@ -1,6 +1,7 @@
 import type { VoiceActivityEvent } from '@/voice/activity/voiceActivityEvents';
 import { resolveVoiceSurfacePrimaryAction } from '@/components/voice/surface/voiceSurfacePrimaryAction';
 import type { VoiceSessionSnapshot } from '@/voice/session/types';
+import { readVoiceSystemNoticeBody } from '@/voice/runtime/voiceSystemNotice';
 
 export type DesktopVoiceBarStatus =
   | 'paused'
@@ -148,13 +149,17 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
   chat: Readonly<{ open: boolean; sending: boolean; result: DesktopVoiceBarChatResult | null }>;
   attention: DesktopVoiceBarAttention | null;
   panelSide: 'above' | 'below';
+  showSystemNotices?: boolean;
 }>): DesktopVoiceBarModel {
   const { snapshot } = params;
+  const events = params.showSystemNotices === true
+    ? params.events
+    : params.events.filter((event) => event.kind !== 'user.text' || readVoiceSystemNoticeBody(event.text) === null);
   const status = resolveDesktopVoiceBarStatus(snapshot);
   const line = status === 'speaking'
-    ? latestText(params.events, 'assistant.text')
+    ? latestText(events, 'assistant.text')
     : status === 'thinking'
-      ? latestText(params.events, 'user.text')
+      ? latestText(events, 'user.text')
       : null;
   const sessionId = typeof snapshot.sessionId === 'string' ? snapshot.sessionId.trim() : '';
   const canStop = snapshot.canStop && snapshot.status !== 'disconnected';
@@ -169,7 +174,7 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
   }) as DesktopVoiceBarPrimaryAction;
   const connected = snapshot.status === 'connected';
   const panel: DesktopVoiceBarPanel | null = params.chatAvailable && params.chat.open
-    ? { kind: 'chat', messages: recentChatMessages(params.events), sending: params.chat.sending, result: params.chat.result }
+    ? { kind: 'chat', messages: recentChatMessages(events), sending: params.chat.sending, result: params.chat.result }
     : params.attention && !params.attention.collapsed
       ? { kind: 'attention', attention: params.attention }
       : null;

@@ -4,15 +4,13 @@ import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 
 import { composeVoiceProactiveBriefText } from './voiceProactiveBriefText';
+import { buildVoiceSystemNotice } from './voiceSystemNotice';
 import {
   createVoiceProactiveAnnouncer,
   type VoiceProactiveAnnouncer,
   type VoiceProactiveBrief,
   type VoiceProactiveLevel,
 } from './voiceProactiveUpdates';
-
-const PROACTIVE_UPDATE_PREFIX =
-  'SYSTEM NOTICE, not from the user. Tell the user the following in one or two short spoken sentences, in your own words. Do not call tools and do not take action until the user answers: ';
 
 function readProactiveLevel(): VoiceProactiveLevel {
   const voice = (storage.getState().settings as { voice?: Record<string, any> }).voice;
@@ -38,7 +36,7 @@ async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null>
 function speak(text: string): void {
   const binding = resolveActiveLocalVoiceAgentBinding();
   if (!binding) return;
-  void binding.sendTextUpdate(`${PROACTIVE_UPDATE_PREFIX}${text}`).catch(() => undefined);
+  void binding.sendTextUpdate(buildVoiceSystemNotice(text)).catch(() => undefined);
 }
 
 function isUserOrAssistantBusy(): boolean {
