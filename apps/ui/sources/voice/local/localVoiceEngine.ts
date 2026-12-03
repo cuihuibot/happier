@@ -133,6 +133,16 @@ function isWebHandsFreeWaitingForSpeech(): boolean {
   return Boolean(recorder && 'heardSpeech' in recorder && !recorder.heardSpeech());
 }
 
+/**
+ * Listening for an interruption opens the mic. In hands-free mode that is only wanted while the user has
+ * the mic on; after they pause it, an update reply must not turn it back on.
+ */
+function isMicWantedForBargeIn(): boolean {
+  if (!isHandsFreeSttEnabled(storage.getState().settings)) return true;
+  const { sessionId } = getLocalVoiceState();
+  return Boolean(sessionId) && isWebHandsFreeSession(sessionId!);
+}
+
 /** True when a session update can be spoken without cutting off the user or the assistant. */
 export function canSpeakLocalVoiceUpdateNow(): boolean {
   if (isWebHandsFreeWaitingForSpeech()) return true;
@@ -848,7 +858,8 @@ if (Platform.OS === 'web') {
     getState: getLocalVoiceState,
     isEnabled: () =>
       isVoiceBargeInEnabled(storage.getState().settings) &&
-      (globalThis as any).localStorage?.getItem?.('happier.voice.autoBargeIn') !== 'off',
+      (globalThis as any).localStorage?.getItem?.('happier.voice.autoBargeIn') !== 'off' &&
+      isMicWantedForBargeIn(),
     startMonitor: startBargeInMonitor,
     setDucked: setWebPlaybackDucked,
     bargeIn: (sessionId, monitor) => {

@@ -350,6 +350,62 @@ describe('local voice engine recording lifecycle', () => {
         }
     });
 
+    it('keeps the mic closed while speaking an update after the user paused hands-free', async () => {
+        setPlatformOs('web');
+        webPcm.supported = true;
+        webPcm.created.length = 0;
+        bargeInMonitors.length = 0;
+        try {
+            const storage = await getStorage();
+            const settings = storage.getState().settings;
+            const adapter = settings.voice.adapters.local_conversation;
+            storage.__setState({
+                settings: {
+                    ...settings,
+                    voice: {
+                        ...settings.voice,
+                        adapters: {
+                            ...settings.voice.adapters,
+                            local_conversation: {
+                                ...adapter,
+                                handsFree: { ...adapter.handsFree, enabled: true },
+                                tts: { ...adapter.tts, autoSpeakReplies: true, provider: 'device', bargeInEnabled: true },
+                            },
+                        },
+                    },
+                },
+            });
+            const monitorsWhileSpeaking: number[] = [];
+            expoSpeechSpeak.mockImplementation((_text: string, opts: any) => {
+                monitorsWhileSpeaking.push(bargeInMonitors.length);
+                opts?.onDone?.();
+            });
+            submitMessage.mockImplementationOnce(() => {
+                storage.__setState({
+                    sessionMessages: {
+                        s1: { messages: [{ id: 'm1', kind: 'agent-text', text: 'Docs site finished.', createdAt: Date.now() + 60_000 }] },
+                    },
+                });
+                storage.__notify();
+            });
+
+            const engine = await import('./localVoiceEngine');
+            await engine.toggleLocalVoiceTurn('s1');
+            await engine.cancelLocalVoiceRecording();
+            expect(liveRecorders()).toHaveLength(0);
+
+            await engine.sendLocalVoiceAgentTextUpdate('s1', 'Docs site finished.');
+
+            expect(monitorsWhileSpeaking).toEqual([0]);
+            expect(bargeInMonitors).toHaveLength(0);
+            expect(liveRecorders()).toHaveLength(0);
+            expect(engine.getLocalVoiceState().status).not.toBe('recording');
+            await engine.stopLocalVoiceSession();
+        } finally {
+            webPcm.supported = false;
+        }
+    });
+
     async function listenHandsFreeInAgentMode(networkTimeoutMs = 15_000) {
         setPlatformOs('web');
         webPcm.supported = true;
