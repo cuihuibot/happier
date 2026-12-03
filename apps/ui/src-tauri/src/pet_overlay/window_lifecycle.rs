@@ -284,6 +284,7 @@ pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
     };
 
     let window = builder.build().map_err(|error| error.to_string())?;
+    return_focus_to_main_window_on_app_switch(app, &window);
 
     window
         .set_background_color(spec.background_color)
@@ -291,6 +292,49 @@ pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
     apply_pet_overlay_macos_mouse_settings(&window)?;
     navigate_pet_overlay_window_to_route(&window)?;
     Ok(window)
+}
+
+/// The overlay gets focus from a click (the chat box needs it) or because the app was switched to and it
+/// was the last focused window. In the second case Happier should come forward, which hides the voice bar.
+pub(crate) fn should_return_focus_to_main_window(
+    mouse_button_pressed: bool,
+    main_visible: bool,
+    main_minimized: bool,
+) -> bool {
+    !mouse_button_pressed && main_visible && !main_minimized
+}
+
+fn return_focus_to_main_window_on_app_switch<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+) {
+    let app = app.clone();
+    window.on_window_event(move |event| {
+        if !matches!(event, tauri::WindowEvent::Focused(true)) {
+            return;
+        }
+        let Some(main) = app.get_webview_window(super::MAIN_WINDOW_LABEL) else {
+            return;
+        };
+        if should_return_focus_to_main_window(
+            is_mouse_button_pressed(),
+            main.is_visible().unwrap_or(false),
+            main.is_minimized().unwrap_or(false),
+        ) {
+            let _ = main.set_focus();
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn is_mouse_button_pressed() -> bool {
+    objc2_app_kit::NSEvent::pressedMouseButtons() != 0
+}
+
+/// Other platforms do not restore focus to the taskbar-less overlay on app switch.
+#[cfg(not(target_os = "macos"))]
+fn is_mouse_button_pressed() -> bool {
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -422,6 +466,17 @@ mod tests {
         assert!(spec.always_on_top);
         assert!(!spec.focused);
         assert_eq!(spec.background_color, Some(Color(0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn switching_to_happier_focuses_the_main_window_instead_of_the_overlay() {
+        // Cmd+Tab restores focus to the last focused window, which can be the overlay.
+        assert!(should_return_focus_to_main_window(false, true, false));
+        // Clicking the overlay focuses it on purpose, for the chat box.
+        assert!(!should_return_focus_to_main_window(true, true, false));
+        // Without a main window to show, the overlay keeps focus.
+        assert!(!should_return_focus_to_main_window(false, false, false));
+        assert!(!should_return_focus_to_main_window(false, true, true));
     }
 
     #[test]
