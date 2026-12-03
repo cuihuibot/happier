@@ -136,6 +136,19 @@ describe('createVoiceProactiveAnnouncer', () => {
     expect(h.spoken).toEqual(['first', 'second']);
   });
 
+  it('does not announce a result from before voice updates started, even when it is reported later', async () => {
+    const h = createHarness();
+    const startedAt = Date.now();
+    h.briefs.set('old', brief({ sessionId: 'old', state: 'needs_you', spoken: 'old result', changedAt: startedAt - 10 * 60_000 }));
+    h.briefs.set('new', brief({ sessionId: 'new', state: 'needs_you', spoken: 'new result', changedAt: startedAt - 5_000 }));
+    h.announcer.notifySessionChanged('old');
+    h.announcer.notifySessionChanged('new');
+    await flush(h);
+    h.announcer.notifySessionChanged('old');
+    await flush(h, 60_000);
+    expect(h.spoken).toEqual(['new result']);
+  });
+
   it('rate limits to one utterance per 20 seconds and merges what arrives in between', async () => {
     const h = createHarness();
     h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', spoken: 'a needs you.' }));

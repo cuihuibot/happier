@@ -4,6 +4,7 @@ import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 
 import { composeVoiceProactiveBriefText } from './voiceProactiveBriefText';
+import { resolveVoiceProactiveBriefSignature } from './voiceProactiveBriefSignature';
 import { buildVoiceSystemNotice } from './voiceSystemNotice';
 import {
   createVoiceProactiveAnnouncer,
@@ -29,7 +30,8 @@ async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null>
     title: brief.title,
     state: brief.state,
     spoken: composeVoiceProactiveBriefText(brief),
-    signature: [brief.state, brief.pendingPermission?.requestId ?? '', brief.lastError ?? '', brief.lastResult ?? ''].join('|'),
+    signature: resolveVoiceProactiveBriefSignature(brief),
+    changedAt: brief.pendingPermission ? null : (brief.latestMessage?.createdAt ?? null),
   };
 }
 

@@ -9,6 +9,8 @@ export type VoiceProactiveBrief = Readonly<{
   spoken: string;
   /** Changes whenever the session enters a new announceable situation (e.g. a new permission request). */
   signature: string;
+  /** When the session's latest reply arrived; null when the situation has no reply time (e.g. a permission request). */
+  changedAt?: number | null;
 }>;
 
 export type VoiceProactiveAnnouncerDeps = Readonly<{
@@ -26,6 +28,8 @@ export type VoiceProactiveAnnouncer = Readonly<{
 }>;
 
 export const VOICE_PROACTIVE_MIN_INTERVAL_MS = 20_000;
+/** Results older than this when updates start are old news: focusing or reloading a session must not re-read them. */
+export const VOICE_PROACTIVE_STALE_BEFORE_START_MS = 60_000;
 const BUSY_RETRY_MS = 1_500;
 const MAX_DETAILED_ITEMS = 2;
 const MAX_FINISHED_NAMES = 3;
@@ -57,6 +61,7 @@ function composeUtterance(briefs: readonly VoiceProactiveBrief[]): string {
 
 export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps): VoiceProactiveAnnouncer {
   const now = deps.now ?? Date.now;
+  const staleBefore = now() - VOICE_PROACTIVE_STALE_BEFORE_START_MS;
   const pending = new Set<string>();
   const announcedSignatureBySession = new Map<string, string>();
   let lastSpokenAt: number | null = null;
@@ -106,6 +111,10 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
           continue;
         }
         if (announcedSignatureBySession.get(b.sessionId) === b.signature) continue;
+        if (typeof b.changedAt === 'number' && b.changedAt < staleBefore) {
+          announcedSignatureBySession.set(b.sessionId, b.signature);
+          continue;
+        }
         fresh.push(b);
       }
       if (fresh.length === 0) return;
