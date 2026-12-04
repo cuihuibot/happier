@@ -1,14 +1,19 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
+import { Duplex } from 'node:stream';
 import { appendFile, rename, rm, stat } from 'node:fs/promises';
 
 import { expandHomeDirPath } from '@happier-dev/cli-common/providers';
 import { resolveWindowsCommandInvocation } from '@happier-dev/cli-common/process';
 
-import { resolveCodexCliInvocation } from '../../utils/resolveCodexCliInvocation';
+import { readNativeCodexSqliteHome, type CodexSqliteLaunch } from '../../connectedServices/codexStateFileNames';
+import { CODEX_APP_SERVER_OVERRIDE_ENV_KEYS, resolveCodexCliInvocation } from '../../utils/resolveCodexCliInvocation';
+import { readCodexNativeStartupVersion, withCodexNativeStartupLock } from '../../utils/withCodexNativeStartupLock';
 import { appendCodexCliConfigOverridesArgs } from '../../utils/appendCodexCliConfigOverridesArgs';
 import { resolveConfiguredCodexConfigTomlPath } from '../../utils/resolveConfiguredCodexHome';
 import { createCodexAppServerJsonLineReader } from './codexAppServerJsonLineReader';
+import { createCodexWebSocket, type CodexWebSocket } from './createCodexWebSocket';
 import { readCodexAppServerRequestTimeoutMs } from './codexAppServerRpcTimeout';
 import {
     sanitizeCodexAppServerRpcDiagnosticString,
@@ -41,6 +46,7 @@ export type CodexAppServerRequestOptions = Readonly<{
 }>;
 
 export type CodexAppServerClient = Readonly<{
+    readRuntimeSqliteHome?: (options?: CodexAppServerRequestOptions) => Promise<string | null>;
     request: (method: string, params?: unknown, options?: CodexAppServerRequestOptions) => Promise<unknown>;
     notify: (method: string, params?: unknown) => Promise<void>;
     registerRequestHandler: (method: string, handler: JsonRpcRequestHandler) => () => void;
@@ -67,6 +73,16 @@ type PendingRequest = Readonly<{
     resolve: (value: unknown) => void;
     reject: (error: Error) => void;
 }>;
+
+function toError(error: unknown): Error {
+    return error instanceof Error ? error : new Error(String(error));
+}
+
+function decodeWebSocketTextPayload(payload: unknown): string {
+    if (typeof payload === 'string') return payload;
+    if (Buffer.isBuffer(payload)) return payload.toString('utf8');
+    throw new Error('Codex app-server WebSocket returned an unsupported text payload');
+}
 
 export class CodexAppServerJsonLineTooLargeError extends Error {
     readonly maxChars: number;
@@ -299,7 +315,7 @@ function resolveRequestTimeoutMs(defaultTimeoutMs: number | null, options?: Code
     return Number.isFinite(override) && override > 0 ? Math.max(250, override) : defaultTimeoutMs;
 }
 
-function sanitizeCodexAppServerEnv(processEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function sanitizeCodexAppServerEnv(processEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     return {
         ...processEnv,
         CODEX_THREAD_ID: undefined,
@@ -354,44 +370,121 @@ function readCodexMcpServerKeysFromConfigToml(env: NodeJS.ProcessEnv): string[] 
     return Array.from(keys).sort((a, b) => a.localeCompare(b));
 }
 
-export async function createCodexAppServerClient(params: Readonly<{
+type CreateCodexAppServerClientParams = Readonly<{
     processEnv?: NodeJS.ProcessEnv;
     cwd?: string;
     configOverrides?: ReadonlyArray<string>;
     disableUserMcpServers?: boolean;
+    runtimeStore?: CodexSqliteLaunch | null;
     initializeRequestOptions?: CodexAppServerRequestOptions;
-}>): Promise<DisposableCodexAppServerClient> {
-    const sourceProcessEnv = params.processEnv ?? process.env;
-    const rpcLogger = createRpcLogger(sourceProcessEnv);
-    const processEnv = sanitizeCodexAppServerEnv(sourceProcessEnv);
+    onCleanup?: (cleanup: () => Promise<void>) => void;
+    transport?:
+        | Readonly<{ kind: 'stdio' }>
+        | Readonly<{ kind: 'daemonProxy' }>
+        | Readonly<{ kind: 'unixWebSocket'; socketPath: string }>;
+}>;
+
+export async function createCodexAppServerClient(params: CreateCodexAppServerClientParams): Promise<DisposableCodexAppServerClient> {
+    params.initializeRequestOptions?.signal?.throwIfAborted();
+    if (params.transport && params.transport.kind !== 'stdio') return await createUnlockedCodexAppServerClient(params);
+    const processEnv = sanitizeCodexAppServerEnv(params.processEnv ?? process.env);
     const baseInvocation = await resolveCodexCliInvocation({
         args: ['app-server', '--listen', 'stdio://'],
         cwd: params.cwd,
         processEnv,
-        overrideEnvVarKeys: ['HAPPIER_CODEX_APP_SERVER_BIN', 'HAPPIER_CODEX_TUI_BIN', 'HAPPY_CODEX_TUI_BIN'],
+        overrideEnvVarKeys: CODEX_APP_SERVER_OVERRIDE_ENV_KEYS,
         targetLabel: 'Codex app-server',
     });
+    const versionOutput = await readCodexNativeStartupVersion(baseInvocation, processEnv, params.cwd, params.initializeRequestOptions?.signal);
+    const timeoutMs = params.initializeRequestOptions?.timeoutMs
+        ?? readCodexAppServerRequestTimeoutMs('initialize', params.processEnv ?? process.env);
+    return await withCodexNativeStartupLock(timeoutMs ?? Number.POSITIVE_INFINITY, async (configOverrides, runtimeStore) => (
+        await createUnlockedCodexAppServerClient({ ...params, configOverrides, runtimeStore }, baseInvocation)
+    ), params.initializeRequestOptions?.signal, { processEnv, cwd: params.cwd, configOverrides: params.configOverrides, versionOutput, runtimeStore: params.runtimeStore });
+}
 
+/** Warm managed disk-auth homes through the same native initialization owner. */
+export async function bootstrapCodexNativeHome(params: Omit<CreateCodexAppServerClientParams, 'transport'>): Promise<void> {
+    const client = await createCodexAppServerClient(params);
+    await client.dispose();
+}
+
+async function createUnlockedCodexAppServerClient(
+    params: CreateCodexAppServerClientParams,
+    resolvedInvocation?: Awaited<ReturnType<typeof resolveCodexCliInvocation>>,
+): Promise<DisposableCodexAppServerClient> {
+    params.initializeRequestOptions?.signal?.throwIfAborted();
+    const sourceProcessEnv = params.processEnv ?? process.env;
+    const rpcLogger = createRpcLogger(sourceProcessEnv);
+    const processEnv = sanitizeCodexAppServerEnv(sourceProcessEnv);
+    const transport = params.transport ?? { kind: 'stdio' };
+    const maxJsonLineChars = readMaxJsonLineChars(sourceProcessEnv);
     const baseOverrides = params.disableUserMcpServers === true
         ? readCodexMcpServerKeysFromConfigToml(processEnv).map((key) => `mcp_servers.${key}.enabled=false`)
         : [];
+    let child: ReturnType<typeof spawn> | null = null;
+    let webSocket: CodexWebSocket | null = null;
+    let connectionReady = Promise.resolve();
+    if (transport.kind === 'unixWebSocket') {
+        webSocket = createCodexWebSocket(() => createConnection(transport.socketPath));
+    } else {
+        const baseInvocation = resolvedInvocation ?? await resolveCodexCliInvocation({
+            args: transport.kind === 'daemonProxy'
+                ? ['app-server', 'proxy']
+                : ['app-server', '--listen', 'stdio://'],
+            cwd: params.cwd,
+            processEnv,
+            overrideEnvVarKeys: CODEX_APP_SERVER_OVERRIDE_ENV_KEYS,
+            targetLabel: 'Codex app-server',
+        });
+        const invocation = appendCodexCliConfigOverridesArgs(baseInvocation, [...baseOverrides, ...(params.configOverrides ?? [])]);
+        params.initializeRequestOptions?.signal?.throwIfAborted();
+        const windowsInvocation = resolveWindowsCommandInvocation({
+            command: invocation.command,
+            args: invocation.args,
+            resolveCommandOnPath: true,
+        });
+        child = spawn(windowsInvocation.command, windowsInvocation.args, {
+            cwd: params.cwd ?? process.cwd(),
+            env: processEnv,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            windowsVerbatimArguments: windowsInvocation.windowsVerbatimArguments,
+        });
 
-    const invocation = appendCodexCliConfigOverridesArgs(baseInvocation, [...baseOverrides, ...(params.configOverrides ?? [])]);
-    const windowsInvocation = resolveWindowsCommandInvocation({
-        command: invocation.command,
-        args: invocation.args,
-        resolveCommandOnPath: true,
-    });
-    const child = spawn(windowsInvocation.command, windowsInvocation.args, {
-        cwd: params.cwd ?? process.cwd(),
-        env: processEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        windowsVerbatimArguments: windowsInvocation.windowsVerbatimArguments,
-    });
-
-    if (!child.stdin || !child.stdout || !child.stderr) {
-        throw new Error('Failed to start Codex app-server with piped stdio');
+        if (!child.stdin || !child.stdout || !child.stderr) {
+            throw new Error('Failed to start Codex app-server with piped stdio');
+        }
+        if (transport.kind === 'daemonProxy') {
+            // Codex's native proxy owns cross-platform AF_UNIX access and relays raw
+            // bytes. The same WebSocket owner performs its HTTP upgrade and framing.
+            // @ts-expect-error @types/node omits Node's documented readable/writable stream pair.
+            const proxyStream = Duplex.from({ readable: child.stdout, writable: child.stdin });
+            webSocket = createCodexWebSocket(() => proxyStream);
+        }
+    }
+    if (webSocket) {
+        const socket = webSocket;
+        connectionReady = new Promise<void>((resolve, reject) => {
+            const onOpen = () => {
+                socket.removeListener('error', onError);
+                socket.removeListener('close', onCloseBeforeOpen);
+                resolve();
+            };
+            const onError = (error: unknown) => {
+                socket.removeListener('open', onOpen);
+                socket.removeListener('close', onCloseBeforeOpen);
+                reject(toError(error));
+            };
+            const onCloseBeforeOpen = () => {
+                socket.removeListener('open', onOpen);
+                socket.removeListener('error', onError);
+                reject(new Error('Codex app-server WebSocket closed before connecting'));
+            };
+            socket.once('open', onOpen);
+            socket.once('error', onError);
+            socket.once('close', onCloseBeforeOpen);
+        });
     }
 
     const state: MessageQueueState = {
@@ -441,7 +534,15 @@ export async function createCodexAppServerClient(params: Readonly<{
             throw new Error(`Failed to serialize Codex app-server ${method} message: ${reason}`);
         }
         const nextWrite = writeChain.then(async () => {
-            const stdin = child.stdin;
+            await connectionReady;
+            if (webSocket) {
+                const socket = webSocket;
+                await new Promise<void>((resolve, reject) => {
+                    socket.send(payload.slice(0, -1), (error) => error ? reject(error) : resolve());
+                });
+                return;
+            }
+            const stdin = child?.stdin;
             if (!stdin || stdin.writableEnded || stdin.destroyed) {
                 throw state.fatalError ?? createDisposedError();
             }
@@ -495,23 +596,38 @@ export async function createCodexAppServerClient(params: Readonly<{
         }
     };
 
-    let terminateChildPromise: Promise<void> | null = null;
-    const terminateChild = (): Promise<void> => {
-        if (terminateChildPromise) return terminateChildPromise;
-        // Snapshot and terminate descendants before closing stdio. Ending stdin first can let a
-        // JavaScript launcher exit and re-parent its native Codex child before the tree walk.
-        terminateChildPromise = killProcessTree(child, { graceMs: 250 }).catch(() => undefined);
-        return terminateChildPromise;
+    let terminateTransportPromise: Promise<void> | null = null;
+    const terminateTransport = (): Promise<void> => {
+        if (terminateTransportPromise) return terminateTransportPromise;
+        terminateTransportPromise = (async () => {
+            // Snapshot and terminate descendants before closing stdio. Ending stdin first can let a
+            // JavaScript launcher exit and re-parent its native Codex child before the tree walk.
+            if (child) await killProcessTree(child, { graceMs: 250 }).catch(() => undefined);
+            const socket = webSocket;
+            if (socket) {
+                await new Promise<void>((resolve) => {
+                    if (socket.readyState === socket.CLOSED) resolve();
+                    else socket.once('close', () => resolve());
+                    socket.terminate();
+                });
+            }
+        })();
+        return terminateTransportPromise;
     };
 
     const failWith = (error: unknown, options?: Readonly<{ terminateChild?: boolean }>): void => {
         const failure = error instanceof Error ? error : new Error(String(error));
+        if (state.fatalError === null && stderrBuffer.trim()) {
+            // Preserve the first error's identity and type while retaining native
+            // diagnostics regardless of which transport event reports failure first.
+            failure.message += `\n${sanitizeCodexAppServerRpcDiagnosticString(stderrBuffer.trim())}`;
+        }
         failWaiters(state, failure);
         const fatalFailure = state.fatalError ?? failure;
         failPendingRequests(fatalFailure);
         reportExit(fatalFailure);
         if (options?.terminateChild === false || disposing) return;
-        void terminateChild();
+        void terminateTransport();
     };
 
     const handleIncomingMessage = (message: JsonRpcMessage): void => {
@@ -599,42 +715,64 @@ export async function createCodexAppServerClient(params: Readonly<{
             }
         },
         {
-            maxBufferedChars: readMaxJsonLineChars(sourceProcessEnv),
+            maxBufferedChars: maxJsonLineChars,
             onOversizedLine: handleOversizedJsonLine,
         },
     );
 
-    child.stdin.on('error', (error) => {
-        failWith(error);
-    });
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-        if (state.fatalError) return;
-        try {
-            jsonLineReader.push(chunk);
-        } catch (error) {
-            failWith(new Error(`Invalid Codex app-server JSON output: ${error instanceof Error ? error.message : String(error)}`));
+    if (webSocket) {
+        webSocket.on('message', (payload: unknown, isBinary: unknown) => {
+            if (state.fatalError) return;
+            try {
+                if (isBinary === true) throw new Error('Codex app-server returned an unexpected binary WebSocket frame');
+                jsonLineReader.push(`${decodeWebSocketTextPayload(payload)}\n`);
+            } catch (error) {
+                failWith(new Error(`Invalid Codex app-server JSON output: ${toError(error).message}`));
+            }
+        });
+        webSocket.on('error', (error: unknown) => {
+            failWith(new Error(`Codex app-server WebSocket failed: ${toError(error).message}`));
+        });
+        webSocket.once('close', (code: unknown, reason: unknown) => {
+            resolveClosed?.();
+            if (disposing) return;
+            const details = Buffer.isBuffer(reason) ? reason.toString('utf8').trim() : '';
+            const failure = new Error(
+                `Codex app-server WebSocket closed before completing the request (code=${String(code ?? 'unknown')})${details ? `: ${details}` : ''}`,
+            );
+            failWith(failure);
+        });
+    }
+    if (child?.stdin && child.stdout && child.stderr) {
+        child.stdin.on('error', (error) => {
+            failWith(error);
+        });
+        if (!webSocket) {
+            child.stdout.setEncoding('utf8');
+            child.stdout.on('data', (chunk: string) => {
+                if (state.fatalError) return;
+                try {
+                    jsonLineReader.push(chunk);
+                } catch (error) {
+                    failWith(new Error(`Invalid Codex app-server JSON output: ${error instanceof Error ? error.message : String(error)}`));
+                }
+            });
         }
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-        if (stderrBuffer.length >= maxStderrChars) return;
-        stderrBuffer = (stderrBuffer + chunk).slice(0, maxStderrChars);
-    });
-    child.once('error', (error) => {
-        failWith(new Error(`Failed to launch Codex app-server: ${error.message}`));
-    });
-    child.once('close', (code, signal) => {
-        resolveClosed?.();
-        if (disposing) {
-            return;
-        }
-        const suffix = stderrBuffer.trim()
-            ? `\n${sanitizeCodexAppServerRpcDiagnosticString(stderrBuffer.trim())}`
-            : '';
-        const failure = new Error(`Codex app-server exited before completing the request (code=${code ?? 'null'} signal=${signal ?? 'null'})${suffix}`);
-        failWith(failure, { terminateChild: false });
-    });
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string) => {
+            if (stderrBuffer.length >= maxStderrChars) return;
+            stderrBuffer = (stderrBuffer + chunk).slice(0, maxStderrChars);
+        });
+        child.once('error', (error) => {
+            failWith(new Error(`Failed to launch Codex app-server: ${error.message}`));
+        });
+        child.once('close', (code, signal) => {
+            resolveClosed?.();
+            if (disposing) return;
+            const failure = new Error(`Codex app-server exited before completing the request (code=${code ?? 'null'} signal=${signal ?? 'null'})`);
+            failWith(failure, { terminateChild: false });
+        });
+    }
 
     const request = async (
         method: string,
@@ -753,12 +891,13 @@ export async function createCodexAppServerClient(params: Readonly<{
         failWaiters(state, disposedError);
         failPendingRequests(disposedError);
         disposePromise = (async () => {
-            await terminateChild();
+            await terminateTransport();
             await closedPromise;
             await rpcLogger.flush().catch(() => undefined);
         })();
         return await disposePromise;
     };
+    params.onCleanup?.(() => dispose());
 
     const onExit = (handler: CodexAppServerExitHandler): (() => void) => {
         if (reportedExitFailure) {
@@ -784,7 +923,20 @@ export async function createCodexAppServerClient(params: Readonly<{
         }, params.initializeRequestOptions);
         await notify('initialized');
 
-        return { request, notify, registerRequestHandler, registerNotificationHandler, onExit, dispose };
+        const store = params.runtimeStore;
+        // A proxy attaches to an independently launched daemon. Its environment
+        // cannot prove the daemon's store when the native config omits it.
+        const readEffectiveSqliteHome = transport.kind === 'daemonProxy'
+            ? (read: Parameters<CodexSqliteLaunch['readEffectiveSqliteHome']>[0]) =>
+                readNativeCodexSqliteHome({ cwd: params.cwd ?? process.cwd() }, read)
+            : store?.readEffectiveSqliteHome;
+        return {
+            request, notify, registerRequestHandler, registerNotificationHandler, onExit, dispose,
+            ...(readEffectiveSqliteHome ? {
+                readRuntimeSqliteHome: (options?: CodexAppServerRequestOptions) =>
+                    readEffectiveSqliteHome((method, input) => request(method, input, options)),
+            } : {}),
+        };
     } catch (error) {
         await dispose().catch(() => undefined);
         throw error;

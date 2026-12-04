@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 
 import { stageRepoForDagger } from './stage-repo-for-dagger.mjs';
 import { rewriteEasLocalBuildArtifactPath } from './rewrite-eas-local-build-artifact-path.mjs';
+import { verifyAndroidPageSize } from './verify-android-page-size.mjs';
 import { resolveDaggerSecretArg } from './resolve-dagger-secret-arg.mjs';
 import { assertDockerCanRunLinuxAmd64 } from '../docker/assert-docker-can-run-linux-amd64.mjs';
 import { createEasLocalBuildEnv } from './eas-local-build-env.mjs';
@@ -14,7 +15,7 @@ import { ensureStagedGitRepo } from '../git/ensure-staged-git-repo.mjs';
 import { shouldStageRepoForEasLocalBuild } from './should-stage-eas-local-build-repo.mjs';
 import { withEasGitCaseSensitiveEnv } from './eas-git-case-sensitive-env.mjs';
 import { resolveEasBuildProfileEnv } from './resolve-eas-build-profile-env.mjs';
-import { createCanonicalFingerprintFromExpoFingerprint } from './canonical-fingerprint.mjs';
+import { generateProjectFingerprintHash } from './project-fingerprint.mjs';
 import { normalizeInteractiveOverride, resolveExpoInteractivity } from './resolve-expo-interactivity.mjs';
 import { parseEasJsonCommandOutput } from './parse-eas-json-command-output.mjs';
 import { applyExpoWebModalEnv } from './expoWebModalEnv.mjs';
@@ -24,6 +25,8 @@ import {
 } from './native-build-log-redaction.mjs';
 import {
   normalizeMobileReleaseEnvironment,
+  resolveMobileRuntimeVersion,
+  usesMobileFingerprintRuntime,
   normalizeMobileReleaseProfile,
   resolveMobileBuildNodeEnvironment,
 } from './mobile-release-environments.mjs';
@@ -498,34 +501,12 @@ function fetchLatestCloudBuildForFingerprint({ opts, uiDir, easCliVersion, platf
  * @returns {string}
  */
 async function generateCurrentProjectFingerprintHash({ opts, uiDir, easCliVersion, platform, profile, env }) {
-  const fpJson = (
-    await runCaptureWithHeartbeat(
-      opts,
-      'npx',
-      [
-        '--yes',
-        `eas-cli@${easCliVersion}`,
-        'fingerprint:generate',
-        '--platform',
-        platform,
-        '--build-profile',
-        profile,
-        '--json',
-        '--non-interactive',
-      ],
-      { cwd: uiDir, env, timeoutMs: 10 * 60_000, heartbeatLabel: `Expo fingerprint (${platform})`, echoOutput: false },
-    )
-  ).trim();
-  if (!fpJson) return '';
-  const parsed = parseEasJsonCommandOutput(fpJson, `eas fingerprint:generate (${platform})`);
-  const canonical = createCanonicalFingerprintFromExpoFingerprint(parsed);
-  const rawHash = String(parsed?.hash ?? parsed?.fingerprintHash ?? '').trim();
-  if (canonical.hash && rawHash && canonical.hash !== rawHash) {
-    console.log(
-      `[pipeline] expo native fingerprint: platform=${platform} raw=${rawHash} canonical=${canonical.hash}`,
-    );
-  }
-  return String(canonical.hash || rawHash).trim();
+  return generateProjectFingerprintHash({
+    uiDir, platform, profile, env,
+    capture: (cmd, args, extra) => runCaptureWithHeartbeat(opts, cmd, args, {
+      ...extra, timeoutMs: 10 * 60_000, heartbeatLabel: `Expo fingerprint (${platform})`, echoOutput: false,
+    }),
+  });
 }
 
 /**
@@ -743,6 +724,11 @@ async function main() {
     ...easProfileEnv,
   }));
 
+  if (!usesMobileFingerprintRuntime(profileAppEnv)) {
+    easCommandEnv.HAPPIER_EXPO_RUNTIME_VERSION = resolveMobileRuntimeVersion(profileAppEnv);
+    easCommandEnv.EXPO_UPDATES_FINGERPRINT_OVERRIDE = '';
+  }
+
   if (buildMode === 'local') {
     if (platform === 'all') {
       fail("--platform 'all' is not supported in --build-mode local (build per-platform instead).");
@@ -831,6 +817,7 @@ async function main() {
 
 	      if (!dryRun) {
 	        if (!fs.existsSync(artifactAbs)) fail(`Missing build artifact at: ${artifactAbs}`);
+        if (platform === 'android' && artifactAbs.endsWith('.aab')) verifyAndroidPageSize({ aabPath: artifactAbs });
 	        if (!fs.existsSync(exportedOutJsonAbs)) {
 	          // The module always exports metadata next to the artifact, then we copy it into place.
 	          fail(`Missing build metadata json at: ${exportedOutJsonAbs}`);
@@ -865,25 +852,7 @@ async function main() {
     const baseEnv = applyExpoWebModalEnv(/** @type {Record<string, string>} */ ({ ...process.env, ...easProfileEnv }));
     const buildEnvBase = withUtf8LocaleDefaults(baseEnv);
     const buildEnv = createEasLocalBuildEnv({ baseEnv: buildEnvBase, platform });
-    const canonicalFingerprintHash = await generateCurrentProjectFingerprintHash({
-      opts,
-      uiDir,
-      easCliVersion,
-      platform,
-      profile,
-      env: easCommandEnv,
-    });
-    if (canonicalFingerprintHash) {
-      buildEnv.EXPO_UPDATES_FINGERPRINT_OVERRIDE = canonicalFingerprintHash;
-      buildEnv.HAPPIER_EXPO_RUNTIME_VERSION = canonicalFingerprintHash;
-    }
-    if (platform === 'ios') {
-      // CocoaPods on macOS can crash when locale is `C`/`C.UTF-8` even if the terminal locale is set.
-      // Force a known UTF-8 locale for the local build subprocess tree.
-      buildEnv.LANG = 'en_US.UTF-8';
-      buildEnv.LC_ALL = 'en_US.UTF-8';
-    }
-
+    // Fail fast on a missing local iOS toolchain before any slower project inspection.
     if (platform === 'ios' && !dryRun) {
       if (!commandExists('fastlane', buildEnv)) {
         fail(
@@ -906,6 +875,28 @@ async function main() {
         );
       }
     }
+    const canonicalFingerprintHash = await generateCurrentProjectFingerprintHash({
+      opts,
+      uiDir,
+      easCliVersion,
+      platform,
+      profile,
+      env: easCommandEnv,
+    });
+    buildEnv.HAPPIER_EXPO_RUNTIME_VERSION = resolveMobileRuntimeVersion(profileAppEnv, canonicalFingerprintHash);
+    if (usesMobileFingerprintRuntime(profileAppEnv)) {
+      buildEnv.EXPO_UPDATES_FINGERPRINT_OVERRIDE = canonicalFingerprintHash;
+    } else {
+      // Command runners merge process.env again, so explicitly clear inherited overrides.
+      buildEnv.EXPO_UPDATES_FINGERPRINT_OVERRIDE = '';
+    }
+    if (platform === 'ios') {
+      // CocoaPods on macOS can crash when locale is `C`/`C.UTF-8` even if the terminal locale is set.
+      // Force a known UTF-8 locale for the local build subprocess tree.
+      buildEnv.LANG = 'en_US.UTF-8';
+      buildEnv.LC_ALL = 'en_US.UTF-8';
+    }
+
 
     const stageForEas = shouldStageRepoForEasLocalBuild({ env: baseEnv, dryRun });
     // Stage the repo for EAS local builds so:
@@ -963,6 +954,7 @@ async function main() {
       if (!fs.existsSync(absOut)) {
         fail(`Missing EAS local build output at: ${absOut}`);
       }
+      if (platform === 'android' && absOut.endsWith('.aab')) verifyAndroidPageSize({ aabPath: absOut });
       const size = fs.statSync(absOut).size;
       if (size < 1_000_000) {
         fail(`EAS local build output is unexpectedly small (${size} bytes): ${absOut}`);
@@ -992,6 +984,8 @@ async function main() {
     const requestedPlatforms = platform === 'all' ? ['android', 'ios'] : [/** @type {'android' | 'ios'} */ (platform)];
     /** @type {('android' | 'ios')[]} */
     let platformsToBuild = requestedPlatforms;
+    /** @type {Map<string, string>} */
+    const admittedFingerprints = new Map();
 
     if (fingerprintMode === 'if-changed') {
       /** @type {('android' | 'ios')[]} */
@@ -1006,6 +1000,7 @@ async function main() {
           profile,
           env: easCommandEnv,
         });
+        admittedFingerprints.set(p, currentHash);
         const existing = fetchLatestCloudBuildForFingerprint({
           opts,
           uiDir,
@@ -1059,6 +1054,11 @@ async function main() {
     /** @type {any[]} */
     const scheduled = [];
     for (const p of platformsToBuild) {
+      let platformBuildEnv = easCommandEnv;
+      if (usesMobileFingerprintRuntime(profileAppEnv)) {
+        const runtimeVersion = admittedFingerprints.get(p) ?? await generateCurrentProjectFingerprintHash({ opts, uiDir, easCliVersion, platform: p, profile, env: easCommandEnv });
+        platformBuildEnv = { ...easCommandEnv, HAPPIER_EXPO_RUNTIME_VERSION: resolveMobileRuntimeVersion(profileAppEnv, runtimeVersion), EXPO_UPDATES_FINGERPRINT_OVERRIDE: runtimeVersion };
+      }
       const easJson = (
         await runCaptureWithHeartbeat(
           opts,
@@ -1075,7 +1075,7 @@ async function main() {
             '--non-interactive',
             '--json',
           ],
-          { cwd: uiDir, env: easCommandEnv, heartbeatLabel: `Expo cloud build scheduling (${p})` },
+          { cwd: uiDir, env: platformBuildEnv, heartbeatLabel: `Expo cloud build scheduling (${p})` },
         )
       ).trim();
 

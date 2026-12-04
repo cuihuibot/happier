@@ -1,5 +1,5 @@
-import { rmdir, unlink } from 'node:fs/promises';
-import { basename, dirname } from 'node:path';
+import { createUnreadTerminalArtifactsCleanup } from '@/terminal/runtime/terminalLaunchSpec';
+import { ClaudeNativeProviderExitUnverifiedError } from '../sdk/types';
 
 import type {
   ClaudeUnifiedTerminalHost,
@@ -7,6 +7,7 @@ import type {
   TerminalInputInjectionV1,
 } from '@happier-dev/agents';
 import {
+  parseSpecialCommand,
   SessionTerminalComposerClearResultV1Schema,
   type SessionTerminalComposerClearFailureStatusV1,
   type SessionTerminalComposerClearRequestV1,
@@ -22,12 +23,17 @@ import {
 } from './createClaudeUnifiedController';
 import {
   createClaudeUnifiedHookLifecycleBridge,
+  type ClaudeUnifiedDialogProbeOutcome,
   type ClaudeUnifiedPromptTurnTerminalEvent,
   type ClaudeUnifiedSessionEndEvent,
   type ClaudeUnifiedSessionHookSubscription,
 } from './createClaudeUnifiedHookLifecycleBridge';
 import { createReplayableHookSubscription } from './createReplayableHookSubscription';
 import { createClaudeUnifiedTranscriptBridge } from './createClaudeUnifiedTranscriptBridge';
+import type { ClaudeEffectiveModelObservation } from '../sessionModels/effectiveModelUpdate';
+import type { ClaudeWorkflowActivityObservationContext } from '../workflows/claudeWorkflowActivitySource';
+import { isClaudeMainChainCompactBoundary } from '../localControl/readClaudeTranscriptTurnSignal';
+import { isClaudeInternalUserTextMessage } from '../utils/readClaudeUserMessageText';
 import type { ClaudeRemoteSubagentFileCollector } from '../remote/sidechains/claudeRemoteSubagentFileCollector';
 import {
   createClaudeUnifiedTerminalReadinessBridge,
@@ -37,7 +43,7 @@ import { createClaudeUnifiedHostLivenessBridge } from './createClaudeUnifiedHost
 import { assertClaudeUnifiedHookActivationBeforeTranscriptFallback } from './claudeUnifiedHookActivation';
 import { createClaudeUnifiedInputArbiter } from './createClaudeUnifiedInputArbiter';
 import { interruptClaudeUnifiedQueuedPrompt } from './interruptClaudeUnifiedQueuedPrompt';
-import { releaseClaudeUsageLimitDialogAfterExactApplication } from './releaseClaudeUsageLimitDialogAfterExactApplication';
+import { releaseClaudeUsageLimitDialogBeforePromptInjection } from './releaseClaudeUsageLimitDialogBeforePromptInjection';
 import { isClaudeUnifiedPendingInputInterruptAndRunEnabled } from './pendingInputInterruptAndRunActivation';
 import {
   createClaudeGoalRuntimeControls,
@@ -45,7 +51,7 @@ import {
   type ClaudeGoalRuntimeControls,
 } from '../goalControl/claudeGoalRuntimeControl';
 import { buildClaudeGoalCommand } from '../goalControl/claudeGoalCommand';
-import { createClaudeUnifiedPendingQueuePump } from './createClaudeUnifiedPendingQueuePump';
+import { createClaudeUnifiedPendingQueuePump, type ClaudeUnifiedPendingDeliveryState } from './createClaudeUnifiedPendingQueuePump';
 import {
   createClaudeUnifiedPromptInjector,
   type ClaudeUnifiedDraftGuardStarvationInfo,
@@ -58,6 +64,8 @@ import {
   type ClaudeUnifiedInFlightSteerWiring,
 } from './createClaudeUnifiedInFlightSteerEvaluator';
 import { createClaudeOwnComposerTextLog, type ClaudeOwnComposerTextLog } from './ownComposerTextLog';
+import { isReplaySdkMessage } from '../remote/runtimeActivityEvidence';
+import { isClaudeSidechainRuntimeEvidence } from '../utils/sessionHookAttribution';
 import { createClaudeUnifiedAcceptedPromptTranscriptDiscovery } from './acceptedPromptTranscriptDiscovery';
 import { retireClaudeEndpointArtifactsForTerminalAttachment } from '../endpointRecovery/claudeEndpointArtifacts';
 import { doesClaudeUnifiedPromptBatchMatchAcceptedTranscript } from './acceptedPromptDeliveryIdentity';
@@ -92,6 +100,7 @@ import {
 import {
   createClaudeUnifiedDialogChoiceScreenProbe,
   type ClaudeUnifiedDialogChoiceScreenProbe,
+  type ClaudeUnifiedDialogChoiceScreenProbeResult,
 } from './dialogChoice/claudeUnifiedDialogChoiceScreenProbe';
 import type { ClaudeUnifiedDialogChoiceBroker } from './dialogChoice/claudeUnifiedDialogChoiceBroker';
 import { hasClaudeUnifiedVisibleDialog } from './tuiControls/dialogRegistry';
@@ -137,18 +146,21 @@ import {
   isTerminalHostConfirmedDeadForRelaunch,
   type TerminalHostConfirmedDeadProbeResult,
 } from '@/integrations/terminalHost/livenessPolicy';
-import { TerminalHostStartupError } from '@/integrations/terminalHost/errors';
-import { createTerminalHostRegistry } from '@/integrations/terminalHost/registry';
+import { TerminalHostCreationError, TerminalHostStartupError, resolveTerminalHostLaunchFailure } from '@/integrations/terminalHost/errors';
+import { createDefaultTerminalHostRegistry } from '@/integrations/terminalHost/defaultRegistry';
 import { resolveTerminalHost } from '@/integrations/terminalHost/resolveTerminalHost';
-import { createTmuxTerminalHostAdapter, isTmuxAvailable } from '@/integrations/tmux';
+import { isTmuxAvailable } from '@/integrations/tmux';
 import { createPtyTerminalHostAdapter } from '@/integrations/pty';
-import { createZellijTerminalHostAdapter } from '@/integrations/zellij/adapter';
 import { createWindowsTerminalZellijForegroundClientLauncher } from '@/integrations/zellij/windowsForegroundClient';
 import { configuration } from '@/configuration';
 import {
   buildClaudeUnifiedTerminalSpawn,
   type ClaudeUnifiedTerminalSpawn,
 } from './buildClaudeUnifiedTerminalSpawn';
+import {
+  launchOwnedTerminalProcess,
+  type OwnedTerminalProcess,
+} from '@/terminal/runtime/ownedTerminalProcess';
 import { resolveZellijWindowsGuard } from '@/integrations/zellij/zellijWindowsGuards';
 import { resolveZellijRuntimeBinary } from '@/integrations/zellij/runtimeBinary';
 import {
@@ -162,6 +174,7 @@ import {
 } from './telemetry';
 import type { NormalizedProviderUsageLimitDetailsV1 } from '../connectedServices/mapClaudeRateLimitEventToUsageDetails';
 import { logger } from '@/ui/logger';
+import { runnerTerminationSignals, type RunnerTerminationSignal } from '@/agent/runtime/runnerTerminationOutcome';
 import {
   clearSessionMarkerTerminalHostHealth,
   publishSessionMarkerTerminalHostHealth,
@@ -179,16 +192,16 @@ type ClaudeUnifiedTerminalQueuedInput<Mode> = Readonly<{
    */
   providerAcceptancePending?: boolean | null;
   pendingProviderAction?: import('@/agent/runtime/modeMessageQueue').PendingProviderAction;
+  pendingRequestedAction?: import('@happier-dev/protocol').PendingRequestedActionV1;
 }>;
 
 type ClaudeUnifiedTerminalAcceptedInput<Mode> =
   ClaudeUnifiedTerminalQueuedInput<Mode> & ClaudeUnifiedPromptAcceptance;
 
 type ClaudeUnifiedTerminalHostPreference = ClaudeUnifiedTerminalHost;
-type ClaudeUnifiedProcessSignal = 'SIGINT' | 'SIGTERM';
 type ClaudeUnifiedProcessSignals = Readonly<{
-  once(event: ClaudeUnifiedProcessSignal, listener: () => void): unknown;
-  removeListener(event: ClaudeUnifiedProcessSignal, listener: () => void): unknown;
+  once(event: RunnerTerminationSignal, listener: () => void): unknown;
+  removeListener(event: RunnerTerminationSignal, listener: () => void): unknown;
 }>;
 
 export class ClaudeUnifiedTerminalHostUnavailableError extends Error {
@@ -198,6 +211,13 @@ export class ClaudeUnifiedTerminalHostUnavailableError extends Error {
     super(message);
     this.name = 'ClaudeUnifiedTerminalHostUnavailableError';
   }
+}
+
+export function resolveClaudeUnifiedInitialHostLivenessTimeoutMs(
+  explicitTimeoutMs: number | undefined,
+  startupReadinessTimeoutMs: number,
+): number {
+  return explicitTimeoutMs ?? startupReadinessTimeoutMs;
 }
 
 export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = EnhancedMode> = Readonly<{
@@ -216,6 +236,12 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
   statuslineForwarder?: Readonly<{ port: number; secret: string }> | undefined;
   /** Exact surviving attachment authorized by validated endpoint-rebound recovery. */
   expectedExistingTerminalHostAttachmentId?: string | undefined;
+  /** Existing current terminal in which the provider child should run directly. */
+  currentTerminalHost?: Readonly<{
+    handle: TerminalHostHandle;
+    lifecycle: 'owned' | 'borrowed';
+  }> | undefined;
+  launchCurrentTerminalProcess?: ((params: Parameters<typeof launchOwnedTerminalProcess>[0]) => Promise<Pick<OwnedTerminalProcess, 'whenExited' | 'terminate'>>) | undefined;
   signal?: AbortSignal | undefined;
   initialMode?: Mode | undefined;
   nextMessage: () => Promise<ClaudeUnifiedTerminalQueuedInput<Mode> | null>;
@@ -281,9 +307,13 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
   onThinkingChange?: ((thinking: boolean) => void) | undefined;
   onReady?: (() => void | Promise<void>) | undefined;
   onUsageLimitDetails?: ((details: NormalizedProviderUsageLimitDetailsV1) => void | Promise<void>) | undefined;
+  onQuotaEvidence?: ((windows: readonly NormalizedProviderUsageLimitDetailsV1[]) => void | Promise<void>) | undefined;
   onTerminalScreenObserved?: ((observation: ClaudeUnifiedTerminalScreenObservation) => void) | undefined;
   onRuntimeAuthFailureEvent?: ((error: unknown) => void | Promise<void>) | undefined;
   onProviderPromptStarted?: (() => void | Promise<void>) | undefined;
+  /** Live provider ingress, independent of visible transcript delivery. */
+  onProviderEvent?: (() => void) | undefined;
+  readProviderSessionId?: (() => string | null) | undefined;
   /** Fires only when this runner is about to create a new provider host with spawn argv. */
   onProviderLaunchStarting?: (() => void | Promise<void>) | undefined;
   onProviderSessionStarted?: (() => void) | undefined;
@@ -302,6 +332,7 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
   ) => void) | undefined;
   providerActivityLedger?: ReturnType<typeof createClaudeProviderActivityLedger> | undefined;
   onMessage?: ((message: RawJSONLines) => void | Promise<void>) | undefined;
+  onEffectiveModel?: ((facts: ClaudeEffectiveModelObservation) => void) | undefined;
   onHistoricalMessage?: ((message: RawJSONLines) => void | Promise<void>) | undefined;
   /**
    * Raw transcript channel (plan H7): every parsed JSONL value BEFORE the scanner's
@@ -313,7 +344,7 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
    */
   onRawTranscriptValue?: ((
     value: unknown,
-    observation: Readonly<{ historicalReplay: boolean }>,
+    observation: ClaudeWorkflowActivityObservationContext,
   ) => void) | undefined;
   /**
    * Invoked for every transcript row the runner suppresses from `onMessage` (controller-typed
@@ -330,6 +361,7 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
   /** Canonical session-turn lifecycle probe for the arbiter's stale-turn recovery (Lane N2). */
   isCanonicalTurnActive?: (() => boolean) | undefined;
   /** Canonical Pending delivery-state probe used to reconcile ambiguous terminal custody. */
+  pendingDeliveryState?: ClaudeUnifiedPendingDeliveryState;
   resolvePromptDeliveryState?: ((batch: ClaudeUnifiedPromptBatch<Mode>) => import('./_types').ClaudeUnifiedPromptDeliveryState) | undefined;
   /**
    * Lane P (O-design Seam A): de-duplicated session-level steer availability tee from the steer
@@ -395,11 +427,11 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
       request: Readonly<SessionTerminalComposerClearRequestV1>,
     ) => Promise<SessionTerminalComposerClearResultV1>,
   ) => (() => void) | void) | undefined;
-  /** Registers the provider-owned release applied only after exact connected-service settlement. */
+  /** Registers the Pending wake applied after exact connected-service settlement, without terminal input. */
   registerConnectedServiceExactApplicationHandler?: ((
-    releaseProviderUi: () => Promise<void>,
+    wakePendingInput: () => Promise<void>,
   ) => (() => void) | void) | undefined;
-  /** Wakes the canonical Pending owner after the stale usage-limit overlay was dismissed. */
+  /** Wakes the canonical Pending owner after exact application, independently of dialog visibility. */
   onConnectedServiceExactApplicationReleased?: (() => void) | undefined;
   onPendingInputInterruptAndRunLocalIdChange?: ((localId: string | null) => void) | undefined;
   registerPendingInputInterruptAndRunRuntimeControl?: ((
@@ -445,21 +477,24 @@ export type ClaudeUnifiedTerminalSessionOptions<Mode extends EnhancedMode = Enha
       | Readonly<{ action: 'surfaced_runtime_issue' }>
     >
   ) | undefined;
+  /** Exact host ownership is ready; provider initialization and composer readiness may still be pending. */
   onTerminalHostReady?: ((params: Readonly<{
     handle: TerminalHostHandle;
+    lifecycle: 'owned' | 'borrowed';
     terminal: NonNullable<Metadata['terminal']>;
-    destroyOwnedHostForExplicitStop: () => Promise<void>;
+    stopTerminalHostForExplicitStop: () => Promise<void>;
   }>) => void | Promise<void>) | undefined;
   /**
    * Publishes the exact host attachment as soon as the host owner has created and persisted it.
-   * This is intentionally separate from onTerminalHostReady, whose callback may be delayed until
-   * the controller has initialized (or never run on a startup failure).
+   * The exact-host callback runs first so a user can stop this attachment even while metadata
+   * publication or provider initialization is still pending.
    */
   publishTerminalHostMetadata?: ((terminal: NonNullable<Metadata['terminal']>) => void | Promise<void>) | undefined;
   persistTerminalHostAttachmentInfo?: ((params: Readonly<{
     sessionId: string;
     attachmentId: NonNullable<TerminalHostHandle['attachmentId']>;
     handle: TerminalHostHandle;
+    lifecycle: 'owned' | 'borrowed';
     terminal: NonNullable<Metadata['terminal']>;
   }>) => void | Promise<void>) | undefined;
   removeTerminalHostAttachmentInfo?: ((params: Readonly<{
@@ -546,6 +581,24 @@ const DEFAULT_DIALOG_TURN_END_SCREEN_PROBE_DELAYS_MS: readonly number[] = [
   30_000,
   60_000,
 ];
+
+// A screen with no dialog, an owner answering, or a published/pending surface is resolved (stop the
+// probe window). A capture failure or a still-hidden dialog keeps the bounded re-arm going and, at
+// exhaustion, escalates once.
+function resolveDialogProbeOutcome(
+  result: ClaudeUnifiedDialogChoiceScreenProbeResult | undefined,
+): ClaudeUnifiedDialogProbeOutcome {
+  switch (result?.kind) {
+    case 'not_visible':
+    case 'owned':
+    case 'request_published':
+    case 'already_pending':
+    case 'automatic_answer_started':
+      return 'resolved';
+    default:
+      return 'pending';
+  }
+}
 const MAX_RECENT_ACCEPTED_TRANSCRIPT_CANDIDATES = 64;
 const PROVIDER_ACCEPTANCE_PENDING_PREFIX_RESIDUE_MIN_CHARS = 16;
 
@@ -576,7 +629,7 @@ function normalizeHostPreferenceForCurrentPlatform(
 function isClaudeUnifiedReusableTerminalHostKind(
   kind: TerminalHostKind,
 ): kind is Exclude<ClaudeUnifiedTerminalHostPreference, 'auto'> {
-  return kind === 'tmux' || kind === 'zellij';
+  return kind === 'tmux' || kind === 'zellij' || kind === 'herdr';
 }
 
 function disposeReplayableHookSubscription(
@@ -625,29 +678,20 @@ async function resolveDefaultHostAdapter(
     }
   }
   const resolvedZellijWindowsGuard = zellijWindowsGuard.status === 'ok' ? zellijWindowsGuard : null;
-  const adapters = createTerminalHostRegistry([
-    ...(windowsConsoleAdapter ? [windowsConsoleAdapter] : []),
-    ...(tmuxAvailable ? [createTmuxTerminalHostAdapter({ promptSubmitVerification })] : []),
-    ...(zellijBinary
-      ? [
-          createZellijTerminalHostAdapter({
-            zellijBinary,
-            happyHomeDir: configuration.happyHomeDir,
-            promptSubmitVerification,
-            defaultShell: resolvedZellijWindowsGuard?.shell,
-            ...(resolvedZellijWindowsGuard?.launchStrategy === 'foreground_windows_terminal'
-              ? {
-                  launchStrategy: {
-                    type: 'foregroundAttached',
-                    launchClient: createWindowsTerminalZellijForegroundClientLauncher(),
-                  } as const,
-                }
-              : {}),
-            actionTimeoutMs: configuration.claudeUnifiedTerminalHostActionTimeoutMs,
-          }),
-        ]
-      : []),
-  ]);
+  const adapters = await createDefaultTerminalHostRegistry({
+    promptSubmitVerification,
+    zellijBinary,
+    windowsConsoleAdapter,
+    zellijDefaultShell: resolvedZellijWindowsGuard?.shell,
+    ...(resolvedZellijWindowsGuard?.launchStrategy === 'foreground_windows_terminal'
+      ? {
+          zellijLaunchStrategy: {
+            type: 'foregroundAttached',
+            launchClient: createWindowsTerminalZellijForegroundClientLauncher(),
+          } as const,
+        }
+      : {}),
+  });
 
   return resolveTerminalHost({
     preference,
@@ -690,6 +734,9 @@ async function readExistingTerminalHostAttachment(params: Readonly<{
     sessionId,
   });
   if (!info) return null;
+  // Borrowed terminals are tied to the live wrapper process and are never recovery candidates.
+  // The current invocation may borrow its own verified foreground terminal below.
+  if (info.version === 3) return null;
   const handle = info.version === 2
     ? info.handle
     : buildLegacyTerminalAttachmentHostHandle(info, configuration.happyHomeDir);
@@ -704,15 +751,11 @@ async function readExistingTerminalHostAttachment(params: Readonly<{
 
 async function removeUnreadLaunchSpec(spawn: ClaudeUnifiedTerminalSpawn): Promise<void> {
   if (spawn.cleanupUnreadArtifacts) {
-    await spawn.cleanupUnreadArtifacts().catch(() => undefined);
+    await spawn.cleanupUnreadArtifacts();
     return;
   }
   if (!spawn.launchSpecPath) return;
-  await unlink(spawn.launchSpecPath).catch(() => undefined);
-  const specDir = dirname(spawn.launchSpecPath);
-  if (basename(specDir).startsWith('happier-terminal-launch-')) {
-    await rmdir(specDir).catch(() => undefined);
-  }
+  await createUnreadTerminalArtifactsCleanup({ launchSpecPath: spawn.launchSpecPath })();
 }
 
 function isClaudePromptInputExit(event: ClaudeUnifiedSessionEndEvent): boolean {
@@ -752,16 +795,15 @@ function bindProcessSignalCleanup(params: Readonly<{
     if (cleanupStarted) return;
     cleanupStarted = true;
     void params.dispose().catch((error) => {
-      logger.debug('[unified]: failed to dispose Claude unified terminal session during process signal cleanup', error);
+      logger.infoFile('[unified]: failed to dispose Claude unified terminal session during process signal cleanup', error);
     });
   };
 
-  params.processSignals.once('SIGINT', onSignal);
-  params.processSignals.once('SIGTERM', onSignal);
+  const signals = runnerTerminationSignals();
+  for (const signal of signals) params.processSignals.once(signal, onSignal);
 
   return () => {
-    params.processSignals.removeListener('SIGINT', onSignal);
-    params.processSignals.removeListener('SIGTERM', onSignal);
+    for (const signal of signals) params.processSignals.removeListener(signal, onSignal);
   };
 }
 
@@ -775,22 +817,14 @@ function normalizeMessageBatch<Mode>(input: ClaudeUnifiedTerminalQueuedInput<Mod
     userMessageLocalIds: input.userMessageLocalIds ?? [],
     ...(input.providerAcceptancePending === true ? { providerAcceptancePending: true } : {}),
     ...(input.pendingProviderAction ? { pendingProviderAction: input.pendingProviderAction } : {}),
+    ...(input.pendingRequestedAction ? { pendingRequestedAction: input.pendingRequestedAction } : {}),
   };
-}
-
-function isCompactBoundaryTranscriptMessage(message: RawJSONLines): boolean {
-  return message.type === 'system' && (message as Record<string, unknown>).subtype === 'compact_boundary';
 }
 
 function isAcceptedPromptTranscriptCandidate(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const type = (value as Record<string, unknown>).type;
   return type === 'user' || type === 'queue-operation' || type === 'attachment';
-}
-
-function isCompactSlashCommandPrompt(message: string): boolean {
-  const trimmed = message.trim();
-  return trimmed === '/compact' || trimmed.startsWith('/compact ');
 }
 
 function isDeterministicInvalidPromptTextFailure(
@@ -853,6 +887,7 @@ function createInputConsumer<Mode>(
 async function persistTerminalHostAttachmentInfoIfAvailable(params: Readonly<{
   sessionId: string | null | undefined;
   handle: TerminalHostHandle;
+  lifecycle: 'owned' | 'borrowed';
   persist: NonNullable<ClaudeUnifiedTerminalSessionOptions['persistTerminalHostAttachmentInfo']>;
 }>): Promise<NonNullable<Metadata['terminal']> | null> {
   const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
@@ -862,7 +897,7 @@ async function persistTerminalHostAttachmentInfoIfAvailable(params: Readonly<{
   const attachmentId = params.handle.attachmentId;
   if (!terminal || !attachmentId) return null;
 
-  await params.persist({ sessionId, attachmentId, handle: params.handle, terminal });
+  await params.persist({ sessionId, attachmentId, handle: params.handle, lifecycle: params.lifecycle, terminal });
   return terminal;
 }
 
@@ -870,6 +905,7 @@ async function persistDefaultTerminalHostAttachmentInfo(params: Readonly<{
   sessionId: string;
   attachmentId: NonNullable<TerminalHostHandle['attachmentId']>;
   handle: TerminalHostHandle;
+  lifecycle: 'owned' | 'borrowed';
   terminal: NonNullable<Metadata['terminal']>;
 }>): Promise<void> {
   await writeTerminalAttachmentInfo({
@@ -885,6 +921,7 @@ function mapClaudeComposerClearRefusalToProtocolStatus(
     case 'generating':
       return 'generating';
     case 'no_interactive_composer':
+    case 'usage_limit_wait':
       return 'not_safe';
     case 'permission_prompt':
     case 'permission_editor':
@@ -955,6 +992,19 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
   const allowReadinessBeforeSessionStart = Boolean(first && opts.allowFirstInputBeforeSessionStart);
   const allowEmptyStartupInputBeforeSessionStart = first === null && Boolean(opts.initialMode);
   let lifecycleBridge: ReturnType<typeof createClaudeUnifiedHookLifecycleBridge> | undefined;
+  const observeProviderProcessExit = (): void => {
+    if (lifecycleBridge) {
+      lifecycleBridge.observeProcessExit();
+    } else {
+      void opts.runtimeActivityAdapter?.handleRuntimeLoss('claude_process_exit', { providerStopped: true }).catch((error) => {
+        logger.debug('[unified]: Claude process-exit activity observation failed', error);
+      });
+    }
+  };
+  const notifyProviderLaunchStarting = async (): Promise<void> => {
+    await opts.runtimeActivityAdapter?.publishBeforeRuntimeStart('claude-unified-provider-not-started');
+    await opts.onProviderLaunchStarting?.();
+  };
   const acceptedPromptTranscriptDiscovery = createClaudeUnifiedAcceptedPromptTranscriptDiscovery({
     acceptedPromptWindowMs: configuration.claudeUnifiedTerminalAcceptedPromptEchoWindowMs,
     onControlCommandConsumed: opts.onTranscriptMessageSuppressed,
@@ -1129,6 +1179,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
   let spawn: ClaudeUnifiedTerminalSpawn | null = null;
   let spawnArtifactsHandedOff = false;
   let spawnEnvForRuntimeControl: Readonly<Record<string, string>> | null = null;
+  const readProviderInvocation = () => spawn?.providerInvocation;
   const ensureSpawn = async (): Promise<ClaudeUnifiedTerminalSpawn> => {
     if (spawn) return spawn;
     spawn = await (opts.buildSpawn ?? buildDefaultSpawn)({
@@ -1146,8 +1197,30 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     return spawn;
   };
   const fallbackSessionName = opts.createSessionName?.() ?? createDefaultSessionName();
-  const sessionName = existingTerminalHost?.handle.sessionName ?? fallbackSessionName;
+  const sessionName = hostResolution.adapter.kind === 'herdr'
+    ? (savedTerminalHost?.handle.kind === 'herdr' ? savedTerminalHost.handle.sessionName : 'default')
+    : existingTerminalHost?.handle.sessionName ?? fallbackSessionName;
   let handle: TerminalHostHandle | null = null;
+  let terminalHostLifecycle: 'owned' | 'borrowed' = 'owned';
+  let currentTerminalProcess: Pick<OwnedTerminalProcess, 'whenExited' | 'terminate'> | null = null;
+  let runtimeExitError: unknown;
+  // The process owner coalesces termination, retains success, and permits retry
+  // after failure. A second promise cache here would override that contract.
+  const terminateCurrentTerminalProcess = async (): Promise<void> => {
+    const ownedProcess = currentTerminalProcess;
+    if (!ownedProcess) return;
+    try {
+      await ownedProcess.terminate();
+      // Complete this process's proven exit before another runner can reuse the Session ledger.
+      const exit = await ownedProcess.whenExited;
+      if (exit.nativeExited !== true && exit.processTreeStopped !== true) {
+        throw new ClaudeNativeProviderExitUnverifiedError();
+      }
+    } catch (error) {
+      if (error instanceof ClaudeNativeProviderExitUnverifiedError) throw error;
+      throw new AggregateError([error, new ClaudeNativeProviderExitUnverifiedError()], 'Claude owned process termination could not be verified', { cause: error });
+    }
+  };
   let controller: ClaudeUnifiedController | null = null;
   let runtimeControlBridge: ClaudeUnifiedRuntimeControlBridge | null = null;
   let dialogChoiceScreenProbe: ClaudeUnifiedDialogChoiceScreenProbe | null = null;
@@ -1172,7 +1245,32 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
   };
   const runtimeAbortController = new AbortController();
   const processSignalAbortController = new AbortController();
+  const terminalSubmissionSignal = AbortSignal.any([
+    runtimeAbortController.signal,
+    processSignalAbortController.signal,
+    ...(opts.signal ? [opts.signal] : []),
+  ]);
   let fatalRuntimeError: unknown = null;
+  const observeUnverifiedProviderExit = (runtimeError?: unknown): void => {
+    if (!(fatalRuntimeError instanceof ClaudeNativeProviderExitUnverifiedError)) {
+      const unverifiedExit = new ClaudeNativeProviderExitUnverifiedError();
+      const priorError = fatalRuntimeError ?? runtimeError;
+      fatalRuntimeError = priorError
+        ? new AggregateError([priorError, unverifiedExit], 'Claude runtime failed with unverified provider exit', { cause: priorError })
+        : unverifiedExit;
+    }
+    void opts.runtimeActivityAdapter?.handleRuntimeLoss('claude_process_exit').catch((error) => {
+      logger.debug('[unified]: Claude process-exit activity observation failed', error);
+    });
+  };
+  const failForTerminalHostLoss = (
+    activeHandle: TerminalHostHandle,
+    error: ClaudeUnifiedTerminalHostDeadError,
+  ): void => {
+    void publishHostDeadHealth(activeHandle, error.liveness);
+    fatalRuntimeError ??= error;
+    if (!runtimeAbortController.signal.aborted) runtimeAbortController.abort(error);
+  };
   const expectedProviderResumeSessionId =
     typeof opts.expectedProviderResumeSessionId === 'string'
     && opts.expectedProviderResumeSessionId.trim().length > 0
@@ -1236,6 +1334,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     abortController: processSignalAbortController,
     dispose: async () => {
       await controller?.dispose();
+      await terminateCurrentTerminalProcess();
     },
   });
   try {
@@ -1250,7 +1349,53 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
       && existingTerminalHost.attachmentId !== null
       && expectedExistingTerminalHostAttachmentId.length > 0
       && existingTerminalHost.attachmentId === expectedExistingTerminalHostAttachmentId;
-    if (shouldAdoptExistingTerminalHost && existingTerminalHost && hostResolution.adapter.adoptExistingHost) {
+    const requestedCurrentTerminalHost = opts.currentTerminalHost;
+    const currentTerminalAttachmentId = requestedCurrentTerminalHost?.handle.attachmentId?.trim() ?? '';
+    const currentTerminalMatchesSavedHost = existingTerminalHost === null
+      || (currentTerminalAttachmentId.length > 0
+        && existingTerminalHost.attachmentId === currentTerminalAttachmentId);
+    // Daemon-hosted Herdr binds the terminal before starting this runner. Seeing that
+    // exact saved attachment alongside the inherited current terminal is not recovery
+    // or adoption: Claude can be launched as this runner's child in the already-owned pane.
+    const currentTerminalHost = requestedCurrentTerminalHost && currentTerminalMatchesSavedHost
+      ? requestedCurrentTerminalHost
+      : undefined;
+    if (currentTerminalHost) {
+      if (currentTerminalHost.handle.kind !== hostResolution.adapter.kind) {
+        throw new TerminalHostStartupError({
+          hostKind: currentTerminalHost.handle.kind,
+          reason: 'startup_action_failed',
+          message: 'Current terminal host does not match the resolved terminal adapter',
+          diagnostics: { resolvedHostKind: hostResolution.adapter.kind },
+        });
+      }
+      const launchSpawn = await ensureSpawn();
+      ensureHookSubscription();
+      explicitResumeIdentityRequired = expectedProviderResumeSessionId !== null;
+      await notifyProviderLaunchStarting();
+      handle = currentTerminalHost.handle.attachmentId
+        ? currentTerminalHost.handle
+        : { ...currentTerminalHost.handle, attachmentId: createTerminalAttachmentId() };
+      currentTerminalProcess = await (opts.launchCurrentTerminalProcess ?? launchOwnedTerminalProcess)({
+        spawn: launchSpawn,
+        cwd: opts.path,
+      });
+      terminalHostLifecycle = currentTerminalHost.lifecycle;
+      spawnArtifactsHandedOff = true;
+      const ownedProcess = currentTerminalProcess;
+      void ownedProcess.whenExited.then(
+        (exit) => {
+          if (currentTerminalProcess !== ownedProcess) return;
+          if (exit.nativeExited === true || exit.processTreeStopped === true) observeProviderProcessExit();
+          else observeUnverifiedProviderExit();
+          runtimeAbortController.abort('claude-unified-current-terminal-process-exited');
+        },
+        (error) => {
+          fatalRuntimeError ??= error;
+          runtimeAbortController.abort(error);
+        },
+      );
+    } else if (shouldAdoptExistingTerminalHost && existingTerminalHost && hostResolution.adapter.adoptExistingHost) {
       try {
         const adoptedHandle = await hostResolution.adapter.adoptExistingHost(existingTerminalHost.handle);
         handle = adoptedHandle.attachmentId
@@ -1266,15 +1411,16 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
         const fallbackSpawn = await ensureSpawn();
         ensureHookSubscription();
         explicitResumeIdentityRequired = expectedProviderResumeSessionId !== null;
-        await opts.onProviderLaunchStarting?.();
+        await notifyProviderLaunchStarting();
+        spawnArtifactsHandedOff = true;
         handle = await hostResolution.adapter.createOrAttachHost({
-          sessionName: fallbackSessionName,
+          sessionName: hostResolution.adapter.kind === 'herdr' ? sessionName : fallbackSessionName,
+          ...(hostResolution.adapter.kind === 'herdr' ? { label: fallbackSessionName } : {}),
           workingDirectory: opts.path,
           spawnArgv: fallbackSpawn.spawnArgv,
           spawnEnv: fallbackSpawn.spawnEnv,
           isolatedEnv: true,
         });
-        spawnArtifactsHandedOff = true;
       }
     } else {
       if (existingTerminalHost) {
@@ -1289,35 +1435,95 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
         ensureHookSubscription();
         const createOptions = {
           sessionName,
+          ...(hostResolution.adapter.kind === 'herdr' ? { label: fallbackSessionName } : {}),
           workingDirectory: opts.path,
           spawnArgv: launchSpawn.spawnArgv,
           spawnEnv: launchSpawn.spawnEnv,
           isolatedEnv: true,
         } as const;
         explicitResumeIdentityRequired = expectedProviderResumeSessionId !== null;
-        await opts.onProviderLaunchStarting?.();
-        handle = await hostResolution.adapter.createOrAttachHost(createOptions);
+        await notifyProviderLaunchStarting();
         spawnArtifactsHandedOff = true;
+        handle = await hostResolution.adapter.createOrAttachHost(createOptions);
       }
     }
   } catch (error) {
+    const launchFailure = resolveTerminalHostLaunchFailure(error);
+    if (launchFailure && launchFailure.launchDisposition !== 'unconfirmed') {
+      spawnArtifactsHandedOff = false;
+    }
     removeProcessSignalCleanup?.();
     removeProcessSignalCleanup = null;
     disposeReplayableHookSubscription(hookSubscription);
-    if (spawn && !spawnArtifactsHandedOff) await removeUnreadLaunchSpec(spawn);
+    if (spawn && !spawnArtifactsHandedOff) {
+      try {
+        await removeUnreadLaunchSpec(spawn);
+      } catch (cleanupError) {
+        if (launchFailure) {
+          throw new TerminalHostCreationError([error, cleanupError], { launchDisposition: launchFailure.launchDisposition, cleanupIncomplete: true }, error instanceof Error ? error.message : 'Terminal host startup failed');
+        }
+        throw new AggregateError([error, cleanupError], 'Claude terminal startup failed with incomplete cleanup', { cause: error });
+      }
+    }
     throw error;
   }
   if (processSignalAbortController.signal.aborted) {
     removeProcessSignalCleanup?.();
     disposeReplayableHookSubscription(hookSubscription);
     if (spawn && !spawnArtifactsHandedOff) await removeUnreadLaunchSpec(spawn);
+    await terminateCurrentTerminalProcess();
     return;
   }
   const activeHandle = handle;
   const activeHookSubscription = hookSubscription ?? ensureHookSubscription();
+  let borrowedHostRelease: Promise<void> | null = null;
+  const releaseBorrowedTerminalHost = (
+    reason: 'provider_exit' | 'explicit_user_stop' | 'wrapper_exit',
+  ): Promise<void> => {
+    if (borrowedHostRelease) return borrowedHostRelease;
+    if (terminalHostLifecycle !== 'borrowed' || !activeHandle.attachmentId) return Promise.resolve();
+    const sessionId = typeof opts.happySessionId === 'string' ? opts.happySessionId.trim() : '';
+    if (!sessionId) return Promise.resolve();
+    const attachmentId = activeHandle.attachmentId;
+    const attempt = (async () => {
+      // Wrapper/Stop release requires positive owned-child termination. A provider-exit
+      // release already has physical exit evidence and must not signal a departed PID.
+      if (reason !== 'provider_exit') await terminateCurrentTerminalProcess();
+      const disposition = await executeTerminalHostDisposition({
+        happyHomeDir: configuration.happyHomeDir,
+        sessionId,
+        expectedAttachmentId: attachmentId,
+        intent: { kind: 'release_borrowed_host', reason },
+        ...(opts.readTerminalHostAttachmentInfo ? { readAttachmentInfo: opts.readTerminalHostAttachmentInfo } : {}),
+        ...(opts.removeTerminalHostAttachmentInfo
+          ? {
+              removeAttachmentInfo: async ({ sessionId: claimedSessionId, expectedAttachmentId, expectedTerminal }) => {
+                await opts.removeTerminalHostAttachmentInfo?.({
+                  sessionId: claimedSessionId,
+                  expectedAttachmentId: expectedAttachmentId as NonNullable<TerminalHostHandle['attachmentId']>,
+                  terminal: expectedTerminal,
+                });
+                return true;
+              },
+            }
+          : {}),
+      });
+      if (disposition.status !== 'retired') {
+        const failure = disposition.status === 'parked' ? disposition.reason : disposition.status;
+        throw new Error(`Claude Unified borrowed terminal release did not complete: ${failure}`);
+      }
+    })();
+    const guardedAttempt = attempt.catch((error) => {
+      if (borrowedHostRelease === guardedAttempt) borrowedHostRelease = null;
+      throw error;
+    });
+    borrowedHostRelease = guardedAttempt;
+    return guardedAttempt;
+  };
   const preserveActiveTerminalHost = async (
     reason: 'planned_runner_refresh' | 'wrapper_exit' | 'controller_failure' | 'auth_switch_handoff',
   ): Promise<void> => {
+    if (terminalHostLifecycle === 'borrowed') return;
     const sessionId = typeof opts.happySessionId === 'string' ? opts.happySessionId.trim() : '';
     if (!sessionId || !activeHandle.attachmentId) return;
     await executeTerminalHostDisposition({
@@ -1332,7 +1538,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     });
   };
   let explicitStopHostDisposal: Promise<void> | null = null;
-  const destroyOwnedHostForExplicitStop = (): Promise<void> => {
+  const stopTerminalHostForExplicitStop = (): Promise<void> => {
     if (explicitStopHostDisposal) return explicitStopHostDisposal;
 
     const sessionId = typeof opts.happySessionId === 'string' ? opts.happySessionId.trim() : '';
@@ -1342,13 +1548,18 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     }
 
     const attempt = (async () => {
+      if (terminalHostLifecycle === 'borrowed') {
+        await releaseBorrowedTerminalHost('explicit_user_stop');
+        return;
+      }
+      await terminateCurrentTerminalProcess();
       const disposition = await executeTerminalHostDisposition({
         happyHomeDir: configuration.happyHomeDir,
         sessionId,
         expectedAttachmentId: attachmentId,
         intent: { kind: 'destroy_owned_host', reason: 'explicit_user_stop' },
         adapter: hostResolution.adapter,
-        readAttachmentInfo: opts.readTerminalHostAttachmentInfo ?? readTerminalAttachmentInfo,
+        ...(opts.readTerminalHostAttachmentInfo ? { readAttachmentInfo: opts.readTerminalHostAttachmentInfo } : {}),
         ...(opts.removeTerminalHostAttachmentInfo
           ? {
               removeAttachmentInfo: async ({ sessionId: claimedSessionId, expectedAttachmentId, expectedTerminal }) => {
@@ -1377,41 +1588,42 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     return guardedAttempt;
   };
   try {
-    if (opts.registerTerminalComposerClearRuntimeControl || opts.registerConnectedServiceExactApplicationHandler) {
-      const terminalSessionControlPort = hostResolution.adapter.createControlPort?.(activeHandle) ?? null;
-      if (terminalSessionControlPort && opts.registerTerminalComposerClearRuntimeControl) {
-        const unregister = opts.registerTerminalComposerClearRuntimeControl(async (request) => {
-          const result = await clearUserAuthorizedClaudeComposerDraft({
-            port: terminalSessionControlPort,
-          });
-          const protocolResult = mapClaudeComposerClearResultToProtocolResult(result, request.sessionId);
-          if (protocolResult.ok) {
-            opts.onInFlightSteerAvailabilitySnapshot?.({ available: true, reason: null });
-            wakeAfterTerminalComposerClear();
-          }
-          return protocolResult;
+    const terminalSessionControlPort = hostResolution.adapter.createControlPort?.(activeHandle) ?? null;
+    if (terminalSessionControlPort && opts.registerTerminalComposerClearRuntimeControl) {
+      const unregister = opts.registerTerminalComposerClearRuntimeControl(async (request) => {
+        const result = await clearUserAuthorizedClaudeComposerDraft({
+          port: terminalSessionControlPort,
         });
-        unregisterTerminalComposerClearRuntimeControl = typeof unregister === 'function' ? unregister : null;
-      }
-      if (terminalSessionControlPort && opts.registerConnectedServiceExactApplicationHandler) {
-        const unregister = opts.registerConnectedServiceExactApplicationHandler(async () => {
-          const result = await releaseClaudeUsageLimitDialogAfterExactApplication({
-            port: terminalSessionControlPort,
-          });
-          if (result.status === 'released') {
-            opts.onConnectedServiceExactApplicationReleased?.();
-          }
-        });
-        unregisterConnectedServiceExactApplicationHandler = typeof unregister === 'function' ? unregister : null;
-      }
+        const protocolResult = mapClaudeComposerClearResultToProtocolResult(result, request.sessionId);
+        if (protocolResult.ok) {
+          opts.onInFlightSteerAvailabilitySnapshot?.({ available: true, reason: null });
+          wakeAfterTerminalComposerClear();
+        }
+        return protocolResult;
+      });
+      unregisterTerminalComposerClearRuntimeControl = typeof unregister === 'function' ? unregister : null;
+    }
+    if (opts.registerConnectedServiceExactApplicationHandler) {
+      const unregister = opts.registerConnectedServiceExactApplicationHandler(async () => {
+        opts.onConnectedServiceExactApplicationReleased?.();
+      });
+      unregisterConnectedServiceExactApplicationHandler = typeof unregister === 'function' ? unregister : null;
     }
 
     terminalAttachment = await persistTerminalHostAttachmentInfoIfAvailable({
       sessionId: opts.happySessionId,
       handle: activeHandle,
+      lifecycle: terminalHostLifecycle,
       persist: opts.persistTerminalHostAttachmentInfo ?? persistDefaultTerminalHostAttachmentInfo,
     });
     if (terminalAttachment) {
+      await opts.onTerminalHostReady?.({
+        handle: activeHandle,
+        lifecycle: terminalHostLifecycle,
+        terminal: terminalAttachment,
+        stopTerminalHostForExplicitStop,
+      });
+      if (opts.signal?.aborted || processSignalAbortController.signal.aborted) return;
       await opts.publishTerminalHostMetadata?.(terminalAttachment);
     } else {
       logger.debug('[unified]: terminal host metadata publication skipped; attachment identity unavailable', {
@@ -1421,7 +1633,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
         attachmentId: activeHandle.attachmentId,
       });
     }
-    if (processSignalAbortController.signal.aborted) {
+    if (opts.signal?.aborted || processSignalAbortController.signal.aborted) {
       return;
     }
 
@@ -1671,6 +1883,23 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           retryAfterMs: 250,
         };
       }
+      if (terminalSessionControlPort) {
+        const release = await releaseClaudeUsageLimitDialogBeforePromptInjection({
+          port: terminalSessionControlPort,
+          wait: waitMs,
+        });
+        if (release.status === 'failed') {
+          logger.infoFile('[unified]: usage-limit menu could not be released before prompt injection', {
+            reason: release.reason,
+          });
+          return {
+            status: 'deferred',
+            reason: 'terminal_busy',
+            retryAfterMs: blockedInjectionRetryMs,
+            blocker: { kind: 'provider_unavailable', source: 'readiness', detail: release.reason },
+          };
+        }
+      }
       if (!runtimeControlBridge) return null;
 
       // Runtime controls own the effort/model dialogs they create. They must run before composer
@@ -1706,6 +1935,9 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     const hostInputInjection: TerminalInputInjectionV1 = {
       hostKind: hostResolution.adapter.kind,
       injectUserPrompt: async (input, writeBoundary) => {
+        if (terminalSubmissionSignal.aborted) {
+          return { status: 'failed', reason: 'no_target', phase: 'before_write', duplicateRisk: 'none', recoverable: false };
+        }
         // Lane X: every text we attempt to write is recorded so a later leftover composer draft
         // can be exact-match classified as OUR OWN residue (vs an untouchable genuine user draft).
         ownComposerTextLog.record(input.text);
@@ -1721,9 +1953,10 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           : undefined;
         let result: TerminalInputInjectionResult;
         try {
+          const sessionInput = { ...input, signal: terminalSubmissionSignal };
           result = adapterWriteBoundary
-            ? await hostResolution.adapter.injectUserPrompt(activeHandle, input, adapterWriteBoundary)
-            : await hostResolution.adapter.injectUserPrompt(activeHandle, input);
+            ? await hostResolution.adapter.injectUserPrompt(activeHandle, sessionInput, adapterWriteBoundary)
+            : await hostResolution.adapter.injectUserPrompt(activeHandle, sessionInput);
         } catch {
           result = {
             status: 'failed',
@@ -1771,7 +2004,14 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     removeProcessSignalCleanup = bindProcessSignalCleanup({
       processSignals: opts.processSignals ?? process,
       abortController: processSignalAbortController,
-      dispose: () => controller?.dispose() ?? preserveActiveTerminalHost('wrapper_exit'),
+      dispose: async () => {
+        if (controller) {
+          await controller.dispose();
+        } else {
+          await preserveActiveTerminalHost('wrapper_exit');
+        }
+        await terminateCurrentTerminalProcess();
+      },
     });
     opts.setTurnInterrupt?.(() => hostResolution.adapter.interruptTurn(activeHandle));
     turnInterruptRegistered = true;
@@ -1918,7 +2158,16 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
       unregisterInFlightSteerAvailabilityRefresh =
         opts.registerInFlightSteerAvailabilityRefresh?.(steerWiring.refreshAvailability) ?? null;
       const arbiter = createClaudeUnifiedInputArbiter<Mode>({
-        injectPrompt: promptInjector.injectPrompt,
+        injectPrompt: async (batch, options) => {
+          // The provider can echo the prompt before the terminal write returns.
+          if (batch.origin.kind !== 'goal_control') recordPromptAcceptanceCorrelation(batch);
+          const result = await promptInjector.injectPrompt(batch, options);
+          if (result.status === 'deferred' || (result.status === 'failed' && result.duplicateRisk === 'none')) {
+            acceptedPromptTranscriptDiscovery.forgetRetiredPromptByBatch(batch);
+            promptAcceptanceCorrelationRecordedBatches.delete(batch);
+          }
+          return result;
+        },
         injectionRetryLimit: configuration.claudeUnifiedTerminalInjectionRetryLimit,
         injectionRetryBaseDelayMs: configuration.claudeUnifiedTerminalInjectionRetryBaseDelayMs,
         evaluateInFlightSteer: steerWiring.evaluateInFlightSteer,
@@ -1963,9 +2212,6 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           }
           return await notifyTerminalInjectionFailure('[unified]: failed to surface Claude unified terminal injection failure (non-fatal)');
         },
-        onProviderAcceptancePending: (batch, _acceptance, observedAtMs) => {
-          recordPromptAcceptanceCorrelation(batch, observedAtMs);
-        },
         onPromptInjected: async (batch, acceptance) => {
           steerWiring.observeInjectedPrompt(batch, acceptance);
           if (batch.mode === undefined) return undefined;
@@ -1977,7 +2223,10 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
             turnStateAtInjection: acceptance.turnStateAtInjection,
           });
         },
-        onPromptAccepted: (batch, acceptance) => {
+        onPromptDeliveryRetired: (batch) => {
+          acceptedPromptTranscriptDiscovery.forgetRetiredPromptByBatch(batch);
+        },
+        onPromptAccepted: (batch) => {
           acceptedPromptTranscriptDiscovery.consumeAcceptedPromptByBatch({
             message: batch.message,
             maxUserMessageSeq: batch.maxUserMessageSeq ?? null,
@@ -1987,12 +2236,20 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
             message: batch.message,
             maxUserMessageSeq: batch.maxUserMessageSeq ?? null,
             userMessageLocalIds: batch.userMessageLocalIds ?? [],
-            ...(acceptance.acceptedAs === 'new_turn'
-              && typeof batch.mode?.model === 'string'
-              && batch.mode.model.trim()
-              ? { appliedModelId: batch.mode.model.trim() }
-              : {}),
           });
+          // Exact provider acceptance settles Pending custody even when the hook bridge is
+          // unusable. Fail the runtime only after settlement, including evidence received
+          // while the terminal write is still in flight; never invite replay of accepted input.
+          try {
+            assertClaudeUnifiedHookActivationBeforeTranscriptFallback({
+              hookPluginDir: opts.hookPluginDir,
+              hookSubscriptionConfigured: Boolean(opts.subscribeClaudeSessionHooks),
+              trustedHookActivationObserved,
+            });
+          } catch (error) {
+            fatalRuntimeError ??= error;
+            runtimeAbortController.abort(error);
+          }
         },
         // F-1: a batch still inside the arbiter when it is disposed (failed_terminal park,
         // host-death unwind, graceful teardown) must return to the session queue, mirroring
@@ -2011,6 +2268,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
               userMessageLocalIds: batch.userMessageLocalIds ?? [],
               ...(batch.providerAcceptancePending === true ? { providerAcceptancePending: true } : {}),
               ...(batch.pendingProviderAction ? { pendingProviderAction: batch.pendingProviderAction } : {}),
+              ...(batch.pendingRequestedAction ? { pendingRequestedAction: batch.pendingRequestedAction } : {}),
             });
           }
         },
@@ -2046,12 +2304,11 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
         unregisterPendingInputInterruptAndRunRuntimeControl =
           typeof unregister === 'function' ? unregister : null;
       }
-      // Claude `/goal` injection seam (P1-E3/P1-E4): a goal command becomes a literal user turn
-      // injected through the same arbiter as any prompt; the emitted `goal_status` attachment is
-      // the source of truth, so nothing here writes goal state into metadata. `currentInjectionMode`
-      // is read at injection time so the goal turn carries the live permission/plan mode.
+      // Claude `/goal` injection seam (P1-E3/P1-E4): a goal command is a terminal-local control
+      // injected through the same arbiter as prompts; the emitted `goal_status` attachment is
+      // the source of truth, so nothing here writes goal state into metadata.
       const injectGoalCommand = async (message: string): Promise<ClaudeGoalCommandDelivery> => {
-        await arbiter.enqueueUiMessage({ message, mode: currentInjectionMode, origin: { kind: 'rpc' } });
+        await arbiter.enqueueUiMessage({ message, origin: { kind: 'goal_control' } });
         await arbiter.drainWhenSafe();
         // The strongest delivery state the arbiter can PROVE: the command was drained from the queue
         // and written to the terminal. It cannot prove provider acceptance, so we never claim more.
@@ -2116,13 +2373,11 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
       const promptAcceptanceCorrelationRecordedBatches = new WeakSet<object>();
       const recordPromptAcceptanceCorrelation = (
         batch: ClaudeUnifiedPromptBatch<Mode>,
-        acceptedAtMs?: number | undefined,
       ): void => {
         if (promptAcceptanceCorrelationRecordedBatches.has(batch)) return;
         promptAcceptanceCorrelationRecordedBatches.add(batch);
         acceptedPromptTranscriptDiscovery.recordAcceptedPrompt({
           message: batch.message,
-          ...(acceptedAtMs === undefined ? {} : { acceptedAtMs }),
           deliveryIdentity: {
             localIds: batch.userMessageLocalIds ?? [],
             userMessageSeq: batch.maxUserMessageSeq ?? null,
@@ -2147,17 +2402,6 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           return false;
         }
         acceptedPromptTranscriptDiscovery.reserveAcceptedPromptTranscriptEcho(match);
-        try {
-          assertClaudeUnifiedHookActivationBeforeTranscriptFallback({
-            hookPluginDir: opts.hookPluginDir,
-            hookSubscriptionConfigured: Boolean(opts.subscribeClaudeSessionHooks),
-            trustedHookActivationObserved,
-          });
-        } catch (error) {
-          fatalRuntimeError ??= error;
-          runtimeAbortController.abort(error);
-          return false;
-        }
         const matchKey = buildAcceptedTranscriptMatchKey(match);
         if (pendingAcceptedTranscriptMatchKeys.has(matchKey)) return true;
         pendingAcceptedTranscriptMatchKeys.add(matchKey);
@@ -2180,12 +2424,13 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
         return true;
       };
       const confirmCompactBoundaryPromptAcceptedFromTranscript = (message: RawJSONLines): boolean => {
-        if (!isCompactBoundaryTranscriptMessage(message)) return false;
-        void arbiter.confirmPromptAcceptedByProviderIf((batch) => isCompactSlashCommandPrompt(batch.message)).catch(() => undefined);
+        if (!isClaudeMainChainCompactBoundary(message)) return false;
+        void arbiter.confirmPromptAcceptedByProviderIf((batch) => parseSpecialCommand(batch.message).type === 'compact').catch(() => undefined);
         return true;
       };
       const pendingQueuePump = createClaudeUnifiedPendingQueuePump<Mode>({
         inputConsumer,
+        pendingDeliveryState: opts.pendingDeliveryState,
         arbiter,
         // A batch pulled during the death/dispose unwind must be returned to the
         // owner's queue, never silently dropped into a dead session.
@@ -2197,6 +2442,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
             userMessageLocalIds: batch.userMessageLocalIds ?? [],
             ...(batch.providerAcceptancePending === true ? { providerAcceptancePending: true } : {}),
             ...(batch.pendingProviderAction ? { pendingProviderAction: batch.pendingProviderAction } : {}),
+            ...(batch.pendingRequestedAction ? { pendingRequestedAction: batch.pendingRequestedAction } : {}),
           });
         },
         onProviderAcceptancePendingPrompt: (batch) => {
@@ -2211,7 +2457,12 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
       };
       lifecycleBridge = activeHookSubscription.subscribe
         ? createClaudeUnifiedHookLifecycleBridge({
-            subscribeClaudeSessionHooks: activeHookSubscription.subscribe,
+            subscribeClaudeSessionHooks: (callback) => activeHookSubscription.subscribe?.((data, observation) => {
+              // Subscribe with the startup bridges: an earlier subscriber would close the
+              // replay window before provider-launch SessionStart reaches identity validation.
+              opts.dialogChoiceBroker?.observeSessionHook(data);
+              callback(data, observation);
+            }),
             arbiter,
             completionQuiescenceMs:
               opts.lifecycleCompletionQuiescenceMs ?? configuration.claudeLocalTurnCompletionQuiescenceMs,
@@ -2221,6 +2472,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
               await opts.onReady?.();
             },
             onUsageLimitDetails: opts.onUsageLimitDetails,
+            onQuotaEvidence: opts.onQuotaEvidence,
             onRuntimeAuthFailureEvent: opts.onRuntimeAuthFailureEvent,
             onProviderPromptStarted: opts.onProviderPromptStarted,
             onProviderPromptSubmitMetadata: runtimeControlBridge
@@ -2239,6 +2491,8 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
             },
             onTrustedHookActivation: observeTrustedHookActivation,
             onTrustedProviderProgress: observeTrustedProviderProgress,
+            onProviderEvent: opts.onProviderEvent,
+            readProviderSessionId: opts.readProviderSessionId,
             onMainSessionScreenMayHaveChanged: observePossibleDialogScreenChange,
             onPromptTurnTerminal: async (event) => {
               await observeMetadataApplySafeBoundary();
@@ -2251,18 +2505,13 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
                       ?? DEFAULT_DIALOG_TURN_STALL_SCREEN_PROBE_QUIET_MS,
                     maxAttempts: opts.dialogTurnStallScreenProbeMaxAttempts
                       ?? DEFAULT_DIALOG_TURN_STALL_SCREEN_PROBE_MAX_ATTEMPTS,
-                    onStalled: async () => {
-                      await dialogChoiceScreenProbe?.probe();
-                    },
+                    onStalled: async () => resolveDialogProbeOutcome(await dialogChoiceScreenProbe?.probe()),
                     onStarvation: () => {
-                      // Mid-turn stall budget exhausted with the turn still active (e.g. an API-retry
-                      // loop that never reaches turn-terminal, incident cmr3dpuka). Make one FINAL
-                      // user-visible probe so a dialog stuck on the mid-turn screen — the Fable
-                      // safeguard chooser — is still published through the dialog-choice broker, and
-                      // emit a one-shot escalation so the residual stuck-turn is observable instead of
-                      // a silent "computing…". This is the mid-turn analog of the turn-end tail's
-                      // one-shot starvation — ONE escalation discipline, never silent.
-                      void dialogChoiceScreenProbe?.probe().catch(() => undefined);
+                      // Mid-turn stall budget exhausted with the turn still active and the last probe
+                      // unable to clear the screen (e.g. an API-retry loop that never reaches
+                      // turn-terminal, incident cmr3dpuka). Emit a one-shot escalation so the residual
+                      // stuck-turn is observable instead of a silent "computing…". This is the mid-turn
+                      // analog of the turn-end tail's one-shot starvation — ONE escalation discipline.
                       const quietMs = opts.dialogTurnStallScreenProbeQuietMs
                         ?? DEFAULT_DIALOG_TURN_STALL_SCREEN_PROBE_QUIET_MS;
                       const attempts = opts.dialogTurnStallScreenProbeMaxAttempts
@@ -2271,7 +2520,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
                         attempts,
                         windowMs: Math.max(0, quietMs) * Math.max(0, attempts),
                       });
-                      logger.warn('[unified]: mid-turn stall dialog probe budget exhausted with the turn still active', {
+                      logger.warnFile('[unified]: mid-turn stall dialog probe budget exhausted with the turn still active', {
                         attempts,
                       });
                     },
@@ -2279,22 +2528,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
                   turnEndScreenProbe: {
                     delaysMs: opts.dialogTurnEndScreenProbeDelaysMs
                       ?? DEFAULT_DIALOG_TURN_END_SCREEN_PROBE_DELAYS_MS,
-                    onProbe: async () => {
-                      const result = await dialogChoiceScreenProbe?.probe();
-                      // A screen with no dialog, an owner answering, or a published/pending surface is
-                      // resolved (stop the tail). A capture failure or a still-hidden dialog keeps the
-                      // bounded re-arm going and, at exhaustion, escalates once.
-                      switch (result?.kind) {
-                        case 'not_visible':
-                        case 'owned':
-                        case 'request_published':
-                        case 'already_pending':
-                        case 'automatic_answer_started':
-                          return 'resolved';
-                        default:
-                          return 'pending';
-                      }
-                    },
+                    onProbe: async () => resolveDialogProbeOutcome(await dialogChoiceScreenProbe?.probe()),
                     onStarvation: () => {
                       const delays = opts.dialogTurnEndScreenProbeDelaysMs
                         ?? DEFAULT_DIALOG_TURN_END_SCREEN_PROBE_DELAYS_MS;
@@ -2302,7 +2536,7 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
                         shots: delays.length,
                         windowMs: delays.length > 0 ? delays[delays.length - 1] ?? 0 : 0,
                       });
-                      logger.warn('[unified]: turn-end idle dialog re-arm exhausted with a dialog still unresolved', {
+                      logger.warnFile('[unified]: turn-end idle dialog re-arm exhausted with a dialog still unresolved', {
                         shots: delays.length,
                       });
                     },
@@ -2322,18 +2556,20 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
         message: RawJSONLines,
         handler: ((message: RawJSONLines) => void | Promise<void>) | undefined,
       ): Promise<void> => {
+        if (isClaudeInternalUserTextMessage(message)) return;
         if (acceptedPromptTranscriptDiscovery.consumeAcceptedPromptTranscriptEcho(message)) {
           opts.onTranscriptMessageSuppressed?.(message);
           return;
         }
         await handler?.(message);
       };
-      const transcriptBridge = opts.runtimeActivityAdapter || opts.onMessage || opts.onHistoricalMessage || opts.onSessionFound || lifecycleBridge
+      const transcriptBridge = opts.runtimeActivityAdapter || opts.onMessage || opts.onEffectiveModel || opts.onHistoricalMessage || opts.onSessionFound || lifecycleBridge
         ? createClaudeUnifiedTranscriptBridge({
             sessionId: opts.sessionId ?? null,
             transcriptPath: opts.transcriptPath,
             workingDirectory: opts.path,
             claudeConfigDir: resolveClaudeConfigDirOverride(process.env),
+            onEffectiveModel: opts.onEffectiveModel,
             onMessage: opts.onMessage
               ? (message) => forwardVisibleTranscriptMessage(message, opts.onMessage)
               : undefined,
@@ -2350,12 +2586,18 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
               lifecycleBridge?.observeTranscript(message);
             },
             onLiveProviderTaskJsonlValue: ({ sessionId, value }) => {
+              if (!isReplaySdkMessage(value) && !isClaudeSidechainRuntimeEvidence(value)) opts.onProviderEvent?.();
               lifecycleBridge?.observeLiveProviderActivityRow(value, sessionId);
             },
             onLiveProviderTaskObservationLost: ({ reason }) => {
               lifecycleBridge?.handleProviderActivityObservationLoss(reason);
             },
             onRawTranscriptValue: (value, observation) => {
+              if (!observation.historicalReplay) {
+                void opts.dialogChoiceBroker?.observeTranscript(value).catch((error) => {
+                  logger.infoFile('[unified]: Native prompt transcript settlement failed', error);
+                });
+              }
               acceptedPromptTranscriptDiscovery.observeControlCommandTranscript(value);
               // Native Claude `/goal` source (plan H7): the goal_status attachment +
               // system/init slash_commands survive only on this raw channel (the
@@ -2363,7 +2605,9 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
               // feeds the centralized goal source; never reaches the visible transcript.
               opts.onRawTranscriptValue?.(value, observation);
             },
-            proveAcceptedMainTranscript: (value) => confirmPromptAcceptedFromTranscript([value]),
+            onMainTranscriptForPromptAcceptance: (value) => {
+              confirmPromptAcceptedFromTranscript([value]);
+            },
             onSubagentFileCollectorChanged: opts.onSubagentFileCollectorChanged,
             onSessionFound: opts.onSessionFound,
             validateSessionStart: (sessionInfo) => {
@@ -2391,8 +2635,10 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
             loadCommittedClaudeJsonlMessageBaseline: opts.loadCommittedClaudeJsonlMessageBaseline,
             transcriptMissingWarningMs: configuration.claudeTranscriptMissingWarningMs,
             subscribeClaudeSessionHooks: activeHookSubscription.subscribe,
+            // Discover identity without settling Pending ahead of the ordered importer.
+            onStartupReplayComplete: () => activeHookSubscription.finishStartup(),
             classifyDiscoveredSession: ({ messages }) => (
-              confirmPromptAcceptedFromTranscript(messages) ? 'main' : null
+              acceptedPromptTranscriptDiscovery.findMatchingTranscript(messages) ? 'main' : null
             ),
           })
         : undefined;
@@ -2411,8 +2657,10 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           logger.debug('[unified]: failed to dispose Claude unified controller dependency (non-fatal)', error);
         },
         initialLivenessTimeoutMs:
-          opts.initialHostLivenessTimeoutMs ??
-          Math.min(configuration.claudeUnifiedTerminalStartupReadinessTimeoutMs, 1_000),
+          resolveClaudeUnifiedInitialHostLivenessTimeoutMs(
+            opts.initialHostLivenessTimeoutMs,
+            configuration.claudeUnifiedTerminalStartupReadinessTimeoutMs,
+          ),
         initialLivenessPollMs:
           opts.initialHostLivenessPollMs ??
           Math.min(configuration.claudeUnifiedTerminalStartupReadinessPollMs, 50),
@@ -2468,15 +2716,32 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
             startupGraceMs: configuration.claudeUnifiedTerminalStartupReadinessTimeoutMs,
             startupGraceActive: () => startupHostLivenessGraceActive,
             isExpectedHostExit: (liveness) => expectedPromptInputExit && isCleanTerminalExit(liveness),
+            // Owned processes already deliver qualified exit through IPC. Independently
+            // launched hosts may qualify only the actual provider invocation, never a runner.
+            providerInvocation: currentTerminalProcess ? undefined : readProviderInvocation(),
+            onProviderGone: ({ liveness }) => {
+              observeProviderProcessExit();
+              if (expectedPromptInputExit) {
+                if (!runtimeAbortController.signal.aborted) {
+                  runtimeAbortController.abort('claude-unified-terminal-graceful-exit');
+                }
+                return;
+              }
+              failForTerminalHostLoss(activeHandle, new ClaudeUnifiedTerminalHostDeadError(liveness));
+            },
             onHostExited: () => {
+              if (!currentTerminalProcess) {
+                void opts.runtimeActivityAdapter?.handleRuntimeLoss('claude_process_exit').catch((error) => {
+                  logger.debug('[unified]: Claude process-exit activity observation failed', error);
+                });
+              }
               if (!runtimeAbortController.signal.aborted) {
                 runtimeAbortController.abort('claude-unified-terminal-graceful-exit');
               }
             },
             onHostDead: (error) => {
-              void publishHostDeadHealth(activeHandle, error.liveness);
-              fatalRuntimeError ??= error;
-              runtimeAbortController.abort(error);
+              if (!currentTerminalProcess) observeUnverifiedProviderExit(error);
+              failForTerminalHostLoss(activeHandle, error);
             },
           }),
         ]),
@@ -2487,6 +2752,9 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
       await controller.run();
     } catch (error) {
       if (error instanceof ClaudeUnifiedTerminalHostDeadError) {
+        if (!currentTerminalProcess && error.liveness?.paneAlive === false && error.liveness.probeInconclusive !== true) {
+          if (!fatalRuntimeError) observeUnverifiedProviderExit(error);
+        }
         await publishHostDeadHealth(activeHandle, error.liveness);
         emitClaudeUnifiedHostDead(telemetry, {
           hostKind: activeHandle.kind,
@@ -2494,6 +2762,10 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           paneId: activeHandle.paneId,
           liveness: error.liveness,
         });
+      }
+      if (fatalRuntimeError && fatalRuntimeError !== error) {
+        if (error instanceof ClaudeUnifiedTerminalHostDeadError) throw fatalRuntimeError;
+        throw new AggregateError([error, fatalRuntimeError], 'Claude runtime failed with unverified provider exit', { cause: error });
       }
       throw error;
     }
@@ -2507,11 +2779,6 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
           logger.debug('[unified]: failed to clear recovered terminal host health marker', error);
         });
       }
-      await opts.onTerminalHostReady?.({
-        handle: activeHandle,
-        terminal: terminalAttachment,
-        destroyOwnedHostForExplicitStop,
-      });
     }
     const waitSignals = [runtimeAbortController.signal, processSignalAbortController.signal];
     if (opts.signal) {
@@ -2521,7 +2788,11 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     if (fatalRuntimeError) {
       throw fatalRuntimeError;
     }
+  } catch (error) {
+    runtimeExitError = error;
+    throw error;
   } finally {
+    runtimeAbortController.abort('claude-unified-runtime-disposed');
     arbiterForResumeSummaryCompaction = null;
     if (turnInterruptRegistered) {
       opts.setTurnInterrupt?.(null);
@@ -2551,6 +2822,31 @@ export async function runClaudeUnifiedTerminalSession<Mode extends EnhancedMode 
     } else {
       await preserveActiveTerminalHost('wrapper_exit');
     }
+    let incompleteOwnedCleanup: unknown;
+    const noteOwnedCleanupFailure = async (error: unknown): Promise<void> => {
+      incompleteOwnedCleanup = error;
+      await opts.runtimeActivityAdapter?.handleRuntimeLoss('claude_process_cleanup_failed').catch((observationError) => {
+        logger.debug('[unified]: failed to publish provider cleanup observation loss', observationError);
+      });
+    };
+    if (currentTerminalProcess) {
+      await terminateCurrentTerminalProcess().catch(async (error: unknown) => {
+        await noteOwnedCleanupFailure(error);
+        logger.infoFile('[unified]: failed to terminate current terminal provider process', error instanceof AggregateError ? error.cause : error);
+      });
+    }
+    if (terminalHostLifecycle === 'borrowed' && !incompleteOwnedCleanup) {
+      await releaseBorrowedTerminalHost('wrapper_exit').catch(async (error: unknown) => {
+        logger.infoFile('[unified]: failed to release borrowed terminal attachment', error);
+      });
+    }
+    currentTerminalProcess = null;
     activeHookSubscription.dispose();
+    if (incompleteOwnedCleanup) {
+      if (runtimeExitError) {
+        throw new AggregateError([runtimeExitError, incompleteOwnedCleanup], 'Claude runtime failed with incomplete owned process cleanup', { cause: runtimeExitError });
+      }
+      throw incompleteOwnedCleanup;
+    }
   }
 }

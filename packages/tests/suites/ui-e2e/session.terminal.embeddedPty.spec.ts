@@ -10,45 +10,11 @@ import { authenticateAndStartDaemon } from '../../src/testkit/uiE2e/authenticate
 import { fakeClaudeFixturePath } from '../../src/testkit/fakeClaude';
 import { normalizeLoopbackBaseUrl } from '../../src/testkit/uiE2e/pageNavigation';
 import { spawnSessionFromDaemon } from '../../src/testkit/uiE2e/spawnSessionFromDaemon';
+import { collectBrowserDiagnostics } from '../../src/testkit/uiE2e/browserDiagnostics';
+import { mutateUiE2eScopedAccountSettings } from '../../src/testkit/uiE2e/scopedAccountSettingsStorage';
+import { mutateUiE2eLocalSettings } from '../../src/testkit/uiE2e/localSettingsStorage';
 
 const run = createRunDirs({ runLabel: 'ui-e2e' });
-
-function collectBrowserDiagnostics(params: Readonly<{ page: Page }>): () => string {
-    const pageConsole: string[] = [];
-    const pageErrors: string[] = [];
-    const requestFailures: string[] = [];
-    const responseErrors: string[] = [];
-
-    params.page.on('console', (msg) => pageConsole.push(`[${msg.type()}] ${msg.text()}`));
-    params.page.on('pageerror', (err) => pageErrors.push(String(err)));
-    params.page.on('requestfailed', (request) => {
-        const failure = request.failure();
-        requestFailures.push(`${request.method()} ${request.url()} ${failure ? `-> ${failure.errorText}` : ''}`.trim());
-    });
-    params.page.on('response', (response) => {
-        const status = response.status();
-        if (status >= 400) responseErrors.push(`${status} ${response.request().method()} ${response.url()}`);
-    });
-
-    return () =>
-        `# Browser diagnostics\n\n` +
-        `## Console\n\n${pageConsole.length ? pageConsole.join('\n') : '(none)'}\n\n` +
-        `## Page errors\n\n${pageErrors.length ? pageErrors.join('\n') : '(none)'}\n\n` +
-        `## Request failures\n\n${requestFailures.length ? requestFailures.join('\n') : '(none)'}\n\n` +
-        `## Response errors\n\n${responseErrors.length ? responseErrors.join('\n') : '(none)'}\n`;
-}
-
-async function enableEmbeddedTerminalInSettings(page: Page, baseUrl: string) {
-    await page.goto(`${baseUrl}/settings/features`, { waitUntil: 'domcontentloaded' });
-    await expect(page.getByTestId('settings-feature-experiments-toggle')).toHaveCount(1, { timeout: 60_000 });
-
-    const experimentsToggle = page.getByTestId('settings-feature-experiments-toggle');
-    await experimentsToggle.click();
-
-    const terminalToggle = page.getByTestId('settings-feature-toggle-terminal.embeddedPty');
-    await expect(terminalToggle).toHaveCount(1, { timeout: 60_000 });
-    await terminalToggle.click();
-}
 
 async function expectTerminalTranscriptToContain(page: Page, testId: string, needle: string) {
     const terminal = page.getByTestId(testId);
@@ -103,9 +69,6 @@ test.describe('ui e2e: embedded terminal (PTY)', () => {
                 HAPPIER_BUILD_FEATURES_DENY: 'sharing.contentKeys,providers.claude.unifiedTerminal',
                 HAPPIER_FEATURE_AUTH_LOGIN__KEY_CHALLENGE_ENABLED: '1',
                 HAPPIER_FEATURE_TERMINAL_EMBEDDED_PTY__ENABLED: '1',
-                HAPPIER_PRESENCE_SESSION_TIMEOUT_MS: '60000',
-                HAPPIER_PRESENCE_MACHINE_TIMEOUT_MS: '60000',
-                HAPPIER_PRESENCE_TIMEOUT_TICK_MS: '1000',
             },
         });
 
@@ -130,7 +93,7 @@ test.describe('ui e2e: embedded terminal (PTY)', () => {
     });
 
     test('runs a command and shows output', async ({ page }) => {
-        test.setTimeout(420_000);
+        test.setTimeout(180_000);
         if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
         const browserDiagnostics = collectBrowserDiagnostics({ page });
@@ -160,14 +123,15 @@ test.describe('ui e2e: embedded terminal (PTY)', () => {
                 },
             });
 
-            await enableEmbeddedTerminalInSettings(page, uiBaseUrl);
+            await mutateUiE2eScopedAccountSettings({ page, featureToggles: { 'terminal.embeddedPty': true } });
+            await mutateUiE2eLocalSettings({ page, settingsPatch: { embeddedTerminalDockLocation: 'bottom' } });
 
             const sessionId = await spawnSessionFromDaemon({ daemon, directory: testDir });
             await page.goto(`${uiBaseUrl}/session/${sessionId}`, { waitUntil: 'domcontentloaded' });
 
             await expect(getVisibleSessionComposer(page)).toHaveCount(1, { timeout: 180_000 });
 
-            await page.getByTestId('session-header-terminal-button').click();
+            await page.getByTestId('session-action-rail:terminal').click();
 
             await expect(page.getByTestId('session-bottompanel-surface-terminal')).toHaveCount(1, { timeout: 180_000 });
 

@@ -61,13 +61,6 @@ vi.mock('@/agents/registry/registryUi', () => ({
     getAgentPickerIconScale: () => 1,
 }));
 
-// The host's pointer capability is a platform boundary, and it decides WHEN this
-// hook asks its machine anything. Held here so both answers can be exercised.
-const hoverCapablePrimaryPointer = vi.hoisted(() => ({ current: false }));
-vi.mock('@/utils/platform/webMobileHeuristics', () => ({
-    isHoverCapablePrimaryPointer: () => hoverCapablePrimaryPointer.current,
-}));
-
 function entry(
     agentId: string,
     overrides: Partial<ResolvedBackendCatalogEntry> = {},
@@ -121,6 +114,7 @@ const AVAILABLE = {
 
 type HookProps = Readonly<{
     sessionId?: string;
+    currentAgentId?: string;
     accountScope?: ServerAccountScope | null;
     entries?: readonly ResolvedBackendCatalogEntry[];
     source?: SessionAgentContinuationSourceState;
@@ -133,7 +127,7 @@ async function renderControls(props: HookProps = {}) {
     return renderHook((hookProps: HookProps) => useInSessionAgentPickerControls({
         sessionId: hookProps.sessionId ?? 'session-1',
         accountScope: hookProps.accountScope ?? null,
-        currentAgentId: 'claude',
+        currentAgentId: hookProps.currentAgentId ?? 'claude',
         currentAgentLabel: 'Claude Code',
         currentAgentSessionActive: hookProps.sessionActive ?? true,
         entries: hookProps.entries ?? [entry('claude'), entry('codex')],
@@ -151,6 +145,9 @@ function optionsOf(controls: ReturnType<typeof useInSessionAgentPickerControls>)
 /** Open the composer's Agent picker and let its inspections settle. */
 async function openPicker(hook: Awaited<ReturnType<typeof renderControls>>) {
     await act(async () => {
+        await Promise.resolve();
+    });
+    await act(async () => {
         hook.getCurrent().onAgentPickerVisibilityChange(true);
     });
     await act(async () => {
@@ -164,8 +161,14 @@ describe('useInSessionAgentPickerControls', () => {
         // an empty draft rather than inheriting the previous one's arm.
         announceAccessibilityMessage.mockClear();
         machineRpcWithServerScope.mockReset();
-        machineRpcWithServerScope.mockResolvedValue(AVAILABLE);
-        hoverCapablePrimaryPointer.current = false;
+        machineRpcWithServerScope.mockImplementation((params: {
+            method: string;
+            payload: { selections?: readonly unknown[] };
+        }) => Promise.resolve(
+            ['session.continuation.inspectBatch', 'session.continuation.inspectBackendTargets'].includes(params.method)
+                ? { v: 1, inspections: (params.payload.selections ?? []).map(() => AVAILABLE) }
+                : AVAILABLE,
+        ));
     });
 
     it('offers the rest of the Agent catalog beside the Agent already running', async () => {
@@ -190,51 +193,37 @@ describe('useInSessionAgentPickerControls', () => {
         expect(machineRpcWithServerScope).not.toHaveBeenCalled();
     });
 
-    it('has the answer before the popover is ever opened, so it opens decided', async () => {
-        // Asking when the popover opens is too late: the machine round trip and the
-        // popover's own mount take about the same time, so the popover would open
-        // at one width and grow by the width of the rail when the answers land.
-        // With no pointer able to announce intent, that leaves asking on sight.
-        const hook = await renderControls();
-        await act(async () => { await Promise.resolve(); });
-
-        expect(machineRpcWithServerScope).toHaveBeenCalledTimes(1);
-
-        // Opening it now changes nothing: the decision was already made.
-        await act(async () => {
-            hook.getCurrent().onAgentPickerVisibilityChange(true);
-        });
-        expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual([
-            'engine:claude',
-            'builtInAgent:codex',
-        ]);
-        expect(machineRpcWithServerScope).toHaveBeenCalledTimes(1);
-    });
-
-    it('waits for the reader to reach for the chip when the pointer can say so first', async () => {
-        // A pointer has to travel over the Agent chip to click it, so intent is a
-        // real signal and Sessions the reader never approaches cost nothing.
-        hoverCapablePrimaryPointer.current = true;
+    it('does not inspect continuation support in the background', async () => {
         const hook = await renderControls();
         await act(async () => { await Promise.resolve(); });
 
         expect(machineRpcWithServerScope).not.toHaveBeenCalled();
+        expect(optionsOf(hook.getCurrent())).toEqual([CURRENT_AGENT_ROW]);
+    });
 
-        await act(async () => {
-            hook.getCurrent().onAgentPickerIntent();
-        });
-        await act(async () => { await Promise.resolve(); });
+    it('loads and shows current results during the first open', async () => {
+        let resolveAnswer: ((value: { v: 1; inspections: readonly [typeof AVAILABLE] }) => void) | null = null;
+        machineRpcWithServerScope.mockImplementation(() => new Promise<{ v: 1; inspections: readonly [typeof AVAILABLE] }>((resolve) => {
+            resolveAnswer = resolve;
+        }));
+        const hook = await renderControls();
 
-        // Asked on approach, and the rail is decided before the popover is opened.
-        expect(machineRpcWithServerScope).toHaveBeenCalledTimes(1);
         await act(async () => {
             hook.getCurrent().onAgentPickerVisibilityChange(true);
         });
+        expect(machineRpcWithServerScope).toHaveBeenCalledTimes(1);
+        expect(optionsOf(hook.getCurrent())).toEqual([CURRENT_AGENT_ROW]);
+
+        await act(async () => {
+            resolveAnswer?.({ v: 1, inspections: [AVAILABLE] });
+            await Promise.resolve();
+        });
+        await act(async () => { await Promise.resolve(); });
+
         expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual([
             'engine:claude',
             'builtInAgent:codex',
         ]);
-        expect(machineRpcWithServerScope).toHaveBeenCalledTimes(1);
     });
 
     it('marks the running Agent once the selection has moved, and never before', async () => {
@@ -304,25 +293,16 @@ describe('useInSessionAgentPickerControls', () => {
         }
     });
 
-    it('holds a target still being asked about in the restrained pending treatment', async () => {
-        // A live rail can still contain an unanswered row when its siblings have
-        // already answered. That row is disabled and says it is being checked; it
-        // never claims a refusal it has not been given.
-        machineRpcWithServerScope.mockImplementation((params: { payload: { selection: { agentId: string } } }) => (
-            params.payload.selection.agentId === 'codex'
-                ? Promise.resolve(AVAILABLE)
-                : new Promise(() => {})
-        ));
+    it('publishes every target answer from one ordered picker projection', async () => {
         const hook = await renderControls({ entries: [entry('claude'), entry('codex'), entry('gemini')] });
         await openPicker(hook);
 
-        const geminiOption = optionsOf(hook.getCurrent())
-            .find((option) => option.id === 'builtInAgent:gemini');
-        expect(geminiOption).toMatchObject({
-            disabled: true,
-            subtitle: t('session.agentContinuation.checking'),
-        });
-        expect(geminiOption?.onApply).toBeUndefined();
+        expect(machineRpcWithServerScope).toHaveBeenCalledTimes(1);
+        expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual([
+            'engine:claude',
+            'builtInAgent:codex',
+            'builtInAgent:gemini',
+        ]);
     });
 
     it('makes an eligible Agent armable once its machine reports live support', async () => {
@@ -333,8 +313,8 @@ describe('useInSessionAgentPickerControls', () => {
         expect(machineRpcWithServerScope).toHaveBeenCalledWith(expect.objectContaining({
             machineId: 'machine-1',
             serverId: 'server-1',
-            method: 'session.continuation.inspect',
-            payload: { v: 1, sourceSessionId: 'session-1', selection: { v: 1, agentId: 'codex' } },
+            method: 'session.continuation.inspectBatch',
+            payload: { v: 1, sourceSessionId: 'session-1', selections: [{ v: 1, agentId: 'codex' }] },
         }));
 
         const [, codexOption] = optionsOf(hook.getCurrent());
@@ -394,6 +374,25 @@ describe('useInSessionAgentPickerControls', () => {
         expect(detailModelSummaryRef.current).toBe(t('session.agentContinuation.detailDescriptionEmpty'));
         expect(detailModelSummaryRef.current).not.toContain('carries over');
         expect(detailModelSummaryRef.current).toContain('Nothing is sent');
+    });
+
+    it('arms configured B with exact identity after configured A is excluded as current', async () => {
+        const configured = (id: string) => entry('customAcp', {
+            target: { kind: 'configuredAcpBackend', backendId: id }, targetKey: `acpBackend:${id}`,
+            family: 'configuredAcpBackend', builtInAgentId: null, title: id,
+        });
+        const hook = await renderControls({
+            currentAgentId: 'customAcp',
+            entries: [configured('a'), configured('b'), entry('codex')],
+            source: { ...supportedSource, currentBackendTargetKey: 'acpBackend:a' },
+        });
+        await openPicker(hook);
+        await act(async () => optionsOf(hook.getCurrent()).find((option) => option.id === 'acpBackend:b')?.onSelectImmediate?.());
+        expect(hook.getCurrent().armedContinuation).toMatchObject({
+            sourceBackendTarget: { kind: 'configuredAcpBackend', backendId: 'a' },
+            selection: { agentId: 'customAcp', backendTarget: { kind: 'configuredAcpBackend', backendId: 'b' } },
+        });
+        expect(optionsOf(hook.getCurrent()).some((option) => option.id === 'acpBackend:a')).toBe(false);
     });
 
     it('arms nothing until a row is deliberately selected', async () => {
@@ -485,6 +484,73 @@ describe('useInSessionAgentPickerControls', () => {
         expect(hook.getCurrent().armedContinuationLocalId).not.toBe(firstLocalId);
         // The model row's own selected state is the feedback; announcing again would nag.
         expect(announceAccessibilityMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ['kimi', 'kimi-code/k3.1-pro'],
+        ['codex', 'gpt-5'],
+    ])('omits an absent session mode when selecting a model for %s', async (agentId, modelId) => {
+        const hook = await renderControls({ entries: [entry('claude'), entry(agentId)] });
+        await openPicker(hook);
+
+        await act(async () => {
+            optionsOf(hook.getCurrent())[1]?.renderDetailContent?.();
+            detailSelectionChangeRef.current?.({
+                modelId,
+                modelLabel: 'K3.1 Pro',
+                sessionModeId: '',
+                configOverrides: {},
+            });
+        });
+
+        expect(machineRpcWithServerScope).toHaveBeenLastCalledWith(expect.objectContaining({
+            method: 'session.continuation.inspectBatch',
+            payload: {
+                v: 1,
+                sourceSessionId: 'session-1',
+                selections: [{ v: 1, agentId, modelId }],
+            },
+        }));
+        expect(hook.getCurrent().armedContinuation?.selection).toEqual({
+            v: 1,
+            agentId,
+            modelId,
+        });
+    });
+
+    it('preserves the session mode for a target that supports session modes', async () => {
+        const hook = await renderControls({ entries: [entry('claude'), entry('codex')] });
+        await openPicker(hook);
+
+        await act(async () => {
+            optionsOf(hook.getCurrent())[1]?.renderDetailContent?.();
+            detailSelectionChangeRef.current?.({
+                modelId: 'gpt-5',
+                modelLabel: 'GPT-5',
+                sessionModeId: 'review',
+                configOverrides: {},
+            });
+        });
+
+        expect(machineRpcWithServerScope).toHaveBeenLastCalledWith(expect.objectContaining({
+            method: 'session.continuation.inspectBatch',
+            payload: {
+                v: 1,
+                sourceSessionId: 'session-1',
+                selections: [{
+                    v: 1,
+                    agentId: 'codex',
+                    modelId: 'gpt-5',
+                    acpSessionModeId: 'review',
+                }],
+            },
+        }));
+        expect(hook.getCurrent().armedContinuation?.selection).toEqual({
+            v: 1,
+            agentId: 'codex',
+            modelId: 'gpt-5',
+            acpSessionModeId: 'review',
+        });
     });
 
     it('names the armed row for screen readers instead of wrapping a subtitle under it', async () => {
@@ -798,7 +864,13 @@ describe('useInSessionAgentPickerControls', () => {
         expect(whileWaiting).toEqual(['engine:claude']);
 
         await act(async () => {
-            for (const resolve of answers) resolve({ type: 'unavailable', reason: 'unsupported_session' });
+            for (const resolve of answers) resolve({
+                v: 1,
+                inspections: [
+                    { type: 'unavailable', reason: 'unsupported_session' },
+                    { type: 'unavailable', reason: 'unsupported_session' },
+                ],
+            });
             await Promise.resolve();
         });
         await act(async () => { await Promise.resolve(); });
@@ -807,12 +879,9 @@ describe('useInSessionAgentPickerControls', () => {
         expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual(whileWaiting);
     });
 
-    it('does not add a rail after an open popover has semantically started without one', async () => {
-        // The rail and arm validity must consume the same first-open snapshot.
-        // A late positive answer belongs to the next open; adding it to this one
-        // changes the popover geometry after the reader has started using it.
-        let resolveAnswer: ((value: typeof AVAILABLE) => void) | null = null;
-        machineRpcWithServerScope.mockImplementation(() => new Promise<typeof AVAILABLE>((resolve) => {
+    it('publishes a late positive answer into the currently open picker', async () => {
+        let resolveAnswer: ((value: { v: 1; inspections: readonly [typeof AVAILABLE] }) => void) | null = null;
+        machineRpcWithServerScope.mockImplementation(() => new Promise<{ v: 1; inspections: readonly [typeof AVAILABLE] }>((resolve) => {
             resolveAnswer = resolve;
         }));
         const hook = await renderControls({ entries: [entry('claude'), entry('codex')] });
@@ -823,17 +892,11 @@ describe('useInSessionAgentPickerControls', () => {
         expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual(['engine:claude']);
 
         await act(async () => {
-            resolveAnswer?.(AVAILABLE);
+            resolveAnswer?.({ v: 1, inspections: [AVAILABLE] });
             await Promise.resolve();
         });
         await act(async () => { await Promise.resolve(); });
 
-        expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual(['engine:claude']);
-
-        await act(async () => {
-            hook.getCurrent().onAgentPickerVisibilityChange(false);
-            hook.getCurrent().onAgentPickerVisibilityChange(true);
-        });
         expect(optionsOf(hook.getCurrent()).map((option) => option.id)).toEqual([
             'engine:claude',
             'builtInAgent:codex',

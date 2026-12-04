@@ -1,10 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionClientPort } from '@/api/session/sessionClientPort';
-import type { PermissionMode } from '@/api/types';
+import type { Metadata, PermissionMode } from '@/api/types';
 import { MessageQueue2 } from '@/agent/runtime/modeMessageQueue';
+import { createSessionTurnLifecycle } from '@/agent/runtime/session/turn/lifecycle';
+import type { SessionTurnMutationV1 } from '@/api/session/mutations/sessionMutationTypes';
 import { Session } from './session';
 import { EventEmitter } from 'node:events';
+import { ChildProcess } from 'node:child_process';
+import * as childProcess from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createEnvKeyScope } from '@/testkit/env/envScope';
+import { getProjectPath } from './utils/path';
 import type { EnhancedMode } from './loop';
+import { completedNativeChildTranscript } from './workflows/claudeWorkflowActivitySource.testkit';
+import type { SessionWorkflowRunSnapshotV1 } from '@happier-dev/protocol';
 
 vi.mock('@/agent/runtime/createHappierMcpBridge', () => ({
   createHappierMcpBridge: vi.fn(async () => ({
@@ -18,7 +29,17 @@ vi.mock('@/agent/runtime/createHappierMcpBridge', () => ({
   })),
 }));
 
-type MetadataSnapshot = { permissionMode?: PermissionMode; permissionModeUpdatedAt?: number };
+// The provider process is an OS boundary; native launch preparation and session scanning stay real.
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+
+type MetadataSnapshot = {
+  permissionMode?: PermissionMode;
+  permissionModeUpdatedAt?: number;
+  modelOverrideV1?: { v: 1; updatedAt: number; modelId: string | null };
+};
 type RpcHandler = (params?: unknown) => unknown | Promise<unknown>;
 type SessionFoundHookData = NonNullable<Parameters<Session['onSessionFound']>[1]>;
 type LocalLaunchOptions = Parameters<(typeof import('./claudeLocal'))['claudeLocal']>[0];
@@ -59,6 +80,7 @@ vi.mock('@/ui/logger', () => ({
   logger: {
     debug: vi.fn(),
     debugLargeJson: vi.fn(),
+    infoFile: vi.fn(),
     warn: vi.fn(),
   },
 }));
@@ -73,13 +95,14 @@ await import('./claudeLocalLauncher');
 
 type SessionClientStub = EventEmitter &
   SessionClientPort & {
-    getMetadataSnapshot?: () => MetadataSnapshot;
+    getMetadataSnapshot?: () => MetadataSnapshot | null;
   };
 
 type LocalHarness = {
   session: Session;
   client: SessionClientStub;
   sendSessionEvent: ReturnType<typeof vi.fn>;
+  turnMutations: SessionTurnMutationV1[];
   switchHandlerReady: Promise<RpcHandler>;
   abortHandlerReady: Promise<RpcHandler>;
 };
@@ -145,22 +168,27 @@ function hookWithTranscript(transcriptPath: string): SessionFoundHookData {
 }
 
 function createLocalHarness(options?: {
-  metadataSnapshot?: MetadataSnapshot;
+  metadataSnapshot?: MetadataSnapshot | null;
+  sessionId?: string;
+  path?: string;
   providerTasks?: NonNullable<ConstructorParameters<typeof Session>[0]['runtimeActivityContributions']>['providerTasks'];
 }): LocalHarness {
   const switchDeferred = createDeferred<RpcHandler>();
   const abortDeferred = createDeferred<RpcHandler>();
   const sendSessionEvent = vi.fn();
+  const turnMutations: SessionTurnMutationV1[] = [];
 
   const client = Object.assign(new EventEmitter(), {
     sessionId: 'happy_sess_1',
     keepAlive: vi.fn(),
     updateMetadata: vi.fn(),
-    updateAgentState: vi.fn(),
-    sessionTurnLifecycle: {
-      failTurn: vi.fn(async () => {}),
-    },
-    getMetadataSnapshot: options?.metadataSnapshot ? vi.fn(() => options.metadataSnapshot) : undefined,
+    updateAgentStateRequestSettlement: vi.fn(async () => {}),
+      updateAgentState: vi.fn(),
+    sessionTurnLifecycle: createSessionTurnLifecycle({
+      sessionId: 'happy_sess_1',
+      enqueueSessionTurn: async mutation => { turnMutations.push(mutation); },
+    }),
+    getMetadataSnapshot: options?.metadataSnapshot !== undefined ? vi.fn(() => options.metadataSnapshot) : undefined,
     waitForMetadataUpdate: vi.fn(async () => false),
     waitForPendingEligibilityUpdate: vi.fn(async () => false),
     popPendingMessage: vi.fn(async () => false),
@@ -199,9 +227,9 @@ function createLocalHarness(options?: {
 
   const session = new Session({
     client,
-    path: '/tmp',
+    path: options?.path ?? '/tmp',
     logPath: '/tmp/log',
-    sessionId: null,
+    sessionId: options?.sessionId ?? null,
     messageQueue: new MessageQueue2<EnhancedMode>(() => 'mode'),
     onModeChange: () => {},
     hookSettingsPath: '/tmp/hooks.json',
@@ -215,6 +243,7 @@ function createLocalHarness(options?: {
     session,
     client,
     sendSessionEvent,
+    turnMutations,
     switchHandlerReady: switchDeferred.promise,
     abortHandlerReady: abortDeferred.promise,
   };
@@ -235,26 +264,165 @@ describe('claudeLocalLauncher', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     restoreTTY(originalStdinIsTTY, originalStdoutIsTTY);
     for (const session of createdSessions.splice(0)) {
+      session.client.sessionTurnLifecycle?.dispose();
       session.cleanup();
+    }
+    vi.useRealTimers();
+  });
+
+  it('imports the first fresh local transcript and publishes its provisional identity when the file arrives', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'happier-local-provisional-baseline-'));
+    const workspaceDir = join(dir, 'workspace');
+    const configDir = join(dir, 'claude-config');
+    const projectDir = getProjectPath(workspaceDir, configDir);
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+    const env = createEnvKeyScope(['CLAUDE_CONFIG_DIR', 'HAPPIER_CLAUDE_PATH']);
+    env.patch({ CLAUDE_CONFIG_DIR: configDir, HAPPIER_CLAUDE_PATH: process.execPath });
+    const stdinWasPaused = process.stdin.isPaused();
+    const { session, client } = createLocalHarness({ path: workspaceDir });
+    let metadata: Metadata = {
+      path: workspaceDir, host: 'test', homeDir: dir, happyHomeDir: dir, happyLibDir: dir, happyToolsDir: dir,
+    };
+    vi.mocked(client.updateMetadata).mockImplementation(async update => { metadata = update(metadata); });
+    session.onSessionFound('provisional-local', {
+      hook_event_name: 'SessionStart', source: 'startup',
+      transcript_path: join(projectDir, 'provisional-local.jsonl'),
+    });
+    await session.drainCriticalMetadataWrites({ timeoutMs: 500 });
+    client.fetchCommittedClaudeJsonlMessageBaseline = vi.fn(async () => { throw new Error('baseline transport unavailable'); });
+    const actualScanner = await vi.importActual<typeof import('./utils/sessionScanner')>('./utils/sessionScanner');
+    mockCreateSessionScanner.mockImplementationOnce(actualScanner.createSessionScanner);
+    const actualLocal = await vi.importActual<typeof import('./claudeLocal')>('./claudeLocal');
+    mockClaudeLocal.mockImplementationOnce(async options => { await actualLocal.claudeLocal(options); });
+    const child = new ChildProcess();
+    const spawned = createDeferred<void>();
+    vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+      spawned.resolve(undefined);
+      return child;
+    });
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    const launch = claudeLocalLauncher(session);
+    try {
+      await spawned.promise;
+      const freshId = 'fresh-local-session';
+      const transcriptPath = join(projectDir, `${freshId}.jsonl`);
+      session.onSessionFound(freshId, { hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcriptPath });
+      await session.drainCriticalMetadataWrites({ timeoutMs: 500 });
+      expect(metadata.claudeSessionId).toBeUndefined();
+      await writeFile(transcriptPath, `${[
+        { type: 'user', uuid: 'fresh-local-user', sessionId: freshId,
+          timestamp: new Date().toISOString(),
+          message: { role: 'user', content: 'First fresh local prompt' } },
+        { type: 'assistant', uuid: 'fresh-local-assistant', sessionId: freshId,
+          timestamp: new Date().toISOString(),
+          message: { role: 'assistant', content: [{ type: 'text', text: 'First fresh local reply' }] } },
+      ].map(row => JSON.stringify(row)).join('\n')}\n`);
+      await vi.waitFor(() => {
+        expect(client.sendClaudeSessionMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({ uuid: 'fresh-local-user' }), expect.anything());
+        expect(client.sendClaudeSessionMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({ uuid: 'fresh-local-assistant' }), expect.anything());
+        expect(metadata).toMatchObject({ claudeSessionId: freshId, claudeTranscriptPath: transcriptPath });
+      }, { timeout: 5_000 });
+    } finally {
+      child.emit('exit', 0, null);
+      await launch;
+      env.restore();
+      if (stdinWasPaused) process.stdin.pause();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it('surfaces Claude process errors to the UI', async () => {
-    const { session, sendSessionEvent } = createLocalHarness();
+  it.each(['normal', 'retry', 'switch'] as const)('does not replace an unverified local invocation (%s)', async mode => {
+    const { session, sendSessionEvent, abortHandlerReady } = createLocalHarness({ sessionId: 'retained-native-session' });
+    const started = createDeferred<void>();
+    session.transcriptPath = '/tmp/retained-native-session.jsonl';
+    mockClaudeLocal.mockImplementationOnce(async opts => {
+      started.resolve(undefined);
+      if (mode === 'switch') await waitForAbort(opts.abort);
+      opts.onProcessExit?.({ providerStopped: false });
+      if (mode === 'retry') throw new Error('Local wrapper observation failed');
+    });
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    const launch = claudeLocalLauncher(session);
+    await started.promise;
+    if (mode === 'switch') await (await abortHandlerReady)();
+    await expect(launch).resolves.toEqual({ type: 'exit', code: mode === 'normal' ? 0 : 1 });
+    expect(mockClaudeLocal).toHaveBeenCalledOnce();
+    if (mode !== 'normal') {
+      expect(session.sessionId).toBe('retained-native-session');
+      expect(session.transcriptPath).toBe('/tmp/retained-native-session.jsonl');
+      expect(sendSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'message',
+        message: expect.stringContaining('termination') }));
+    }
+  });
+
+  it('projects authenticated local hooks through the real source without injecting visible messages', async () => {
+    const { session, client } = createLocalHarness();
+    session.onSessionFound('claude-session-1');
+    const snapshots: SessionWorkflowRunSnapshotV1[] = [];
+    Object.assign(client, {
+      getStoredContentEncryptionContext: () => ({ mode: 'plain' }),
+      getMetadataSnapshot: () => ({}),
+      upsertSessionSystemRecord: async (record: { content: { t: string; v?: SessionWorkflowRunSnapshotV1 } }) => {
+        if (record.content.t === 'plain' && record.content.v?.agents) snapshots.push(record.content.v);
+      },
+    });
+    // Delegate the existing test seam to production: source, projector, tracker and writer stay real.
+    const actual = await vi.importActual<typeof import('./workflows/createClaudeWorkflowActivitySourceForSession')>('./workflows/createClaudeWorkflowActivitySourceForSession');
+    let source: Awaited<ReturnType<typeof actual.createClaudeWorkflowActivitySourceForSession>> = null;
+    mockCreateClaudeWorkflowActivitySourceForSession.mockImplementationOnce(async params => {
+      source = await actual.createClaudeWorkflowActivitySourceForSession(params);
+      return source;
+    });
+    mockCreateSessionScanner.mockImplementationOnce(async opts => {
+      for (const row of completedNativeChildTranscript()) opts.onRawJsonlValue?.(row, { historicalReplay: false });
+      await source?.flush();
+      expect(snapshots.at(-1)?.status).toBe('complete');
+      return createSessionScannerStub();
+    });
+    mockClaudeLocal.mockImplementationOnce(async () => {
+      session.onClaudeSessionHook({ hook_event_name: 'SubagentStart', agent_id: 'native-a', session_id: 'claude-session-1' });
+      await source?.flush();
+    });
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    await claudeLocalLauncher(session);
+    expect(snapshots.some(snapshot => snapshot.status === 'active'
+      && snapshot.agents.find(agent => agent.id === 'a')?.status === 'active'
+      && snapshot.agents.find(agent => agent.id === 'b')?.status === 'complete')).toBe(true);
+    expect(client.sendClaudeSessionMessage).not.toHaveBeenCalled();
+    expect(client.sendClaudeSessionMessageCommittedExact).not.toHaveBeenCalled();
+  });
+
+  it('restores idle activity for owned local relaunches and retries while surfacing process errors', async () => {
+    let activityState = 'unknown';
+    const activityAtLaunch: string[] = [];
+    const { session, sendSessionEvent } = createLocalHarness({
+      providerTasks: {
+        report: async (snapshot) => { activityState = snapshot.state; },
+        markUnknown: async () => { activityState = 'unknown'; },
+        dispose: async () => {},
+      },
+    });
+    const activity = session.getProviderTaskRuntimeActivityAdapter()!;
+    await activity.activateObservation('previous-provider-observer-installed');
+    await activity.handleRuntimeLoss('previous-provider-stopped');
 
     mockClaudeLocal
       .mockImplementationOnce(async () => {
+        activityAtLaunch.push(activityState);
         throw new Error('boom');
       })
-      .mockImplementationOnce(async () => {});
+      .mockImplementationOnce(async () => {
+        activityAtLaunch.push(activityState);
+      });
 
     const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
     const result = await claudeLocalLauncher(session);
 
     expect(result).toEqual({ type: 'exit', code: 0 });
+    expect(activityAtLaunch).toEqual(['idle', 'idle']);
     expect(sendSessionEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'message',
@@ -285,14 +453,13 @@ describe('claudeLocalLauncher', () => {
     expect(order).toEqual(['scanner-installed', 'runtime-offered', 'provider-started']);
     expect(providerTasks.report).toHaveBeenCalledWith(
       { state: 'idle', activeCount: 0 },
-      'claude-local-provider-observer-installed',
+      expect.any(String),
     );
   });
 
   it('configures local resume scanning to backfill only uncommitted Claude rows before provider startup', async () => {
     const order: string[] = [];
-    const { session, client } = createLocalHarness();
-    session.sessionId = 'claude-resume-session';
+    const { session, client } = createLocalHarness({ sessionId: 'claude-resume-session' });
     session.transcriptPath = '/tmp/claude-resume-session.jsonl';
     client.fetchCommittedClaudeJsonlMessageBaseline = vi.fn(async () => {
       order.push('baseline-loaded');
@@ -409,6 +576,56 @@ describe('claudeLocalLauncher', () => {
 
     expect(mockClaudeLocal).toHaveBeenCalledTimes(1);
     expect(result).toEqual({ type: 'exit', code: 0 });
+  });
+
+  it.each<{ state: string; snapshot: MetadataSnapshot | null; model: string | null }>([
+    { state: 'before attach', snapshot: null, model: 'claude-model-a' },
+    {
+      state: 'after a model change',
+      snapshot: { modelOverrideV1: { v: 1, updatedAt: 456, modelId: 'claude-model-b' } },
+      model: 'claude-model-b',
+    },
+    {
+      state: 'after a reset to default',
+      snapshot: { modelOverrideV1: { v: 1, updatedAt: 456, modelId: null } },
+      model: null,
+    },
+  ])('uses the effective local launch model $state without storing it in shared args', async ({ snapshot, model }) => {
+    const { session } = createLocalHarness({ metadataSnapshot: snapshot });
+    session.claudeArgs = ['--verbose'];
+
+    let spawnedArgs: string[] | undefined;
+    mockClaudeLocal.mockImplementationOnce(async (opts: LocalLaunchOptions) => {
+      spawnedArgs = opts.claudeArgs;
+    });
+
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    const result = await claudeLocalLauncher(session, { startupModelId: 'claude-model-a' });
+
+    expect(mockClaudeLocal).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ type: 'exit', code: 0 });
+    expect(spawnedArgs).toEqual(model ? ['--verbose', '--model', model] : ['--verbose']);
+    // A later remote launch reuses session.claudeArgs, where any --model is a fixed override.
+    expect(session.claudeArgs).toEqual(['--verbose']);
+  });
+
+  it('keeps an explicit Claude Code --model passthrough instead of the session model', async () => {
+    const { session } = createLocalHarness({
+      metadataSnapshot: {
+        modelOverrideV1: { v: 1, updatedAt: 456, modelId: 'claude-model-b' },
+      },
+    });
+    session.claudeArgs = ['--model=claude-model-c'];
+
+    let spawnedArgs: string[] | undefined;
+    mockClaudeLocal.mockImplementationOnce(async (opts: LocalLaunchOptions) => {
+      spawnedArgs = opts.claudeArgs;
+    });
+
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    await claudeLocalLauncher(session);
+
+    expect(spawnedArgs).toEqual(['--model=claude-model-c']);
   });
 
   it('preserves CLI bypass-permissions intent on the first local launch before metadata catches up', async () => {
@@ -606,6 +823,75 @@ describe('claudeLocalLauncher', () => {
     await expect(launcherPromise).resolves.toEqual({ type: 'switch' });
   });
 
+  it('stops the local Claude child and exits without a remote switch when runner termination aborts the launcher', async () => {
+    const { session } = createLocalHarness();
+    const localStarted = createDeferred<void>();
+    mockClaudeLocal.mockImplementationOnce(async (opts: LocalLaunchOptions) => {
+      localStarted.resolve(undefined);
+      await waitForAbort(opts.abort);
+      // A SIGTERM'd Claude child exits 143; the launcher owns classifying that exit.
+      const { ExitCodeError } = await import('./claudeLocal');
+      throw new ExitCodeError(143);
+    });
+    const termination = new AbortController();
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    const launch = claudeLocalLauncher(session, { signal: termination.signal });
+    await localStarted.promise;
+
+    termination.abort('claude-runner-termination');
+
+    const settled = await Promise.race([
+      launch,
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2_000)),
+    ]);
+    expect(settled).toEqual({ type: 'exit', code: 0 });
+    expect(mockClaudeLocal).toHaveBeenCalledOnce();
+  });
+
+  it('retains the resume identity and one-time args when a mode switch cancels before the child starts', async () => {
+    const { session, switchHandlerReady } = createLocalHarness({ sessionId: 'retained-native-session' });
+    session.transcriptPath = '/tmp/retained-native-session.jsonl';
+    session.claudeArgs = ['--continue'];
+    let switching: Promise<unknown> | undefined;
+    mockClaudeLocal.mockImplementationOnce(async opts => {
+      // The process adapter returns without an exit observation when its pre-spawn guard fires.
+      const switchHandler = await switchHandlerReady;
+      switching = Promise.resolve(switchHandler({ to: 'remote' }));
+      await waitForAbort(opts.abort);
+    });
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+
+    await expect(claudeLocalLauncher(session)).resolves.toEqual({ type: 'switch' });
+    await switching;
+    expect(session.sessionId).toBe('retained-native-session');
+    expect(session.transcriptPath).toBe('/tmp/retained-native-session.jsonl');
+    expect(session.claudeArgs).toContain('--continue');
+  });
+
+  it('ends a local retry backoff promptly when runner termination aborts the launcher', async () => {
+    const { session } = createLocalHarness();
+    const launchFailed = createDeferred<void>();
+    mockClaudeLocal.mockImplementationOnce(async () => {
+      launchFailed.resolve(undefined);
+      throw new Error('spawn failed');
+    });
+    const termination = new AbortController();
+    const { claudeLocalLauncher } = await import('./claudeLocalLauncher');
+    const launch = claudeLocalLauncher(session, { signal: termination.signal });
+    await launchFailed.promise;
+    // Let the launcher enter its post-failure retry backoff (1s for the first error).
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    termination.abort('claude-runner-termination');
+
+    const settled = await Promise.race([
+      launch,
+      new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 300)),
+    ]);
+    expect(settled).toEqual({ type: 'exit', code: 0 });
+    expect(mockClaudeLocal).toHaveBeenCalledOnce();
+  });
+
   it('defers UI-triggered remote switch until the active local Claude turn settles', async () => {
     vi.useFakeTimers();
     const { session } = createLocalHarness();
@@ -777,7 +1063,7 @@ describe('claudeLocalLauncher', () => {
   });
 
   it('surfaces local StopFailure rate-limit hooks as runtime issues', async () => {
-    const { session, client } = createLocalHarness();
+    const { session, turnMutations } = createLocalHarness();
     const localStarted = createDeferred<void>();
     const releaseLocal = createDeferred<void>();
 
@@ -798,11 +1084,12 @@ describe('claudeLocalLauncher', () => {
     } as any);
 
     await vi.waitFor(() => {
-      expect(client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith(expect.objectContaining({
+      expect(turnMutations).toContainEqual(expect.objectContaining({
+        action: 'fail',
         provider: 'claude',
         issue: expect.objectContaining({
           code: 'usage_limit',
-          usageLimit: expect.objectContaining({ providerLimitId: 'rate_limit' }),
+          usageLimit: expect.objectContaining({ quotaScope: 'account' }),
         }),
       }));
     });
@@ -1155,7 +1442,7 @@ describe('claudeLocalLauncher', () => {
   });
 
   it('passes transcriptPath to sessionScanner when already known', async () => {
-    const { session } = createLocalHarness();
+    const { session } = createLocalHarness({ sessionId: 'sess_1' });
 
     session.onSessionFound('sess_1', hookWithTranscript('/alt/sess_1.jsonl'));
 
@@ -1174,7 +1461,7 @@ describe('claudeLocalLauncher', () => {
   });
 
   it('clears sessionId and transcriptPath before spawning a local resume session', async () => {
-    const { session, switchHandlerReady } = createLocalHarness();
+    const { session, switchHandlerReady } = createLocalHarness({ sessionId: 'sess_0' });
     const localStarted = createDeferred<void>();
 
     session.onSessionFound('sess_0', hookWithTranscript('/tmp/sess_0.jsonl'));

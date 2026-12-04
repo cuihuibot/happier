@@ -66,11 +66,63 @@ describe('resolveToolHeaderTextPresentation (real known tools)', () => {
         expect(model.subtitle).toBe('how to test X');
     });
 
-    it('renders Task with Sub-agent title and description subtitle', () => {
+    it('labels a provider-native Task with the session model and reported subagent type', () => {
+        const tool = makeToolCall({
+            name: 'Task',
+            input: { description: 'Summarize third run', subagent_type: 'explore' },
+        });
+        const model = resolveToolHeaderTextPresentation({
+            tool,
+            metadata: {
+                flavor: 'opencode',
+                sessionModelsV1: {
+                    v: 1,
+                    provider: 'opencode',
+                    updatedAt: 1,
+                    currentModelId: 'muse-spark-1.3',
+                    availableModels: [{ id: 'muse-spark-1.3', name: 'Muse Spark 1.3' }],
+                },
+            } as any,
+        });
+        expect(model.title).toBe('Muse Spark 1.3 Explore Agent');
+        expect(model.subtitle).toBe('Summarize third run');
+    });
+
+    it('keeps the generic Subagent fallback when no model, agent, or subagent type is known', () => {
         const tool = makeToolCall({ name: 'Task', input: { description: 'Summarize third run' } });
         const model = resolveToolHeaderTextPresentation({ tool, metadata: null });
         expect(model.title).toBe('Subagent');
-        expect(model.subtitle).toBe('Summarize third run');
+    });
+
+    it('labels a Codex native subagent from its role and latest applied prompt model', () => {
+        const tool = makeToolCall({
+            name: 'SubAgent',
+            input: { prompt: 'Inspect the consent seam', role: 'explorer', nickname: 'Kepler' },
+        });
+        const model = resolveToolHeaderTextPresentation({
+            tool,
+            metadata: {
+                flavor: 'codex',
+                sessionAppliedModelV1: {
+                    v: 1,
+                    provider: 'codex',
+                    updatedAt: 2,
+                    modelId: 'gpt-5.6-sol',
+                },
+                sessionModelsV1: {
+                    v: 1,
+                    provider: 'codex',
+                    updatedAt: 1,
+                    currentModelId: 'gpt-5.6-luna',
+                    availableModels: [
+                        { id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' },
+                        { id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' },
+                    ],
+                },
+            } as any,
+        });
+
+        expect(model.title).toBe('GPT-5.6-Sol Explorer Agent');
     });
 
     it('renders SubAgentRun with Sub-agent title and compacted subtitle', () => {
@@ -84,17 +136,33 @@ describe('resolveToolHeaderTextPresentation (real known tools)', () => {
         expect(model.subtitle).toBe('Timed out after 120000ms');
     });
 
-    it('renders SubAgentRun with intent/backend context while running before transcript content arrives', () => {
+    it('labels a managed execution run with its requested model and intent', () => {
         const tool = makeToolCall({
             name: 'SubAgentRun',
             state: 'running',
-            input: { intent: 'review', backendId: 'codex' },
+            input: {
+                intent: 'review',
+                backendTarget: { kind: 'builtInAgent', agentId: 'codex' },
+                requestedConfiguration: { modelId: 'gpt-5.6-sol' },
+            },
             description: null,
             result: null,
         });
-        const model = resolveToolHeaderTextPresentation({ tool, metadata: null });
-        expect(model.title).toBe('Subagent');
-        expect(model.subtitle).toBe('review · codex');
+        const model = resolveToolHeaderTextPresentation({
+            tool,
+            metadata: {
+                flavor: 'codex',
+                sessionModelsV1: {
+                    v: 1,
+                    provider: 'codex',
+                    updatedAt: 1,
+                    currentModelId: 'gpt-5.6-sol',
+                    availableModels: [{ id: 'gpt-5.6-sol', name: 'GPT-5.6-Sol' }],
+                },
+            } as any,
+        });
+        expect(model.title).toBe('GPT-5.6-Sol Review Agent');
+        expect(model.subtitle).toBe('review');
     });
 
     it('normalizes TaskCreate to SubAgent for rendering', () => {
@@ -166,8 +234,18 @@ describe('resolveToolHeaderTextPresentation (real known tools)', () => {
         expect(model.subtitle).toBe('task_1');
     });
 
-    it('capitalizes simple lowercase tool names (skill)', () => {
-        const tool = makeToolCall({ name: 'skill', input: {} });
+    it('shows the invoked Claude skill in the title before a result arrives', () => {
+        const tool = makeToolCall({
+            name: 'Skill',
+            state: 'running',
+            input: { skill: ' claude-conversations ', args: 'search recent sessions' },
+        });
+        const model = resolveToolHeaderTextPresentation({ tool, metadata: null });
+        expect(model.title).toBe('Skill: claude-conversations');
+    });
+
+    it.each([{}, { skill: ' ' }, { skill: 42 }])('keeps the generic Skill title for unusable input %j', (input) => {
+        const tool = makeToolCall({ name: 'skill', input });
         const model = resolveToolHeaderTextPresentation({ tool, metadata: null });
         expect(model.title).toBe('Skill');
     });

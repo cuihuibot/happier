@@ -1,5 +1,6 @@
 import { TokenStorage } from '@/auth/storage/tokenStorage';
 import { createEncryptionFromAuthCredentials } from '@/auth/encryption/createEncryptionFromAuthCredentials';
+import { resolveAuthCredentialsScopeKey } from '@/auth/storage/resolveAuthCredentialsScopeKey';
 import {
   areServerProfileIdentifiersEquivalent,
   getServerProfileById,
@@ -9,6 +10,7 @@ import { getActiveServerSnapshot } from '@/sync/domains/server/serverRuntime';
 import { parseToken } from '@/utils/auth/parseToken';
 
 import type { ScopedRpcSessionEncryptionContext } from './serverScopedRpcTypes';
+import { DEFAULT_SERVER_SCOPED_RPC_TIMEOUT_MS } from './serverScopedRpcTypes';
 
 function normalizeId(raw: unknown): string {
   return String(raw ?? '').trim();
@@ -23,6 +25,7 @@ export type ResolvedServerSessionRpcContext =
       targetServerUrl: string;
       targetAccountId: string;
       token: string;
+      credentialScopeKey: string;
       encryption: ScopedRpcSessionEncryptionContext;
     }>;
 
@@ -44,6 +47,7 @@ async function buildScopedContext(params: Readonly<{
     targetServerUrl: params.serverUrl,
     targetAccountId: parseToken(credentials.token),
     token: credentials.token,
+    credentialScopeKey: resolveAuthCredentialsScopeKey(credentials),
     encryption,
   };
 }
@@ -54,7 +58,7 @@ export async function resolveServerScopedSessionContext(params: Readonly<{
   preferScoped?: boolean;
 }>): Promise<ResolvedServerSessionRpcContext> {
   const targetServerId = normalizeId(params.serverId);
-  const timeoutMs = typeof params.timeoutMs === 'number' && params.timeoutMs > 0 ? params.timeoutMs : 30_000;
+  const timeoutMs = typeof params.timeoutMs === 'number' && params.timeoutMs > 0 ? params.timeoutMs : DEFAULT_SERVER_SCOPED_RPC_TIMEOUT_MS;
   const activeSnapshot = getActiveServerSnapshot();
 
   const activeServerId = normalizeId(activeSnapshot.serverId);

@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import * as tar from 'tar';
+import { fetchGitHubLatestRelease } from '@happier-dev/release-runtime';
 import { ensureManagedPnpmCommand, managedPnpmBinPath, managedPnpmInstallDir } from './managedPnpm.js';
 
 function crc32(value: Buffer): number {
@@ -191,6 +195,74 @@ describe('managedPnpm bootstrap race protection', () => {
     expect(results.every(r => r === binPath)).toBe(true);
   });
 
+  it('preserves genuine bootstrap failures instead of silently choosing pnpm on PATH', async () => {
+    const failure = new Error('release service unavailable');
+    await expect(ensureManagedPnpmCommand(testEnv, {
+      fetchGitHubLatestRelease: async () => { throw failure; },
+    })).rejects.toBe(failure);
+    expect(existsSync(join(managedPnpmInstallDir(testEnv), '.lock', 'bootstrap.lock'))).toBe(false);
+  });
+
+  it('does not start bootstrap when the caller already cancelled', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled bootstrap');
+    controller.abort(reason);
+    await expect(ensureManagedPnpmCommand(testEnv, createManagedPnpmBoundaryDeps(), {
+      signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(existsSync(managedPnpmBinPath(testEnv))).toBe(false);
+    expect(existsSync(join(managedPnpmInstallDir(testEnv), '.lock', 'bootstrap.lock'))).toBe(false);
+  });
+
+  it('cancels a stalled bootstrap body, cleans owned state, and allows the next install', async () => {
+    const controller = new AbortController();
+    const reason = new Error('user stopped download');
+    const fixturePath = join(testHomeDir, currentPnpmReleaseAssetName());
+    await writeCurrentPnpmReleaseAsset(fixturePath);
+    const archive = await readFile(fixturePath);
+    let serveCompleteArchive = false;
+    const server = createServer((req, res) => {
+      if (req.url === '/latest') {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Expected TCP listener');
+        res.end(JSON.stringify({ tag_name: 'v11.0.0', assets: [{
+          name: currentPnpmReleaseAssetName(), browser_download_url: `http://127.0.0.1:${address.port}/asset`,
+          digest: `sha256:${createHash('sha256').update(archive).digest('hex')}`,
+        }] }));
+        return;
+      }
+      res.writeHead(200, { 'content-length': archive.length });
+      if (serveCompleteArchive) res.end(archive);
+      else res.write(archive.subarray(0, 10));
+    });
+    try {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected TCP listener');
+      const deps = {
+        fetchGitHubLatestRelease: (params: Parameters<typeof fetchGitHubLatestRelease>[0]) => fetchGitHubLatestRelease({
+          ...params,
+          fetchImpl: (_url, init) => fetch(`http://127.0.0.1:${address.port}/latest`, init),
+        }),
+      };
+      await expect(ensureManagedPnpmCommand(testEnv, deps, {
+        signal: controller.signal,
+        onProgress: (event) => {
+          if (event.phase === 'downloading' && (event.bytesDone ?? 0) > 0) controller.abort(reason);
+        },
+      })).rejects.toBe(reason);
+      const installDir = managedPnpmInstallDir(testEnv);
+      expect(existsSync(join(installDir, '.lock', 'bootstrap.lock'))).toBe(false);
+      expect(existsSync(join(installDir, 'next'))).toBe(false);
+      expect(await readdir(join(installDir, '.tmp'))).toEqual([]);
+      serveCompleteArchive = true;
+      await expect(ensureManagedPnpmCommand(testEnv, deps)).resolves.toBe(managedPnpmBinPath(testEnv));
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('should recover from a stale bootstrap lock left by a crashed bootstrap', async () => {
     const lockPath = join(managedPnpmInstallDir(testEnv), '.lock', 'bootstrap.lock');
     await mkdir(join(managedPnpmInstallDir(testEnv), '.lock'), { recursive: true });
@@ -212,6 +284,37 @@ describe('managedPnpm bootstrap race protection', () => {
     await expect(readFile(join(dirname(managedPnpmBinPath(testEnv)), 'dist', 'index.js'), 'utf8')).resolves.toBe('managed-pnpm-support');
   });
 
+  it.skipIf(process.platform === 'win32')('extracts a POSIX pnpm archive whose support files are stored as hardlinks', async () => {
+    // pnpm's published Linux tarball (v12.18.0) stores 19 identical files as hardlinks,
+    // including dist/node_modules/*/dist/{esm,commonjs}/package.json module-type markers.
+    const entry = (path: string, contents: string | null, linkpath?: string): Buffer[] => {
+      const body = Buffer.from(contents ?? '', 'utf8');
+      const header = new tar.Header({
+        path, mode: 0o755, size: body.length, mtime: new Date(0),
+        type: linkpath ? 'Link' : 'File', ...(linkpath ? { linkpath } : {}),
+      });
+      header.encode();
+      return [header.block!, body, Buffer.alloc((512 - (body.length % 512)) % 512)];
+    };
+
+    const command = await ensureManagedPnpmCommand(testEnv, {
+      ...createManagedPnpmBoundaryDeps(),
+      downloadGitHubReleaseAsset: async ({ destinationPath }: Readonly<{ destinationPath: string }>) => {
+        await mkdir(dirname(destinationPath), { recursive: true });
+        await writeFile(destinationPath, gzipSync(Buffer.concat([
+          ...entry('pnpm', 'managed-pnpm-extracted'),
+          ...entry('dist/node_modules/fs-minipass/dist/esm/package.json', '{"type":"module"}'),
+          ...entry('dist/node_modules/tar/dist/esm/package.json', null, 'dist/node_modules/fs-minipass/dist/esm/package.json'),
+          Buffer.alloc(1024),
+        ])));
+      },
+    });
+
+    expect(command).toBe(managedPnpmBinPath(testEnv));
+    await expect(readFile(join(dirname(managedPnpmBinPath(testEnv)), 'dist', 'node_modules', 'tar', 'dist', 'esm', 'package.json'), 'utf8'))
+      .resolves.toBe('{"type":"module"}');
+  });
+
   it('extracts Windows zip assets in-process without requiring tar', async () => {
     if (!originalPlatformDescriptor) {
       throw new Error('Expected process.platform to be configurable for this test');
@@ -227,15 +330,13 @@ describe('managedPnpm bootstrap race protection', () => {
 
   it('fails closed and removes staging state when the downloaded archive is corrupt', async () => {
     const deps = createManagedPnpmBoundaryDeps();
-    const command = await ensureManagedPnpmCommand(testEnv, {
+    await expect(ensureManagedPnpmCommand(testEnv, {
       ...deps,
       downloadGitHubReleaseAsset: async ({ destinationPath }) => {
         await mkdir(dirname(destinationPath), { recursive: true });
         await writeFile(destinationPath, 'not a valid archive', 'utf8');
       },
-    });
-
-    expect(command).toBeNull();
+    })).rejects.toThrow();
     expect(existsSync(join(managedPnpmInstallDir(testEnv), 'next'))).toBe(false);
     expect(existsSync(managedPnpmBinPath(testEnv))).toBe(false);
     expect(existsSync(join(managedPnpmInstallDir(testEnv), '.lock', 'bootstrap.lock'))).toBe(false);
@@ -243,14 +344,12 @@ describe('managedPnpm bootstrap race protection', () => {
 
   it('does not promote an archive with a renamed binary root and removes staging state', async () => {
     const deps = createManagedPnpmBoundaryDeps();
-    const command = await ensureManagedPnpmCommand(testEnv, {
+    await expect(ensureManagedPnpmCommand(testEnv, {
       ...deps,
       downloadGitHubReleaseAsset: async ({ destinationPath }) => {
         await writeCurrentPnpmReleaseAsset(destinationPath, 'renamed-pnpm');
       },
-    });
-
-    expect(command).toBeNull();
+    })).rejects.toThrow();
     expect(existsSync(join(managedPnpmInstallDir(testEnv), 'next'))).toBe(false);
     expect(existsSync(managedPnpmBinPath(testEnv))).toBe(false);
     expect(existsSync(join(managedPnpmInstallDir(testEnv), '.lock', 'bootstrap.lock'))).toBe(false);
@@ -262,7 +361,7 @@ describe('managedPnpm bootstrap race protection', () => {
     await chmod(outsideBinaryPath, 0o644);
 
     const deps = createManagedPnpmBoundaryDeps();
-    const command = await ensureManagedPnpmCommand(testEnv, {
+    await expect(ensureManagedPnpmCommand(testEnv, {
       ...deps,
       downloadGitHubReleaseAsset: async ({ destinationPath }) => {
         const payloadDir = `${destinationPath}.payload`;
@@ -278,16 +377,14 @@ describe('managedPnpm bootstrap race protection', () => {
           await rm(payloadDir, { recursive: true, force: true });
         }
       },
-    });
-
-    expect(command).toBeNull();
+    })).rejects.toThrow();
     expect(existsSync(managedPnpmBinPath(testEnv))).toBe(false);
     expect((await stat(outsideBinaryPath)).mode & 0o777).toBe(0o644);
   });
 
   it.skipIf(process.platform === 'win32')('does not promote a contained symlink as the managed pnpm executable', async () => {
     const deps = createManagedPnpmBoundaryDeps();
-    const command = await ensureManagedPnpmCommand(testEnv, {
+    await expect(ensureManagedPnpmCommand(testEnv, {
       ...deps,
       downloadGitHubReleaseAsset: async ({ destinationPath }) => {
         const payloadDir = `${destinationPath}.payload`;
@@ -303,9 +400,7 @@ describe('managedPnpm bootstrap race protection', () => {
           await rm(payloadDir, { recursive: true, force: true });
         }
       },
-    });
-
-    expect(command).toBeNull();
+    })).rejects.toThrow();
     expect(existsSync(managedPnpmBinPath(testEnv))).toBe(false);
   });
 

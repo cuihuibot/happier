@@ -4,6 +4,8 @@ import type { TranslationKeyNoParams } from '@/text';
 
 type Translate = (key: TranslationKeyNoParams) => string;
 
+export type SettingsStackScope = 'settings' | 'prompts';
+
 export type SettingsStackScreenDefinition = Readonly<{
     name: string;
     options: NativeStackNavigationOptions;
@@ -14,6 +16,8 @@ type SettingsRouteChromeDefinition = Readonly<{
     titleKey?: TranslationKeyNoParams;
     headerBackTitleKey?: TranslationKeyNoParams;
     headerShown?: boolean;
+    /** The page draws its own large title, so the header keeps only the way back. */
+    blankHeaderTitle?: true;
 }>;
 
 const SETTINGS_ROUTE_CHROME_DEFINITIONS: readonly SettingsRouteChromeDefinition[] = [
@@ -25,15 +29,18 @@ const SETTINGS_ROUTE_CHROME_DEFINITIONS: readonly SettingsRouteChromeDefinition[
     { name: 'actions/[actionId]', titleKey: 'common.actions' },
     { name: 'add-phone', titleKey: 'settings.addYourPhone' },
     { name: 'appearance', titleKey: 'settings.appearance' },
+    { name: 'appearance/app-icon', titleKey: 'settingsAppearance.appIcon.title' },
     { name: 'appearance/themes', titleKey: 'settingsAppearance.themeProfiles.title' },
     { name: 'appearance/themes/[profileId]', titleKey: 'settingsAppearance.themeProfiles.editorTitle' },
     { name: 'appearance/themes/import', titleKey: 'settingsAppearance.themeProfiles.importProfile' },
     { name: 'appearance/themes/export', titleKey: 'settingsAppearance.themeProfiles.exportProfile' },
     { name: 'attachments', titleKey: 'settings.attachments' },
     { name: 'connect/claude', headerShown: false },
+    { name: 'credits', titleKey: 'planSurface.creditsTitle' },
     { name: 'connected-services/index', titleKey: 'settings.connectedServices' },
     { name: 'connected-services/[serviceId]', titleKey: 'connectedServices.fallbackName' },
     { name: 'connected-services/group', titleKey: 'connectedServices.detail.groupDetail.routeTitle' },
+    { name: 'connected-services/import', titleKey: 'connectedServices.importAccounts.title' },
     { name: 'connected-services/oauth', titleKey: 'connectedServices.detail.addOauthProfileTitle' },
     { name: 'connected-services/profile', titleKey: 'connectedServices.profile.profileId' },
     { name: 'connected-services/provider-state-sharing', titleKey: 'connectedServices.providerStateSharing.title' },
@@ -50,6 +57,8 @@ const SETTINGS_ROUTE_CHROME_DEFINITIONS: readonly SettingsRouteChromeDefinition[
     { name: 'notifications', titleKey: 'settings.notifications' },
     { name: 'notifications/push', titleKey: 'settingsNotifications.push.troubleshootTitle' },
     { name: 'pets', titleKey: 'settingsPets.title' },
+    // The page draws its own title, which follows the server's bits (Plans & Supporter / Support Happier).
+    { name: 'plan', blankHeaderTitle: true },
     { name: 'profiles', titleKey: 'settingsFeatures.profiles' },
     { name: 'prompts/assets', titleKey: 'promptLibrary.externalAssets' },
     { name: 'prompts/docs/[id]', titleKey: 'promptLibrary.editPrompt' },
@@ -84,6 +93,7 @@ const SETTINGS_ROUTE_CHROME_DEFINITIONS: readonly SettingsRouteChromeDefinition[
     { name: 'session', titleKey: 'settings.sessions' },
     { name: 'session/composer', titleKey: 'settingsSession.composer.title' },
     { name: 'session/handoff', titleKey: 'settingsSession.handoff.title' },
+    { name: 'session/local-history', titleKey: 'settingsSession.localHistory.title' },
     { name: 'session/new-session-wizard', titleKey: 'settingsSession.sessionCreation.wizardDispositionTitle' },
     { name: 'session/permissions', titleKey: 'settingsSession.permissions.title' },
     { name: 'session/provider-limits', titleKey: 'settingsSession.providerLimits.title' },
@@ -96,17 +106,30 @@ const SETTINGS_ROUTE_CHROME_DEFINITIONS: readonly SettingsRouteChromeDefinition[
     { name: 'sub-agent', titleKey: 'subAgentGuidance.settings.groupTitle' },
     { name: 'system-status', titleKey: 'settings.systemStatus' },
     { name: 'usage', titleKey: 'settings.usage' },
+    { name: 'updates', titleKey: 'updates.title' },
     { name: 'voice', titleKey: 'settings.voiceAssistant' },
 ] as const;
 
-export function getSettingsStackScreenDefinitions(t: Translate): readonly SettingsStackScreenDefinition[] {
-    return SETTINGS_ROUTE_CHROME_DEFINITIONS.map((definition) => {
+export function getSettingsStackScreenDefinitions(
+    t: Translate,
+    scope: SettingsStackScope = 'settings',
+): readonly SettingsStackScreenDefinition[] {
+    const definitions: readonly SettingsRouteChromeDefinition[] = scope === 'prompts'
+        ? SETTINGS_ROUTE_CHROME_DEFINITIONS.filter((definition) => definition.name.startsWith('prompts/'))
+            .map((definition) => ({ ...definition, name: definition.name.slice('prompts/'.length) }))
+        : [
+            ...SETTINGS_ROUTE_CHROME_DEFINITIONS.filter((definition) => !definition.name.startsWith('prompts/')),
+            { name: 'prompts', headerShown: false },
+        ];
+    return definitions.map((definition) => {
         const options: NativeStackNavigationOptions = {
             headerShown: definition.headerShown ?? true,
             headerBackTitle: t(definition.headerBackTitleKey ?? 'common.back'),
         };
         if (definition.titleKey) {
             options.headerTitle = t(definition.titleKey);
+        } else if (definition.blankHeaderTitle) {
+            options.headerTitle = '';
         }
         return {
             name: definition.name,

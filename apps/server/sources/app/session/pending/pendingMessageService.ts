@@ -1,6 +1,8 @@
+import { normalizeSessionMessageContentForStorage } from "@/app/session/normalizeSessionMessageContentForStorage";
 import type { SessionParticipantCursor } from "@/app/session/changeTracking/markSessionParticipantsChanged";
 import { applyPendingSessionStateChange } from "@/app/session/pending/applyPendingSessionStateChange";
 import { markPendingStateChangedParticipants } from "@/app/session/pending/markPendingStateChangedParticipants";
+import { markPendingDeliveryRowBlocked } from "@/app/session/pending/markPendingDeliveryRowBlocked";
 import { reconcileSessionPendingQueueStateInTx } from "@/app/session/pending/reconcileSessionPendingQueueState";
 import { mapPendingMessageRow } from "@/app/session/pending/mapPendingMessageRow";
 import {
@@ -23,9 +25,12 @@ import {
     normalizePendingDeliveryBlockedReason,
     normalizePendingDeliveryStatusV1,
     pendingDeliveryStatusV1ToPersistedFields,
+    PendingProviderActionSchema,
     PendingRequestedActionV1Schema,
     readPendingLocalId,
     SessionMessageDeliveryResolutionV1Schema,
+    type AcceptedPendingSettlementRequestV2,
+    type PendingProviderAction,
     type PendingRequestedActionV1,
     type PendingDeliveryBlockedReason,
     type SessionStoredContentKind,
@@ -55,6 +60,7 @@ import {
     armPendingActivationAuthorizationInTx,
     markPendingActivationAuthorizationFailedInTx,
     reconcilePendingActivationAuthorizationForRemovedRequestInTx,
+    shouldArmPendingActivationAuthorization,
 } from "@/app/session/pending/pendingActivationAuthorization";
 import type { PendingActivationFailureCodeV1 } from "@happier-dev/protocol";
 
@@ -118,7 +124,7 @@ function readPrismaErrorCode(error: unknown): string | null {
 }
 
 type PendingOperationErrorContext = Readonly<{
-    operation: "delete" | "provider-acceptance";
+    operation: "enqueue" | "delete" | "provider-acceptance";
     sessionId: string;
     localId: string;
     diagnosticCorrelationId?: string;
@@ -299,7 +305,8 @@ export type EnqueuePendingMessageResult =
         badgeAttentionChanged: false;
         participantCursors: [];
       }
-    | { ok: false; error: "session-not-found" | "forbidden" | "invalid-params" | "requested-action-conflict" | "internal"; code?: EncryptionPolicyRejectionCode };
+    | { ok: false; error: "session-not-found" | "forbidden" | "invalid-params" | "requested-action-conflict" | "internal"; code?: EncryptionPolicyRejectionCode }
+    | { ok: false; error: "transaction-unavailable"; retryAfterMs: number; correlationId?: string };
 
 export async function enqueuePendingMessage(params: {
     actorUserId: string;
@@ -309,6 +316,9 @@ export async function enqueuePendingMessage(params: {
     deliveryMode?: "external_handoff";
     admissionMode?: "continuation_if_no_queued_user_input";
     requestedAction: PendingRequestedActionV1;
+    /** Arm the Session's existing one-shot activation authorization without changing row delivery priority. */
+    resumeWhenAvailable?: true;
+    diagnosticCorrelationId?: string;
 } & (
     | Readonly<{ ciphertext: string; content?: never }>
     | Readonly<{ content: PrismaJson.SessionPendingMessageContent; ciphertext?: never }>
@@ -323,17 +333,19 @@ export async function enqueuePendingMessage(params: {
         ? params.admissionMode
         : null;
     const ciphertext = "ciphertext" in params && typeof params.ciphertext === "string" ? params.ciphertext : "";
-    const content =
+    const rawContent =
         "content" in params ? params.content : ciphertext ? ({ t: "encrypted", c: ciphertext } satisfies PrismaJson.SessionPendingMessageContent) : null;
     const requestedActionResult = PendingRequestedActionV1Schema.safeParse(params.requestedAction);
     if (!requestedActionResult.success) return { ok: false, error: "invalid-params" };
     const requestedAction = requestedActionResult.data;
 
-    if (!actorUserId || !sessionId || !localId || !content || deliveryMode === null || admissionMode === null) {
+    if (!actorUserId || !sessionId || !localId || !rawContent || deliveryMode === null || admissionMode === null) {
         return { ok: false, error: "invalid-params" };
     }
-    if (content.t === "encrypted" && (!content.c || typeof content.c !== "string")) return { ok: false, error: "invalid-params" };
-    if (content.t === "plain" && !("v" in content)) return { ok: false, error: "invalid-params" };
+    if (rawContent.t === "encrypted" && (!rawContent.c || typeof rawContent.c !== "string")) return { ok: false, error: "invalid-params" };
+    if (rawContent.t === "plain" && !("v" in rawContent)) return { ok: false, error: "invalid-params" };
+    const content = normalizeSessionMessageContentForStorage(rawContent);
+    if (!content) return { ok: false, error: "invalid-params" };
     // A Pending row materializes into a transcript row under its own localId,
     // so every Pending ingress is a generic client-facing message ingress. The
     // reserved Agent-transition divider namespace is refused HERE, at the
@@ -574,8 +586,16 @@ export async function enqueuePendingMessage(params: {
                 },
             });
 
-            const activationTarget = requestedAction.kind === "send_now"
-                ? await armPendingActivationAuthorizationInTx({ tx, sessionId, requestId: localId })
+            const activationTarget = shouldArmPendingActivationAuthorization({
+                requestedAction,
+                resumeWhenAvailable: params.resumeWhenAvailable,
+            })
+                ? await armPendingActivationAuthorizationInTx({
+                    tx,
+                    sessionId,
+                    requestId: localId,
+                    ...(params.resumeWhenAvailable === true ? { resumeWhenAvailable: true as const } : {}),
+                })
                 : undefined;
             const { pendingCount, pendingBlockedCount, pendingVersion, participantCursors, badgeAttentionChanged } = await applyPendingSessionStateChange({
                 tx,
@@ -598,7 +618,30 @@ export async function enqueuePendingMessage(params: {
                 ...(activationTarget ? { activationTarget } : {}),
             };
         });
-    } catch {
+    } catch (error) {
+        if (isTransactionAcquisitionUnavailableError(error)) {
+            const underlyingError = error.cause;
+            reportPendingOperationError({
+                operation: "enqueue",
+                sessionId,
+                localId,
+                diagnosticCorrelationId: params.diagnosticCorrelationId,
+                error: underlyingError,
+            }, "pending delivery transaction acquisition failed");
+            return {
+                ok: false,
+                error: "transaction-unavailable",
+                retryAfterMs: 1_000,
+                ...(params.diagnosticCorrelationId ? { correlationId: params.diagnosticCorrelationId } : {}),
+            };
+        }
+        reportPendingOperationError({
+            operation: "enqueue",
+            sessionId,
+            localId,
+            diagnosticCorrelationId: params.diagnosticCorrelationId,
+            error,
+        }, "pending delivery operation failed");
         return { ok: false, error: "internal" };
     }
 }
@@ -620,12 +663,14 @@ export async function updatePendingMessage(params: {
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
     const localId = readPendingLocalId(params.localId) ?? "";
     const ciphertext = "ciphertext" in params && typeof params.ciphertext === "string" ? params.ciphertext : "";
-    const content =
+    const rawContent =
         "content" in params ? params.content : ciphertext ? ({ t: "encrypted", c: ciphertext } satisfies PrismaJson.SessionPendingMessageContent) : null;
 
-    if (!actorUserId || !sessionId || !localId || !content) return { ok: false, error: "invalid-params" };
-    if (content.t === "encrypted" && (!content.c || typeof content.c !== "string")) return { ok: false, error: "invalid-params" };
-    if (content.t === "plain" && !("v" in content)) return { ok: false, error: "invalid-params" };
+    if (!actorUserId || !sessionId || !localId || !rawContent) return { ok: false, error: "invalid-params" };
+    if (rawContent.t === "encrypted" && (!rawContent.c || typeof rawContent.c !== "string")) return { ok: false, error: "invalid-params" };
+    if (rawContent.t === "plain" && !("v" in rawContent)) return { ok: false, error: "invalid-params" };
+    const content = normalizeSessionMessageContentForStorage(rawContent);
+    if (!content) return { ok: false, error: "invalid-params" };
 
     const access = await resolveSessionPendingEditAccess(actorUserId, sessionId);
     if (!access.ok) return { ok: false, error: access.error };
@@ -696,6 +741,8 @@ export async function updatePendingRequestedAction(params: {
     sessionId: string;
     localId: string;
     requestedAction: PendingRequestedActionV1;
+    /** Explicitly arm or clear the Session's one-shot activation authorization. */
+    resumeWhenAvailable?: boolean;
 }): Promise<UpdatePendingRequestedActionResult> {
     const actorUserId = typeof params.actorUserId === "string" ? params.actorUserId : "";
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
@@ -761,12 +808,24 @@ export async function updatePendingRequestedAction(params: {
                 if (updated.count === 0) {
                     return { ok: false, error: "action-conflict" } as const;
                 }
+                const activationTarget = shouldArmPendingActivationAuthorization({
+                    requestedAction: requestedActionResult.data,
+                    resumeWhenAvailable: params.resumeWhenAvailable,
+                })
+                    ? await armPendingActivationAuthorizationInTx({
+                        tx,
+                        sessionId,
+                        requestId: localId,
+                        ...(params.resumeWhenAvailable === true ? { resumeWhenAvailable: true as const } : {}),
+                    })
+                    : await reconcilePendingActivationAuthorizationForRemovedRequestInTx({ tx, sessionId, requestId: localId });
                 const state = await applyPendingSessionStateChange({
                     tx,
                     sessionId,
                     pendingBlockedCountDelta: -1,
+                    activationTarget,
                 });
-                return { ok: true, didUpdate: true, ...state } as const;
+                return { ok: true, didUpdate: true, ...(activationTarget ? { activationTarget } : {}), ...state } as const;
             }
 
             // Lifecycle fencing is authoritative even for a same-action retry. Once provider
@@ -788,7 +847,11 @@ export async function updatePendingRequestedAction(params: {
                 if (retained === 0) {
                     return { ok: false, error: "action-conflict" } as const;
                 }
-                if (requestedActionResult.data.kind !== "send_now") {
+                const shouldArmActivation = shouldArmPendingActivationAuthorization({
+                    requestedAction: requestedActionResult.data,
+                    resumeWhenAvailable: params.resumeWhenAvailable,
+                });
+                if (!shouldArmActivation && params.resumeWhenAvailable !== false) {
                     const session = await reconcileSessionPendingQueueStateInTx(tx, sessionId);
                     const participantCursors = session.didRepair
                         ? await markPendingStateChangedParticipants({
@@ -810,11 +873,18 @@ export async function updatePendingRequestedAction(params: {
                     } as const;
                 }
                 // Preserve the existing idempotent-retry repair contract before the
-                // explicit send_now retry refreshes durable activation authorization.
+                // explicit retry refreshes or clears durable activation authorization.
                 await reconcileSessionPendingQueueStateInTx(tx, sessionId);
-                const activationTarget = await armPendingActivationAuthorizationInTx({ tx, sessionId, requestId: localId });
+                const activationTarget = shouldArmActivation
+                    ? await armPendingActivationAuthorizationInTx({
+                        tx,
+                        sessionId,
+                        requestId: localId,
+                        ...(params.resumeWhenAvailable === true ? { resumeWhenAvailable: true as const } : {}),
+                    })
+                    : await reconcilePendingActivationAuthorizationForRemovedRequestInTx({ tx, sessionId, requestId: localId });
                 const state = await applyPendingSessionStateChange({ tx, sessionId, activationTarget });
-                return { ok: true, didUpdate: true, activationTarget, ...state } as const;
+                return { ok: true, didUpdate: true, ...(activationTarget ? { activationTarget } : {}), ...state } as const;
             }
 
             const updated = await tx.sessionPendingMessage.updateMany({
@@ -833,8 +903,16 @@ export async function updatePendingRequestedAction(params: {
             if (updated.count === 0) {
                 return { ok: false, error: "action-conflict" } as const;
             }
-            const activationTarget = requestedActionResult.data.kind === "send_now"
-                ? await armPendingActivationAuthorizationInTx({ tx, sessionId, requestId: localId })
+            const activationTarget = shouldArmPendingActivationAuthorization({
+                requestedAction: requestedActionResult.data,
+                resumeWhenAvailable: params.resumeWhenAvailable,
+            })
+                ? await armPendingActivationAuthorizationInTx({
+                    tx,
+                    sessionId,
+                    requestId: localId,
+                    ...(params.resumeWhenAvailable === true ? { resumeWhenAvailable: true as const } : {}),
+                })
                 : await reconcilePendingActivationAuthorizationForRemovedRequestInTx({ tx, sessionId, requestId: localId });
             const state = await applyPendingSessionStateChange({ tx, sessionId, activationTarget });
             return { ok: true, didUpdate: true, ...(activationTarget ? { activationTarget } : {}), ...state } as const;
@@ -1020,45 +1098,38 @@ type PendingDeliveryResolutionInput = Readonly<{
     position: number;
 }>;
 
-type PendingDeliveryBlockRowInput = Readonly<{
-    localId: string;
-    status: string;
-    deliveryState: string | null;
-    deliveryBlockedReason?: string | null;
-    discardedReason?: string | null;
-}>;
-
-async function markPendingDeliveryRowsBlocked(
+async function retirePendingDelivery(
     tx: PendingServiceTx,
     params: Readonly<{
         sessionId: string;
-        rows: readonly PendingDeliveryBlockRowInput[];
-        reason: PendingDeliveryBlockedReason;
+        localId: string;
+        existing: Pick<PendingDeliveryResolutionInput, "status" | "deliveryState">;
+        providerClaim?: PendingProviderAction;
     }>,
-): Promise<Readonly<{ updatedCount: number; pendingBlockedCountDelta: number }>> {
-    const target = { status: "blocked", reason: params.reason } as const;
-    const rows = params.rows.filter((row) =>
-        readPendingLocalId(row.localId) !== null &&
-        isPendingDeliveryStatusTransitionAllowedV1(normalizePendingDeliveryStatusV1(row), target)
-    );
-    const localIds = [...new Set(rows.map((row) => row.localId))];
-    if (localIds.length === 0) return { updatedCount: 0, pendingBlockedCountDelta: 0 };
-
-    const pendingBlockedCountDelta = rows.filter((row) => normalizePendingDeliveryStatusV1(row).status !== "blocked").length;
-    const persisted = pendingDeliveryStatusV1ToPersistedFields(target);
-    const updated = await tx.sessionPendingMessage.updateMany({
+) {
+    const { sessionId, localId, existing, providerClaim } = params;
+    await tx.sessionPendingMessage.delete({
         where: {
-            sessionId: params.sessionId,
-            localId: { in: localIds },
-            status: "queued",
+            sessionId_localId: { sessionId, localId },
+            ...(providerClaim ? {
+                status: "queued" as const,
+                deliveryState: existing.deliveryState,
+                providerAction: providerClaim,
+            } : {}),
         },
-        data: { deliveryState: persisted.deliveryState, deliveryBlockedReason: persisted.deliveryBlockedReason },
     });
-
-    return {
-        updatedCount: updated.count,
-        pendingBlockedCountDelta,
-    };
+    const activationTarget = await reconcilePendingActivationAuthorizationForRemovedRequestInTx({
+        tx,
+        sessionId,
+        requestId: localId,
+    });
+    return await applyPendingSessionStateChange({
+        tx,
+        sessionId,
+        pendingCountDelta: existing.status === "queued" ? -1 : 0,
+        pendingBlockedCountDelta: existing.status === "queued" && existing.deliveryState === "blocked" ? -1 : 0,
+        activationTarget,
+    });
 }
 
 async function commitResolvedPendingDelivery(
@@ -1127,21 +1198,21 @@ async function commitResolvedPendingDelivery(
         messageRole,
     });
     if (!committed.ok) {
-        const blocked = await markPendingDeliveryRowsBlocked(tx, {
+        const pendingBlockedCountDelta = await markPendingDeliveryRowBlocked(tx, {
             sessionId: params.sessionId,
-            rows: [{
+            row: {
                 localId: params.localId,
                 status: params.existing.status,
                 deliveryState: params.existing.deliveryState,
                 deliveryBlockedReason: params.existing.deliveryBlockedReason,
                 discardedReason: params.existing.discardedReason,
-            }],
+            },
             reason: "unknown",
         });
         const { pendingVersion, pendingCount, pendingBlockedCount, participantCursors, badgeAttentionChanged } = await applyPendingSessionStateChange({
             tx,
             sessionId: params.sessionId,
-            pendingBlockedCountDelta: blocked.pendingBlockedCountDelta,
+            pendingBlockedCountDelta: pendingBlockedCountDelta ?? 0,
         });
         return {
             ok: false,
@@ -1178,23 +1249,7 @@ async function commitResolvedPendingDelivery(
         })
         : undefined;
 
-    await tx.sessionPendingMessage.delete({
-        where: { sessionId_localId: { sessionId: params.sessionId, localId: params.localId } },
-    });
-
-    const activationTarget = await reconcilePendingActivationAuthorizationForRemovedRequestInTx({
-        tx,
-        sessionId: params.sessionId,
-        requestId: params.localId,
-    });
-
-    const { pendingVersion, pendingCount, pendingBlockedCount, participantCursors, badgeAttentionChanged } = await applyPendingSessionStateChange({
-        tx,
-        sessionId: params.sessionId,
-        pendingCountDelta: params.existing.status === "queued" ? -1 : 0,
-        pendingBlockedCountDelta: params.existing.status === "queued" && params.existing.deliveryState === "blocked" ? -1 : 0,
-        activationTarget,
-    });
+    const state = await retirePendingDelivery(tx, params);
     const participantCursorsMessage = committed.didWrite || committed.didUpdate
         ? await markSessionParticipantsChanged({
             tx,
@@ -1204,13 +1259,9 @@ async function commitResolvedPendingDelivery(
         : [];
     return {
         ok: true,
-        pendingVersion,
-        pendingCount,
-        pendingBlockedCount,
-        participantCursors,
-        participantCursorsPending: participantCursors,
+        ...state,
+        participantCursorsPending: state.participantCursors,
         participantCursorsMessage,
-        badgeAttentionChanged,
         didWrite: committed.didWrite,
         didUpdate: committed.didUpdate,
         message: committedMessage,
@@ -1223,6 +1274,7 @@ export async function resolveAcceptedPendingDelivery(params: {
     sessionId: string;
     localId: string;
     trustedPublisherFence: TrustedPendingPublisherFence;
+    outcome?: AcceptedPendingSettlementRequestV2["outcome"];
     diagnosticCorrelationId?: string;
 }): Promise<ResolveAcceptedPendingDeliveryResult> {
     const actorUserId = typeof params.actorUserId === "string" ? params.actorUserId : "";
@@ -1245,8 +1297,22 @@ export async function resolveAcceptedPendingDelivery(params: {
             }
             const existing = await tx.sessionPendingMessage.findUnique({
                 where: { sessionId_localId: { sessionId, localId } },
-                select: { status: true, deliveryState: true, deliveryBlockedReason: true, discardedReason: true, messageRole: true, content: true, requestedAction: true, position: true },
+                select: { status: true, deliveryState: true, deliveryBlockedReason: true, discardedReason: true, messageRole: true, content: true, requestedAction: true, position: true, providerAction: true },
             });
+
+            if (params.outcome === "handed_off") {
+                if (!existing) {
+                    return { ok: true, didResolve: false, ...(await readCurrentPendingMutationState(tx, sessionId)) } as const;
+                }
+                const providerClaim = PendingProviderActionSchema.safeParse(existing.providerAction);
+                if (!providerClaim.success || normalizePendingDeliveryStatusV1(existing).status !== "delivering") {
+                    return { ok: false, error: "not-materialized" } as const;
+                }
+                // Materialization already admitted this exact delivery claim, including an explicit
+                // action that can bypass a held predecessor. Pi publishes its own conversation.
+                const state = await retirePendingDelivery(tx, { sessionId, localId, existing, providerClaim: providerClaim.data });
+                return { ok: true, didResolve: true, ...state } as const;
+            }
 
             if (!existing) {
                 const committed = await tx.sessionMessage.findFirst({
@@ -1474,22 +1540,22 @@ export async function blockPendingDelivery(params: {
                 return { ok: true, ...(await readCurrentPendingMutationState(tx, sessionId)), didUpdate: false };
             }
 
-            const blocked = await markPendingDeliveryRowsBlocked(tx, {
+            const pendingBlockedCountDelta = await markPendingDeliveryRowBlocked(tx, {
                 sessionId,
-                rows: [{
+                row: {
                     localId,
                     status: existing.status,
                     deliveryState: existing.deliveryState,
                     deliveryBlockedReason: existing.deliveryBlockedReason,
                     discardedReason: existing.discardedReason,
-                }],
+                },
                 reason,
             });
 
             const { pendingVersion, pendingCount, pendingBlockedCount, participantCursors, badgeAttentionChanged } = await applyPendingSessionStateChange({
                 tx,
                 sessionId,
-                pendingBlockedCountDelta: blocked.pendingBlockedCountDelta,
+                pendingBlockedCountDelta: pendingBlockedCountDelta ?? 0,
             });
             return { ok: true, pendingVersion, pendingCount, pendingBlockedCount, participantCursors, badgeAttentionChanged, didUpdate: true };
         });

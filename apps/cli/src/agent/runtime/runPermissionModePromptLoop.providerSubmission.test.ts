@@ -7,6 +7,9 @@ import {
 } from '@/agent/runtime/permission/permissionModeQueuedPrompt';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import type { PermissionMode } from '@/api/types';
+import { ProviderEnforcedPermissionHandler } from '@/agent/permissions/ProviderEnforcedPermissionHandler';
+import { createApiSessionClientFixture } from '@/testkit/backends/sessionFixtures';
+import { createTestMetadata } from '@/testkit/backends/sessionMetadata';
 
 import { ProviderPromptSubmissionRejectedBeforeEffectError } from './providerPromptSubmission';
 import { runPermissionModePromptLoop } from './runPermissionModePromptLoop';
@@ -21,12 +24,68 @@ function createModeQueue() {
 }
 
 describe('runPermissionModePromptLoop provider submission phase ownership', () => {
+  it('settles a terminal handoff and refuses /clear without emitting readiness for the active provider turn', async () => {
+    const queue = createModeQueue();
+    const mode = { permissionMode: 'default' } as const;
+    queue.push({ text: 'hello', localId: 'terminal-input' }, mode, { userMessageLocalId: 'terminal-input' });
+    const events: string[] = [];
+    const stop = new AbortController();
+    const session = Object.assign(createApiSessionClientFixture({ metadata: createTestMetadata() }), {
+      sendAgentMessage: vi.fn(),
+      waitForPendingEligibilityUpdate: () => new Promise<void>(() => {}),
+    });
+    await runPermissionModePromptLoop({
+      providerName: 'Pi',
+      providerId: 'pi',
+      agentMessageType: 'pi',
+      explicitPermissionMode: 'default',
+      session,
+      providerInputOutcomeObserver: (outcome) => {
+        if (outcome.kind !== 'accepted') return;
+        events.push(outcome.delivery?.kind ?? 'accepted');
+        if (outcome.localId === 'clear-input') queueMicrotask(() => stop.abort());
+      },
+      messageQueue: queue,
+      permissionHandler: new ProviderEnforcedPermissionHandler(session, { logPrefix: '[Test]' }),
+      runtime: {
+        promptTurnOwner: 'provider',
+        beginTurn: () => {},
+        startOrLoad: async () => {},
+        sendPrompt: async () => {},
+        sendPromptWithMeta: async (prompt) => {
+          prompt.onProviderPromptHandedOff?.();
+          queue.push({ text: '/clear', localId: 'clear-input' }, mode, { userMessageLocalId: 'clear-input' });
+        },
+        flushTurn: async () => {},
+        reset: async () => {},
+        getSessionId: () => 'native-pi',
+      },
+      describeUnavailableRuntimeReset: () => 'Pi is open in the terminal',
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer: new MessageBuffer(),
+      shouldExit: () => stop.signal.aborted,
+      getAbortSignal: () => stop.signal,
+      keepAlive: () => {},
+      setThinking: () => {},
+      sendReady: () => { events.push('ready'); },
+      currentPermissionModeUpdatedAt: 0,
+      setCurrentPermissionMode: () => {},
+      setCurrentPermissionModeUpdatedAt: () => {},
+      formatPromptErrorMessage: String,
+    });
+
+    expect(events).toEqual(['terminal_handoff', 'command']);
+    expect(session.sendAgentMessage).toHaveBeenCalledWith('pi', { type: 'message', message: 'Pi is open in the terminal' });
+  });
+
   it('delivers advertised provider commands unchanged and applies deferred fresh-session prompt composition to the next prompt', async () => {
     const queue = createModeQueue();
     queue.push(
-      { text: '/goal fix authentication', localId: 'local-command' },
+      { text: '/goal fix authentication $review', localId: 'local-command' },
       { permissionMode: 'default', appendSystemPrompt: 'APPEND' },
-      { userMessageLocalId: 'local-command' },
+      { userMessageLocalId: 'local-command', providerPromptMeta: { happierStructuredInputV1: {
+        v: 1, mentions: [{ kind: 'happier.skill', ref: 'skill:review', token: '$review', start: 25, end: 32 }],
+      } } },
     );
 
     const metadata: Record<string, unknown> = {
@@ -73,6 +132,7 @@ describe('runPermissionModePromptLoop provider submission phase ownership', () =
         beginTurn: vi.fn(),
         startOrLoad: vi.fn(async () => undefined),
         isProviderNativeCommand: vi.fn(async (text: string) => text.startsWith('/goal')),
+        listSkills: async () => ({ supported: true, skills: [{ id: 'review', name: 'review', path: '/skills/review/SKILL.md', origin: 'opencode_native' }] }),
         sendPrompt: vi.fn(async () => undefined),
         sendPromptWithMeta,
         flushTurn: vi.fn(async () => undefined),
@@ -97,7 +157,8 @@ describe('runPermissionModePromptLoop provider submission phase ownership', () =
     });
 
     expect(sendPromptWithMeta).toHaveBeenCalledWith(expect.objectContaining({
-      text: '/goal fix authentication',
+      text: '/goal fix authentication $review',
+      meta: { happierStructuredInputV1: { v: 1, skillMentions: [expect.objectContaining({ name: 'review', path: '/skills/review/SKILL.md' })] } },
     }));
     expect(sendPromptWithMeta).toHaveBeenNthCalledWith(2, expect.objectContaining({
       text: 'APPEND\n\ncontinue normally',

@@ -19,6 +19,7 @@ import {
 } from '../../src/testkit/uiE2e/pageNavigation';
 import { waitForInitialAppUi } from '../../src/testkit/uiE2e/waitForInitialAppUi';
 import { spawnSessionFromDaemon } from '../../src/testkit/uiE2e/spawnSessionFromDaemon';
+import { appendBrowserDiagnostics, collectBrowserDiagnostics } from '../../src/testkit/uiE2e/browserDiagnostics';
 
 const require = createRequire(import.meta.url);
 const textareaCaretScriptPath = require.resolve('textarea-caret');
@@ -37,22 +38,6 @@ type CaretSnapshot = Readonly<{
   input: RectSnapshot;
   caret: RectSnapshot;
 }>;
-
-function collectBrowserDiagnostics(params: Readonly<{ page: Page }>): () => string {
-  const browserErrors: string[] = [];
-  params.page.on('pageerror', (error) => browserErrors.push(`pageerror: ${error.message}`));
-  params.page.on('console', (message) => {
-    if (message.type() === 'error') {
-      browserErrors.push(`console.error: ${message.text()}`);
-    }
-  });
-
-  return () => (
-    browserErrors.length > 0
-      ? `Browser diagnostics:\n${browserErrors.slice(-20).join('\n')}`
-      : 'Browser diagnostics: none'
-  );
-}
 
 function createFakeJwt(email: string): string {
   const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
@@ -190,9 +175,6 @@ test.describe('UI e2e: AgentInput slash command menu', () => {
       extraEnv: {
         HAPPIER_BUILD_FEATURES_DENY: 'sharing.contentKeys',
         HAPPIER_FEATURE_AUTH_LOGIN__KEY_CHALLENGE_ENABLED: '1',
-        HAPPIER_PRESENCE_SESSION_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_MACHINE_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_TIMEOUT_TICK_MS: '1000',
         HAPPIER_E2E_PROVIDER_SKIP_SERVER_SHARED_DEPS_BUILD: '1',
         HAPPIER_E2E_PROVIDER_SKIP_SERVER_GENERATE: '1',
         HAPPIER_E2E_PROVIDER_USE_SERVER_SOURCE_ENTRYPOINT: '1',
@@ -221,7 +203,7 @@ test.describe('UI e2e: AgentInput slash command menu', () => {
   test('anchors the command menu to the textarea caret and inserts slash, file, and skill mentions', async ({
     page,
   }) => {
-    test.setTimeout(600_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     const browserDiagnostics = collectBrowserDiagnostics({ page });
@@ -312,7 +294,7 @@ test.describe('UI e2e: AgentInput slash command menu', () => {
         expectedValue: /^\$code-review\s*$/,
       });
     } catch (error) {
-      throw new Error(`${String(error)}\n\n${browserDiagnostics()}`);
+      throw appendBrowserDiagnostics(error, browserDiagnostics());
     }
   });
 });

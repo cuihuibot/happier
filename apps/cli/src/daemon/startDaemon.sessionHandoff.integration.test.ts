@@ -171,6 +171,7 @@ vi.mock('@/backends/catalog', async () => {
     getConnectedServiceStateSharingDescriptor: vi.fn(async () => null),
     getVendorResumeSupport: vi.fn(async () => () => true),
     notifyTerminalAttachmentRetiredThroughCatalog: vi.fn(async () => {}),
+    readLocalHistoryKeptDueAtMsThroughCatalog: vi.fn(async () => null),
     requireCatalogEntry: vi.fn(),
     resolveConnectedServiceCandidatePersistedSessionFile: vi.fn(async () => null),
     resolveConnectedServiceCredentialLifecycleDescriptor: vi.fn(async (providerId: string) => ({
@@ -220,7 +221,8 @@ vi.mock('@/daemon/ownership/daemonServiceInventory', () => ({
     evaluateDaemonStartupServiceConflict: vi.fn(async () => ({ kind: 'none' })),
 }));
 
-vi.mock('./controlServer', () => ({
+vi.mock('./controlServer', async (importOriginal) => ({
+    ...await importOriginal<typeof import('./controlServer')>(),
     startDaemonControlServer: vi.fn(async () => ({
         port: 43210,
         stop: vi.fn(async () => {}),
@@ -257,7 +259,8 @@ vi.mock('./lifecycle/heartbeat', () => ({
     startDaemonHeartbeatLoop: vi.fn(() => setInterval(() => {}, 60_000)),
 }));
 
-vi.mock('@/projectPath', () => ({
+vi.mock('@/projectPath', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@/projectPath')>(),
     projectPath: vi.fn(() => '/tmp/project'),
 }));
 
@@ -365,8 +368,12 @@ vi.mock('./connectedServices/quotas/ConnectedServiceQuotasCoordinator', () => ({
     ConnectedServiceQuotasCoordinator: vi.fn(),
 }));
 
-vi.mock('./connectedServices/quotas/createConnectedServiceQuotaFetchers', () => ({
-    createConnectedServiceQuotaFetchers: vi.fn(() => ({})),
+vi.mock('./connectedServices/quotas/createConnectedServiceQuotaFetchers', async (importOriginal) => ({
+    ...await importOriginal<typeof import('./connectedServices/quotas/createConnectedServiceQuotaFetchers')>(),
+    createConnectedServiceAccountFetchers: vi.fn(() => ({
+        quotaFetchers: [],
+        subscriptionFetchers: [],
+    })),
 }));
 
 vi.mock('./connectedServices/quotas/resolveConnectedServiceQuotasDaemonOptions', () => ({
@@ -385,7 +392,7 @@ vi.mock('./connectedServices/quotas/resolveConnectedServicesQuotasDaemonEnabled'
 }));
 
 vi.mock('./connectedServices/quotas/startConnectedServiceQuotasLoop', () => ({
-    startConnectedServiceQuotasLoop: vi.fn(() => ({ stop: vi.fn(), pause: vi.fn(), resume: vi.fn() })),
+    startConnectedServiceQuotasLoop: vi.fn(() => ({ stop: vi.fn(), pause: vi.fn(), resume: vi.fn(), wake: vi.fn() })),
 }));
 
 vi.mock('@/terminal/attachment/terminalAttachmentInfo', () => ({

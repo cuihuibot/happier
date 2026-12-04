@@ -1,3 +1,4 @@
+import { PUSH_NOTIFICATION_CATEGORY_IDS } from '@happier-dev/protocol';
 import type { ExpoPushMessage } from 'expo-server-sdk';
 
 // Expo documents a 4096-byte native payload ceiling. This preflight bounds the
@@ -5,11 +6,36 @@ import type { ExpoPushMessage } from 'expo-server-sdk';
 // conversion is service-owned and can still return MessageTooBig.
 const MAX_EXPO_MESSAGE_BYTES = 4096;
 
-export function boundExpoPushMessage(message: ExpoPushMessage): ExpoPushMessage {
-    const byteLength = (value: ExpoPushMessage) => Buffer.byteLength(JSON.stringify(value), 'utf8');
-    if (byteLength(message) <= MAX_EXPO_MESSAGE_BYTES) return message;
+export type RequestedExpoPushMessage = ExpoPushMessage & { androidActionPresentationV1?: boolean };
+
+function toExpoWireMessage(message: RequestedExpoPushMessage): ExpoPushMessage {
+    const { androidActionPresentationV1, ...standard } = message;
+    if (!androidActionPresentationV1 || !standard.categoryId || !standard.channelId) return standard;
+
+    // Top-level presentation fields let Firebase display the notification
+    // before Expo can attach its registered actions. Pass them inside the
+    // data-only message for the Android native presenter to consume.
+    const { title, body, subtitle, categoryId, channelId, sound, badge: _badge, ...transport } = standard;
+    return {
+        ...transport,
+        _contentAvailable: true,
+        data: { ...transport.data, androidActionPresentationV1: { title, body, subtitle, categoryId, channelId, sound } },
+    };
+}
+
+export function boundExpoPushMessage(message: RequestedExpoPushMessage): ExpoPushMessage {
+    const byteLength = (value: RequestedExpoPushMessage) => Buffer.byteLength(JSON.stringify(toExpoWireMessage(value)), 'utf8');
+    if (byteLength(message) <= MAX_EXPO_MESSAGE_BYTES) return toExpoWireMessage(message);
 
     const bounded = { ...message };
+    // Numbered buttons require the complete mapping. If that whole notification
+    // cannot fit Expo's payload, preserve ordinary session review instead.
+    if (bounded.data?.questionAnswerV1 !== undefined) {
+        const { questionAnswerV1: _question, ...data } = bounded.data;
+        bounded.data = data;
+        bounded.categoryId = PUSH_NOTIFICATION_CATEGORY_IDS.userActionRequestV1;
+        if (byteLength(bounded) <= MAX_EXPO_MESSAGE_BYTES) return toExpoWireMessage(bounded);
+    }
     // Preserve identifiers and actions exactly. Shorten only presentation text,
     // retaining the beginning of the body where request formatters put the action.
     for (const field of ['body', 'subtitle', 'title'] as const) {
@@ -28,7 +54,7 @@ export function boundExpoPushMessage(message: ExpoPushMessage): ExpoPushMessage 
             else high = middle - 1;
         }
         bounded[field] = points.slice(0, low).join('') + '…';
-        return bounded;
+        return toExpoWireMessage(bounded);
     }
 
     throw new Error('Expo notification routing metadata exceeds the 4096-byte outbound payload budget');

@@ -1,4 +1,6 @@
 {
+  "#alias:file-diff": "git-diff",
+  "#alias:hard-drive-download": "download",
   "#alias:octagon-x": "prohibit",
   "#alias:sidebar-left-close": "sidebar",
   "#alias:sidebar-left-open": "sidebar-simple",
@@ -186,6 +188,7 @@
   "mail-unread": "envelope-simple-open",
   "mailbox": "mailbox",
   "markdown": "markdown-logo",
+  "medal": "medal",
   "medkit": "first-aid-kit",
   "menu": "list",
   "mic": "microphone",

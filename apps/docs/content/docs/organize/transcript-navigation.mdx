@@ -1,6 +1,6 @@
 ---
 title: Navigating a transcript
-description: Jump between turns, pin the messages that matter, and select messages to copy or send into another session.
+description: Jump between turns, pin the messages that matter, quote a passage into your reply, and select messages to copy or send into another session.
 ---
 
 A long session is hard to move around in. Scrolling back through a day of work
@@ -68,6 +68,58 @@ carry an instruction rather than a bare quote. Three placeholders are available:
 
 A template without `{{MESSAGES}}` is accepted but warned about, since the
 selection would have nowhere to go.
+
+## Quoting a passage
+
+In development builds, you can quote part of a message into your reply. Select
+some text in a user or agent message, then choose **Quote**: on web and desktop
+it appears next to the selection, and on iOS and Android it is in the text
+selection menu next to Copy. The passage lands at the end of the composer as a
+Markdown quote, with an empty line below it for what you want to say about it.
+Nothing is sent until you send the message yourself.
+
+Quote is offered only while the session's composer is open and you can write to
+it, and only on the prose of current messages: not on reasoning, tool output,
+rolled-back or discarded messages, or, on iOS and Android, inside code blocks
+and tables.
+
+## Copying code blocks and tables
+
+Code blocks that are wider than the screen scroll sideways. A code block has a
+copy button that copies its whole contents.
+
+In development builds, tables fit the screen before they scroll. Short columns
+stay on one line, longer text wraps inside its cell, and long links or paths
+break instead of stretching a column. A table scrolls sideways only when its
+columns can't wrap narrow enough to fit, which happens mostly on phones with
+many columns.
+
+Bold text, emphasis, inline code, and links render inside cells in both the
+transcript and the expanded table viewer.
+
+Below each table, in development builds:
+
+- **Open table** (the expand icon) shows the table on its own, in a view that
+  fills most of the window. The header row stays in place while you scroll
+  through the rows, and rotating a phone to landscape gives the columns more
+  room.
+- **CSV** copies the table as comma-separated values for pasting into a
+  spreadsheet. Cells keep their text as written, Markdown formatting included.
+- **Copy** copies the table as Markdown, column alignment included, so it
+  pastes as a table wherever Markdown renders.
+
+In development builds on Android, text inside horizontally scrolling code blocks
+with a copy button, tables, and diffs shown with line wrapping off can't be
+selected with a long press. Code blocks without a copy button keep native text
+selection. Selection competed with the sideways scroll: a slow drag started
+selecting text and showed the magnifier instead of moving the block. Use the code-block or table
+copy button to copy its contents. Diffs do not have a separate copy button;
+for a Markdown diff block, switch to **Code** to copy its source.
+iOS and web keep text selection.
+
+In development builds on Android, a sideways swipe that starts on a wide code
+block, table or diff stays with that block even when your thumb curves a little.
+A mostly vertical drag still scrolls the transcript.
 
 ## Turning the pieces on
 

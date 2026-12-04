@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { PendingActivationAuthorizationV1Schema } from './sessionControl/pendingActivationAuthorizationV1.js';
 import { AccountSettingsV2GetResponseSchema } from './account/settings/accountSettingsApiV2.js';
-import { DirectTranscriptRawMessageV1Schema } from './directSessions/daemonRpcV1.js';
+import {
+  DirectTranscriptRawMessageV1Schema,
+  DirectTranscriptTruncationReasonSchema,
+  resolveDirectTranscriptContinuation,
+} from './directSessions/daemonRpcV1.js';
 import { ExecutionRunPublicStateSchema } from './executionRuns.js';
 import {
   SessionMessageAttentionImpactSchema,
@@ -17,25 +21,27 @@ import {
   SessionRuntimeActivityStateSchema,
 } from './sessionRuntimeActivity/projection.js';
 import { ActionOperationRevisionEphemeralV1Schema } from './actions/operations/actionOperationV1.js';
+import { lazySchema } from './lazySchema.js';
 
-const TimestampMsSchema = z.number().int().min(0);
-const Base64Schema = z.string();
-const SessionMessageRoleMetadataSchema = SessionMessageRoleSchema.nullable().optional();
+const TimestampMsSchema = lazySchema(() => z.number().int().min(0));
+const Base64Schema = lazySchema(() => z.string());
+const SessionMessageRoleMetadataSchema = lazySchema(() => SessionMessageRoleSchema.nullable().optional());
 
-const VersionedNullableStringSchema = z.object({
+const VersionedNullableStringSchema = lazySchema(() => z.object({
   value: z.string().nullable(),
   version: z.number().int(),
-}).passthrough();
+}).passthrough());
 
-const VersionedStringSchema = z.object({
+const VersionedStringSchema = lazySchema(() => z.object({
   value: z.string(),
   version: z.number().int(),
-}).passthrough();
+}).passthrough());
 
-export const UpdateBodySchema = z.discriminatedUnion('t', [
+export const UpdateBodySchema = lazySchema(() => z.discriminatedUnion('t', [
   z.object({
     t: z.literal('new-message'),
     sid: z.string(),
+    cloudCopyLeftAt: z.null().optional(),
     message: z
       .object({
         id: z.string(),
@@ -117,6 +123,7 @@ export const UpdateBodySchema = z.discriminatedUnion('t', [
     runtimeActivityRevision: z.number().int().nonnegative().safe().optional(),
     meaningfulActivityAt: TimestampMsSchema.optional(),
     archivedAt: TimestampMsSchema.nullable().optional(),
+    cloudCopyLeftAt: TimestampMsSchema.nullable().optional(),
   }).passthrough(),
   z.object({
     t: z.literal('pending-changed'),
@@ -191,7 +198,9 @@ export const UpdateBodySchema = z.discriminatedUnion('t', [
     t: z.literal('update-machine'),
     machineId: z.string(),
     metadata: VersionedStringSchema.optional(),
-    daemonState: VersionedStringSchema.optional(),
+    daemonState: VersionedNullableStringSchema.optional(),
+    dataEncryptionKey: Base64Schema.nullable().optional(),
+    contentPublicKeyFingerprint: z.string().nullable().optional(),
     activeAt: TimestampMsSchema.optional(),
     active: z.boolean().optional(),
     revokedAt: TimestampMsSchema.nullable().optional(),
@@ -302,20 +311,20 @@ export const UpdateBodySchema = z.discriminatedUnion('t', [
       path: ['runtimeActivityState'],
     });
   }
-});
+}));
 
 export type UpdateBody = z.infer<typeof UpdateBodySchema>;
 
-export const UpdateContainerSchema = z.object({
+export const UpdateContainerSchema = lazySchema(() => z.object({
   id: z.string(),
   seq: z.number().int().min(0),
   createdAt: TimestampMsSchema,
   body: UpdateBodySchema,
-}).passthrough();
+}).passthrough());
 
 export type UpdateContainer = z.infer<typeof UpdateContainerSchema>;
 
-export const TranscriptStreamSegmentEphemeralMessageSchema = z.object({
+export const TranscriptStreamSegmentEphemeralMessageSchema = lazySchema(() => z.object({
   localId: z.string().min(1),
   sidechainId: z.string().nullable().optional(),
   content: SessionStoredMessageContentSchema,
@@ -328,7 +337,7 @@ export const TranscriptStreamSegmentEphemeralMessageSchema = z.object({
   tick: z.number().int().min(0).optional(),
   createdAt: TimestampMsSchema,
   updatedAt: TimestampMsSchema,
-}).passthrough();
+}).passthrough());
 
 /**
  * Delta form of the live transcript segment stream.
@@ -339,7 +348,7 @@ export const TranscriptStreamSegmentEphemeralMessageSchema = z.object({
  * delta (and wait for the next full-snapshot checkpoint) on any gap: unknown segment, unexpected
  * `tick`, or `baseLength` mismatch.
  */
-export const TranscriptStreamSegmentDeltaEphemeralMessageSchema = z.object({
+export const TranscriptStreamSegmentDeltaEphemeralMessageSchema = lazySchema(() => z.object({
   localId: z.string().min(1),
   sidechainId: z.string().nullable().optional(),
   content: SessionStoredMessageContentSchema,
@@ -350,19 +359,21 @@ export const TranscriptStreamSegmentDeltaEphemeralMessageSchema = z.object({
   baseLength: z.number().int().min(0),
   createdAt: TimestampMsSchema,
   updatedAt: TimestampMsSchema,
-}).passthrough();
+}).passthrough());
 
-export const DirectSessionTranscriptDeltaEphemeralSchema = z.object({
+export const DirectSessionTranscriptDeltaEphemeralSchema = lazySchema(() => z.object({
   type: z.literal('direct-session-transcript-delta'),
   sessionId: z.string(),
   items: z.array(DirectTranscriptRawMessageV1Schema),
   fromCursor: z.string().min(1).nullable().optional(),
   nextCursor: z.string().min(1).nullable().optional(),
   truncated: z.boolean(),
+  truncationReason: DirectTranscriptTruncationReasonSchema.optional(),
 }).passthrough().superRefine((value, ctx) => {
   const advancesCursor = Object.prototype.hasOwnProperty.call(value, 'nextCursor');
+  const continuation = resolveDirectTranscriptContinuation(value);
   if (
-    value.truncated !== true
+    continuation !== 'source_discontinuity'
     && advancesCursor
     && (typeof value.fromCursor !== 'string' || value.fromCursor.trim().length === 0)
   ) {
@@ -372,9 +383,16 @@ export const DirectSessionTranscriptDeltaEphemeralSchema = z.object({
       path: ['fromCursor'],
     });
   }
-});
+  if (continuation === 'page_limit' && typeof value.nextCursor !== 'string') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'page-limit transcript continuation requires a next cursor',
+      path: ['nextCursor'],
+    });
+  }
+}));
 
-export const EphemeralUpdateSchema = z.discriminatedUnion('type', [
+export const EphemeralUpdateSchema = lazySchema(() => z.discriminatedUnion('type', [
   ActionOperationRevisionEphemeralV1Schema,
   // Hottest live event first: delta ticks stream at the live cadence (~25Hz per active segment).
   z.object({
@@ -420,7 +438,7 @@ export const EphemeralUpdateSchema = z.discriminatedUnion('type', [
     online: z.boolean(),
     timestamp: TimestampMsSchema,
   }).passthrough(),
-]);
+]));
 
 export type EphemeralUpdate = z.infer<typeof EphemeralUpdateSchema>;
 export type DirectSessionTranscriptDeltaEphemeral = z.infer<typeof DirectSessionTranscriptDeltaEphemeralSchema>;
@@ -431,24 +449,24 @@ export type DirectSessionTranscriptDeltaEphemeral = z.infer<typeof DirectSession
 // without carrying per-account cursors or recipient-specific secrets.
 //
 // Important: clients must treat these as optional hints/optimizations only, never as the sole source of truth.
-export const SessionBroadcastBodySchema = z.discriminatedUnion('t', [
+export const SessionBroadcastBodySchema = lazySchema(() => z.discriminatedUnion('t', [
   z.object({
     t: z.literal('session-changed'),
     sessionId: z.string(),
   }).passthrough(),
-]);
+]));
 
 export type SessionBroadcastBody = z.infer<typeof SessionBroadcastBodySchema>;
 
-export const SessionBroadcastContainerSchema = z.object({
+export const SessionBroadcastContainerSchema = lazySchema(() => z.object({
   id: z.string(),
   createdAt: TimestampMsSchema,
   body: SessionBroadcastBodySchema,
-}).passthrough();
+}).passthrough());
 
 export type SessionBroadcastContainer = z.infer<typeof SessionBroadcastContainerSchema>;
 
-export const MessageAckResponseSchema = z.union([
+export const MessageAckResponseSchema = lazySchema(() => z.union([
   z.object({
     ok: z.literal(true),
     id: z.string(),
@@ -469,11 +487,11 @@ export const MessageAckResponseSchema = z.union([
     ok: z.literal(false),
     error: z.string(),
   }).passthrough(),
-]);
+]));
 
 export type MessageAckResponse = z.infer<typeof MessageAckResponseSchema>;
 
-export const SessionEndAckResponseSchema = z.union([
+export const SessionEndAckResponseSchema = lazySchema(() => z.union([
   z.object({
     ok: z.literal(true),
     applied: z.boolean(),
@@ -489,11 +507,11 @@ export const SessionEndAckResponseSchema = z.union([
     ok: z.literal(false),
     error: z.enum(['invalid-params', 'forbidden', 'session-not-found', 'internal']),
   }).passthrough(),
-]);
+]));
 
 export type SessionEndAckResponse = z.infer<typeof SessionEndAckResponseSchema>;
 
-export const UpdateMetadataAckResponseSchema = z.discriminatedUnion('result', [
+export const UpdateMetadataAckResponseSchema = lazySchema(() => z.discriminatedUnion('result', [
   z.object({
     result: z.literal('success'),
     version: z.number().int(),
@@ -510,11 +528,11 @@ export const UpdateMetadataAckResponseSchema = z.discriminatedUnion('result', [
   z.object({
     result: z.literal('error'),
   }).passthrough(),
-]);
+]));
 
 export type UpdateMetadataAckResponse = z.infer<typeof UpdateMetadataAckResponseSchema>;
 
-export const UpdateStateAckResponseSchema = z.discriminatedUnion('result', [
+export const UpdateStateAckResponseSchema = lazySchema(() => z.discriminatedUnion('result', [
   z.object({
     result: z.literal('success'),
     version: z.number().int(),
@@ -531,6 +549,6 @@ export const UpdateStateAckResponseSchema = z.discriminatedUnion('result', [
   z.object({
     result: z.literal('error'),
   }).passthrough(),
-]);
+]));
 
 export type UpdateStateAckResponse = z.infer<typeof UpdateStateAckResponseSchema>;

@@ -1,10 +1,16 @@
-import type {
-    ComposerAgentContinuationIntentV1,
-    SessionAgentTransitionInputV1,
-    SessionAgentTransitionRejectedCodeV1,
-    SessionAgentTransitionResultV1,
+import { resolveConnectedServiceUxDiagnosticPresentation, translateConnectedServiceUxDiagnosticBody } from '@/components/sessions/connectedServices/diagnostics/connectedServiceUxDiagnostics';
+import {
+    buildBackendTargetKey,
+    CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES,
+    type BackendTargetRefV1,
+    type ComposerAgentContinuationIntentV1,
+    type SessionAgentTransitionInputV1,
+    type SessionAgentTransitionRejectedCodeV1,
+    type SessionAgentTransitionResultV1,
 } from '@happier-dev/protocol';
+import { parsePermissionIntentAlias } from '@happier-dev/agents';
 
+import { machineCapabilitiesDetect } from '@/sync/ops/capabilities';
 import { runSessionAgentTransitionOnMachine } from '@/sync/ops/sessionAgentTransition';
 import { t } from '@/text';
 
@@ -44,6 +50,8 @@ export type ArmedAgentContinuationSubmission = ArmedAgentContinuationLabels & Re
      */
     localId: string;
     intent: ComposerAgentContinuationIntentV1;
+    /** Canonical committed intent; the composer's local choice may be newer. */
+    committedPermissionMode?: string | null;
     /** The exact input the composer submitted, already normalized by its owner. */
     input: Readonly<{
         text: string;
@@ -197,6 +205,7 @@ export type ArmedAgentContinuationInputCustody =
 export type ArmedAgentContinuationCanonicalFacts = Readonly<{
     /** The Agent the Session canonically runs right now. */
     currentAgentId: string | null;
+    currentBackendTarget?: BackendTargetRefV1 | null;
     /** Whether the Session has a live runtime. */
     sessionActive: boolean;
     /** How far the exact submitted localId has got. */
@@ -229,6 +238,12 @@ function resolveRejectedMessage(
         case 'source_stop_failed':
             return t('session.agentContinuation.transition.rejected.sourceStopFailed', {
                 agent: labels.sourceAgentLabel,
+            });
+        case 'connected_account_unavailable':
+            return t('connectedServices.authSwitch.switchFailed');
+        case 'connected_account_unsupported':
+            return t('session.agentContinuation.transition.rejected.connectedAccountUnsupported', {
+                agent: labels.targetAgentLabel,
             });
     }
 }
@@ -386,6 +401,7 @@ export function reconcileArmedAgentContinuationDisposition(params: Readonly<{
     labels: ArmedAgentContinuationLabels;
     /** The Agent the reader armed; the Session running it proves the cutover. */
     targetAgentId: string | null;
+    targetBackendTarget?: BackendTargetRefV1;
     /** Null until canonical state has actually been read since the call. */
     facts: ArmedAgentContinuationCanonicalFacts | null;
 }>): ArmedAgentContinuationDisposition {
@@ -402,14 +418,23 @@ export function reconcileArmedAgentContinuationDisposition(params: Readonly<{
                 message: '',
                 awaitingRuntime: resolveAwaitingRuntime(result, facts),
             });
-        case 'rejected':
+        case 'rejected': {
+            const diagnostic = result.connectedServiceDiagnostic;
+            const presentation = resolveConnectedServiceUxDiagnosticPresentation(diagnostic);
+            const message = diagnostic?.code === CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceProfileMissing
+                && diagnostic.profileId
+                ? t('session.agentContinuation.transition.rejected.connectedAccountMissing', { account: diagnostic.profileId })
+                : presentation
+                    ? translateConnectedServiceUxDiagnosticBody({ presentation, translate: t })
+                    : resolveRejectedMessage(result.code, labels);
             return buildDisposition({
                 depth: 'no_effect',
-                message: resolveRejectedMessage(result.code, labels),
+                message,
                 // A Session that already runs the armed Agent makes the armed row
                 // a promise about a switch that cannot happen.
                 armSpent: result.code === 'same_target',
             });
+        }
         case 'partially_applied':
             if (result.applied === 'source_stopped') {
                 return buildDisposition({
@@ -454,7 +479,11 @@ export function reconcileArmedAgentContinuationDisposition(params: Readonly<{
     // The Session canonically runs the Agent the reader armed, and this exact
     // input did not land: that is the committed-but-incomplete depth, reached
     // from facts rather than from a code the daemon could not determine.
-    if (facts !== null && targetAgentId !== null && facts.currentAgentId === targetAgentId) {
+    const targetIsCurrent = facts !== null && (params.targetBackendTarget
+        ? facts.currentBackendTarget !== null && facts.currentBackendTarget !== undefined
+            && buildBackendTargetKey(facts.currentBackendTarget) === buildBackendTargetKey(params.targetBackendTarget)
+        : targetAgentId !== null && facts.currentAgentId === targetAgentId);
+    if (targetIsCurrent) {
         return buildDisposition({
             depth: 'current_view_committed',
             message: t('session.agentContinuation.transition.switched', {
@@ -474,13 +503,49 @@ export function reconcileArmedAgentContinuationDisposition(params: Readonly<{
 }
 
 export type ArmedAgentContinuationOutcome = Readonly<{
-    result: SessionAgentTransitionResultV1;
+    result: SessionAgentTransitionResultV1 | null;
     disposition: ArmedAgentContinuationDisposition;
 }>;
 
 export async function continueSessionWithArmedAgent(
     submission: ArmedAgentContinuationSubmission,
+    options?: Readonly<{ isCurrent?: () => boolean; onBeforeTransitionDispatch?: () => boolean }>,
 ): Promise<ArmedAgentContinuationOutcome> {
+    const refuseLocally = (message: string | null): ArmedAgentContinuationOutcome => ({
+        result: null,
+        disposition: {
+            draft: 'preserve', arm: 'keep', send: 'allow',
+            notice: message ? { tone: 'warning', message, recovery: 'none' } : null,
+        },
+    });
+    const authoredMode = typeof submission.input.meta?.permissionMode === 'string'
+        ? parsePermissionIntentAlias(submission.input.meta.permissionMode)
+        : null;
+    const committedMode = submission.committedPermissionMode
+        ? parsePermissionIntentAlias(submission.committedPermissionMode)
+        : 'default';
+    // Equivalent intent retains the released daemon's latest Session-policy
+    // admission path. Only a changed draft-only intent needs input transfer.
+    if (authoredMode && authoredMode !== committedMode) {
+        const capability = await machineCapabilitiesDetect(submission.machineId, {
+            requests: [{ id: 'tool.sessionAgentTransition' }],
+        }, { serverId: submission.serverId });
+        if (options?.isCurrent?.() === false) return refuseLocally(null);
+        const detected = capability.supported ? capability.response.results['tool.sessionAgentTransition'] : undefined;
+        const data = detected?.ok === true ? detected.data : null;
+        const support = data && typeof data === 'object' && !Array.isArray(data)
+            ? (data as Record<string, unknown>).supportsInputPermissionIntent : undefined;
+        if (support !== true) {
+            const unsupported = capability.supported
+                ? detected?.ok === false && detected.error.code === 'unknown-capability'
+                    || detected?.ok === true && support === false
+                : capability.reason === 'not-supported';
+            return refuseLocally(unsupported
+                ? t('session.agentContinuation.transition.rejected.unsupportedOperation')
+                : t('errors.failedToSendMessage'));
+        }
+    }
+    if (options?.isCurrent?.() === false || options?.onBeforeTransitionDispatch?.() === false) return refuseLocally(null);
     const result = await runSessionAgentTransitionOnMachine({
         machineId: submission.machineId,
         serverId: submission.serverId,
@@ -488,6 +553,7 @@ export async function continueSessionWithArmedAgent(
             v: 1,
             sessionId: submission.sessionId,
             expectedCurrentAgentId: submission.intent.sourceAgentId,
+            ...(submission.intent.sourceBackendTarget ? { expectedCurrentBackendTarget: submission.intent.sourceBackendTarget } : {}),
             selection: submission.intent.selection,
             input: buildArmedAgentContinuationTransitionInput(submission),
         },

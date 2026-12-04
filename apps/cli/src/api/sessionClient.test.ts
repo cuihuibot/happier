@@ -10,6 +10,7 @@ import {
     bindApiSessionSocketPairMock,
     createApiSessionSocketStub,
     flushApiSessionClientMessageCommitQueue,
+    resolveApiSessionSocketDefaultAck,
 } from '@/testkit/backends/apiSessionSocketHarness';
 import { createMockSession, createSessionRecordFixture } from '@/testkit/backends/sessionFixtures';
 import { createEnvKeyScope } from '@/testkit/env/envScope';
@@ -483,6 +484,7 @@ describe('ApiSessionClient connection handling', () => {
                     lastDisconnectedAt: null,
                     lastErrorMessage: null,
                 }),
+                captureProbeReportScope: () => ({ generation: 1 }),
                 reportProbeResult,
             },
         });
@@ -1278,7 +1280,7 @@ describe('ApiSessionClient connection handling', () => {
             status: 'auth_failed',
             statusCode: status,
             errorMessage: expect.any(String),
-        } satisfies ReadinessProbeResult);
+        } satisfies ReadinessProbeResult, { generation: 1 });
     });
 
     it('keeps retryable session snapshot refresh failures operation-local', async () => {
@@ -1891,7 +1893,7 @@ describe('ApiSessionClient connection handling', () => {
             status: 'auth_failed',
             statusCode: 401,
             errorMessage: 'expired token',
-        });
+        }, { generation: 1 });
     });
 
     it('reports permission intent transcript auth failures to the session supervisor', async () => {
@@ -1908,7 +1910,7 @@ describe('ApiSessionClient connection handling', () => {
             status: 'auth_failed',
             statusCode: 403,
             errorMessage: 'forbidden',
-        });
+        }, { generation: 1 });
     });
 
     it('normalizes outbound ACP permission-request toolName to V2 canonical keys (supports TodoWrite)', async () => {
@@ -2004,9 +2006,10 @@ describe('ApiSessionClient connection handling', () => {
             output: expect.objectContaining({
                 stdout: 'TRACE_OK\n',
                 _happier: expect.objectContaining({ v: 2, canonicalToolName: 'Bash' }),
-                _raw: expect.anything(),
             }),
         });
+        // Every raw field is represented by the canonical output, so no _raw copy is kept.
+        expect(decrypted.content.data.output).not.toHaveProperty('_raw');
     });
 
     it('backfills empty TodoWrite tool-result outputs with the requested todos', async () => {
@@ -2158,9 +2161,10 @@ describe('ApiSessionClient connection handling', () => {
             output: expect.objectContaining({
                 stdout: 'TRACE_OK\n',
                 _happier: expect.objectContaining({ v: 2, canonicalToolName: 'Bash' }),
-                _raw: expect.anything(),
             }),
         });
+        // Every raw field is represented by the canonical output, so no _raw copy is kept.
+        expect(decrypted.content.data.output).not.toHaveProperty('_raw');
     });
 
     it('should handle socket connection failure gracefully', async () => {
@@ -2201,7 +2205,7 @@ describe('ApiSessionClient connection handling', () => {
             status: 'auth_failed',
             statusCode: 426,
             errorMessage: 'This Happier session runner must be upgraded before it can sync sessions.',
-        });
+        }, { generation: 1 });
     });
 
     it('close tears down the supervised session socket and closes the user-scoped socket', async () => {
@@ -2722,10 +2726,7 @@ describe('ApiSessionClient connection handling', () => {
         ).resolves.toBe(true);
     });
 
-    it('updateMetadata syncs a snapshot first when metadataVersion is unknown', async () => {
-                const sessionSocket = createConfiguredSocket({ connected: true });
-                const userSocket = createConfiguredSocket({ connected: false });
-
+    it('updateMetadata syncs an unknown snapshot without republishing unchanged metadata', async () => {
                 const serverMetadata = {
                     ...mockSession.metadata,
                     tools: ['tool-1'],
@@ -2735,12 +2736,17 @@ describe('ApiSessionClient connection handling', () => {
                     serverMetadata,
                 );
 
-                const emitWithAck = vi.fn().mockResolvedValueOnce({
-                    result: 'success',
-                    version: 6,
-                    metadata: encryptedServerMetadata,
+                const sessionSocket = createConfiguredSocket({
+                    connected: true,
+                    emitWithAck: (event, payload) => event === 'update-metadata'
+                        ? {
+                            result: 'success',
+                            version: 6,
+                            metadata: encryptedServerMetadata,
+                        }
+                        : resolveApiSessionSocketDefaultAck(event, payload),
                 });
-                sessionSocket.emitWithAck = emitWithAck;
+                const userSocket = createConfiguredSocket({ connected: false });
 
                 replaceSocketPair({ sessionSocket, userSocket });
 
@@ -2767,10 +2773,8 @@ describe('ApiSessionClient connection handling', () => {
                     return metadata;
                 });
 
-                expect(emitWithAck).toHaveBeenCalledWith(
-                    'update-metadata',
-                    expect.objectContaining({ expectedVersion: 5 }),
-                );
+                expect(client.getMetadataSnapshot()).toEqual(serverMetadata);
+                expect(sessionSocket.emitWithAck.mock.calls.filter(([event]: readonly unknown[]) => event === 'update-metadata')).toEqual([]);
     });
 
 });

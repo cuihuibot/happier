@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import { createRootLayoutFeaturesResponse } from '@/dev/testkit/fixtures/featureFixtures';
 
 import {
     CURRENT_PENDING_INPUT_PROTOCOL_VERSION,
@@ -60,10 +61,13 @@ export function buildServerFeaturesResponse(overrides: FixtureOverrides = {}): F
     return {
         features: {
             bugReports: { enabled: true },
+            plans: { enabled: false },
+            supporter: { enabled: false },
             e2ee: {
                 keylessAccounts: { enabled: false },
             },
             encryption: {
+                plaintextMachine: { enabled: false },
                 plaintextStorage: { enabled: false },
                 accountOptOut: { enabled: false },
             },
@@ -88,6 +92,7 @@ export function buildServerFeaturesResponse(overrides: FixtureOverrides = {}): F
                     enabled: overrides.connectedServicesQuotasEnabled ?? false,
                 },
                 subscription: { enabled: false },
+                quotaRecoveryCreditDetails: { enabled: false },
                 accountGroups: {
                     enabled: false,
                 },
@@ -95,6 +100,9 @@ export function buildServerFeaturesResponse(overrides: FixtureOverrides = {}): F
                     enabled: false,
                 },
                 autoQuotaReset: { enabled: false },
+                autoDisablePlanInvalid: { enabled: false },
+                poolQuotaLimitSelection: { enabled: false },
+                poolExpiryFirst: { enabled: false },
             },
             channelBridges: {
                 enabled: false,
@@ -173,7 +181,7 @@ export function buildServerFeaturesResponse(overrides: FixtureOverrides = {}): F
             },
         },
         capabilities: {
-            connectedServices: { credentialDelete: { revisionGuard: false } },
+            connectedServices: createRootLayoutFeaturesResponse().capabilities.connectedServices,
             session: {
                 ...DEFAULT_SESSION_CAPABILITIES,
                 runtimeActivity: {

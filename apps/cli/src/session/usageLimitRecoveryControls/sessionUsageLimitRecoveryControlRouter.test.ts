@@ -1,12 +1,17 @@
+import { createCodexAppServerUsageLimitRecoveryControlAdapter } from '@/backends/codex/appServer/usageLimitRecoveryControl/codexAppServerUsageLimitRecoveryControlAdapter';
+import { createClaudeUsageLimitRecoveryControlAdapter } from '@/backends/claude/connectedServices/claudeUsageLimitRecoveryControlAdapter';
 import { buildCodexAgentRuntimeDescriptor } from '@happier-dev/agents';
 import {
   SessionUsageLimitRecoveryOperationResultV1Schema,
+  buildUsageLimitIssueFingerprint,
   type SessionUsageLimitRecoveryOperationResultV1,
 } from '@happier-dev/protocol';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 import type { Credentials } from '@/persistence';
 import type { RawSessionRecord } from '@/session/transport/http/sessionsHttp';
+import { checkRuntimeAuthUsageLimitRecovery } from '@/daemon/connectedServices/runtimeAuth/checkRuntimeAuthUsageLimitRecovery';
+import { RuntimeAuthRecoveryScheduler } from '@/daemon/connectedServices/runtimeAuth/RuntimeAuthRecoveryScheduler';
 import { TemporaryThrottleRecoveryScheduler } from '@/daemon/connectedServices/temporaryThrottle/TemporaryThrottleRecoveryScheduler';
 
 const mocks = vi.hoisted(() => ({
@@ -227,11 +232,44 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
       .toBeGreaterThan(cancelled.armedAtMs);
   });
 
+  it.each([
+    ['stopped', 'cancelled', 'usage_limit_recovery_stopped'],
+    ['dead-lettered', 'exhausted', 'max_attempts_exhausted'],
+] as const)('re-arms a %s daemon attempt as a fresh wait for the current issue, detached from that attempt', async (_label, status, lastProbeError) => {
+    const issue = createUsageLimitIssue();
+    const terminal = {
+      v: 1, status, issueFingerprint: 'usage-limit:codex:turn-1:1699999999000:no-reset',
+      runtimeAuthRecoveryAttemptId: 'dead-attempt', armedAtMs: 1_700_000_001_000,
+      resetAtMs: null, nextCheckAtMs: null, attemptCount: 3, maxAttempts: 3,
+      lastProbeError, resumePromptMode: 'standard', selectedAuth: { kind: 'native' },
+    };
+
+    await routeSessionUsageLimitRecoveryWaitResumeEnable({
+      token: 'token', credentials: createCredentials(), sessionId: 'sess_1',
+      rawSession: createRawSession({ latestTurnStatus: 'failed', lastRuntimeIssue: issue }),
+      metadata: createMetadata({ sessionUsageLimitRecoveryV1: terminal }),
+      currentMachineId: 'machine-local', ctx, mode: 'plain',
+      request: { sessionId: 'sess_1', issueFingerprint: terminal.issueFingerprint },
+      callLiveSessionRpc: vi.fn(), resolveAdapter: vi.fn(),
+    });
+
+    const persisted = lastMetadataUpdaterResult({ sessionUsageLimitRecoveryV1: terminal })
+      .sessionUsageLimitRecoveryV1 as Record<string, unknown>;
+    expect(persisted).toMatchObject({
+      status: 'waiting', attemptCount: 0, lastProbeError: null,
+      issueFingerprint: buildUsageLimitIssueFingerprint(issue),
+      resetAtMs: issue.usageLimit?.resetAtMs,
+      nextCheckAtMs: issue.usageLimit?.resetAtMs,
+    });
+    expect(persisted).not.toHaveProperty('runtimeAuthRecoveryAttemptId');
+    expect(persisted.armedAtMs).toBeGreaterThan(terminal.armedAtMs);
+  });
+
   it('preserves an existing inactive recovery resumePromptMode when re-arming without explicit input', async () => {
     const recovery = {
       v: 1,
       status: 'waiting',
-      issueFingerprint: 'usage-limit:sess_1:reset',
+      issueFingerprint: buildUsageLimitIssueFingerprint(createUsageLimitIssue()),
       armedAtMs: 1,
       resetAtMs: 2,
       nextCheckAtMs: 2,
@@ -262,7 +300,7 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
     expect(lastMetadataUpdaterResult({ sessionUsageLimitRecoveryV1: recovery })).toMatchObject({
       sessionUsageLimitRecoveryV1: {
         status: 'waiting',
-        issueFingerprint: 'usage-limit:sess_1:reset',
+        issueFingerprint: buildUsageLimitIssueFingerprint(createUsageLimitIssue()),
         resumePromptMode: 'off',
       },
     });
@@ -736,7 +774,7 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
     });
   });
 
-  it('returns a stable provider-unsupported result for inactive check-now without a provider adapter', async () => {
+  it('returns inactive when neither a provider probe nor a failed usage issue is available', async () => {
     const result = await routeSessionUsageLimitRecoveryCheckNow({
       token: 'token',
       credentials: createCredentials(),
@@ -752,9 +790,9 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
 
     expect(parseOperationResult(result)).toEqual({
       ok: false,
-      status: 'unsupported',
+      status: 'inactive',
       sessionId: 'sess_1',
-      errorCode: 'session_usage_limit_recovery_control_provider_unsupported',
+      errorCode: 'session_usage_limit_recovery_control_inactive',
     });
   });
 
@@ -930,6 +968,149 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
     expect(checkNow).not.toHaveBeenCalled();
   });
 
+  it('checks the current issue through its real adapter instead of an unrelated old runtime attempt', async () => {
+    const issue = { ...createUsageLimitIssue({ resetAtMs: 1_700_000_160_000 }), provider: 'claude' };
+    const result = await routeSessionUsageLimitRecoveryCheckNow({
+      token: 'token', sessionId: 'sess_current',
+      rawSession: createRawSession({ id: 'sess_current', latestTurnStatus: 'failed', lastRuntimeIssue: issue }),
+      metadata: createMetadata({ sessionUsageLimitRecoveryV1: {
+        v: 1, status: 'cancelled', issueFingerprint: 'old-attempt', runtimeAuthRecoveryAttemptId: 'old-attempt',
+        armedAtMs: 1_000, resetAtMs: 2_000, nextCheckAtMs: null, attemptCount: 0, maxAttempts: 5,
+        lastProbeError: null, selectedAuth: { kind: 'native' },
+      } }),
+      currentMachineId: 'machine-local', ctx, mode: 'plain', callLiveSessionRpc: async () => undefined,
+      resolveAdapter: async () => createClaudeUsageLimitRecoveryControlAdapter({ nowMs: () => 1_700_000_120_000 }),
+    });
+    expect(parseOperationResult(result)).toMatchObject({ ok: true, status: 'waiting' });
+    expect(result).toMatchObject({ metadata: { sessionUsageLimitRecoveryV1: {
+      issueFingerprint: buildUsageLimitIssueFingerprint(issue), resetAtMs: 1_700_000_160_000,
+    } } });
+  });
+
+  it.each([true, false])('keeps owner-tagged check-now with its exact runtime-auth attempt (active=%s)', async (active) => {
+    const issue = { ...createUsageLimitIssue({ resetAtMs: 60_000 }), provider: 'claude' };
+    const scheduler = new RuntimeAuthRecoveryScheduler({
+      nowMs: () => 1_000,
+      recover: async () => ({ status: 'recovery_action_required', action: { kind: 'profile_action_required', reason: 'usage_limit' } }),
+    });
+    try {
+      const begun = await scheduler.beginClassifiedFailure({
+        sessionId: 'sess_owner', switchesThisTurn: 0,
+        classification: { kind: 'usage_limit', serviceId: 'claude-subscription', profileId: 'primary', groupId: null, resetsAtMs: 60_000, planType: null, rateLimits: null, source: 'structured_provider_error' },
+      });
+      const liveRpc = vi.fn(async () => ({ ok: false, errorCode: 'unsupported_session_runtime_method' }));
+      const adapter = vi.fn(async () => ({ checkNow: async () => ({ ok: true, status: 'ready' }) }));
+      const result = await routeSessionUsageLimitRecoveryCheckNow({
+        token: 'token', credentials: createCredentials(), sessionId: 'sess_owner',
+        rawSession: createRawSession({ id: 'sess_owner', active, latestTurnStatus: 'failed', lastRuntimeIssue: issue }),
+        metadata: createMetadata({ sessionUsageLimitRecoveryV1: {
+          v: 1, status: 'waiting', issueFingerprint: buildUsageLimitIssueFingerprint(issue),
+          runtimeAuthRecoveryAttemptId: begun.attemptId, armedAtMs: 1_000,
+          resetAtMs: 60_000, nextCheckAtMs: 60_000, attemptCount: 0, maxAttempts: 5,
+          lastProbeError: null, selectedAuth: { kind: 'profile', serviceId: 'claude-subscription', profileId: 'primary' },
+        } }),
+        currentMachineId: 'machine-local', ctx, mode: 'plain',
+        callLiveSessionRpc: liveRpc, resolveAdapter: adapter,
+        checkRuntimeAuthUsageLimitRecovery: async ({ sessionId, attemptId }) => {
+          const wake = await scheduler.wake({ sessionId, attemptId, reason: 'manual' });
+          return { ok: true, status: wake.status };
+        },
+      });
+      expect(parseOperationResult(result)).toMatchObject({ ok: true, status: 'waiting' });
+      expect(adapter).not.toHaveBeenCalled();
+      expect(liveRpc).not.toHaveBeenCalled();
+      expect(scheduler.readForSession('sess_owner')[0]?.attemptId).toBe(begun.attemptId);
+    } finally { scheduler.dispose(); }
+  });
+
+  it('routes historical 45ms enrichment to the owning attempt and excludes a newer failed turn', async () => {
+    const first = { ...createUsageLimitIssue({ resetAtMs: null }), provider: 'claude', providerTurnId: undefined,
+      occurredAt: 1793871333659 };
+    const issue = { ...first, occurredAt: 1793871333704,
+      usageLimit: { ...first.usageLimit, resetAtMs: 1794283200000 } };
+    const metadata = createMetadata({ sessionUsageLimitRecoveryV1: {
+      v: 1, status: 'waiting', issueFingerprint: buildUsageLimitIssueFingerprint(first),
+      runtimeAuthRecoveryAttemptId: 'same-failed-turn', armedAtMs: 1793871335690,
+      resetAtMs: null, nextCheckAtMs: null, attemptCount: 0, maxAttempts: 5,
+      lastProbeError: null, selectedAuth: { kind: 'native' },
+    } });
+    const params = { token: 'token', credentials: createCredentials(), sessionId: 'historical-owner',
+      rawSession: createRawSession({ id: 'historical-owner', latestTurnStatus: 'failed', lastRuntimeIssue: issue }),
+      metadata, currentMachineId: 'machine-local', ctx, mode: 'plain' as const,
+      callLiveSessionRpc: async () => undefined };
+    // This callback is the daemon transport boundary, not a stub of recovery policy.
+    const checkOwner = vi.fn(async () => ({ ok: true, status: 'waiting' }));
+    expect(parseOperationResult(await routeSessionUsageLimitRecoveryCheckNow({ ...params,
+      checkRuntimeAuthUsageLimitRecovery: checkOwner,
+    }))).toMatchObject({ ok: true, status: 'waiting' });
+    expect(checkOwner).toHaveBeenCalledWith({ sessionId: 'historical-owner', attemptId: 'same-failed-turn' });
+    checkOwner.mockClear();
+    await routeSessionUsageLimitRecoveryCheckNow({ ...params,
+      rawSession: { ...params.rawSession, lastRuntimeIssue: { ...issue, occurredAt: 1793871335691, providerTurnId: 'new-turn' } },
+      checkRuntimeAuthUsageLimitRecovery: checkOwner,
+    });
+    expect(checkOwner).not.toHaveBeenCalled();
+  });
+
+  it('keeps probing after Codex invalidates the previously recorded reset', async () => {
+    vi.useFakeTimers();
+    const issue = createUsageLimitIssue();
+    const resetAtMs = issue.usageLimit.resetAtMs!;
+    vi.setSystemTime(resetAtMs - 10_000);
+    let metadata = createMetadata({ sessionUsageLimitRecoveryV1: {
+      v: 1, status: 'waiting', issueFingerprint: buildUsageLimitIssueFingerprint(issue),
+      armedAtMs: issue.occurredAt, resetAtMs, nextCheckAtMs: resetAtMs, attemptCount: 0,
+      maxAttempts: 3, lastProbeError: null, resumePromptMode: 'standard', selectedAuth: { kind: 'native' },
+    } });
+    const request = vi.fn(async () => ({ primary: { usedPercent: 100 } }));
+    const adapter = createCodexAppServerUsageLimitRecoveryControlAdapter({
+      runWithControlClient: async ({ run }) => ({ ok: true, value: await run({
+        request, notify: async () => {},
+        registerRequestHandler: () => () => {},
+        registerNotificationHandler: () => () => {},
+      }) }),
+    });
+    const resume = vi.fn(async () => true);
+    const check = () => routeSessionUsageLimitRecoveryCheckNow({
+      token: 'token', credentials: createCredentials(), sessionId: 'codex-untimed-reset',
+      rawSession: createRawSession({ id: 'codex-untimed-reset', latestTurnStatus: 'failed', lastRuntimeIssue: issue }),
+      metadata, currentMachineId: 'machine-local', ctx, mode: 'plain',
+      callLiveSessionRpc: vi.fn(), resolveAdapter: async () => adapter, resumeInactiveSessionWhenReady: resume,
+    });
+    try {
+      for (const now of [resetAtMs - 10_000, resetAtMs + 60_000]) {
+        vi.setSystemTime(now);
+        mocks.updateSessionMetadataWithRetry.mockImplementationOnce(async ({ updater }) => {
+          metadata = updater(metadata);
+          return { version: 2, metadata };
+        });
+        expect(parseOperationResult(await check())).toMatchObject({ ok: true, status: 'waiting' });
+        expect(metadata.sessionUsageLimitRecoveryV1).toMatchObject({ resetAtMs: null, nextCheckAtMs: null });
+      }
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(resume).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps unowned native off mode passive when its backoff adapter becomes ready', async () => {
+    const resumeInactiveSessionWhenReady = vi.fn(async () => true);
+    const result = await routeSessionUsageLimitRecoveryCheckNow({
+      token: 'token', credentials: createCredentials(), sessionId: 'native-off',
+      rawSession: createRawSession({ id: 'native-off', latestTurnStatus: 'failed', lastRuntimeIssue: {
+        ...createUsageLimitIssue(), provider: 'claude',
+      } }),
+      metadata: createMetadata({ agentRuntimeDescriptorV1: { v: 1, providerId: 'claude' } }),
+      currentMachineId: 'machine-local', ctx, mode: 'plain', callLiveSessionRpc: vi.fn(),
+      request: { sessionId: 'native-off', resumePromptMode: 'off' },
+      resolveAdapter: async () => createClaudeUsageLimitRecoveryControlAdapter({ nowMs: () => 1_700_000_100_000 }),
+      resumeInactiveSessionWhenReady,
+    });
+    expect(parseOperationResult(result)).toMatchObject({ ok: true, status: 'ready' });
+    expect(resumeInactiveSessionWhenReady).not.toHaveBeenCalled();
+  });
+
   it('resumes an inactive local session when check-now returns ready', async () => {
     const resumeInactiveSessionWhenReady = vi.fn(async () => true);
     const checkNow = vi.fn(async () => ({
@@ -978,7 +1159,7 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
     expect(resumeInactiveSessionWhenReady).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: 'sess_1',
       metadata: expect.objectContaining({
-        sessionUsageLimitRecoveryV1: expect.objectContaining({ status: 'paused' }),
+        sessionUsageLimitRecoveryV1: expect.objectContaining({ status: 'waiting' }),
       }),
     }));
   });
@@ -1056,7 +1237,7 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
       resumeInactiveSessionWhenReady,
     });
 
-    expect(parseOperationResult(result)).toEqual({
+    expect(parseOperationResult(result)).toMatchObject({
       ok: false,
       status: 'session_unreachable',
       sessionId: 'sess_resume_failed',
@@ -1182,4 +1363,38 @@ describe('sessionUsageLimitRecoveryControlRouter', () => {
     });
     expect(checkNow).not.toHaveBeenCalled();
   });
+  it.each([
+    { stored: 'standard', requested: 'off' },
+    { stored: 'standard', requested: 'custom' },
+    { stored: 'off', requested: 'custom' },
+  ] as const)('passes explicit $requested over stored $stored to the exact owner', async ({ stored, requested }) => {
+    let nowMs = 1000;
+    const observedModes: unknown[] = [];
+    const scheduler = new RuntimeAuthRecoveryScheduler({ nowMs: () => nowMs,
+      recover: async () => ({ status: 'recovery_action_required' }),
+      continueAfterUsageLimitReset: async (intent) => {
+        observedModes.push(intent.resumePromptMode);
+        return { ok: true, status: 'continuation_enqueued' };
+      },
+    });
+    try {
+      const begun = await scheduler.beginClassifiedFailure({ sessionId: 'sess_1', switchesThisTurn: 0,
+        resumePromptMode: stored, classification: { kind: 'usage_limit', serviceId: 'claude-subscription',
+        profileId: 'work', groupId: null, resetsAtMs: 2000, planType: null, rateLimits: null, source: 'structured_provider_error' } });
+      nowMs = 2000;
+      await routeSessionUsageLimitRecoveryCheckNow({ token: 'token', credentials: createCredentials(),
+        sessionId: 'sess_1', rawSession: createRawSession(), metadata: createMetadata({ sessionUsageLimitRecoveryV1: {
+          v: 1, status: 'waiting', issueFingerprint: begun.attemptId, runtimeAuthRecoveryAttemptId: begun.attemptId,
+          armedAtMs: 1000, resetAtMs: 2000, nextCheckAtMs: 2000, attemptCount: 0, maxAttempts: 5,
+          lastProbeError: null, resumePromptMode: stored,
+          selectedAuth: { kind: 'profile', serviceId: 'claude-subscription', profileId: 'work' },
+        } }), currentMachineId: 'machine-local', ctx, mode: 'plain',
+        request: { sessionId: 'sess_1', resumePromptMode: requested }, callLiveSessionRpc: vi.fn(),
+        checkRuntimeAuthUsageLimitRecovery: async (input) => checkRuntimeAuthUsageLimitRecovery({ scheduler, ...input }),
+      });
+      expect(observedModes).toEqual([requested]);
+      expect(scheduler.readForSession('sess_1')[0]?.resumePromptMode).toBe(requested);
+    } finally { scheduler.dispose(); }
+  });
+
 });

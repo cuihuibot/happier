@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createStore } from 'zustand/vanilla';
 
 import type { SessionListRenderableSession } from '../../domains/session/listing/sessionListRenderable';
 import type { SessionListViewItem } from '../../domains/session/listing/sessionListViewData';
@@ -27,7 +28,6 @@ function mockSessionsDomainBoundaries() {
         }),
         loadLocalSettings: () => ({}),
         loadPendingSettings: () => ({}),
-        loadPurchases: () => ({}),
         loadProfile: () => ({ id: 'account_a' }),
         loadSessionDrafts: () => ({}),
         loadSessionLastViewed: () => ({}),
@@ -53,7 +53,6 @@ function mockSessionsDomainBoundaries() {
         saveSettings: vi.fn(),
         saveLocalSettings: vi.fn(),
         savePendingSettings: vi.fn(),
-        savePurchases: vi.fn(),
         saveProfile: vi.fn(),
     }));
     vi.doMock('../../domains/state/warmCachePersistence', () => ({
@@ -95,7 +94,7 @@ function mockSessionsDomainBoundaries() {
 }
 
 function createHarness(createSessionsDomain: any) {
-    let state: any = {
+    const state: any = {
         sessions: {},
         sessionListRenderables: {},
         sessionsData: null,
@@ -112,24 +111,18 @@ function createHarness(createSessionsDomain: any) {
         machineDisplayById: {},
         sessionMessages: {},
         profile: { id: 'account_a' },
-        // Warm-cache writes are owned by the active session-local scope, which the real
-        // boot order activates before any list rows are published.
-        sessionLocalStateScope: { serverId: 'server_1', accountId: 'account_a' },
         settings: { groupInactiveSessionsByProject: false },
     };
 
-    const get = () => state;
-    const set = (updater: any) => {
-        const next = typeof updater === 'function' ? updater(state) : updater;
-        state = { ...state, ...next };
-    };
+    const store = createStore(() => state);
+    const get = store.getState;
+    const set = store.setState;
 
     const domain = createSessionsDomain({ get, set } as any);
     return {
         get,
-        setState: (patch: Record<string, unknown>) => {
-            state = { ...state, ...patch };
-        },
+        setState: store.setState,
+        subscribe: store.subscribe,
         domain,
     };
 }
@@ -499,6 +492,63 @@ describe('sessions domain: renderable patches', () => {
         expect(warmCacheEvent?.fields.renderables).toBe(1);
     });
 
+    describe('omitted rows older than the response floor', () => {
+        // The list endpoint never returns archived rows, so a session archived on another
+        // device is simply absent from the response. Seed it as the stale ACTIVE row the
+        // client last saw, older than every row the response still carries.
+        async function replaceOverStaleArchivedRow(options?: { coversWholeList?: boolean }) {
+            mockSessionsDomainBoundaries();
+            const { createSessionsDomain } = await import('./sessions');
+            const { get, domain } = createHarness(createSessionsDomain);
+
+            const remaining = makeRenderable({ id: 's_remaining', createdAt: 200 });
+            const archivedElsewhere = makeRenderable({ id: 's_archived_elsewhere', createdAt: 100, active: true });
+            domain.replaceSessionListRenderables([remaining, archivedElsewhere]);
+            expect(get().sessionListRenderables.s_archived_elsewhere).toBeTruthy();
+
+            domain.replaceSessionListRenderables([remaining], options);
+            return get().sessionListRenderables;
+        }
+
+        it('evicts them when the response covers the whole list', async () => {
+            const renderables = await replaceOverStaleArchivedRow({ coversWholeList: true });
+
+            expect(renderables.s_archived_elsewhere).toBeUndefined();
+            expect(renderables.s_remaining).toBeTruthy();
+        });
+
+        it('retains them when more pages exist below the response', async () => {
+            const renderables = await replaceOverStaleArchivedRow({ coversWholeList: false });
+
+            expect(renderables.s_archived_elsewhere).toBeTruthy();
+        });
+
+        it('retains cached rows for an empty partial replacement but evicts them for a complete empty list', async () => {
+            mockSessionsDomainBoundaries();
+            const { createSessionsDomain } = await import('./sessions');
+            const { get, domain, subscribe } = createHarness(createSessionsDomain);
+            domain.replaceSessionListRenderables([makeRenderable({ id: 'retained' })]);
+            const previousState = get();
+            const previousRenderables = get().sessionListRenderables;
+            const previousList = get().sessionListViewData;
+            let notifications = 0;
+            const unsubscribe = subscribe(() => { notifications += 1; });
+
+            domain.replaceSessionListRenderables([], { coversWholeList: false });
+
+            expect(notifications).toBe(0);
+            expect(get()).toBe(previousState);
+            expect(get().sessionListRenderables).toBe(previousRenderables);
+            expect(get().sessionListViewData).toBe(previousList);
+
+            domain.replaceSessionListRenderables([], { coversWholeList: true });
+
+            expect(get().sessionListRenderables).toEqual({});
+            expect(get().sessionListViewData?.filter((item: SessionListViewItem) => item.type === 'session')).toEqual([]);
+            unsubscribe();
+        });
+    });
+
     it('updates non-warm-cache replacement fields without rebuilding list data', async () => {
         mockSessionsDomainBoundaries();
 
@@ -742,5 +792,47 @@ describe('sessions domain: renderable patches', () => {
         expect(events.find((event) => event.name === 'sync.store.sessions.warmCache.flush')?.fields).toEqual(expect.objectContaining({
             renderables: 1,
         }));
+    });
+});
+
+describe('sessions domain: applySessions transcript reads', () => {
+    it('refreshes a loaded session renderable from the store aggregate without materializing the transcript', async () => {
+        mockSessionsDomainBoundaries();
+
+        const { createSessionsDomain } = await import('./sessions');
+        const { buildTranscriptRenderableAggregate } = await import('../../domains/messages/transcriptRenderableAggregate');
+        const { get, setState, domain } = createHarness(createSessionsDomain);
+
+        const message = { kind: 'agent-text', id: 'm1', localId: null, createdAt: 2, text: 'hello' } as any;
+        let messageReads = 0;
+        const messagesById: Record<string, unknown> = {};
+        Object.defineProperty(messagesById, 'm1', {
+            enumerable: true,
+            get: () => {
+                messageReads += 1;
+                return message;
+            },
+        });
+        setState({
+            sessionMessages: {
+                s1: {
+                    isLoaded: true,
+                    messageIdsOldestFirst: ['m1'],
+                    messagesById,
+                    messagesMap: messagesById,
+                    messagesVersion: 1,
+                    // Kept current by the messages domain on every apply.
+                    renderableAggregate: buildTranscriptRenderableAggregate({ messages: [message], completedRequests: null }),
+                },
+            },
+        });
+
+        // A streamed transcript publishes a session update (new seq) per message.
+        for (let seq = 5; seq < 8; seq += 1) {
+            domain.applySessions([{ id: 's1', seq, createdAt: 1, updatedAt: seq, active: true, activeAt: seq, metadata: null, agentState: null } as any]);
+        }
+
+        expect(get().sessionListRenderables.s1).toBeDefined();
+        expect(messageReads).toBe(0);
     });
 });

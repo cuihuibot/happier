@@ -9,13 +9,10 @@
 
 use std::ffi::OsStr;
 
-use tauri::utils::config::WindowConfig;
-use tauri::webview::{NewWindowFeatures, NewWindowResponse};
-use tauri::{Manager, Runtime, Url, WebviewWindowBuilder};
+use tauri::webview::NewWindowResponse;
+use tauri::{Runtime, Url};
 
 use crate::os_open::spawn_os_open;
-
-pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 
 /// Schemes that may leave the app through the platform opener.
 ///
@@ -81,7 +78,7 @@ pub fn open_external_url(raw: &str) -> Result<(), String> {
 ///
 /// The in-app window is always denied: allowing it would open a second embedded webview instead of
 /// the user's browser, which is not what an external link means.
-fn respond_to_new_window_request<R: Runtime>(url: &Url) -> NewWindowResponse<R> {
+pub(crate) fn respond_to_new_window_request<R: Runtime>(url: &Url) -> NewWindowResponse<R> {
     match open_external_url(url.as_str()) {
         Ok(()) => log::info!(
             "opened an external link with the system handler ({})",
@@ -91,41 +88,6 @@ fn respond_to_new_window_request<R: Runtime>(url: &Url) -> NewWindowResponse<R> 
     }
 
     NewWindowResponse::Deny
-}
-
-fn main_window_config<R: Runtime, M: Manager<R>>(manager: &M) -> Option<WindowConfig> {
-    manager
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|window| window.label == MAIN_WINDOW_LABEL)
-        .cloned()
-}
-
-/// Creates the configured main window with external-link routing installed.
-///
-/// The window is built from the shipped `WindowConfig` rather than a hand-written copy, so title,
-/// size, visibility, decorations, overlay titlebar, background colour, drag-drop and resizability
-/// keep coming from configuration. Configuration opts out of automatic creation (`"create": false`)
-/// because `on_new_window` can only be supplied while the webview is being built.
-///
-/// This must run before the chrome, tray and pet-overlay registration, which all resolve the main
-/// window by label and silently do nothing when it is missing.
-pub(crate) fn create_main_window<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
-        return Ok(());
-    }
-
-    let Some(config) = main_window_config(app) else {
-        return Ok(());
-    };
-
-    WebviewWindowBuilder::from_config(app, &config)?
-        .on_new_window(|url, _features: NewWindowFeatures| respond_to_new_window_request(&url))
-        .build()?;
-
-    Ok(())
 }
 
 #[cfg(test)]

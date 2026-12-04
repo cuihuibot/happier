@@ -41,6 +41,7 @@ export type PlannedSessionTranscriptRepair = Readonly<{
     sessionId: string;
     minSeq: number;
     messageIds: string[];
+    messageSeqs?: Readonly<Record<string, number>>;
 }>;
 
 export type ChangeCheckpointDecision =
@@ -90,6 +91,7 @@ export const CHANGE_CHECKPOINT_COVERAGE = {
 export type PlannedChangeActions = {
     changes: ApiChangeEntry[];
     sessionIdsToCatchUp: string[];
+    reconcileSessionList?: boolean;
     sessionTranscriptRepairs: PlannedSessionTranscriptRepair[];
     unsupportedChanges: UnsupportedChangeMarker[];
     invalidate: {
@@ -102,6 +104,8 @@ export type PlannedChangeActions = {
         feed: boolean;
         automations: boolean;
         pets: boolean;
+        /** The Plans & Supporter read, re-read only while a surface holds it (plan 01). */
+        accountPlan: boolean;
     };
     kv: PlannedKvAction;
     sessionFolderAssignments: PlannedSessionFolderAssignmentsAction;
@@ -135,6 +139,11 @@ function isSessionFolderAssignmentHint(change: ApiChangeEntry): boolean {
 function isBulkSessionFolderAssignmentsHint(change: ApiChangeEntry): boolean {
     const hint = change.hint;
     return isRecord(hint) && hint.sessionFolderAssignments === true;
+}
+
+function isAccountPlanHint(change: ApiChangeEntry): boolean {
+    const hint = change.hint;
+    return isRecord(hint) && hint.plan === true;
 }
 
 function isSessionOrganizationHint(change: ApiChangeEntry): boolean {
@@ -294,9 +303,10 @@ export function classifyChangeForCheckpoint(
 
 export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedChangeActions {
     const sessionIds = new Set<string>();
-    const sessionTranscriptRepairs = new Map<string, { minSeq: number; messageIds: Set<string> }>();
+    const sessionTranscriptRepairs = new Map<string, { minSeq: number; messageIds: Set<string>; messageSeqs: Record<string, number> }>();
     const unsupportedChanges: UnsupportedChangeMarker[] = [];
     let invalidateSessions = false;
+    let reconcileSessionList = false;
     let invalidateMachines = false;
     let invalidateArtifacts = false;
     let invalidateSettings = false;
@@ -305,6 +315,7 @@ export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedCh
     let invalidateFeed = false;
     let invalidateAutomations = false;
     let invalidatePets = false;
+    let invalidateAccountPlan = false;
     const assignmentSessionIds = new Set<string>();
     const assignmentFolderIds = new Set<string>();
     let assignmentFolderMode = false;
@@ -373,8 +384,11 @@ export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedCh
             for (const scope of readHintOrderScopes(change)) organizationOrderScopes.set(`${scope.scopeKind}:${scope.scopeKey}`, scope);
             const hint = change.hint;
             if (isRecord(hint)) {
+                // Appearance hints refresh organization data above; row-local selectors consume
+                // it directly, so only placement-changing scopes need session invalidation.
                 if (hint.scope === 'pins' || hint.scope === 'attentionStandings') {
                     invalidateSessions = true;
+                    reconcileSessionList = true;
                 }
                 organizationIncludeFolders = organizationIncludeFolders || hint.scope === 'folders';
                 organizationIncludeTags = organizationIncludeTags || hint.scope === 'tags';
@@ -385,6 +399,7 @@ export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedCh
 
         if (kind === 'session' || kind === 'share') {
             invalidateSessions = true;
+            if (kind === 'share') reconcileSessionList = true;
             if (typeof change.entityId === 'string' && change.entityId.length > 0) {
                 sessionIds.add(change.entityId);
                 const updatedMessage = getChangeUpdatedMessageHint(change);
@@ -393,14 +408,23 @@ export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedCh
                     if (existing) {
                         existing.minSeq = Math.min(existing.minSeq, updatedMessage.seq);
                         existing.messageIds.add(updatedMessage.messageId);
+                        existing.messageSeqs[updatedMessage.messageId] = updatedMessage.seq;
                     } else {
                         sessionTranscriptRepairs.set(change.entityId, {
                             minSeq: updatedMessage.seq,
                             messageIds: new Set([updatedMessage.messageId]),
+                            messageSeqs: { [updatedMessage.messageId]: updatedMessage.seq },
                         });
                     }
                 }
+            } else {
+                reconcileSessionList = true;
             }
+            continue;
+        }
+
+        if (kind === 'account' && isAccountPlanHint(change)) {
+            invalidateAccountPlan = true;
             continue;
         }
 
@@ -497,11 +521,13 @@ export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedCh
     return {
         changes: [...changes],
         sessionIdsToCatchUp: Array.from(sessionIds).sort(),
+        reconcileSessionList,
         sessionTranscriptRepairs: Array.from(sessionTranscriptRepairs.entries())
             .map(([sessionId, repair]) => ({
                 sessionId,
                 minSeq: repair.minSeq,
                 messageIds: Array.from(repair.messageIds).sort(),
+                messageSeqs: repair.messageSeqs,
             }))
             .sort((left, right) => left.sessionId.localeCompare(right.sessionId)),
         unsupportedChanges,
@@ -515,6 +541,7 @@ export function planSyncActionsFromChanges(changes: ApiChangeEntry[]): PlannedCh
             feed: invalidateFeed,
             automations: invalidateAutomations,
             pets: invalidatePets,
+            accountPlan: invalidateAccountPlan,
         },
         kv,
         sessionFolderAssignments,

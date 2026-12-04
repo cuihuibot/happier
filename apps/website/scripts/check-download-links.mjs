@@ -27,10 +27,14 @@ const desktopAssets = downloads.desktopPlatforms.map(
 const TARGETS = [
     ...desktopAssets,
     downloads.desktopReleasesPage,
+    downloads.linuxAppimageRequirementsUrl,
 
-    // Mobile
+    // Mobile. The Play listing is also the target of the /playstore short link
+    // (public/_redirects, printed as a QR code on marketing assets), and the
+    // App Store URL is /appstore's — a pulled listing must fail this check.
     downloads.appStoreUrl,
     downloads.androidApkUrl,
+    downloads.androidPlayUrl,
 
     // Installer + trust surface
     'https://happier.dev/install',
@@ -52,6 +56,7 @@ const TARGETS = [
     downloads.githubRepoUrl,
     downloads.licenseUrl,
     'https://github.com/happier-dev/happier/graphs/contributors',
+    'https://github.com/sponsors/happier-dev',
 
     // Published stats the counters read.
     'https://stats.happier.dev/downloads.json',

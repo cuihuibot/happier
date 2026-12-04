@@ -1,3 +1,4 @@
+import { matchServerFetchUrl } from '@/dev/testkit/mocks/serverFetch';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const appStateAddListener = vi.hoisted(() => vi.fn(() => ({ remove: vi.fn() })));
@@ -33,11 +34,6 @@ vi.mock('@/voice/context/voiceHooks', () => ({
 vi.mock('@/track', () => ({
     initializeTracking: vi.fn(),
     tracking: null,
-    trackPaywallPresented: vi.fn(),
-    trackPaywallPurchased: vi.fn(),
-    trackPaywallCancelled: vi.fn(),
-    trackPaywallRestored: vi.fn(),
-    trackPaywallError: vi.fn(),
 }));
 
 const requestMock = vi.hoisted(() => vi.fn());
@@ -61,7 +57,8 @@ vi.mock('@/utils/system/runtimeFetch', () => ({
     runtimeFetch: runtimeFetchMock,
 }));
 
-vi.mock('@/auth/storage/tokenStorage', () => ({
+vi.mock('@/auth/storage/tokenStorage', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/auth/storage/tokenStorage')>()),
     TokenStorage: {
         getCredentialsForServerUrl: getCredentialsForServerUrlMock,
     },
@@ -200,6 +197,7 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
         (sync as any).hasFetchedSessionsSnapshotForActiveServer = false;
         (sync as any).encryption = {
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         };
 
         await expect(sync.ensureSessionVisibleForMessageRoute(sessionId)).resolves.toEqual(expect.objectContaining({
@@ -222,6 +220,7 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             decryptEncryptionKey: async () => null,
             initializeSessions: async () => {},
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         };
 
         const connectivityError = new Error('Timed out waiting for server reachability');
@@ -249,9 +248,10 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             decryptEncryptionKey: async () => null,
             initializeSessions: async () => {},
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         };
 
-        requestMock.mockResolvedValue(new Response('not found', { status: 404 }));
+        requestMock.mockImplementation(async () => Response.json({ error: 'Session not found' }, { status: 404 }));
 
         await expect(sync.ensureSessionVisibleForMessageRoute(sessionId, { serverId: activeServer.id })).resolves.toEqual({
             kind: 'missing',
@@ -259,6 +259,50 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             serverId: activeServer.id,
             cause: 'not_found',
         });
+    });
+
+    it('retires a stale local session when the exact route read proves it is gone', async () => {
+        const sessionId = 'stale_local_missing_session';
+        const activeServer = upsertServerProfile({ serverUrl: 'https://active-stale.example', name: 'Active' });
+        setActiveServerId(activeServer.id, { scope: 'device' });
+        storage.getState().applySessions([createSession({ sessionId })]);
+
+        const { sync } = await import('./sync');
+        Object.assign(sync, { credentials: { token: 't' } });
+        const { Encryption } = await import('./encryption/encryption');
+        sync.encryption = await Encryption.createWithoutKeyMaterial();
+
+        requestMock.mockImplementation(async () => Response.json({ error: 'Session not found' }, { status: 404 }));
+
+        await expect(sync.ensureSessionVisibleForMessageRoute(sessionId, { serverId: activeServer.id })).resolves.toMatchObject({
+            kind: 'missing',
+            cause: 'not_found',
+        });
+        expect(storage.getState().sessions[sessionId]).toBeUndefined();
+        expect(storage.getState().sessionListRenderables[sessionId]).toBeUndefined();
+    });
+
+    it('preserves a cached archived session when a legacy detail route and filtered list cannot resolve it', async () => {
+        const sessionId = 'legacy_archived_session';
+        const session = { ...createSession({ sessionId }), archivedAt: Date.now() };
+        storage.getState().applySessions([session]);
+        const { sync } = await import('./sync');
+        Object.assign(sync, { credentials: { token: 't' } });
+        const { Encryption } = await import('./encryption/encryption');
+        sync.encryption = await Encryption.createWithoutKeyMaterial();
+        requestMock.mockImplementation(async (path: string) => {
+            if (path === `/v2/sessions/${sessionId}`) {
+                return Response.json({ error: 'Not found', path }, { status: 404 });
+            }
+            return Response.json({ sessions: [], hasNext: false, nextCursor: null });
+        });
+
+        await expect(sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true })).resolves.toMatchObject({
+            kind: 'retryable_failure',
+            sessionId,
+        });
+        expect(storage.getState().sessions[sessionId]).toBeDefined();
+        expect(storage.getState().deletedSessionIds[sessionId]).not.toBe(true);
     });
 
     it('treats not-found session ids as terminal so deep links can fail closed instead of spinning forever', async () => {
@@ -273,14 +317,39 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             decryptEncryptionKey: async () => null,
             initializeSessions: async () => {},
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         };
 
-        requestMock.mockResolvedValue(new Response('not found', { status: 404 }));
+        requestMock.mockImplementation(async () => Response.json({ error: 'Session not found' }, { status: 404 }));
 
         await expect(sync.ensureSessionVisibleForMessageRoute(sessionId)).resolves.toEqual({
             kind: 'missing',
             sessionId,
             cause: 'not_found',
+        });
+    });
+
+    it('keeps an unrecognized 404 retryable instead of treating the session as missing', async () => {
+        const sessionId = 'deep_link_unrecognized_404';
+
+        const { sync } = await import('./sync');
+
+        (sync as any).credentials = { token: 't' };
+        (sync as any).activeServerSessionIds = new Set<string>();
+        (sync as any).hasFetchedSessionsSnapshotForActiveServer = false;
+        (sync as any).encryption = {
+            decryptEncryptionKey: async () => null,
+            initializeSessions: async () => {},
+            getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
+        };
+
+        // A proxy or misrouted endpoint is not the server's missing-session contract.
+        requestMock.mockImplementation(async () => new Response('<html>Not Found</html>', { status: 404 }));
+
+        await expect(sync.ensureSessionVisibleForMessageRoute(sessionId)).resolves.toMatchObject({
+            kind: 'retryable_failure',
+            sessionId,
         });
     });
 
@@ -309,6 +378,7 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             decryptEncryptionKey: async () => null,
             initializeSessions: async () => {},
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         };
 
         requestMock.mockImplementation(async (path: string) => {
@@ -972,6 +1042,7 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             decryptEncryptionKey: async () => null,
             initializeSessions: async () => {},
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         });
         runtimeFetchMock.mockResolvedValue(
             new Response(
@@ -1003,7 +1074,7 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
 
         expect(requestMock).not.toHaveBeenCalled();
         const sessionRequest = runtimeFetchMock.mock.calls.find(
-            ([url]) => url === `https://scoped.example/v2/sessions/${sessionId}`,
+            ([url]) => matchServerFetchUrl(`https://scoped.example/v2/sessions/${sessionId}`).asymmetricMatch(url),
         );
         expect(sessionRequest?.[1]).toEqual(expect.objectContaining({ method: 'GET' }));
         expect(new Headers((sessionRequest?.[1] as RequestInit | undefined)?.headers).get('Authorization'))
@@ -1078,6 +1149,7 @@ describe('sync.ensureSessionVisibleForMessageRoute', () => {
             decryptEncryptionKey: async () => new Uint8Array([1, 2, 3]),
             initializeSessions,
             getSessionEncryption: () => null,
+            removeSessionEncryption: vi.fn(),
         };
 
         requestMock.mockRejectedValue(new Error('active request should not be used'));

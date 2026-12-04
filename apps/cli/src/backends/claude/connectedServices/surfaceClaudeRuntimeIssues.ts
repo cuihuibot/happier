@@ -1,19 +1,28 @@
+import { isClaudeSidechainRuntimeEvidence } from '../utils/sessionHookAttribution';
 import {
+    buildUsageLimitIssueFingerprint,
+    SessionRuntimeUsageLimitDetailsV1Schema,
     readConnectedServiceLimitCategoryV1,
     type ConnectedServiceQuotaSnapshotV1,
     type ConnectedServiceLimitCategoryV1,
+    type SessionConnectedServiceAuthCurrentGroupTruthV1,
     type SessionRuntimeIssueV1,
 } from '@happier-dev/protocol';
 
 import type { Metadata } from '@/api/types';
 import type { SessionEventMessage } from '@/api/session/sessionMessageTypes';
+import type { FailTurnInput } from '@/agent/runtime/session/turn/types';
 import { classifyPrimarySessionRuntimeIssue } from '@/agent/runtime/session/errors/classifyPrimarySessionRuntimeIssue';
 import { reportConnectedServiceRuntimeAuthFailureToDaemon } from '@/daemon/connectedServices/runtimeAuth/reportConnectedServiceRuntimeAuthFailureToDaemon';
 import {
     connectedServiceRuntimeAuthRecoveryWillContinue,
     projectConnectedServiceRuntimeAuthRecoveryReport,
 } from '@/daemon/connectedServices/runtimeAuth/projection/connectedServiceRuntimeAuthRecoverySessionEvent';
-import { findConnectedServiceChildSelection } from '@/daemon/connectedServices/connectedServiceChildEnvironment';
+import {
+    findConnectedServiceBindingSelectionFromSessionMetadata,
+    findConnectedServiceChildSelection,
+    type ConnectedServiceChildSelection,
+} from '@/daemon/connectedServices/connectedServiceChildEnvironment';
 import { buildNativeProviderAccountUsageSourceProfileId } from '@/daemon/connectedServices/accountUsage/nativeSourceIdentity';
 import { createConnectedServiceQuotaSnapshotDeliveryOutbox } from '@/daemon/connectedServices/quotas/connectedServiceQuotaSnapshotDeliveryOutbox';
 import { deliverConnectedServiceQuotaSnapshotToDaemon } from '@/daemon/connectedServices/quotas/deliverConnectedServiceQuotaSnapshotToDaemon';
@@ -22,19 +31,187 @@ import { resolveConfiguredClaudeConfigDir } from '../utils/resolveConfiguredClau
 
 import { resolveClaudeRuntimeAuthRetryDecision } from './claudeRuntimeAuthRetryDecision';
 import { classifyClaudeConnectedServiceRuntimeAuthFailure } from './classifyClaudeConnectedServiceRuntimeAuthFailure';
-import type { NormalizedProviderUsageLimitDetailsV1 } from './mapClaudeRateLimitEventToUsageDetails';
+import { mapClaudeUsageLimitNoteToUsageDetails, type NormalizedProviderUsageLimitDetailsV1 } from './mapClaudeRateLimitEventToUsageDetails';
+import { resolveClaudeUsageWindowLabel } from './quotaFetcher';
 import { resolveClaudeRuntimeProviderAccountIdentity } from './resolveClaudeRuntimeProviderAccountIdentity';
+import { readClaudeSessionJsonlMessages } from '../utils/readClaudeSessionJsonlMessages';
+import { readClaudeJsonlTimestampMs } from '../utils/claudeJsonlTimestamp';
+import { routeClaudeAttachment } from '../attachments/claudeAttachmentRouter';
+import { notifyDaemonConnectedServiceTurnLifecycle } from '@/daemon/controlClient';
+import { readSessionHookEventName } from '../utils/sessionHookAttribution';
+import { isClaudeTaskNotificationUserPromptHook } from '../utils/sessionHookTaskNotification';
+import type { SessionHookData } from '../utils/startHookServer';
+import type { ClaudeCredentialOrganizationAttachment } from '../attachments/claudeAttachmentTypes';
 
 type RuntimeIssueSession = Readonly<{
+    sessionId?: string | null;
+    transcriptPath?: string | null;
+    connectedServiceAuthGroupRequestFence?: Readonly<{
+        readCurrentTruth(): SessionConnectedServiceAuthCurrentGroupTruthV1 | null;
+    }>;
     client: {
         sessionId: string;
+        getMetadataSnapshot?: () => unknown;
         sendSessionEvent?: (event: SessionEventMessage) => void;
         updateMetadata?: (updater: (metadata: Metadata) => Metadata) => Promise<void> | void;
         sessionTurnLifecycle?: {
-            failTurn?: (params: { provider: 'claude'; issue: SessionRuntimeIssueV1 }) => Promise<void> | void;
+            failTurn?: (params: FailTurnInput) => Promise<void> | void;
         };
     };
 }>;
+
+async function readClaudeFailureProviderOrganization(
+    session: RuntimeIssueSession,
+    occurredAtMs: number,
+): Promise<Readonly<{ providerReportedOrganizationId?: string | null }>> {
+    // Legacy callers have no transcript channel. Modern runners explicitly report missing proof.
+    if (!('transcriptPath' in session)) return {};
+    const sourceSessionId = session.sessionId;
+    if (!session.transcriptPath || !sourceSessionId) return { providerReportedOrganizationId: null };
+    const observed: { latest?: ClaudeCredentialOrganizationAttachment } = {};
+    try {
+        await readClaudeSessionJsonlMessages({
+            sessionFilePath: session.transcriptPath,
+            logLabel: 'CLAUDE_FAILURE_IDENTITY',
+            observeFullHistory: true,
+            onJsonValue(value) {
+                if (isClaudeSidechainRuntimeEvidence(value)) return;
+                routeClaudeAttachment(value, {
+                    onCredentialOrganization(event) {
+                        if (event.sourceSessionId !== sourceSessionId || event.timestampMs > occurredAtMs) return;
+                        if (!observed.latest || event.timestampMs >= observed.latest.timestampMs) observed.latest = event;
+                    },
+                });
+            },
+        });
+    } catch (error) {
+        logger.warnFile('[claude] Failed to read provider organization for failed request', { error });
+        return { providerReportedOrganizationId: null };
+    }
+    return { providerReportedOrganizationId: observed.latest?.organizationId ?? null };
+}
+
+function resolveClaudeRuntimeIssueSelection(session: RuntimeIssueSession): ConnectedServiceChildSelection | undefined {
+    const launchSelection =
+        findConnectedServiceChildSelection(process.env, 'claude-subscription')
+        ?? findConnectedServiceChildSelection(process.env, 'anthropic')
+        ?? undefined;
+    if (!launchSelection || launchSelection.kind !== 'group') return launchSelection;
+
+    const currentTruth = session.connectedServiceAuthGroupRequestFence?.readCurrentTruth() ?? null;
+    if (
+        currentTruth?.kind !== 'current_auth_group_available'
+        || currentTruth.groupId !== launchSelection.groupId
+    ) return launchSelection;
+
+    const metadataBinding = findConnectedServiceBindingSelectionFromSessionMetadata(
+        session.client,
+        launchSelection.serviceId,
+    );
+    const activeProfileId = metadataBinding?.source === 'connected'
+        && metadataBinding.selection === 'group'
+        && metadataBinding.groupId === launchSelection.groupId
+        && typeof metadataBinding.profileId === 'string'
+        && metadataBinding.profileId.trim().length > 0
+        ? metadataBinding.profileId.trim()
+        : launchSelection.activeProfileId;
+    return {
+        ...launchSelection,
+        activeProfileId,
+        generation: currentTruth.generation,
+        credentialRevision: currentTruth.credentialRevision,
+    };
+}
+
+const requestContextBySession = new WeakMap<RuntimeIssueSession, {
+    observedWindows: readonly NormalizedProviderUsageLimitDetailsV1[];
+    readonly selection: ConnectedServiceChildSelection | undefined;
+    readonly identity: Promise<Readonly<{ sourceProviderAccountId: string | null; sourceProviderOrganizationId: string | null }>>;
+}>();
+
+/** Capture before dispatch: all pool runners share a home that another session may rewrite. */
+export async function captureClaudeRuntimeAuthRequestIdentity(session: RuntimeIssueSession): Promise<void> {
+    const selection = resolveClaudeRuntimeIssueSelection(session);
+    const identity = selection
+        ? resolveClaudeRuntimeProviderAccountIdentity({ env: process.env }).then((identity) => ({
+            sourceProviderAccountId: identity.providerAccountId,
+            sourceProviderOrganizationId: identity.providerOrganizationId ?? null,
+        })).catch((error) => {
+            logger.warnFile('[claude] Failed to capture request account identity', { error });
+            return { sourceProviderAccountId: null, sourceProviderOrganizationId: null };
+        })
+        : Promise.resolve({ sourceProviderAccountId: null, sourceProviderOrganizationId: null });
+    requestContextBySession.set(session, { selection, identity, observedWindows: [] });
+    await identity;
+}
+
+/** Every launcher feeds its existing trusted raw channel here; history never reconciles live identity. */
+export function observeClaudeRuntimeAuthTranscript(
+    session: RuntimeIssueSession,
+    value: unknown,
+    observation?: Readonly<{ historicalReplay?: boolean; authenticatedHook?: boolean }>,
+): void {
+    if (observation?.historicalReplay === true || isClaudeSidechainRuntimeEvidence(value)) return;
+    if (observation?.authenticatedHook === true && value && typeof value === 'object') {
+        const hook = value as SessionHookData;
+        if (readSessionHookEventName(hook) === 'UserPromptSubmit' && !isClaudeTaskNotificationUserPromptHook(hook)) {
+            void captureClaudeRuntimeAuthRequestIdentity(session);
+        }
+    }
+    const selection = resolveClaudeRuntimeIssueSelection(session);
+    if (selection?.kind !== 'group' || selection.serviceId !== 'claude-subscription') return;
+    routeClaudeAttachment(value, {
+        onUsageLimitNote(note) {
+            if (!session.sessionId || note.sourceSessionId !== session.sessionId) return;
+            if (note.kind === 'near_limit') {
+                const issued = requestContextBySession.get(session);
+                const identity = issued?.identity ?? Promise.resolve({
+                    sourceProviderAccountId: null,
+                    sourceProviderOrganizationId: null,
+                });
+                void identity.then((identity) => {
+                    logger.infoFile('[claude] Native usage-limit advisory', {
+                        sessionId: session.client.sessionId,
+                        sourceSessionId: note.sourceSessionId,
+                        usageLimitNoteKind: note.kind,
+                        observedAtMs: note.timestampMs,
+                        attribution: identity.sourceProviderAccountId || identity.sourceProviderOrganizationId
+                            ? 'attributed' : 'unattributed',
+                        ...identity,
+                    });
+                }).catch((error) => {
+                    logger.warnFile('[claude] Failed to log usage-limit advisory', { error });
+                });
+                return;
+            }
+            const details = mapClaudeUsageLimitNoteToUsageDetails(note);
+            void surfaceClaudeRateLimitRuntimeIssue(session, details, '[claude usage-limit note]')
+                .catch((error) => {
+                    logger.warnFile('[claude] Failed to report usage-limit transcript note', { error });
+                });
+        },
+        onCredentialOrganization(event) {
+            if (!session.sessionId || event.sourceSessionId !== session.sessionId) return;
+            void notifyDaemonConnectedServiceTurnLifecycle({
+                sessionId: session.client.sessionId,
+                event: 'provider_identity_observed',
+                providerIdentity: {
+                    serviceId: selection.serviceId,
+                    groupId: selection.groupId,
+                    providerOrganizationId: event.organizationId,
+                    observedAtMs: event.timestampMs,
+                    sourceSessionId: event.sourceSessionId,
+                },
+            }).then((result) => {
+                if ('error' in result && result.error) {
+                    logger.warnFile('[claude] Failed to report observed provider organization', { error: result.error });
+                }
+            }).catch((error) => {
+                logger.warnFile('[claude] Failed to report observed provider organization', { error });
+            });
+        },
+    });
+}
 
 type RuntimeIssueUsageLimitDetails = NonNullable<SessionRuntimeIssueV1['usageLimit']>;
 type RuntimeIssueConnectedService = NonNullable<RuntimeIssueUsageLimitDetails['connectedService']>;
@@ -56,7 +233,8 @@ function beginConnectedClaudeTurnFailure(
     session: RuntimeIssueSession,
     issue: SessionRuntimeIssueV1,
     logPrefix: string,
-): void {
+): string | undefined {
+    let runtimeIssueFingerprint: string | undefined;
     try {
         // `failTurn` commits the local terminal transition synchronously before its returned
         // promise waits for the durable session-event write. Connected Services recovery must
@@ -67,6 +245,11 @@ function beginConnectedClaudeTurnFailure(
         const settlement = session.client.sessionTurnLifecycle?.failTurn?.({
             provider: 'claude',
             issue,
+            allocateWhenIdle: true,
+            suppressUntrustedDuplicate: true,
+            onFailureTurn: ({ issue: acceptedIssue }) => {
+                runtimeIssueFingerprint = buildUsageLimitIssueFingerprint(acceptedIssue);
+            },
         });
         void Promise.resolve(settlement).catch((error) => {
             logger.debug(`${logPrefix} Failed to persist Claude terminal turn failure`, error);
@@ -74,6 +257,7 @@ function beginConnectedClaudeTurnFailure(
     } catch (error) {
         logger.debug(`${logPrefix} Failed to begin Claude terminal turn failure`, error);
     }
+    return runtimeIssueFingerprint;
 }
 
 export function isClaudeRuntimeAuthRecoveryContinuing(error: unknown): boolean {
@@ -93,7 +277,7 @@ const claudeQuotaSnapshotDeliveryOutbox = createConnectedServiceQuotaSnapshotDel
     deliver: deliverConnectedServiceQuotaSnapshotToDaemon,
     retryDelayMs: 1_000,
     onDiagnostic: (diagnostic) => {
-        logger.debug('[claude] Connected-service quota snapshot delivery diagnostic', diagnostic);
+        logger.warnFile('[claude] Connected-service quota snapshot delivery diagnostic', diagnostic);
     },
 });
 
@@ -119,6 +303,9 @@ function buildRuntimeAuthRecoveryProjectionDeduperKey(input: Readonly<{
         profileId: input.classification?.profileId ?? null,
         groupId: input.classification?.groupId ?? null,
         kind: input.classification?.kind ?? null,
+        runtimeIssueFingerprint: input.classification?.runtimeIssueFingerprint ?? null,
+        sourceProviderAccountId: input.classification?.sourceProviderAccountId ?? null,
+        sourceProviderOrganizationId: input.classification?.sourceProviderOrganizationId ?? null,
         limitCategory: input.classification?.limitCategory ?? null,
         resetsAtMs: input.classification?.resetsAtMs ?? null,
         transcriptStatus: typeof transcriptEvent?.status === 'string' ? transcriptEvent.status : null,
@@ -197,12 +384,12 @@ function projectClaudeRuntimeAuthRecoveryReport(input: Readonly<{
  * never fires (the flagship Claude soft-swap). An already-supplied identity is respected; a
  * genuinely-unknown identity (no `oauthAccount`, e.g. api-key sessions) stays unset = fail closed.
  */
-async function enrichClaudeUsageDetailsWithRuntimeAccountIdentity(
-    details: NormalizedProviderUsageLimitDetailsV1,
-): Promise<NormalizedProviderUsageLimitDetailsV1> {
-    if (typeof details.sourceProviderAccountId === 'string' && details.sourceProviderAccountId.trim().length > 0) {
-        return details;
-    }
+async function enrichClaudeRuntimeEvidenceWithAccountIdentity<T extends Readonly<{
+    sourceProviderAccountId?: string | null;
+    sourceProviderOrganizationId?: string | null;
+}>>(details: T): Promise<T> {
+    const suppliedAccountId = details.sourceProviderAccountId?.trim() || null;
+    if (suppliedAccountId && details.sourceProviderOrganizationId?.trim()) return details;
     // Only connected-service (pool) sessions carry a source identity: the soft-switch is a pool
     // feature, and source links are attributed to a connected-service account. Native sessions
     // have no pool to switch within, so they stay unstamped (and must not read the ambient home).
@@ -213,8 +400,12 @@ async function enrichClaudeUsageDetailsWithRuntimeAccountIdentity(
     if (!hasConnectedServiceSelection) return details;
     const identity = await resolveClaudeRuntimeProviderAccountIdentity({ env: process.env }).catch(() => null);
     const providerAccountId = identity?.providerAccountId ?? null;
-    if (!providerAccountId) return details;
-    return { ...details, sourceProviderAccountId: providerAccountId };
+    if (!providerAccountId || (suppliedAccountId && suppliedAccountId !== providerAccountId)) return details;
+    return {
+        ...details,
+        sourceProviderAccountId: suppliedAccountId ?? providerAccountId,
+        ...(identity?.providerOrganizationId ? { sourceProviderOrganizationId: identity.providerOrganizationId } : {}),
+    };
 }
 
 function buildNativeClaudeQuotaProfileId(): string {
@@ -225,68 +416,118 @@ function buildNativeClaudeQuotaProfileId(): string {
     });
 }
 
+function resolveClaudeQuotaProviderLimitId(details: NormalizedProviderUsageLimitDetailsV1): string {
+    return details.providerLimitId ?? details.limitCategory ?? 'account';
+}
+
+function buildClaudeRuntimeQuotaMeter(
+    details: NormalizedProviderUsageLimitDetailsV1,
+    source: ClaudeQuotaSnapshotSource,
+): ConnectedServiceQuotaSnapshotV1['meters'][number] {
+    const providerLimitId = resolveClaudeQuotaProviderLimitId(details);
+    // Only a rejected limit borrows the overage reset; a passive window's reset is its own.
+    const resetAtMs = details.resetAtMs ?? (details.limitCategory ? details.overage?.resetAtMs ?? null : null);
+    const utilizationPct = details.utilization;
+    return {
+        meterId: providerLimitId,
+        label: resolveClaudeUsageWindowLabel(providerLimitId) ?? 'Usage limit',
+        used: null,
+        limit: null,
+        unit: 'unknown',
+        utilizationPct,
+        usedPct: utilizationPct,
+        remainingPct: utilizationPct === null ? null : Math.max(0, 100 - utilizationPct),
+        resetsAt: resetAtMs,
+        resetAtMs: resetAtMs,
+        resetSource: resetAtMs === null
+            ? 'unknown'
+            : source === 'in_band_provider_snapshot'
+                ? 'in_band_snapshot'
+                : 'provider_event',
+        status: 'ok',
+        source,
+        scope: 'unknown',
+        limitScope: details.quotaScope,
+        confidence: utilizationPct === null ? 'derived' : 'exact',
+        providerLimitId,
+        details: {
+            providerLimitId,
+            limitCategory: normalizeClaudePublicLimitCategory(details.limitCategory),
+        },
+    };
+}
+
+/**
+ * Claude extra usage observed in-band: the same `extra_usage` credit meter the usage endpoint
+ * reports, so a spent window that extra usage keeps serving is not read as an exhausted account.
+ */
+function buildClaudeRuntimeExtraUsageMeter(
+    windows: readonly NormalizedProviderUsageLimitDetailsV1[],
+    source: ClaudeQuotaSnapshotSource,
+): ConnectedServiceQuotaSnapshotV1['meters'][number] | null {
+    const overage = windows.find((window) => window.overage && window.overage.status !== 'unknown')?.overage;
+    if (!overage) return null;
+    return {
+        meterId: 'extra_usage',
+        label: 'Extra usage',
+        used: null,
+        limit: null,
+        unit: 'credits',
+        utilizationPct: null,
+        resetsAt: overage.resetAtMs,
+        resetAtMs: overage.resetAtMs,
+        isExhausted: overage.status === 'rejected',
+        status: 'ok',
+        source,
+        details: {},
+    };
+}
+
+/**
+ * One quota snapshot per provider observation. Every window observed together must be in the same
+ * snapshot: the account-usage record it feeds is replaced wholesale, not merged per meter.
+ */
 function buildClaudeRuntimeQuotaSnapshot(params: Readonly<{
-    details: NormalizedProviderUsageLimitDetailsV1;
+    windows: readonly [NormalizedProviderUsageLimitDetailsV1, ...NormalizedProviderUsageLimitDetailsV1[]];
     fetchedAt: number;
     serviceId: RuntimeIssueConnectedService['serviceId'];
     profileId: string;
     source?: ClaudeQuotaSnapshotSource;
     evidenceKind?: ClaudeQuotaSnapshotEvidenceKind;
 }>): ConnectedServiceQuotaSnapshotV1 {
-    const providerLimitId = params.details.providerLimitId ?? params.details.limitCategory ?? 'account';
-    const resetAtMs = params.details.resetAtMs ?? params.details.overage?.resetAtMs ?? null;
-    const utilizationPct = params.details.utilization;
+    const [primaryWindow] = params.windows;
     const source = params.source ?? 'runtime_event';
     const evidenceKind = params.evidenceKind ?? 'claude_runtime_usage_limit';
+    const exact = params.windows.every((window) => window.utilization !== null);
+    const extraUsageMeter = buildClaudeRuntimeExtraUsageMeter(params.windows, source);
     return {
         v: 1,
         serviceId: params.serviceId,
         profileId: params.profileId,
         providerId: 'claude',
+        ...(primaryWindow.sourceProviderAccountId ? { activeAccountId: primaryWindow.sourceProviderAccountId } : {}),
+        ...(primaryWindow.sourceProviderOrganizationId ? { providerOrganizationId: primaryWindow.sourceProviderOrganizationId } : {}),
         fetchedAt: params.fetchedAt,
         fetchedAtMs: params.fetchedAt,
         staleAfterMs: 300_000,
         staleAtMs: params.fetchedAt + 300_000,
-        planLabel: params.details.planType,
+        planLabel: primaryWindow.planType,
         accountLabel: null,
         source,
-        confidence: utilizationPct === null ? 'derived' : 'exact',
+        confidence: exact ? 'exact' : 'derived',
         evidence: {
             kind: evidenceKind,
-            providerLimitId,
+            providerLimitId: resolveClaudeQuotaProviderLimitId(primaryWindow),
             observedAtMs: params.fetchedAt,
         },
-        meters: [{
-            meterId: providerLimitId,
-            label: 'Usage limit',
-            used: null,
-            limit: null,
-            unit: 'unknown',
-            utilizationPct,
-            usedPct: utilizationPct,
-            remainingPct: utilizationPct === null ? null : Math.max(0, 100 - utilizationPct),
-            resetsAt: resetAtMs,
-            resetAtMs: resetAtMs,
-            resetSource: resetAtMs === null
-                ? 'unknown'
-                : source === 'in_band_provider_snapshot'
-                    ? 'in_band_snapshot'
-                    : 'provider_event',
-            status: 'ok',
-            source,
-            scope: 'unknown',
-            limitScope: params.details.quotaScope,
-            confidence: utilizationPct === null ? 'derived' : 'exact',
-            providerLimitId,
-            details: {
-                providerLimitId,
-                limitCategory: normalizeClaudePublicLimitCategory(params.details.limitCategory),
-            },
-        }],
+        meters: [
+            ...params.windows.map((window) => buildClaudeRuntimeQuotaMeter(window, source)),
+            ...(extraUsageMeter ? [extraUsageMeter] : []),
+        ],
     };
 }
 
-function resolveClaudeQuotaSnapshotTarget(input: Readonly<{
+function resolveClaudeQuotaSnapshotTarget(session: RuntimeIssueSession, input: Readonly<{
     serviceId?: RuntimeIssueConnectedService['serviceId'] | null;
     profileId?: string | null;
     groupId?: string | null;
@@ -296,10 +537,8 @@ function resolveClaudeQuotaSnapshotTarget(input: Readonly<{
     groupId: string | null;
     groupGeneration: number | null;
 }> {
-    const selection =
-        findConnectedServiceChildSelection(process.env, 'claude-subscription')
-        ?? findConnectedServiceChildSelection(process.env, 'anthropic')
-        ?? undefined;
+    const issued = requestContextBySession.get(session);
+    const selection = issued ? issued.selection : resolveClaudeRuntimeIssueSelection(session);
     const selectedGroup = selection?.kind === 'group' ? selection : null;
     const serviceId = input.serviceId
         ?? (selection?.serviceId === 'anthropic' ? 'anthropic' : 'claude-subscription');
@@ -317,22 +556,40 @@ function resolveClaudeQuotaSnapshotTarget(input: Readonly<{
 
 export async function recordClaudeRateLimitQuotaEvidence(
     session: RuntimeIssueSession,
-    details: NormalizedProviderUsageLimitDetailsV1,
+    windows: readonly NormalizedProviderUsageLimitDetailsV1[],
     logPrefix: string,
 ): Promise<void> {
     void logPrefix;
-    const target = resolveClaudeQuotaSnapshotTarget({});
+    const [observedPrimaryWindow] = windows;
+    if (!observedPrimaryWindow) return;
+    // Retain the response before any identity/delivery await. All launchers share this
+    // request context, reset at dispatch/UserPromptSubmit; sidechain errors are not a window snapshot.
+    const issued = requestContextBySession.get(session);
+    if (issued && !windows.some((window) => window.sourcedFromSidechain === true)) {
+        issued.observedWindows = windows;
+    }
+    const [primaryWindow, ...otherWindows] = observedPrimaryWindow.sourcedFromSidechain === true
+        ? resolveClaudeRuntimeQuotaWindows(observedPrimaryWindow, issued?.observedWindows ?? [])
+        : [observedPrimaryWindow, ...windows.slice(1)];
+    const target = resolveClaudeQuotaSnapshotTarget(session, {});
     if (!target.profileId) return;
-    const enrichedDetails = await enrichClaudeUsageDetailsWithRuntimeAccountIdentity(details);
+    // All windows come from one provider response, so one account identity covers them.
+    const enrichedPrimaryWindow = issued
+        ? { ...primaryWindow, ...await issued.identity }
+        : 'transcriptPath' in session
+            ? { ...primaryWindow, sourceProviderAccountId: null, sourceProviderOrganizationId: null }
+            : await enrichClaudeRuntimeEvidenceWithAccountIdentity(primaryWindow);
     const observedAt = Date.now();
-    await claudeQuotaSnapshotDeliveryOutbox.enqueueAndFlush({
+    void claudeQuotaSnapshotDeliveryOutbox.enqueueAndFlush({
         sessionId: session.client.sessionId,
         serviceId: target.serviceId,
         ...(target.groupId ? { groupId: target.groupId } : {}),
         ...(target.groupGeneration !== null ? { groupGeneration: target.groupGeneration } : {}),
-        ...(enrichedDetails.sourceProviderAccountId !== undefined ? { sourceProviderAccountId: enrichedDetails.sourceProviderAccountId } : {}),
+        ...(enrichedPrimaryWindow.sourceProviderAccountId !== undefined
+            ? { sourceProviderAccountId: enrichedPrimaryWindow.sourceProviderAccountId }
+            : {}),
         snapshot: buildClaudeRuntimeQuotaSnapshot({
-            details: enrichedDetails,
+            windows: [enrichedPrimaryWindow, ...otherWindows],
             fetchedAt: observedAt,
             serviceId: target.serviceId,
             profileId: target.profileId,
@@ -342,33 +599,59 @@ export async function recordClaudeRateLimitQuotaEvidence(
     }).catch(() => undefined);
 }
 
+/** Resolve failure identity/reset and measured response windows once for both projections. */
+function resolveClaudeRuntimeQuotaWindows(
+    details: NormalizedProviderUsageLimitDetailsV1,
+    observedWindows: readonly NormalizedProviderUsageLimitDetailsV1[],
+): readonly [NormalizedProviderUsageLimitDetailsV1, ...NormalizedProviderUsageLimitDetailsV1[]] {
+    const providerLimitId = resolveClaudeQuotaProviderLimitId(details);
+    const observedWindow = observedWindows.find((window) => resolveClaudeQuotaProviderLimitId(window) === providerLimitId);
+    return [
+        {
+            ...details,
+            utilization: observedWindow?.utilization ?? details.utilization,
+            resetAtMs: details.resetAtMs ?? observedWindow?.resetAtMs ?? null,
+        },
+        ...observedWindows.filter((window) => resolveClaudeQuotaProviderLimitId(window) !== providerLimitId),
+    ];
+}
+
 function buildClaudeRuntimeIssueUsageLimit(params: Readonly<{
-    details: NormalizedProviderUsageLimitDetailsV1;
+    windows: readonly [NormalizedProviderUsageLimitDetailsV1, ...NormalizedProviderUsageLimitDetailsV1[]];
     connectedService: RuntimeIssueConnectedService;
 }>): RuntimeIssueUsageLimitDetails {
-    const providerLimitId = params.details.providerLimitId ?? params.details.limitCategory ?? 'account';
-    const resetAtMs = params.details.resetAtMs ?? params.details.overage?.resetAtMs ?? null;
-    const remainingPct = params.details.utilization === null
-        ? null
-        : Math.max(0, 100 - params.details.utilization);
-    return {
-        ...params.details,
-        limitCategory: normalizeClaudePublicLimitCategory(params.details.limitCategory),
+    const [details] = params.windows;
+    const primaryMeter = buildClaudeRuntimeQuotaMeter(details, 'runtime_event');
+    const allWindows = params.windows.flatMap((window) => {
+        const meter = buildClaudeRuntimeQuotaMeter(window, 'runtime_event');
+        // A rejection proves failure, not a numerical measurement of the window.
+        if (typeof meter.remainingPct !== 'number') return [];
+        return [{
+            meterId: meter.meterId,
+            scope: resolveClaudeUsageWindowLabel(meter.meterId) ?? window.quotaScope,
+            remainingPct: meter.remainingPct,
+            ...(meter.resetAtMs == null ? {} : { resetAtMs: meter.resetAtMs }),
+            status: 'ok',
+        }];
+    });
+    // Project keys only: invalid provider values must reach the canonical durable
+    // failure-issue reduction rather than throw before local failure/recovery starts.
+    const publicDetails = {
+        ...details,
+        resetAtMs: primaryMeter.resetAtMs ?? null,
+        limitCategory: normalizeClaudePublicLimitCategory(details.limitCategory),
         connectedService: params.connectedService,
-        ...(remainingPct === null
-            ? {}
-            : {
-                effectiveMeterId: providerLimitId,
-                effectiveRemainingPct: remainingPct,
-                allWindows: [{
-                    meterId: providerLimitId,
-                    scope: params.details.quotaScope,
-                    remainingPct,
-                    ...(resetAtMs === null ? {} : { resetAtMs }),
-                    status: 'ok',
-                }],
-            }),
+        ...(typeof primaryMeter.remainingPct === 'number'
+            ? { effectiveMeterId: primaryMeter.meterId, effectiveRemainingPct: primaryMeter.remainingPct }
+            : {}),
+        ...(allWindows.length > 0 ? { allWindows } : {}),
     };
+    for (const key of Object.keys(publicDetails)) {
+        if (!Object.hasOwn(SessionRuntimeUsageLimitDetailsV1Schema.shape, key)) {
+            Reflect.deleteProperty(publicDetails, key);
+        }
+    }
+    return publicDetails;
 }
 
 function buildClaudeRateLimitRuntimeIssue(params: Readonly<{
@@ -376,6 +659,7 @@ function buildClaudeRateLimitRuntimeIssue(params: Readonly<{
     classification: NonNullable<ReturnType<typeof classifyClaudeConnectedServiceRuntimeAuthFailure>>;
     connectedService: RuntimeIssueConnectedService;
     occurredAt: number;
+    windows: readonly [NormalizedProviderUsageLimitDetailsV1, ...NormalizedProviderUsageLimitDetailsV1[]];
 }>): SessionRuntimeIssueV1 {
     if (params.classification.kind === 'temporary_throttle') {
         return {
@@ -407,7 +691,7 @@ function buildClaudeRateLimitRuntimeIssue(params: Readonly<{
         provider: 'claude',
         sanitizedPreview: isProviderCapacity ? 'Provider reported an error' : 'Usage limit reached',
         usageLimit: buildClaudeRuntimeIssueUsageLimit({
-            details: params.details,
+            windows: params.windows,
             connectedService: params.connectedService,
         }),
     };
@@ -418,11 +702,14 @@ export async function surfaceClaudeRateLimitRuntimeIssue(
     details: NormalizedProviderUsageLimitDetailsV1,
     logPrefix: string,
 ): Promise<void> {
-    const selection =
-        findConnectedServiceChildSelection(process.env, 'claude-subscription')
-        ?? findConnectedServiceChildSelection(process.env, 'anthropic')
-        ?? undefined;
-    const enrichedDetailsPromise = enrichClaudeUsageDetailsWithRuntimeAccountIdentity(details);
+    const requestIdentity = requestContextBySession.get(session);
+    const windows = resolveClaudeRuntimeQuotaWindows(details, requestIdentity?.observedWindows ?? []);
+    const selection = requestIdentity ? requestIdentity.selection : resolveClaudeRuntimeIssueSelection(session);
+    const enrichedDetailsPromise = requestIdentity
+        ? requestIdentity.identity.then((identity) => ({ ...details, ...identity }))
+        : 'transcriptPath' in session
+            ? Promise.resolve({ ...details, sourceProviderAccountId: null, sourceProviderOrganizationId: null })
+            : enrichClaudeRuntimeEvidenceWithAccountIdentity(details);
     const initialClassification = classifyClaudeConnectedServiceRuntimeAuthFailure({
         details,
         selection,
@@ -448,40 +735,58 @@ export async function surfaceClaudeRateLimitRuntimeIssue(
     // turn-failure + recovery triggering is parent-turn-only.
     const sidechainSourced = details.sourcedFromSidechain === true;
     const occurredAt = Date.now();
+    const providerOrganization = readClaudeFailureProviderOrganization(session, details.providerObservedAtMs ?? occurredAt);
+    let runtimeIssueFingerprint: string | undefined;
     if (!sidechainSourced) {
         const issue = buildClaudeRateLimitRuntimeIssue({
             details,
             classification: initialClassification,
             connectedService,
             occurredAt,
+            windows,
         });
         if (selection) {
-            beginConnectedClaudeTurnFailure(session, issue, logPrefix);
+            runtimeIssueFingerprint = beginConnectedClaudeTurnFailure(session, issue, logPrefix);
         } else {
             await session.client.sessionTurnLifecycle?.failTurn?.({
                 provider: 'claude',
                 issue,
+                allocateWhenIdle: true,
             });
         }
     }
     const enrichedDetails = await enrichedDetailsPromise;
-    const classification = classifyClaudeConnectedServiceRuntimeAuthFailure({
+    const classifiedFailure = classifyClaudeConnectedServiceRuntimeAuthFailure({
         details: enrichedDetails,
         selection,
     });
+    const classification = classifiedFailure
+        ? { ...classifiedFailure,
+            ...(requestIdentity ? await requestIdentity.identity : {}),
+            ...await providerOrganization,
+            ...(runtimeIssueFingerprint ? { runtimeIssueFingerprint } : {}) }
+        : null;
     if (!classification) return;
     // RD-QUO-2: in-band rate-limit evidence is the freshest usage signal for the real quota
     // subject. Record it for BOTH the native identity and the selected member (mirroring Codex)
     // so the canonical quota row does not lag behind the background fetcher for group sessions.
+    // The existing best-effort outbox retains evidence before starting delivery.
+    // Quota HTTP acknowledgement must not block durable failure admission or
+    // the caller's terminal/readiness transition.
     if (profileId) {
-        await claudeQuotaSnapshotDeliveryOutbox.enqueueAndFlush({
+        void claudeQuotaSnapshotDeliveryOutbox.enqueueAndFlush({
             sessionId: session.client.sessionId,
             serviceId: connectedServiceId,
+            ...(!sidechainSourced ? { policyDisposition: 'evidence_only' as const } : {}),
             ...(effectiveGroupId ? { groupId: effectiveGroupId } : {}),
             ...(effectiveGroupGeneration !== null ? { groupGeneration: effectiveGroupGeneration } : {}),
             ...(enrichedDetails.sourceProviderAccountId !== undefined ? { sourceProviderAccountId: enrichedDetails.sourceProviderAccountId } : {}),
             snapshot: buildClaudeRuntimeQuotaSnapshot({
-                details: enrichedDetails,
+                windows: [{
+                    ...windows[0],
+                    sourceProviderAccountId: enrichedDetails.sourceProviderAccountId,
+                    sourceProviderOrganizationId: enrichedDetails.sourceProviderOrganizationId,
+                }, ...windows.slice(1)],
                 fetchedAt: occurredAt,
                 serviceId: connectedServiceId,
                 profileId,
@@ -504,23 +809,6 @@ export async function surfaceClaudeRateLimitRuntimeIssue(
     });
 }
 
-function isSubagentScopedRuntimeAuthEvidence(error: unknown): boolean {
-    // Incident 2026-06-12 cmq8y3nlx: a SUBAGENT transcript row ("Please run /login · API Error:
-    // 401 Invalid authentication credentials", transient — auth was actually fine) was classified
-    // as a session-level auth failure and the daemon restarted the healthy parent session,
-    // killing all in-flight work. Subagent-scoped evidence describes a SUBAGENT request, not the
-    // parent session's credentials: it must not fail the parent turn and must not drive
-    // runtime-auth recovery. A REAL persistent auth failure also hits the parent's own requests
-    // (shared credentials), which still routes to recovery. Mirrors the sidechain gating for
-    // usage-limit evidence (Jun-11 H-B / FIX-3 in surfaceClaudeRateLimitRuntimeIssue).
-    const record = error && typeof error === 'object' && !Array.isArray(error)
-        ? error as Record<string, unknown>
-        : null;
-    if (!record) return false;
-    if (record.isSidechain === true) return true;
-    const parentToolUseId = record.parent_tool_use_id ?? record.parentToolUseId;
-    return typeof parentToolUseId === 'string' && parentToolUseId.trim().length > 0;
-}
 
 function containsClaudeOAuthRevocationText(value: unknown, depth = 0): boolean {
     if (depth > 5 || value === null || value === undefined) return false;
@@ -555,20 +843,19 @@ export async function surfaceClaudeRuntimeAuthFailure(
     error: unknown,
     logPrefix: string,
 ): Promise<boolean> {
-    const subagentScoped = isSubagentScopedRuntimeAuthEvidence(error);
+    const subagentScoped = isClaudeSidechainRuntimeEvidence(error);
     const definitiveSubagentOAuthRevocation = subagentScoped
         && containsDefinitiveClaudeOAuthRevocationEvidence(error);
     if (subagentScoped && !definitiveSubagentOAuthRevocation) return false;
-    const selection =
-        findConnectedServiceChildSelection(process.env, 'claude-subscription')
-        ?? findConnectedServiceChildSelection(process.env, 'anthropic')
-        ?? null;
+    const requestIdentity = requestContextBySession.get(session);
+    const selection = requestIdentity ? requestIdentity.selection : resolveClaudeRuntimeIssueSelection(session);
 
-    const classification = classifyClaudeConnectedServiceRuntimeAuthFailure({
+    const initialClassification = classifyClaudeConnectedServiceRuntimeAuthFailure({
         error,
         selection: selection ?? undefined,
     });
-    if (!classification) return false;
+    if (!initialClassification) return false;
+    const providerOrganization = readClaudeFailureProviderOrganization(session, readClaudeJsonlTimestampMs(error) ?? Date.now());
 
     const retryDecision = resolveClaudeRuntimeAuthRetryDecision(error);
     if (!definitiveSubagentOAuthRevocation && retryDecision.action === 'await_provider_retry') {
@@ -585,6 +872,7 @@ export async function surfaceClaudeRuntimeAuthFailure(
         await session.client.sessionTurnLifecycle?.failTurn?.({
             provider: 'claude',
             issue,
+            allocateWhenIdle: true,
         });
         return true;
     }
@@ -592,9 +880,17 @@ export async function surfaceClaudeRuntimeAuthFailure(
     // The provider has already rejected this exact turn. Begin its local terminal transition
     // before asking Connected Services to repair the account, but do not let the terminal event's
     // durable write prevent the recovery owner from receiving the rejection.
-    if (!subagentScoped) {
-        beginConnectedClaudeTurnFailure(session, issue, logPrefix);
-    }
+    const runtimeIssueFingerprint = !subagentScoped
+        ? beginConnectedClaudeTurnFailure(session, issue, logPrefix)
+        : undefined;
+    const classification = {
+        ...initialClassification,
+        ...(requestIdentity ? await requestIdentity.identity : 'transcriptPath' in session
+            ? { sourceProviderAccountId: null, sourceProviderOrganizationId: null }
+            : await enrichClaudeRuntimeEvidenceWithAccountIdentity(initialClassification)),
+        ...await providerOrganization,
+        ...(runtimeIssueFingerprint ? { runtimeIssueFingerprint } : {}),
+    };
     const recoveryReport = await reportConnectedServiceRuntimeAuthFailureToDaemon({
         sessionId: session.client.sessionId,
         switchesThisTurn: 0,

@@ -1,9 +1,14 @@
+import { resolve } from 'node:path';
+
 import { getClaudeDirectSessionActivity } from './getClaudeDirectSessionActivity';
 import { getClaudeDirectSessionWorkingDirectory } from './getClaudeDirectSessionWorkingDirectory';
 import { listClaudeSessionCandidates } from './listClaudeSessionCandidates';
 import { pageClaudeTranscript } from './pageClaudeTranscript';
 import { readAfterClaudeTranscript } from './readAfterClaudeTranscript';
-import { resolveClaudeConfigDirForDirectSessions } from './resolveClaudeConfigDir';
+import { resolveClaudeConfigDirForDirectSessions, resolveConfiguredClaudeConfigDir } from './resolveClaudeConfigDir';
+import { resolveClaudeConfigDirEnvOverlay } from '../utils/resolveClaudeConfigDirEnvOverlay';
+import { readOrWriteClaudeLocalHistoryRetention } from '../settings/claudeLocalHistory';
+import { resolvePathForComparison } from '@/utils/path/normalizePathForComparison';
 
 import { createPollingDirectSessionFollowLease } from '@/api/directSessions/backgroundFollow/createPollingDirectSessionFollowLease';
 import {
@@ -12,6 +17,8 @@ import {
 } from '@/backends/directSessions/providerOps';
 
 export const claudeDirectSessionProviderOps: DirectSessionProviderOps = {
+  retention: readOrWriteClaudeLocalHistoryRetention,
+  localHistory: runClaudeLocalHistory,
   listCandidates: async ({ source, cursor, limit, searchTerm, searchMode }) => {
     const res = await listClaudeSessionCandidates({ source, cursor, limit, searchTerm, searchMode });
     return { candidates: res.candidates, nextCursor: res.nextCursor ?? null, ...(res.searchIncomplete ? { searchIncomplete: true } : {}) };
@@ -35,7 +42,7 @@ export const claudeDirectSessionProviderOps: DirectSessionProviderOps = {
   },
   readAfterTranscript: async ({ source, remoteSessionId, cursor, maxBytes, maxItems }) => {
     const res = await readAfterClaudeTranscript({ source, remoteSessionId, cursor, maxBytes, maxItems });
-    return { items: res.items, nextCursor: res.nextCursor ?? null, truncated: res.truncated === true };
+    return { ...res, nextCursor: res.nextCursor ?? null, truncated: res.truncated === true };
   },
   acquireFollowLease: async ({ source, remoteSessionId }) => createPollingDirectSessionFollowLease({
     readAfterTranscript: ({ cursor, maxBytes, maxItems }) =>
@@ -43,6 +50,10 @@ export const claudeDirectSessionProviderOps: DirectSessionProviderOps = {
   }),
   resolveTakeoverSpawnOptions: async ({ linked, sessionId }) => {
     const configDir = resolveClaudeConfigDirForDirectSessions({ source: linked.source, env: process.env });
+    const [sourceRoot, configuredRoot] = await Promise.all([
+      resolvePathForComparison(resolve(configDir)),
+      resolvePathForComparison(resolve(resolveConfiguredClaudeConfigDir({ env: process.env }))),
+    ]);
     const directory =
       linked.sessionPath ??
       (await getClaudeDirectSessionWorkingDirectory({
@@ -58,7 +69,15 @@ export const claudeDirectSessionProviderOps: DirectSessionProviderOps = {
       resume: linked.remoteSessionId,
       approvedNewDirectoryCreation: true,
       transcriptStorage: 'direct',
-      environmentVariables: mergeDirectSessionEnvironmentVariables([{ CLAUDE_CONFIG_DIR: configDir }]),
+      // A canonical transcript root does not record whether the native auth
+      // environment set CLAUDE_CONFIG_DIR. Keep that environment for its own
+      // store; a linked session in a different store still needs its pinned root.
+      environmentVariables: mergeDirectSessionEnvironmentVariables([
+        sourceRoot === configuredRoot
+          ? resolveClaudeConfigDirEnvOverlay(process.env)
+          : { CLAUDE_CONFIG_DIR: configDir },
+      ]),
     };
   },
 };
+import { runClaudeLocalHistory } from './runClaudeLocalHistory';

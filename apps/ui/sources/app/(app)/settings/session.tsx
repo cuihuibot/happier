@@ -21,6 +21,7 @@ import {
     normalizeSessionListWorkingPlacementMode,
 } from '@/sync/domains/session/listing/attentionPromotion/sessionListAttentionPromotionTypes';
 import { normalizeSessionListFolderSortMode } from '@/sync/domains/session/listing/sessionListFolderSortMode';
+import { normalizeSessionListBackgroundWorkAttentionMode } from '@/sync/domains/session/listing/sessionListBackgroundWorkAttention';
 import { Icon } from '@/components/ui/icons/Icon';
 import {
     SESSION_LIST_ORDERING_MODES_V1,
@@ -53,13 +54,16 @@ export default React.memo(function SessionSettingsScreen() {
     const [sessionListIdentityDisplay, setSessionListIdentityDisplay] = useSettingMutable('sessionListIdentityDisplay');
     const [sessionListActiveColorMode, setSessionListActiveColorMode] = useSettingMutable('sessionListActiveColorModeV1');
     const [sessionListAttentionPromotionMode, setSessionListAttentionPromotionMode] = useSettingMutable('sessionListAttentionPromotionModeV1');
+    const [sessionListBackgroundWorkAttentionMode, setSessionListBackgroundWorkAttentionMode] = useSettingMutable('sessionListBackgroundWorkAttentionModeV1');
     const [sessionListAttentionStandingDefault, setSessionListAttentionStandingDefault] = useSettingMutable('sessionListAttentionStandingDefaultV1');
+    const [sessionReminderAutoClearOnOpen, setSessionReminderAutoClearOnOpen] = useSettingMutable('sessionReminderAutoClearOnOpen');
     const [sessionListWorkingPlacementMode, setSessionListWorkingPlacementMode] = useSettingMutable('sessionListWorkingPlacementModeV1');
     const [workspacePathDisplayModeV1, setWorkspacePathDisplayModeV1] = useSettingMutable('workspacePathDisplayModeV1');
     const [workspaceFaviconsEnabled, setWorkspaceFaviconsEnabled] = useSettingMutable('workspaceFaviconsEnabled');
     const [workspaceMachineSubtitlesEnabled, setWorkspaceMachineSubtitlesEnabled] = useSettingMutable('workspaceMachineSubtitlesEnabled');
     const [hideInactiveSessions, setHideInactiveSessions] = useSettingMutable('hideInactiveSessions');
     const [sessionListSectionModeV1, setSessionListSectionModeV1] = useSettingMutable('sessionListSectionModeV1');
+    const [sessionListGroupGitWorktrees, setSessionListGroupGitWorktrees] = useSettingMutable('sessionListGroupGitWorktreesV1');
     const [sessionListActiveGroupingV1, setSessionListActiveGroupingV1] = useSettingMutable('sessionListActiveGroupingV1');
     const [sessionListInactiveGroupingV1, setSessionListInactiveGroupingV1] = useSettingMutable('sessionListInactiveGroupingV1');
     const [mobileWorkspaceExperience, setMobileWorkspaceExperience] = useSettingMutable('mobileWorkspaceExperienceV1');
@@ -75,6 +79,7 @@ export default React.memo(function SessionSettingsScreen() {
     const [openSessionHeaderIdentityDisplayMenu, setOpenSessionHeaderIdentityDisplayMenu] = React.useState(false);
     const [openSessionListActiveColorModeMenu, setOpenSessionListActiveColorModeMenu] = React.useState(false);
     const [openSessionListAttentionPromotionModeMenu, setOpenSessionListAttentionPromotionModeMenu] = React.useState(false);
+    const [openSessionListBackgroundWorkAttentionModeMenu, setOpenSessionListBackgroundWorkAttentionModeMenu] = React.useState(false);
     const [openSessionListWorkingPlacementModeMenu, setOpenSessionListWorkingPlacementModeMenu] = React.useState(false);
     const [openSessionListOrderingModeMenu, setOpenSessionListOrderingModeMenu] = React.useState(false);
     const [openSessionListFolderSortModeMenu, setOpenSessionListFolderSortModeMenu] = React.useState(false);
@@ -97,6 +102,8 @@ export default React.memo(function SessionSettingsScreen() {
             ...(raw.delegationRouting === 'native' || raw.delegationRouting === 'happier'
                 ? { delegationRouting: raw.delegationRouting }
                 : {}),
+            ...(raw.planStepsGuidance === false ? { planStepsGuidance: false } : {}),
+            ...(raw.visualSuggestions === false ? { visualSuggestions: false } : {}),
         };
     }, [codingPromptBehavior]);
     const titleUpdatesModeItems = React.useMemo(getCodingPromptTitleUpdatesModeItems, []);
@@ -113,6 +120,15 @@ export default React.memo(function SessionSettingsScreen() {
         if (itemId !== 'disabled' && itemId !== 'initial' && itemId !== 'ongoing') return;
         setSessionTitleUpdatesMode(itemId);
     }, [setSessionTitleUpdatesMode]);
+    const setCodingPromptSwitch = React.useCallback(
+        (key: 'planStepsGuidance' | 'visualSuggestions', enabled: boolean) => {
+            setCodingPromptBehavior({
+                ...normalizedCodingPromptBehavior,
+                [key]: enabled,
+            } satisfies CodingPromptBehaviorV1);
+        },
+        [normalizedCodingPromptBehavior, setCodingPromptBehavior],
+    );
     const setCodingPromptResponseOptionsEnabled = React.useCallback(
         (enabled: boolean) => {
             setCodingPromptBehavior({
@@ -275,6 +291,28 @@ export default React.memo(function SessionSettingsScreen() {
         setSessionListAttentionPromotionMode(mode);
     }, [setSessionListAttentionPromotionMode]);
 
+    const normalizedSessionListBackgroundWorkAttentionMode = normalizeSessionListBackgroundWorkAttentionMode(sessionListBackgroundWorkAttentionMode);
+    const sessionListBackgroundWorkAttentionModeItems = React.useMemo(() => [
+        {
+            id: 'keepWorking',
+            title: t('settingsSession.sessionList.backgroundWorkAttentionKeepWorkingTitle'),
+            subtitle: t('settingsSession.sessionList.backgroundWorkAttentionKeepWorkingSubtitle'),
+        },
+        {
+            id: 'keepWorkingUnread',
+            title: t('settingsSession.sessionList.backgroundWorkAttentionKeepWorkingUnreadTitle'),
+            subtitle: t('settingsSession.sessionList.backgroundWorkAttentionKeepWorkingUnreadSubtitle'),
+        },
+        {
+            id: 'showUnread',
+            title: t('settingsSession.sessionList.backgroundWorkAttentionShowUnreadTitle'),
+            subtitle: t('settingsSession.sessionList.backgroundWorkAttentionShowUnreadSubtitle'),
+        },
+    ], []);
+    const handleSessionListBackgroundWorkAttentionModeSelect = React.useCallback((itemId: string) => {
+        setSessionListBackgroundWorkAttentionMode(normalizeSessionListBackgroundWorkAttentionMode(itemId));
+    }, [setSessionListBackgroundWorkAttentionMode]);
+
     const normalizedSessionListWorkingPlacementMode = normalizeSessionListWorkingPlacementMode(sessionListWorkingPlacementMode);
     const sessionListWorkingPlacementModeItems = React.useMemo(() => [
         {
@@ -414,6 +452,12 @@ export default React.memo(function SessionSettingsScreen() {
                     subtitle={t('settingsSession.providerLimits.entrySubtitle')}
                     icon={<Icon name="speedometer" size={29} color={theme.colors.accent.indigo} />}
                     onPress={() => router.push('/settings/session/provider-limits')}
+                />
+                <Item
+                    title={t('settingsSession.localHistory.title')}
+                    subtitle={t('settingsSession.localHistory.openHint')}
+                    icon={<Icon name="clock-counter-clockwise" size={29} color={theme.colors.accent.indigo} />}
+                    onPress={() => router.push('/settings/session/local-history')}
                 />
                 <Item
                     title={t('settingsSession.resume.title')}
@@ -644,6 +688,15 @@ export default React.memo(function SessionSettingsScreen() {
                     onSelect={(itemId) => selectGrouping(itemId, 'inactive')}
                 />
                 <Item
+                    testID="settings-session-worktreeGrouping"
+                    title={t('settingsFeatures.sessionListGroupGitWorktrees')}
+                    subtitle={t('settingsFeatures.sessionListGroupGitWorktreesSubtitle')}
+                    icon={<Icon name="git-branch" size={29} color={theme.colors.accent.blue} />}
+                    rightElement={<Switch value={sessionListGroupGitWorktrees} onValueChange={setSessionListGroupGitWorktrees} />}
+                    onPress={() => setSessionListGroupGitWorktrees(!sessionListGroupGitWorktrees)}
+                    showChevron={false}
+                />
+                <Item
                     title={t('settingsFeatures.hideInactiveSessions')}
                     subtitle={t('settingsFeatures.hideInactiveSessionsSubtitle')}
                     icon={<Icon name="eye-slash" size={29} color={theme.colors.accent.orange} />}
@@ -859,6 +912,42 @@ export default React.memo(function SessionSettingsScreen() {
                     items={sessionListAttentionPromotionModeItems}
                     onSelect={handleSessionListAttentionPromotionModeSelect}
                 />
+                <DropdownMenu
+                    open={openSessionListBackgroundWorkAttentionModeMenu}
+                    onOpenChange={setOpenSessionListBackgroundWorkAttentionModeMenu}
+                    variant="selectable"
+                    search={false}
+                    selectedId={normalizedSessionListBackgroundWorkAttentionMode}
+                    showCategoryTitles={false}
+                    matchTriggerWidth={true}
+                    connectToTrigger={true}
+                    rowKind="item"
+                    popoverBoundaryRef={popoverBoundaryRef}
+                    itemTrigger={{
+                        title: t('settingsSession.sessionList.backgroundWorkAttentionModeTitle'),
+                        subtitle: t('settingsSession.sessionList.backgroundWorkAttentionModeSubtitle'),
+                        icon: <Icon name="chat-circle-dots" size={29} color={theme.colors.accent.indigo} />,
+                        showSelectedSubtitle: false,
+                        itemProps: { testID: 'settings-session-backgroundWorkAttentionMode-trigger' },
+                    }}
+                    items={sessionListBackgroundWorkAttentionModeItems}
+                    onSelect={handleSessionListBackgroundWorkAttentionModeSelect}
+                />
+                <Item
+                    testID="settings-session-reminderAutoClearOnOpen-item"
+                    title={t('settingsSession.sessionList.reminderAutoClearOnOpenTitle')}
+                    subtitle={t('settingsSession.sessionList.reminderAutoClearOnOpenSubtitle')}
+                    icon={<Icon name="clock" size={29} color={theme.colors.accent.blue} />}
+                    rightElement={
+                        <Switch
+                            testID="settings-session-reminderAutoClearOnOpen-toggle"
+                            value={sessionReminderAutoClearOnOpen !== false}
+                            onValueChange={setSessionReminderAutoClearOnOpen}
+                        />
+                    }
+                    showChevron={false}
+                    onPress={() => setSessionReminderAutoClearOnOpen(sessionReminderAutoClearOnOpen === false)}
+                />
                 <Item
                     testID="settings-session-attentionStandingDefault-item"
                     title={t('settingsSession.sessionList.attentionStandingDefaultTitle')}
@@ -996,6 +1085,34 @@ export default React.memo(function SessionSettingsScreen() {
                     }}
                     items={titleUpdatesModeItems}
                     onSelect={handleSessionTitleUpdatesModeSelect}
+                />
+                <Item
+                    testID="settings-session-plan-steps-guidance"
+                    title={t('settingsSession.promptPersonalization.planStepsGuidanceTitle')}
+                    subtitle={t('settingsSession.promptPersonalization.planStepsGuidanceDescription')}
+                    icon={<Icon name="list-checks" size={29} color={theme.colors.accent.green} />}
+                    rightElement={
+                        <Switch
+                            value={normalizedCodingPromptBehavior.planStepsGuidance}
+                            onValueChange={(next) => setCodingPromptSwitch('planStepsGuidance', Boolean(next))}
+                        />
+                    }
+                    showChevron={false}
+                    onPress={() => setCodingPromptSwitch('planStepsGuidance', !normalizedCodingPromptBehavior.planStepsGuidance)}
+                />
+                <Item
+                    testID="settings-session-visual-suggestions"
+                    title={t('settingsSession.promptPersonalization.visualSuggestionsTitle')}
+                    subtitle={t('settingsSession.promptPersonalization.visualSuggestionsDescription')}
+                    icon={<Icon name="chart-bar" size={29} color={theme.colors.accent.orange} />}
+                    rightElement={
+                        <Switch
+                            value={normalizedCodingPromptBehavior.visualSuggestions}
+                            onValueChange={(next) => setCodingPromptSwitch('visualSuggestions', Boolean(next))}
+                        />
+                    }
+                    showChevron={false}
+                    onPress={() => setCodingPromptSwitch('visualSuggestions', !normalizedCodingPromptBehavior.visualSuggestions)}
                 />
                 <Item
                     title={t('settingsSession.promptPersonalization.askAgentToSuggestReplyOptionsTitle')}

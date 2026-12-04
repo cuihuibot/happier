@@ -1,3 +1,4 @@
+import { readConnectedServiceProfileHealths } from '@/cloud/connectedServices/resolveConnectedServiceCredentials';
 import {
   CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES,
   ConnectedServiceUxDiagnosticCodeV1Schema,
@@ -5,8 +6,6 @@ import {
   ConnectedServiceCredentialRevisionV1Schema,
   ConnectedServiceIdSchema,
   isConnectedServiceCredentialHealthStatusReconnectRequired,
-  isConnectedServiceCredentialHealthStatusUsable,
-  normalizeConnectedServiceCredentialHealthStatus,
   type ConnectedServiceUxDiagnosticV1,
   type ConnectedServiceAuthGroupV1,
   type ConnectedServiceBindingsV1,
@@ -16,6 +15,7 @@ import {
   type ConnectedServiceMaterializationIdentityV1,
 } from '@happier-dev/protocol';
 import { AGENTS_CORE } from '@happier-dev/agents';
+import { logger } from '@/ui/logger';
 
 import type { CatalogAgentId, ConnectedServiceResumeContinuityDiagnostics } from '@/backends/types';
 import type { TrackedSession } from '@/daemon/types';
@@ -26,7 +26,10 @@ import {
   type ConnectedServiceChildSelection,
 } from '@/daemon/connectedServices/connectedServiceChildEnvironment';
 import { resolveTrackedConnectedServiceBindingsRaw } from '../trackedSessionConnectedServiceBindings';
-import { createConnectedServiceAuthGenerationApplyFailureError } from '../runtimeAuth/connectedServiceAuthGenerationApplyFailure';
+import {
+  isRetryableConnectedServiceCredentialApplyFailure,
+  readConnectedServiceAuthGenerationApplyFailure,
+} from '../runtimeAuth/connectedServiceAuthGenerationApplyFailure';
 import {
   createConnectedServiceMaterializationIdentity,
   readConnectedServiceMaterializationIdentityV1,
@@ -122,6 +125,7 @@ export type SessionConnectedServiceAuthSwitchErrorCode =
   | 'continuity_unsupported'
   | 'profile_missing'
   | 'profile_disconnected'
+  | 'profile_resolution_unavailable'
   | 'group_missing'
   | 'group_generation_conflict'
   | 'provider_state_sharing_required'
@@ -133,6 +137,7 @@ export type SessionConnectedServiceAuthSwitchErrorCode =
   | 'metadata_update_failed'
   | 'restart_failed'
   | 'hot_apply_failed'
+  | 'credential_revision_missing'
   | 'credential_revision_superseded'
   | 'bindings_rollback_failed'
   | 'post_switch_recovery_failed'
@@ -247,7 +252,7 @@ export type SessionConnectedServiceAuthSwitchRequest = Readonly<{
 }>;
 
 type ConnectedServiceProfilesApi = Readonly<{
-  listConnectedServiceProfiles(input: Readonly<{ serviceId: ConnectedServiceId }>): Promise<Readonly<{
+  listConnectedServiceProfiles(input: Readonly<{ serviceId: ConnectedServiceId; forceRefresh?: boolean }>): Promise<Readonly<{
     serviceId: ConnectedServiceId;
     profiles: ReadonlyArray<Readonly<{
       profileId: string;
@@ -273,12 +278,42 @@ type ConnectedServiceGroupRuntimeMetadata = Readonly<{
   fallbackProfileId: string;
   generation: number;
 }>;
+function buildHotApplyFailure(input: Readonly<{
+  error: unknown;
+  sessionId: string;
+  serviceIds: Iterable<ConnectedServiceId>;
+  normalizedBindings: ConnectedServiceBindingsV1;
+  groupMetadataByServiceId?: ReadonlyMap<ConnectedServiceId, ConnectedServiceGroupRuntimeMetadata>;
+}>) {
+  const applyErrorCode = readConnectedServiceAuthGenerationApplyFailure(input.error)?.errorCode ?? 'hot_apply_failed';
+  const errorCode = isRetryableConnectedServiceCredentialApplyFailure(applyErrorCode) ? applyErrorCode : 'hot_apply_failed';
+  const underlyingError = summarizeConnectedServiceSwitchApplyError(input.error);
+  for (const serviceId of input.serviceIds) {
+    const binding = input.normalizedBindings.bindingsByServiceId[serviceId];
+    const group = input.groupMetadataByServiceId?.get(serviceId);
+    logger.warn('[ConnectedServices] Session credential hot application failed', {
+      sessionId: input.sessionId,
+      serviceId,
+      ...(binding?.source === 'connected' ? {
+        profileId: binding.profileId,
+        ...('groupId' in binding ? { groupId: binding.groupId } : {}),
+      } : {}),
+      ...(group ? { groupId: group.groupId, generation: group.generation, profileId: group.activeProfileId } : {}),
+      errorCode,
+      underlyingError,
+    });
+  }
+  return { ok: false as const, errorCode, underlyingError };
+}
+
 type ConnectedServiceAccountSwitchMode = 'hot_apply' | 'restart_resume' | 'spawn_next_turn';
 export type SessionConnectedServiceRuntimeAuthSelectionMaterializerMode = 'apply' | 'preflight';
 
 export type SessionConnectedServiceRuntimeAuthSelectionMaterializerInput = Readonly<{
   mode: SessionConnectedServiceRuntimeAuthSelectionMaterializerMode;
-  tracked: TrackedSession;
+  tracked: TrackedSession | null;
+  cwd?: string | null;
+  persistedSessionMetadata?: Record<string, unknown> | null;
   sessionId: string;
   agentId: CatalogAgentId;
   serviceId: ConnectedServiceId;
@@ -346,7 +381,16 @@ export type SwitchSessionConnectedServiceAuthInput = Readonly<{
     cwd?: string | null;
     /** Persisted vendor session-file hint (provider-derived by the caller) — reachability fast path. */
     candidatePersistedSessionFile?: string | null;
+    failedFirstLaunch?: 'retry_original_transition';
+    metadata?: Record<string, unknown> | null;
   }> | null>;
+  /**
+   * Waits for resume spawns of this session that were already in flight when the inactive switch
+   * persisted its binding. Such a spawn may have read the previous binding; once it has registered
+   * its runner, the switch re-runs against that tracked runner so the runner adopts the accepted
+   * binding (restart or hot apply) instead of keeping the stale one.
+   */
+  settleRacingSessionSpawns?(input: Readonly<{ sessionId: string }>): Promise<void>;
   api: ConnectedServiceProfilesApi;
   resolveContinuity(input: Readonly<{
     tracked: TrackedSession | null;
@@ -358,16 +402,18 @@ export type SwitchSessionConnectedServiceAuthInput = Readonly<{
     previousBindings: ConnectedServiceBindingsV1;
     normalizedBindings: ConnectedServiceBindingsV1;
     runtimeAuthSelection?: unknown;
+    persistedSessionMetadata?: Record<string, unknown> | null;
     connectedServiceMaterializationIdentityV1?: ConnectedServiceMaterializationIdentityV1 | null;
     vendorResumeId?: string | null;
     /**
      * For an INACTIVE switch (tracked=null) the daemon adapter cannot read cwd/target root from a
      * tracked session, so the switch forwards the inactive session's working directory and persisted
-     * session-file hint here. The adapter uses them (plus the deterministic reconstructed materialized
-     * root) to prove shared-state resume reachability instead of fail-closing a resumable session.
+     * session-file hint here. Preparation supplies the post-switch target; persisted metadata supplies
+     * the previous runtime's state source without inventing a tracked process.
      */
     cwd?: string | null;
     candidatePersistedSessionFile?: string | null;
+    failedFirstLaunch?: 'retry_original_transition';
   }>): Promise<SessionConnectedServiceSwitchContinuity>;
   materializeRuntimeAuthSelection?(
     input: SessionConnectedServiceRuntimeAuthSelectionMaterializerInput,
@@ -715,31 +761,41 @@ function buildTrackedSessionEnvironmentVariables(input: Readonly<{
   return Object.keys(environmentVariables).length > 0 ? environmentVariables : undefined;
 }
 
-async function validateConnectedProfile(input: Readonly<{
+async function validateConnectedProfiles(input: Readonly<{
   api: ConnectedServiceProfilesApi;
   serviceId: ConnectedServiceId;
-  profileId: string;
+  profileIds: readonly string[];
   diagnosticSource: ConnectedServiceUxDiagnosticV1['source'];
 }>): Promise<SessionConnectedServiceAuthSwitchFailure | null> {
-  const profiles = await input.api.listConnectedServiceProfiles({ serviceId: input.serviceId });
-  const profile = profiles.profiles.find((candidate) => candidate.profileId === input.profileId) ?? null;
-  if (!profile) {
-    return { ok: false, errorCode: 'profile_missing', serviceId: input.serviceId };
-  }
-  const healthStatus = normalizeConnectedServiceCredentialHealthStatus(profile.status);
-  if (isConnectedServiceCredentialHealthStatusReconnectRequired(healthStatus)) {
-	    return failureResult('profile_action_required', {
-	      serviceId: input.serviceId,
-	      failurePhase: 'normalization',
-	      diagnosticSource: input.diagnosticSource,
-	      actionRequired: {
-        kind: 'reconnect_profile',
-        profileId: input.profileId,
-        healthStatus: 'needs_reauth',
-      },
-    });
-  }
-  if (!isConnectedServiceCredentialHealthStatusUsable(healthStatus)) {
+  const profiles = await readConnectedServiceProfileHealths({
+    api: input.api, serviceId: input.serviceId, profileIds: input.profileIds,
+  });
+  for (const [profileId, health] of profiles) {
+    if (health.kind === 'unknown') {
+      return failureResult('profile_resolution_unavailable', {
+        serviceId: input.serviceId,
+        failurePhase: 'normalization',
+        diagnosticSource: input.diagnosticSource,
+        retryable: true,
+      });
+    }
+    if (health.kind === 'confirmed_missing') {
+      return { ok: false, errorCode: 'profile_missing', serviceId: input.serviceId };
+    }
+    if (health.kind === 'usable') continue;
+    const healthStatus = health.status;
+    if (isConnectedServiceCredentialHealthStatusReconnectRequired(healthStatus)) {
+      return failureResult('profile_action_required', {
+        serviceId: input.serviceId,
+        failurePhase: 'normalization',
+        diagnosticSource: input.diagnosticSource,
+        actionRequired: {
+          kind: 'reconnect_profile',
+          profileId,
+          healthStatus: 'needs_reauth',
+        },
+      });
+    }
     return { ok: false, errorCode: 'profile_disconnected', serviceId: input.serviceId };
   }
   return null;
@@ -835,22 +891,13 @@ async function normalizeRequestedBindings(input: Readonly<{
         requestedFallbackProfileId: binding.profileId,
         activeProfileId,
       });
-	      const profileError = await validateConnectedProfile({
-	        api: input.api,
-	        serviceId,
-	        profileId: activeProfileId,
-	        diagnosticSource: input.diagnosticSource,
-	      });
+      const profileError = await validateConnectedProfiles({
+        api: input.api,
+        serviceId,
+        profileIds: fallbackProfileId === activeProfileId ? [activeProfileId] : [activeProfileId, fallbackProfileId],
+        diagnosticSource: input.diagnosticSource,
+      });
       if (profileError) return profileError;
-      if (fallbackProfileId !== activeProfileId) {
-	        const fallbackProfileError = await validateConnectedProfile({
-	          api: input.api,
-	          serviceId,
-	          profileId: fallbackProfileId,
-	          diagnosticSource: input.diagnosticSource,
-	        });
-        if (fallbackProfileError) return fallbackProfileError;
-      }
 
       normalizedBindingsByServiceId[serviceId] = {
         source: 'connected',
@@ -899,22 +946,14 @@ async function normalizeRequestedBindings(input: Readonly<{
           requestedFallbackProfileId: binding.profileId,
           activeProfileId,
         });
-	      const activeProfileError = await validateConnectedProfile({
-	        api: input.api,
-	        serviceId,
-	        profileId: activeProfileId,
-	        diagnosticSource: input.diagnosticSource,
-	      });
+        const activeProfileError = await validateConnectedProfiles({
+          api: input.api,
+          serviceId,
+          profileIds: fallbackProfileId === activeProfileId ? [activeProfileId] : [activeProfileId, fallbackProfileId],
+          diagnosticSource: input.diagnosticSource,
+        });
         if (activeProfileError) return activeProfileError;
-        if (fallbackProfileId !== activeProfileId) {
-	        const fallbackProfileError = await validateConnectedProfile({
-	          api: input.api,
-	          serviceId,
-	          profileId: fallbackProfileId,
-	          diagnosticSource: input.diagnosticSource,
-	        });
-          if (fallbackProfileError) return fallbackProfileError;
-        }
+
         normalizedBindingsByServiceId[serviceId] = {
           source: 'connected',
           selection: 'group',
@@ -938,10 +977,10 @@ async function normalizeRequestedBindings(input: Readonly<{
       }
     }
 
-	    const profileError = await validateConnectedProfile({
+	    const profileError = await validateConnectedProfiles({
 	      api: input.api,
 	      serviceId,
-	      profileId: binding.profileId,
+	      profileIds: [binding.profileId],
 	      diagnosticSource: input.diagnosticSource,
 	    });
     if (profileError) return profileError;
@@ -1202,11 +1241,12 @@ function buildRuntimeAuthMaterializationFailureResult(input: Readonly<{
   const reason = primary?.reason
     ? sanitizeConnectedServiceDiagnosticString(primary.reason)
     : null;
-  return failureResult('post_switch_verification_failed', {
+  const superseded = input.diagnostics.some(isAuthoritativeGroupTargetSupersededMaterializationDiagnostic);
+  return failureResult(superseded ? 'credential_revision_superseded' : 'post_switch_verification_failed', {
     serviceId: input.serviceId,
     failurePhase: 'materialization',
     diagnosticSource: input.diagnosticSource,
-    retryable: false,
+    retryable: superseded,
     uxDiagnostic: buildConnectedServiceUxDiagnostic({
       code,
       failurePhase: 'materialization',
@@ -1216,7 +1256,7 @@ function buildRuntimeAuthMaterializationFailureResult(input: Readonly<{
       serviceId: primary?.serviceId ?? input.serviceId,
       ...(input.next.profileId ? { profileId: input.next.profileId } : {}),
       ...(input.next.groupId ? { groupId: input.next.groupId } : {}),
-      retryable: false,
+      retryable: superseded,
       diagnostics: {
         reason,
         materializationCode: primary?.code ?? null,
@@ -1297,7 +1337,9 @@ async function runContinuationRecovery(input: SwitchContinuationRecoveryInput & 
   continueAfterRuntimeAuthSwitch: SwitchSessionConnectedServiceAuthInput['continueAfterRuntimeAuthSwitch'];
   diagnosticSource: ConnectedServiceUxDiagnosticV1['source'];
 }>): Promise<SessionConnectedServiceAuthSwitchFailure | null> {
-  if (input.switchReason === 'pre_turn_group_policy') return null;
+  // Automatic recovery continues only after its owner settles application, with
+  // one durable identity and current-work admission. This primitive serves manual input.
+  if ((input.switchReason ?? 'manual') !== 'manual') return null;
   if (!input.continueAfterRuntimeAuthSwitch) return null;
   try {
     await input.continueAfterRuntimeAuthSwitch({
@@ -1441,7 +1483,9 @@ function verificationFailureResult(input: Readonly<{
 
 async function maybeMaterializeRuntimeAuthSelection(input: Readonly<{
   materializeRuntimeAuthSelection: SwitchSessionConnectedServiceAuthInput['materializeRuntimeAuthSelection'];
-  tracked: TrackedSession;
+  tracked: TrackedSession | null;
+  cwd?: string | null;
+  persistedSessionMetadata?: Record<string, unknown> | null;
   sessionId: string;
   agentId: CatalogAgentId;
   serviceId: ConnectedServiceId;
@@ -1459,6 +1503,8 @@ async function maybeMaterializeRuntimeAuthSelection(input: Readonly<{
   const materialized = await input.materializeRuntimeAuthSelection({
     mode: input.mode,
     tracked: input.tracked,
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    ...(input.persistedSessionMetadata === undefined ? {} : { persistedSessionMetadata: input.persistedSessionMetadata }),
     sessionId: input.sessionId,
     agentId: input.agentId,
     serviceId: input.serviceId,
@@ -1472,20 +1518,6 @@ async function maybeMaterializeRuntimeAuthSelection(input: Readonly<{
       ? {}
       : { expectedCredentialRevision: input.expectedCredentialRevision }),
   });
-  if (input.expectedCredentialRevision === undefined) return materialized;
-  const actualCredentialRevision = ConnectedServiceCredentialRevisionV1Schema.safeParse(
-    readRecord(materialized)?.credentialRevision,
-  );
-  if (!actualCredentialRevision.success) {
-    throw createConnectedServiceAuthGenerationApplyFailureError({
-      errorCode: 'credential_revision_missing',
-    });
-  }
-  if (actualCredentialRevision.data !== input.expectedCredentialRevision) {
-    throw createConnectedServiceAuthGenerationApplyFailureError({
-      errorCode: 'credential_revision_superseded',
-    });
-  }
   return materialized;
 }
 
@@ -1787,15 +1819,16 @@ async function rematerializeUnchangedConnectedServiceBinding(input: Readonly<{
           ...(runtimeAuthSelectionsByServiceId ? { runtimeAuthSelectionsByServiceId } : {}),
         });
       } catch (error) {
-        hotApplyResult = {
-          ok: false,
-          errorCode: 'hot_apply_failed',
-          underlyingError: summarizeConnectedServiceSwitchApplyError(error),
-        };
+        hotApplyResult = buildHotApplyFailure({
+          error, sessionId: input.request.sessionId, serviceIds: [serviceId],
+          normalizedBindings: input.normalizedBindings,
+          groupMetadataByServiceId: input.groupMetadataByServiceId,
+        });
       }
       if (!hotApplyResult.ok) {
         input.tracked.spawnOptions = previousSpawnOptions;
-	        return failureResult('hot_apply_failed', {
+        const applyErrorCode = hotApplyResult.errorCode ?? 'hot_apply_failed';
+	        return failureResult(isRetryableConnectedServiceCredentialApplyFailure(applyErrorCode) ? applyErrorCode : 'hot_apply_failed', {
 	          serviceId: hotApplyResult.serviceId ?? serviceId,
 	          continuityByServiceId: { [serviceId]: continuity.mode },
 	          failurePhase: 'hot_apply',
@@ -1957,8 +1990,11 @@ export async function switchSessionConnectedServiceAuth(
         for (const serviceId of changedServiceIds) {
           const next = nextByServiceId.get(serviceId);
           if (!next) continue;
-          const continuity = await input.resolveContinuity({
+          const runtimeAuthSelection = await maybeMaterializeRuntimeAuthSelection({
+            materializeRuntimeAuthSelection: input.materializeRuntimeAuthSelection,
             tracked: null,
+            cwd: inactive.cwd,
+            persistedSessionMetadata: inactive.metadata,
             sessionId: input.request.sessionId,
             agentId: inactive.agentId,
             serviceId,
@@ -1966,14 +2002,40 @@ export async function switchSessionConnectedServiceAuth(
             next,
             previousBindings,
             normalizedBindings: normalized.normalized,
+            groupMetadataByServiceId: normalized.groupMetadataByServiceId,
+            mode: input.dryRun ? 'preflight' : 'apply',
+            groupSwitchTriggerReason: input.groupSwitchTriggerReason,
+            ...(input.expectedCredentialRevisionByServiceId?.[serviceId] === undefined ? {} : {
+              expectedCredentialRevision: input.expectedCredentialRevisionByServiceId[serviceId],
+            }),
+          });
+          await awaitRuntimeAuthCredentialWriteCommitted(runtimeAuthSelection);
+          const blockingDiagnostics = readRuntimeAuthSelectionBlockingMaterializationDiagnostics(runtimeAuthSelection);
+          if (blockingDiagnostics.length > 0) {
+            return buildRuntimeAuthMaterializationFailureResult({
+              agentId: inactive.agentId, serviceId, next, diagnostics: blockingDiagnostics, diagnosticSource,
+            });
+          }
+          const continuity = await input.resolveContinuity({
+            tracked: null,
+            failedFirstLaunch: inactive.failedFirstLaunch,
+            sessionId: input.request.sessionId,
+            agentId: inactive.agentId,
+            serviceId,
+            previous: previousByServiceId.get(serviceId) ?? null,
+            next,
+            previousBindings,
+            normalizedBindings: normalized.normalized,
+            persistedSessionMetadata: inactive.metadata,
+            ...(runtimeAuthSelection === null || runtimeAuthSelection === undefined ? {} : { runtimeAuthSelection }),
             ...(connectedServiceMaterializationIdentityV1
               ? { connectedServiceMaterializationIdentityV1 }
               : {}),
             ...(typeof inactive.vendorResumeId === 'string' && inactive.vendorResumeId.trim()
               ? { vendorResumeId: inactive.vendorResumeId.trim() }
               : {}),
-            // Inactive switch (tracked=null): forward the session cwd + persisted hint so the daemon
-            // adapter can reconstruct the target materialized root and prove resume reachability.
+            // Inactive switches use the same prepared target as tracked switches, with source context
+            // from the authoritative inactive-session metadata read.
             ...(typeof inactive.cwd === 'string' && inactive.cwd.trim()
               ? { cwd: inactive.cwd.trim() }
               : {}),
@@ -1995,6 +2057,10 @@ export async function switchSessionConnectedServiceAuth(
           continuityProofDiagnostics ??= continuity.diagnostics ?? null;
         }
 
+        if (input.dryRun) {
+          return { ok: true, action: 'metadata_updated', normalizedBindings: normalized.normalized,
+            continuityByServiceId, warnings, ...spreadContinuityProofDiagnostics(continuityProofDiagnostics) };
+        }
         try {
           await input.persistSessionBindings?.({
             sessionId: input.request.sessionId,
@@ -2005,6 +2071,11 @@ export async function switchSessionConnectedServiceAuth(
           });
         } catch {
 	          return failureResult('metadata_update_failed', { failurePhase: 'metadata', diagnosticSource });
+        }
+
+        await input.settleRacingSessionSpawns?.({ sessionId: input.request.sessionId });
+        if (findTrackedSession(input.getChildren(), input.request.sessionId)) {
+          return await execute(authoritativeGroupTargetRetriesRemaining);
         }
 
         emitManualSwitchEvents({
@@ -2298,11 +2369,11 @@ export async function switchSessionConnectedServiceAuth(
               ...(runtimeAuthSelectionsByServiceId.size === 0 ? {} : { runtimeAuthSelectionsByServiceId }),
             });
           } catch (error) {
-            hotApplyResult = {
-              ok: false,
-              errorCode: 'hot_apply_failed',
-              underlyingError: summarizeConnectedServiceSwitchApplyError(error),
-            };
+            hotApplyResult = buildHotApplyFailure({
+              error, sessionId: input.request.sessionId, serviceIds: changedServiceIds,
+              normalizedBindings: normalized.normalized,
+              groupMetadataByServiceId: normalized.groupMetadataByServiceId,
+            });
           }
           if (!hotApplyResult.ok) {
             const partialState = readHotApplyFailurePartialState(hotApplyResult.serviceResultsByServiceId);
@@ -2322,7 +2393,8 @@ export async function switchSessionConnectedServiceAuth(
 	                });
 	              }
             }
-	            return failureResult('hot_apply_failed', {
+            const applyErrorCode = hotApplyResult.errorCode ?? 'hot_apply_failed';
+	            return failureResult(isRetryableConnectedServiceCredentialApplyFailure(applyErrorCode) ? applyErrorCode : 'hot_apply_failed', {
 	              serviceId: hotApplyResult.serviceId,
 	              continuityByServiceId,
 	              failurePhase: 'hot_apply',

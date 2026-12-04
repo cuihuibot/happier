@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { findGestureByKind, renderHook, renderScreen, standardCleanup } from '@/dev/testkit';
 import type { SessionListViewItem } from '@/sync/domains/state/storage';
 import { localSettingsDefaults, type LocalSettings } from '@/sync/domains/settings/localSettings';
+import { settingsDefaults } from '@/sync/domains/settings/settings';
 import { clearTempData, peekTempData, type NewSessionData } from '@/utils/sessions/tempDataStore';
 import { installSessionShellCommonModuleMocks } from './sessionShellTestHelpers';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 let platformOs: 'ios' | 'android' | 'web' = 'ios';
+let forbidWholeSettingsSubscription = false;
 let mockPathname = '';
 let isTabletDevice = false;
 let pinnedSessionKeysV1: string[] = [];
@@ -18,7 +20,6 @@ const setPinnedSessionKeysV1 = vi.fn();
 let sessionMruOrderV1: string[] = [];
 const setSessionMruOrderV1 = vi.fn();
 const setDefaultLocalSettingValue = vi.fn();
-const readMachineTargetForSessionMock = vi.hoisted(() => vi.fn());
 const resolveWorkspaceFaviconMock = vi.hoisted(() => vi.fn());
 const routerPushSpy = vi.hoisted(() => vi.fn());
 const navigateToSessionSpy = vi.hoisted(() => vi.fn());
@@ -32,6 +33,8 @@ const sessionOrganizationOps = vi.hoisted(() => ({
 const keyboardShortcutHandlersRef = vi.hoisted(() => ({
     current: null as Record<string, (() => void)> | null,
 }));
+const sessionListRenderableReadSpy = vi.hoisted(() => vi.fn());
+const sessionListRenderablesForSubscriptionTests: Record<string, any> = {};
 
 let sessionTagsV1: Record<string, string[]> = {};
 const setSessionTagsV1 = vi.fn();
@@ -40,10 +43,13 @@ const setWorkspaceLabelsV1 = vi.fn();
 let collapsedGroupKeysV1: Record<string, boolean> = {};
 const setCollapsedGroupKeysV1 = vi.fn();
 let sessionFolderViewModeV1: 'off' | 'tree' = 'off';
+let foldersFeatureEnabled = true;
+const folderFeatureListeners = new Set<() => void>();
 const setSessionFolderViewModeV1 = vi.fn();
 let sessionFoldersV1: any = { v: 1, folders: [] };
 const setSessionFoldersV1 = vi.fn();
 let sessionListOrderingModeV1: 'custom' | 'created' | 'updated' = 'custom';
+let sessionListIdentityDisplay: 'avatar' | 'agentLogo' | 'none' = 'avatar';
 const setSessionListOrderingModeV1 = vi.fn();
 let sessionFolderAssignmentsBySessionKey: Record<string, string | null> = {};
 let rememberLastProjectSessionSelections: boolean | null = null;
@@ -217,7 +223,7 @@ function useLocalSettingMutableMock<K extends keyof LocalSettings>(
 let storageState: any = {
     sessions: {
         sess_a: {
-            active: true,
+            active: false,
             updatedAt: 10,
             metadata: {
                 machineId: 'machine-stale',
@@ -238,6 +244,11 @@ let storageState: any = {
         },
     },
     machines: {
+        'machine-stale': {
+            id: 'machine-stale',
+            active: false,
+            replacedByMachineId: 'machine-target',
+        },
         'machine-target': {
             id: 'machine-target',
             active: true,
@@ -251,6 +262,14 @@ let storageState: any = {
             metadata: { displayName: 'Other workstation', host: 'other.local' },
         },
     },
+    sessionListRenderables: new Proxy(sessionListRenderablesForSubscriptionTests, {
+        get: (target, property, receiver) => {
+            if (typeof property === 'string') {
+                sessionListRenderableReadSpy(property);
+            }
+            return Reflect.get(target, property, receiver);
+        },
+    }),
     getProjectForSession: (sessionId: string) =>
         sessionId === 'sess_a'
             ? {
@@ -334,13 +353,6 @@ vi.mock('react-native-worklets', () => ({
     scheduleOnRN: (fn: (...args: any[]) => void, ...args: any[]) => fn(...args),
 }));
 
-vi.mock('@/constants/Typography', async (importOriginal) => ({
-    ...(await importOriginal<typeof import('@/constants/Typography')>()),
-    Typography: new Proxy({} as Record<string, () => Record<string, never>>, {
-        get: () => () => ({}),
-    }),
-}));
-
 vi.mock('@/components/ui/icons/Icon', () => ({
     Icon: 'Icon',
     ICON_SIZE: { xs: 14, sm: 16, md: 20, lg: 24, xl: 29 },
@@ -361,6 +373,7 @@ vi.mock('@/components/ui/lists/flashListCompat/SessionListVirtualizedList', asyn
     SessionListVirtualizedList: ((await import('@/dev/testkit/mocks/flashList')) as typeof import('@/dev/testkit/mocks/flashList')).createCapturingFlashListMock({
         componentName: 'FlashListCompat',
         renderItems: true,
+        memoizeItems: true,
     }).module.FlashList,
 }));
 
@@ -380,9 +393,6 @@ vi.mock('@/components/account/RecoveryKeyReminderBanner', () => ({
     RecoveryKeyReminderBanner: 'RecoveryKeyReminderBanner',
 }));
 
-vi.mock('@/components/ui/feedback/UpdateBanner', () => ({
-    UpdateBanner: 'UpdateBanner',
-}));
 
 vi.mock('@/components/ui/layout/layout', () => ({
     layout: { maxWidth: 1280 },
@@ -490,16 +500,23 @@ installSessionShellCommonModuleMocks({
         return createModalModuleMock().module;
     },
     storage: async (importOriginal) => {
-        const { createStorageModuleMock, createStorageStoreMock } = await import('@/dev/testkit/mocks/storage');
+        const { createStorageModuleMock, createReactiveStorageStoreMock } = await import('@/dev/testkit/mocks/storage');
         return createStorageModuleMock({
             importOriginal,
             overrides: {
                 useSetting: (key: string) => {
                     if (key === 'compactSessionView') return false;
                     if (key === 'compactSessionViewMinimal') return false;
+                    if (key === 'sessionListIdentityDisplay') return sessionListIdentityDisplay;
                     if (key === 'sessionTagsEnabled') return true;
                     if (key === 'rememberLastProjectSessionSelections') return rememberLastProjectSessionSelections;
                     return null;
+                },
+                useSettings: () => {
+                    if (forbidWholeSettingsSubscription) {
+                        throw new Error('SessionsList must subscribe only to settings that affect its rendered output');
+                    }
+                    return settingsDefaults;
                 },
                 useHasUnreadMessages: () => false,
                 useAllMachines: () => allMachines,
@@ -523,7 +540,7 @@ installSessionShellCommonModuleMocks({
                 },
                 useSessionFolderAssignmentsBySessionKey: () => sessionFolderAssignmentsBySessionKey,
                 useLocalSettingMutable: useLocalSettingMutableMock,
-                storage: createStorageStoreMock(storageState),
+                storage: createReactiveStorageStoreMock(storageState),
             },
         });
     },
@@ -555,23 +572,9 @@ vi.mock('@/sync/ops', async (importOriginal) => {
 vi.mock('@/sync/sync', () => ({
     sync: {
         fetchMoreSessions: fetchMoreSessionsMock,
+        registerSessionListViewportRows: () => () => {},
         refreshSessions: refreshSessionsMock,
         markSessionListScrollActivity: markSessionListScrollActivityMock,
-    },
-}));
-
-vi.mock('@/sync/ops/sessionMachineTarget', () => ({
-    readMachineTargetForSession: (sessionId: string) => readMachineTargetForSessionMock(sessionId),
-    readMachineControlTargetForSession: (sessionId: string) => readMachineTargetForSessionMock(sessionId),
-    readDisplayMachineTargetForSession: (input: { sessionId?: string | null; metadata?: { machineId?: string | null; path?: string | null } | null }) => {
-        const sessionId = typeof input.sessionId === 'string' ? input.sessionId : '';
-        const mockedTarget = sessionId ? readMachineTargetForSessionMock(sessionId) : null;
-        if (mockedTarget) return mockedTarget;
-        const project = sessionId ? storageState.getProjectForSession?.(sessionId) : null;
-        const metadata = (sessionId ? storageState.sessions?.[sessionId]?.metadata : null) ?? input.metadata ?? null;
-        const machineId = project?.key?.machineId ?? metadata?.machineId ?? null;
-        const basePath = project?.key?.path ?? metadata?.path ?? null;
-        return machineId && basePath ? { machineId, basePath } : null;
     },
 }));
 
@@ -624,7 +627,13 @@ vi.mock('@/hooks/server/useEffectiveServerSelection', () => ({
 }));
 
 vi.mock('@/hooks/server/useFeatureDecision', () => ({
-    useFeatureDecision: () => ({ state: 'enabled' }),
+    useFeatureDecision: (featureId: string) => {
+        const enabled = React.useSyncExternalStore(
+            React.useCallback((listener: () => void) => { folderFeatureListeners.add(listener); return () => { folderFeatureListeners.delete(listener); }; }, []),
+            () => featureId === 'sessions.folders' ? foldersFeatureEnabled : true,
+        );
+        return { state: enabled ? 'enabled' : 'disabled' };
+    },
 }));
 
 let mockVisibleSessionListViewData: any[] | null = [
@@ -788,6 +797,13 @@ function findRecordedGestureDetectors(
     );
 }
 
+// Observe the real target owner while keeping machine resolution under test.
+const machineTargetModule = await import('@/sync/ops/sessionMachineTarget');
+const readDisplayMachineTargetForSessionSpy = vi.spyOn(machineTargetModule, 'readDisplayMachineTargetForSession');
+
+// Load the real owner after installing boundaries, outside the first behavior timeout.
+await import('./SessionsList');
+
 describe('SessionsList (native virtualization)', () => {
     beforeEach(async () => {
         const { clearSessionListHeaderFilterRetentionForTests } = await import('./search/useSessionListHeaderFilterRetention');
@@ -801,8 +817,10 @@ describe('SessionsList (native virtualization)', () => {
         workspaceLabelsV1 = {};
         collapsedGroupKeysV1 = {};
         sessionFolderViewModeV1 = 'off';
+        foldersFeatureEnabled = true;
         sessionFoldersV1 = { v: 1, folders: [] };
         sessionListOrderingModeV1 = 'custom';
+        sessionListIdentityDisplay = 'avatar';
         sessionFolderAssignmentsBySessionKey = {};
         rememberLastProjectSessionSelections = null;
         organizationProjectionCache = null;
@@ -851,11 +869,14 @@ describe('SessionsList (native virtualization)', () => {
         sessionOrganizationOps.setSessionPin.mockClear();
         sessionOrganizationOps.setSessionTagLabels.mockClear();
         keyboardShortcutHandlersRef.current = null;
+        sessionListRenderableReadSpy.mockClear();
+        for (const sessionId of Object.keys(sessionListRenderablesForSubscriptionTests)) {
+            delete sessionListRenderablesForSubscriptionTests[sessionId];
+        }
         routerPushSpy.mockClear();
         mockAllowedServerIds = ['server_a'];
         mockActiveServerId = 'server_a';
-        readMachineTargetForSessionMock.mockReset();
-        readMachineTargetForSessionMock.mockImplementation(() => null);
+        readDisplayMachineTargetForSessionSpy.mockClear();
         resolveWorkspaceFaviconMock.mockReset();
         resolveWorkspaceFaviconMock.mockResolvedValue({ status: 'missing' });
         delete storageState.sessions.seed_sess;
@@ -880,7 +901,32 @@ describe('SessionsList (native virtualization)', () => {
         expect(second.props.isLast).toBe(true);
     });
 
-    it('expands the header search input and collapses it on blur when empty', async () => {
+    it('defers bulk action targets until selection opens and rebuilds current targets when reopened', async () => {
+        const { SessionsList } = await import('./SessionsList');
+        const { SessionListSelectionStoreProvider } = await import('./selection/SessionListSelectionContext');
+        const { SessionListSelectionActionBarHost } = await import('./selection/SessionListSelectionActionBar');
+        const screen = await renderSessionsList();
+        const store = screen.root.findByType(SessionListSelectionStoreProvider).props.store;
+        const readTargets = () => screen.root.findByType(SessionListSelectionActionBarHost).props.targetsByKey;
+
+        // This is the unused bulk model, not the virtualized row projection.
+        expect(readTargets().size).toBe(0);
+        await act(async () => { store.enter('server_a:sess_a'); });
+        expect(readTargets().size).toBe(2);
+        expect(readTargets().get('server_a:sess_a').tags).toEqual([]);
+        await act(async () => { store.selectAllVisible(); });
+        expect(store.getSnapshot().count).toBe(2);
+        await act(async () => { store.exit(); });
+        expect(readTargets().size).toBe(0);
+
+        sessionTagsV1 = { 'server_a:sess_a': ['updated-while-closed'] };
+        await screen.update(<SessionsList />);
+        expect(readTargets().size).toBe(0);
+        await act(async () => { store.enter('server_a:sess_a'); });
+        expect(readTargets().get('server_a:sess_a').tags).toEqual(['updated-while-closed']);
+    });
+
+    it('keeps explicitly opened search mounted on blur until it is dismissed', async () => {
         mockVisibleSessionListViewData = [
             {
                 type: 'header',
@@ -929,6 +975,10 @@ describe('SessionsList (native virtualization)', () => {
             await new Promise((resolve) => setTimeout(resolve, 60));
         });
 
+        expect(screen.findByTestId('session-list-search-input')).toBe(input);
+        await act(async () => {
+            screen.findByTestId('session-list-search-clear')?.props.onPress?.({ stopPropagation: vi.fn() });
+        });
         expect(screen.findAllByTestId('session-list-search-input')).toHaveLength(0);
     });
 
@@ -1046,6 +1096,21 @@ describe('SessionsList (native virtualization)', () => {
         expect(screen.findAllByTestId('session-list-session:sess_a')).toHaveLength(0);
         expect(screen.findAllByTestId('session-list-header:active')).toHaveLength(1);
         expect(screen.findAllByTestId('session-list-session:sess_b')).toHaveLength(1);
+
+        // A live session update can remove the section that originally owned search.
+        mockVisibleSessionListViewData = mockVisibleSessionListViewData.map((item) => item.groupKey === 'active'
+            ? item.type === 'header'
+                ? { ...item, title: 'Inactive', headerKind: 'inactive', groupKey: 'inactive' }
+                : { ...item, groupKey: 'inactive', groupKind: 'date' }
+            : item);
+        const { SessionsList } = await import('./SessionsList');
+        await screen.update(<SessionsList />);
+        expect(screen.findByTestId('session-list-search-input')?.props.value).toBe('other-repo');
+        await act(async () => {
+            screen.findByTestId('session-list-search-clear')?.props.onPress?.({ stopPropagation: vi.fn() });
+        });
+        expect(screen.findAllByTestId('session-list-search-input')).toHaveLength(0);
+        expect(screen.findAllByTestId('session-list-search-trigger').length).toBeGreaterThan(0);
     });
 
     it('keeps focused search open when clearing the last character after no results', async () => {
@@ -1372,19 +1437,20 @@ describe('SessionsList (native virtualization)', () => {
         expect(list.props.getItemType?.(visibleSessionListViewData[2], 2)).toBe('session:default:tail');
     });
 
-    it('disables web FlatList virtualization for first-page-sized lists', async () => {
+    it('uses the shared virtualized surface for first-page-sized web lists', async () => {
         platformOs = 'web';
 
         const screen = await renderSessionsList();
         const list = expectPresent(
-            screen.root.findAll((node) => String(node.type) === 'FlatList')[0],
-            'expected web FlatList',
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected shared virtualized surface',
         );
 
-        expect(list.props.disableVirtualization).toBe(true);
+        expect(screen.root.findAll((node) => String(node.type) === 'FlatList')).toHaveLength(0);
+        expect(list.props.getItemType).toBeTypeOf('function');
     });
 
-    it('disables web FlatList virtualization for medium sidebar lists', async () => {
+    it('uses the shared virtualized surface for medium web lists', async () => {
         platformOs = 'web';
         const header = expectPresent(
             mockVisibleSessionListViewData?.find((item) => item.type === 'header'),
@@ -1408,11 +1474,12 @@ describe('SessionsList (native virtualization)', () => {
 
         const screen = await renderSessionsList();
         const list = expectPresent(
-            screen.root.findAll((node) => String(node.type) === 'FlatList')[0],
-            'expected web FlatList',
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected shared virtualized surface',
         );
 
-        expect(list.props.disableVirtualization).toBe(true);
+        expect(screen.root.findAll((node) => String(node.type) === 'FlatList')).toHaveLength(0);
+        expect(list.props.getItemType).toBeTypeOf('function');
     });
 
     it('uses FlashListCompat for large web lists instead of relying on React Native Web FlatList virtualization', async () => {
@@ -1548,6 +1615,15 @@ describe('SessionsList (native virtualization)', () => {
         expect(updatedList.props.ListFooterComponent).toBe(initialListFooterComponent);
     });
 
+    it('does not subscribe the list surface to the complete settings record', async () => {
+        forbidWholeSettingsSubscription = true;
+        try {
+            await renderSessionsList();
+        } finally {
+            forbidWholeSettingsSubscription = false;
+        }
+    });
+
     it('keeps native list chrome callbacks stable when an equivalent session-list refresh has no folder breadcrumbs', async () => {
         platformOs = 'android';
 
@@ -1621,12 +1697,40 @@ describe('SessionsList (native virtualization)', () => {
         expect(updatedRow.props.resolveDropResult).toBe(initialRow.props.resolveDropResult);
         expect(updatedRow.props.onRegisterTreeRowBounds).toBe(initialRow.props.onRegisterTreeRowBounds);
         expect(updatedRow.props.onUnregisterTreeRowBounds).toBe(initialRow.props.onUnregisterTreeRowBounds);
-        expect(updatedRow.props.folderMoveMenuItems).toBe(initialRow.props.folderMoveMenuItems);
         expect(updatedRow.props.onMoveToFolder).toBe(initialRow.props.onMoveToFolder);
         expect(updatedRow.props.onMoveToWorkspaceRoot).toBe(initialRow.props.onMoveToWorkspaceRoot);
         expect(updatedRow.props.onMoveUp).toBe(initialRow.props.onMoveUp);
         expect(updatedRow.props.onMoveDown).toBe(initialRow.props.onMoveDown);
-        expect(updatedRow.props.onSelectFolderMoveMenuItem).toBe(initialRow.props.onSelectFolderMoveMenuItem);
+    });
+
+    it('updates mounted row folder actions when the folder gate changes with folder view off', async () => {
+        const screen = await renderSessionsList();
+        expect(findSessionItem(screen, 'sess_a')?.props.onMoveToFolder).toEqual(expect.any(Function));
+        await act(async () => { foldersFeatureEnabled = false; folderFeatureListeners.forEach((listener) => listener()); });
+        expect(findSessionItem(screen, 'sess_a')?.props.onMoveToFolder).toBeUndefined();
+        await act(async () => { foldersFeatureEnabled = true; folderFeatureListeners.forEach((listener) => listener()); });
+        expect(findSessionItem(screen, 'sess_a')?.props.onMoveToFolder).toEqual(expect.any(Function));
+    });
+
+    it('invalidates mounted native rows when a row presentation setting changes', async () => {
+        const screen = await renderSessionsList();
+        const initialList = expectPresent(
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected native FlashListCompat',
+        );
+        const initialExtraData = initialList.props.extraData;
+        const { SessionsList } = await import('./SessionsList');
+
+        sessionListIdentityDisplay = 'none';
+        mockPathname = '/sessions';
+        await screen.update(<SessionsList />);
+
+        const updatedList = expectPresent(
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected updated native FlashListCompat',
+        );
+        expect(updatedList.props.extraData).not.toBe(initialExtraData);
+        expect(updatedList.props.extraData.sessionListIdentityDisplay).toBe('none');
     });
 
     it('keeps native FlashList structural data stable when a row overlay update changes one row model', async () => {
@@ -1745,6 +1849,33 @@ describe('SessionsList (native virtualization)', () => {
         expect(updatedRow.props.rowAttentionAnimationEnabled).toBe(initialRow.props.rowAttentionAnimationEnabled);
     });
 
+
+    it('activates an already mounted large-web row when viewability changes and receives completion', async () => {
+        platformOs = 'web';
+        const header = expectPresent(mockVisibleSessionListViewData?.find((item) => item.type === 'header'), 'expected header');
+        mockVisibleSessionListViewData = [header, ...Array.from({ length: 145 }, (_, index) => ({
+            type: 'session', session: { ...sessionA, id: `sess_visible_${index}` },
+            groupKey, groupKind: 'date', serverId: 'server_a', serverName: 'Server A',
+        }))];
+        const screen = await renderSessionsList();
+        const list = expectPresent(screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0], 'expected virtualized web list');
+        const target = expectPresent(list.props.data.find((item: SessionListViewItem) => item.type === 'session' && item.session.id === 'sess_visible_80'), 'expected target');
+        expect(findSessionItem(screen, 'sess_visible_80')?.props.rowModel.session.thinking).toBe(false);
+        await act(async () => list.props.onViewableItemsChanged({ changed: [], viewableItems: [{ item: target, index: 81, isViewable: true, key: 'session:server_a:sess_visible_80' }] }));
+        const { storage } = await import('@/sync/domains/state/storage');
+        const previousState = storage.getState();
+        try {
+            const working = { ...sessionA, id: 'sess_visible_80', active: true, activeAt: Date.now(), thinking: true, thinkingAt: Date.now(), presence: 'online' as const, latestTurnStatus: 'in_progress' as const, latestTurnStatusObservedAt: Date.now() };
+            await act(async () => storage.setState((state) => ({ sessionListRenderables: { ...state.sessionListRenderables, sess_visible_80: working } })));
+            expect(findSessionItem(screen, 'sess_visible_80')?.props.rowModel.session.thinking).toBe(true);
+            await act(async () => storage.setState((state) => ({ sessionListRenderables: { ...state.sessionListRenderables, sess_visible_80: { ...working, thinking: false, latestTurnStatus: 'completed', latestTurnStatusObservedAt: Date.now() } } })));
+            expect(findSessionItem(screen, 'sess_visible_80')?.props.rowModel.session.thinking).toBe(false);
+            expect(findSessionItem(screen, 'sess_visible_80')?.props.rowModel.status.state).not.toBe('thinking');
+        } finally {
+            await act(async () => storage.setState(previousState, true));
+        }
+    });
+
     it('keeps row action props stable when FlashList re-renders the same item', async () => {
         platformOs = 'android';
         sessionFolderViewModeV1 = 'tree';
@@ -1767,7 +1898,6 @@ describe('SessionsList (native virtualization)', () => {
         expect(secondRow.props.onMoveToWorkspaceRoot).toBe(firstRow.props.onMoveToWorkspaceRoot);
         expect(secondRow.props.onMoveUp).toBe(firstRow.props.onMoveUp);
         expect(secondRow.props.onMoveDown).toBe(firstRow.props.onMoveDown);
-        expect(secondRow.props.onSelectFolderMoveMenuItem).toBe(firstRow.props.onSelectFolderMoveMenuItem);
         expect(secondRow.props.tags).toBe(firstRow.props.tags);
         expect(secondRow.props.allKnownTags).toBe(firstRow.props.allKnownTags);
     });
@@ -2128,6 +2258,22 @@ describe('SessionsList (native virtualization)', () => {
         expect(setSessionMruOrderV1).not.toHaveBeenCalled();
     });
 
+    it('keeps disabled folder commands inert when invoked by keyboard', async () => {
+        mockPathname = '/session/sess_a';
+        foldersFeatureEnabled = false;
+        sessionFolderAssignmentsBySessionKey = { 'server_a:sess_a': 'planning' };
+        await renderSessionsList();
+        const { Modal } = await import('@/modal');
+        vi.mocked(Modal.show).mockClear();
+        vi.mocked(Modal.alert).mockClear();
+        await act(async () => {
+            keyboardShortcutHandlersRef.current?.['sessions.row.moveToFolder']?.();
+            keyboardShortcutHandlersRef.current?.['sessions.row.moveToWorkspaceRoot']?.();
+        });
+        expect(Modal.show).not.toHaveBeenCalled();
+        expect(Modal.alert).not.toHaveBeenCalled();
+    });
+
     it('registers visible session shortcut handlers through the keyboard provider', async () => {
         mockPathname = '/session/sess_a';
 
@@ -2189,6 +2335,7 @@ describe('SessionsList (native virtualization)', () => {
             'expected native FlashListCompat',
         );
         const activeData = list.props.data;
+        const activeExtraData = list.props.extraData;
         const nextSession = {
             id: 'sess_hidden_refresh',
             active: true,
@@ -2227,6 +2374,9 @@ describe('SessionsList (native virtualization)', () => {
             'expected inactive native FlashListCompat',
         );
         expect(inactiveList.props.data).toBe(activeData);
+        expect(inactiveList.props.extraData).not.toBe(activeExtraData);
+        expect(inactiveList.props.extraData.sessionListSurfaceDataActive).toBe(false);
+        const inactiveExtraData = inactiveList.props.extraData;
 
         await screen.update(
             <SessionsList
@@ -2243,7 +2393,31 @@ describe('SessionsList (native virtualization)', () => {
             'expected reactivated native FlashListCompat',
         );
         expect(reactivatedList.props.data).not.toBe(activeData);
+        expect(reactivatedList.props.extraData).not.toBe(inactiveExtraData);
+        expect(reactivatedList.props.extraData.sessionListSurfaceDataActive).toBe(true);
         expect(reactivatedList.props.data.some((item: any) => item.type === 'session' && item.session.id === 'sess_hidden_refresh')).toBe(true);
+    });
+
+    it('does not read runtime-priority rows while the list surface is inactive', async () => {
+        sessionListRenderablesForSubscriptionTests.sess_a = {
+            ...sessionA,
+            id: 'sess_a',
+        };
+        sessionListRenderablesForSubscriptionTests.sess_b = {
+            ...sessionB,
+            id: 'sess_b',
+            hasPendingUserActionRequests: true,
+            pendingRequestObservedAt: 10,
+        };
+
+        await renderSessionsListWithSurfaceOwnership({
+            ownerKey: 'phone-root',
+            visible: true,
+            interactive: false,
+            dataActive: false,
+        });
+
+        expect(sessionListRenderableReadSpy).not.toHaveBeenCalled();
     });
 
     it('does not expose a load-more handler when the surface is not data-active', async () => {
@@ -2274,6 +2448,21 @@ describe('SessionsList (native virtualization)', () => {
         );
 
         expect(list.props.maintainVisibleContentPosition).toEqual({ disabled: true });
+    });
+
+    it('delivers handled control taps while the native search keyboard is open', async () => {
+        const screen = await renderSessionsListWithSurfaceOwnership({
+            ownerKey: 'phone-root',
+            visible: true,
+            interactive: true,
+            dataActive: true,
+        });
+        const list = expectPresent(
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected native FlashListCompat',
+        );
+
+        expect(list.props.keyboardShouldPersistTaps).toBe('handled');
     });
 
     it('refreshes sessions from native pull-to-refresh and keeps the indicator active while pending', async () => {
@@ -2329,19 +2518,64 @@ describe('SessionsList (native virtualization)', () => {
         expect(refreshedList.props.refreshControl.props.refreshing).toBe(false);
     });
 
-    it('does not expose native pull-to-refresh when the surface is not data-active', async () => {
+    it('keeps native pull-to-refresh mounted but disabled across inactive focus transitions', async () => {
         const screen = await renderSessionsListWithSurfaceOwnership({
             ownerKey: 'phone-root',
-            visible: false,
-            interactive: false,
-            dataActive: false,
+            visible: true,
+            interactive: true,
+            dataActive: true,
         });
-        const list = expectPresent(
+        const activeList = expectPresent(
             screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
             'expected native FlashListCompat',
         );
+        expect(activeList.props.refreshControl?.props).toMatchObject({
+            enabled: true,
+            refreshing: false,
+        });
+        expect(activeList.props.refreshControl?.props?.onRefresh).toBeTypeOf('function');
 
-        expect(list.props.refreshControl).toBeUndefined();
+        const { SessionsList } = await import('./SessionsList');
+        await screen.update(
+            <SessionsList
+                surfaceOwnership={{
+                    ownerKey: 'phone-root',
+                    visible: true,
+                    interactive: false,
+                    dataActive: false,
+                }}
+            />,
+        );
+        const inactiveList = expectPresent(
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected inactive native FlashListCompat',
+        );
+        expect(inactiveList.props.refreshControl?.props).toMatchObject({
+            enabled: false,
+            refreshing: false,
+        });
+        expect(inactiveList.props.refreshControl?.props?.onRefresh).toBeUndefined();
+
+        await screen.update(
+            <SessionsList
+                surfaceOwnership={{
+                    ownerKey: 'phone-root',
+                    visible: true,
+                    interactive: true,
+                    dataActive: true,
+                }}
+            />,
+        );
+        const focusedList = expectPresent(
+            screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
+            'expected focused native FlashListCompat',
+        );
+
+        expect(focusedList.props.refreshControl?.props).toMatchObject({
+            enabled: true,
+            refreshing: false,
+        });
+        expect(focusedList.props.refreshControl?.props?.onRefresh).toBeTypeOf('function');
     });
 
     it('deduplicates native pull-to-refresh while a session refresh is already pending', async () => {
@@ -2575,6 +2809,55 @@ describe('SessionsList (native virtualization)', () => {
         await hook.unmount();
     });
 
+    it('preserves the canonical folder-presented list instead of projecting folders again', async () => {
+        sessionFolderViewModeV1 = 'tree';
+        sessionFoldersV1 = {
+            v: 1,
+            folders: [{
+                id: 'folder-planning',
+                workspace: {
+                    t: 'workspaceScope',
+                    serverId: 'server_a',
+                    machineId: 'machine-target',
+                    rootPath: '/Volumes/target/repo',
+                },
+                parentId: null,
+                name: 'Planning',
+                createdAt: 1,
+                updatedAt: 1,
+            }],
+        };
+        const folderPresentedData = [
+            {
+                type: 'header',
+                title: 'Planning',
+                headerKind: 'folder',
+                groupKey: 'server:server_a:project:repo:folder:folder-planning',
+                folderId: 'folder-planning',
+                depth: 0,
+                serverId: 'server_a',
+            },
+            {
+                type: 'session',
+                session: sessionA,
+                section: 'active',
+                groupKey: 'server:server_a:project:repo:folder:folder-planning',
+                groupKind: 'folder',
+                folderId: 'folder-planning',
+                folderDepth: 1,
+                serverId: 'server_a',
+            },
+        ] as SessionListViewItem[];
+        const { useSessionListViewState } = await import('./view-state/useSessionListViewState');
+        const hook = await renderHook(() => useSessionListViewState({
+            data: folderPresentedData,
+            pathname: '',
+        }));
+
+        expect(hook.getCurrent().folderPresentedData).toBe(folderPresentedData);
+        await hook.unmount();
+    });
+
     it('does not rebuild hidden reachability display data for machine display-only refreshes', async () => {
         platformOs = 'android';
         const { syncPerformanceTelemetry } = await import('@/sync/runtime/syncPerformanceTelemetry');
@@ -2597,7 +2880,7 @@ describe('SessionsList (native virtualization)', () => {
             }, { initialProps: { tick: 0 } });
 
             syncPerformanceTelemetry.reset();
-            readMachineTargetForSessionMock.mockClear();
+            readDisplayMachineTargetForSessionSpy.mockClear();
             machineDisplayById = {
                 ...machineDisplayById,
                 'machine-target': {
@@ -2610,7 +2893,7 @@ describe('SessionsList (native virtualization)', () => {
             expect(syncPerformanceTelemetry.snapshot().events.some((event) =>
                 event.name === 'ui.sessionsList.render.reachabilityDisplayMap'
             )).toBe(false);
-            expect(readMachineTargetForSessionMock).not.toHaveBeenCalled();
+            expect(readDisplayMachineTargetForSessionSpy).not.toHaveBeenCalled();
             await hook.unmount();
         } finally {
             syncPerformanceTelemetry.configure({ enabled: false });
@@ -2641,7 +2924,7 @@ describe('SessionsList (native virtualization)', () => {
             });
 
             syncPerformanceTelemetry.reset();
-            readMachineTargetForSessionMock.mockClear();
+            readDisplayMachineTargetForSessionSpy.mockClear();
             allMachines = allMachines.map((machine) => ({
                 ...machine,
                 seq: Number(machine.seq ?? 0) + 1,
@@ -2653,7 +2936,7 @@ describe('SessionsList (native virtualization)', () => {
             expect(syncPerformanceTelemetry.snapshot().events.some((event) =>
                 event.name === 'ui.sessionsList.render.reachabilityDisplayMap'
             )).toBe(false);
-            expect(readMachineTargetForSessionMock).not.toHaveBeenCalled();
+            expect(readDisplayMachineTargetForSessionSpy).not.toHaveBeenCalled();
             await hook.unmount();
         } finally {
             syncPerformanceTelemetry.configure({ enabled: false });
@@ -2791,7 +3074,8 @@ describe('SessionsList (native virtualization)', () => {
         expect(opened.props.nativeContextMenuOpen).toBe(true);
     });
 
-    it('closes an open iOS native context menu when native list scrolling starts', async () => {
+    it.each(['ios', 'android'] as const)('closes an open %s native context menu when native list scrolling starts', async (platform) => {
+        platformOs = platform;
         const screen = await renderSessionsList();
         const list = expectPresent(
             screen.root.findAll((node) => String(node.type) === 'FlashListCompat')[0],
@@ -2812,9 +3096,21 @@ describe('SessionsList (native virtualization)', () => {
 
         const closed = expectPresent(findSessionItem(screen, 'sess_a'), 'expected sess_a session row after scroll start');
         expect(closed.props.nativeContextMenuOpen).toBe(false);
+
+        await act(async () => {
+            first.props.onNativeContextMenuOpenChange(true);
+        });
+        expect(findSessionItem(screen, 'sess_a')?.props.nativeContextMenuOpen).toBe(false);
+
+        await act(async () => {
+            list.props.onScrollEndDrag?.();
+            first.props.onNativeContextMenuOpenChange(true);
+        });
+        expect(findSessionItem(screen, 'sess_a')?.props.nativeContextMenuOpen).toBe(true);
     });
 
-    it('ignores stale iOS native context menu close requests from another row', async () => {
+    it.each(['ios', 'android'] as const)('ignores stale %s native context menu close requests from another row', async (platform) => {
+        platformOs = platform;
         const screen = await renderSessionsList();
         const first = expectPresent(findSessionItem(screen, 'sess_a'), 'expected sess_a session row');
 
@@ -2834,7 +3130,7 @@ describe('SessionsList (native virtualization)', () => {
         expect(stillOpen.props.nativeContextMenuOpen).toBe(true);
     });
 
-    it('does not wrap Android rows in drag or context-menu long-press gestures', async () => {
+    it('shares Android context-menu state without enabling inline drag gestures', async () => {
         platformOs = 'android';
 
         const screen = await renderSessionsList();
@@ -2842,8 +3138,8 @@ describe('SessionsList (native virtualization)', () => {
         const first = expectPresent(findSessionItem(screen, 'sess_a'), 'expected sess_a session row');
         expect(first.props.reorderHandleGesture).toBeUndefined();
         expect(first.props.nativeInlineDragEnabled).toBeUndefined();
-        expect(first.props.nativeContextMenuOpen).toBeUndefined();
-        expect(first.props.onNativeContextMenuOpenChange).toBeUndefined();
+        expect(first.props.nativeContextMenuOpen).toBe(false);
+        expect(first.props.onNativeContextMenuOpenChange).toEqual(expect.any(Function));
         expect(findRecordedGestureDetectors(screen)).toHaveLength(0);
     });
 
@@ -2975,18 +3271,14 @@ describe('SessionsList (native virtualization)', () => {
                 ...sessionA.metadata,
                 machineId: 'machine-target',
                 path: '/home/coder/repo',
+                sessionWorkspaceLocationV1: {
+                    v: 1,
+                    machineId: 'machine-target',
+                    agentPath: '/home/coder/repo',
+                    machinePath: '/Users/test/repo',
+                },
             },
         };
-        readMachineTargetForSessionMock.mockImplementation((sessionId: string) =>
-            sessionId === 'seed_sess'
-                ? {
-                    machineId: 'machine-target',
-                    basePath: '/Users/test/repo',
-                    agentBasePath: '/home/coder/repo',
-                    confidence: 'reachable',
-                }
-                : null,
-        );
         mockVisibleSessionListViewData = [
             {
                 type: 'header',
@@ -3026,7 +3318,10 @@ describe('SessionsList (native virtualization)', () => {
         });
     });
 
-    it('uses the latest project session configuration when the remember setting is enabled', async () => {
+    it.each([
+        { machineId: 'machine-source', path: '/repo/source' },
+        { machineId: 'machine-target', path: '/worktrees/topic' },
+    ])('uses the latest project session configuration while launching in the heading directory ($machineId)', async (seedWorkspace) => {
         rememberLastProjectSessionSelections = true;
         storageState.sessions.seed_sess = {
             id: 'seed_sess',
@@ -3036,8 +3331,8 @@ describe('SessionsList (native virtualization)', () => {
             seq: 3,
             encryptionMode: 'plain',
             metadata: {
-                machineId: 'machine-source',
-                path: '/repo/source',
+                machineId: seedWorkspace.machineId,
+                path: seedWorkspace.path,
                 homeDir: '/repo',
                 host: 'source.local',
                 flavor: 'codex',
@@ -3127,7 +3422,7 @@ describe('SessionsList (native virtualization)', () => {
 
     it('does not derive reachability details for rows hidden by a collapsed group', async () => {
         collapsedGroupKeysV1 = { [groupKey]: true };
-        readMachineTargetForSessionMock.mockClear();
+        readDisplayMachineTargetForSessionSpy.mockClear();
         mockVisibleSessionListViewData = [
             {
                 type: 'header',
@@ -3167,8 +3462,31 @@ describe('SessionsList (native virtualization)', () => {
 
         expect(screen.findAllByTestId('session-list-session:sess_a')).toHaveLength(0);
         expect(screen.findAllByTestId('session-list-session:sess_b')).toHaveLength(1);
-        expect(readMachineTargetForSessionMock).toHaveBeenCalledTimes(1);
-        expect(readMachineTargetForSessionMock).toHaveBeenCalledWith('sess_b');
+        expect(readDisplayMachineTargetForSessionSpy).toHaveBeenCalledTimes(1);
+        expect(readDisplayMachineTargetForSessionSpy).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess_b' }));
+    });
+
+    it.each([true, false])('offers project folder creation only when its handler is available (%s)', async (enabled) => {
+        platformOs = 'ios';
+        const { ProjectGroupHeader } = await import('./ProjectGroupHeader');
+        const screen = await renderScreen(
+            <ProjectGroupHeader
+                item={{
+                    type: 'header', title: '/repo', headerKind: 'project', workspaceKey: 'wl_repo',
+                    workspaceScopeHint: { serverId: 'server_a', machineId: 'machine-target', rootPath: '/repo' },
+                }}
+                hasMultipleMachines={false}
+                onRenameWorkspace={vi.fn()}
+                onResetWorkspaceName={vi.fn()}
+                onCreateSession={vi.fn()}
+                onAddFolder={enabled ? vi.fn() : undefined}
+                collapsed={false}
+                onToggleCollapse={vi.fn()}
+                headerTestId="project-header"
+            />,
+        );
+        const menu = screen.root.findByType('DropdownMenu');
+        expect(menu.props.items.find((item: { id: string }) => item.id === 'add-folder')?.disabled).toBe(!enabled);
     });
 
     it('shows project chevrons only on hover unless the group is collapsed, while keeping the add action visible', async () => {
@@ -3192,7 +3510,6 @@ describe('SessionsList (native virtualization)', () => {
                     serverName: 'Server A',
                 } as any}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
                 onCreateSession={vi.fn()}
@@ -3251,7 +3568,6 @@ describe('SessionsList (native virtualization)', () => {
                     serverName: 'Server A',
                 } as any}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
                 onCreateSession={vi.fn()}
@@ -3286,7 +3602,6 @@ describe('SessionsList (native virtualization)', () => {
                     serverName: 'Server A',
                 } as any}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
                 onCreateSession={vi.fn()}
@@ -3326,7 +3641,6 @@ describe('SessionsList (native virtualization)', () => {
                     },
                 } as any}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 workspaceFaviconsEnabled={true}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
@@ -3395,7 +3709,6 @@ describe('SessionsList (native virtualization)', () => {
                     },
                 } as any}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
                 onCreateSession={vi.fn()}
@@ -3486,18 +3799,17 @@ describe('SessionsList (native virtualization)', () => {
     });
 
     it('uses the reachable machine label and base path when row metadata is stale after handoff', async () => {
-        readMachineTargetForSessionMock.mockImplementation((sessionId: string) =>
-            sessionId === 'sess_a'
-                ? { machineId: 'machine-target', basePath: '/Volumes/target/repo' }
-                : null,
-        );
+        const { getActiveServerSnapshot } = await import('@/sync/domains/server/serverRuntime');
+        const activeServerId = getActiveServerSnapshot().serverId;
+        mockActiveServerId = activeServerId;
+        mockAllowedServerIds = [activeServerId];
         mockVisibleSessionListViewData = [
             {
                 type: 'header',
                 title: 'Today',
                 headerKind: 'date',
                 groupKey,
-                serverId: 'server_a',
+                serverId: activeServerId,
                 serverName: 'Server A',
             },
             {
@@ -3505,7 +3817,7 @@ describe('SessionsList (native virtualization)', () => {
                 session: sessionA,
                 groupKey,
                 groupKind: 'date',
-                serverId: 'server_a',
+                serverId: activeServerId,
                 serverName: 'Server A',
             },
             {
@@ -3513,7 +3825,7 @@ describe('SessionsList (native virtualization)', () => {
                 session: sessionB,
                 groupKey,
                 groupKind: 'date',
-                serverId: 'server_a',
+                serverId: activeServerId,
                 serverName: 'Server A',
             },
         ];
@@ -3637,7 +3949,6 @@ describe('SessionsList (native virtualization)', () => {
             <ProjectGroupHeader
                 item={projectHeaderItem}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
                 onCreateSession={vi.fn()}
@@ -3692,7 +4003,6 @@ describe('SessionsList (native virtualization)', () => {
             <ProjectGroupHeader
                 item={projectHeaderItem}
                 hasMultipleMachines={false}
-                workspaceLabelsV1={{}}
                 onRenameWorkspace={vi.fn()}
                 onResetWorkspaceName={vi.fn()}
                 onCreateSession={vi.fn()}

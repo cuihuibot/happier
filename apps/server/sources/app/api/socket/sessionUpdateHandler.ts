@@ -31,8 +31,9 @@ import { normalizeIncomingSessionMessageContent } from "@/app/session/messageCon
 import { parseSessionMessageSidechainId } from "@/app/session/parseSessionMessageSidechainId";
 import {
     ACCEPTED_PENDING_SETTLEMENT_EVENT_V1,
-    AcceptedPendingSettlementRequestV1Schema,
+    AcceptedPendingSettlementRequestSchema,
     AcceptedPendingSettlementResponseV1Schema,
+    AcceptedPendingSettlementResponseV2Schema,
     readPendingLocalId,
     ExecutionRunPublicStateSchema,
     SESSION_MESSAGE_NO_USER_ATTENTION_IMPACT,
@@ -55,7 +56,7 @@ import { publishSessionReadCursorUpdate } from "@/app/session/readCursor/publish
 import { publishSessionTurnUpdate } from "@/app/session/turns/publishSessionTurnUpdate";
 import { publishSessionReadyProjectionUpdate } from "@/app/session/ready/publishSessionReadyProjectionUpdate";
 import { db } from "@/storage/db";
-import type { createSessionPublisherPresence } from "@/app/presence/sessionPublisherPresence";
+import type { createSessionPublisherPresence, CurrentPublisherResult } from "@/app/presence/sessionPublisherPresence";
 import { coordinateAcceptedPendingSettlement } from "@/app/session/pending/acceptedPendingSettlementCoordinator";
 import {
     isTransactionAcquisitionUnavailableError,
@@ -113,6 +114,28 @@ type TrustedTranscriptObservationPublisher = Readonly<{
     binding: Readonly<{ accountId: string; machineId: string; sessionId: string }>;
 }>;
 
+async function resolveAuthorizedCurrentTranscriptPublisher(params: Readonly<{
+    socket: Socket;
+    connection: ClientConnection;
+    userId: string;
+    sessionId: string;
+    trusted?: TrustedTranscriptObservationPublisher;
+}>): Promise<Extract<CurrentPublisherResult, { status: "current" }> | null> {
+    const trusted = params.trusted;
+    if (!trusted || trusted.binding.sessionId !== params.sessionId) return null;
+    if (!await authorizeSessionRelayPublish({
+        socket: params.socket,
+        connection: params.connection,
+        userId: params.userId,
+        sessionId: params.sessionId,
+    })) return null;
+    const publisher = await trusted.presence.resolveCurrentPublisher({
+        socket: params.socket,
+        binding: trusted.binding,
+    });
+    return publisher.status === "current" ? publisher : null;
+}
+
 export function sessionUpdateHandler(
     userId: string,
     socket: Socket,
@@ -131,18 +154,18 @@ export function sessionUpdateHandler(
             callback?.({ ok: false, error: "invalid_session" });
             return;
         }
-        const authorized = await authorizeSessionRelayPublish({ socket, connection, userId, sessionId });
-        if (!authorized || !trustedTranscriptObservationPublisher || trustedTranscriptObservationPublisher.binding.sessionId !== sessionId) {
+        const publisher = await resolveAuthorizedCurrentTranscriptPublisher({
+            socket,
+            connection,
+            userId,
+            sessionId,
+            trusted: trustedTranscriptObservationPublisher,
+        });
+        if (!publisher) {
             callback?.({ ok: false, error: "forbidden" });
             return;
         }
-        const publisher = await trustedTranscriptObservationPublisher.presence.resolveCurrentPublisher({
-            socket,
-            binding: trustedTranscriptObservationPublisher.binding,
-        });
-        callback?.(publisher.status === "current"
-            ? { ok: true, capability: SESSION_TRANSCRIPT_OBSERVATION_CAPABILITY_V1 }
-            : { ok: false, error: "forbidden" });
+        callback?.({ ok: true, capability: SESSION_TRANSCRIPT_OBSERVATION_CAPABILITY_V1 });
         } catch (error) {
             log({ module: "websocket", level: "warn" }, `Transcript observation capability negotiation failed: ${error}`);
             callback?.({ ok: false, error: "internal" });
@@ -170,28 +193,14 @@ export function sessionUpdateHandler(
             callback?.({ ok: false, error: "forbidden" });
             return;
         }
-        const authorized = await authorizeSessionRelayPublish({
+        const publisher = await resolveAuthorizedCurrentTranscriptPublisher({
             socket,
             connection,
             userId,
             sessionId: observation.sessionId,
+            trusted: trustedTranscriptObservationPublisher,
         });
-        if (!authorized) {
-            callback?.({ ok: false, error: "forbidden" });
-            return;
-        }
-        if (
-            !trustedTranscriptObservationPublisher
-            || trustedTranscriptObservationPublisher.binding.sessionId !== observation.sessionId
-        ) {
-            callback?.({ ok: false, error: "forbidden" });
-            return;
-        }
-        const publisher = await trustedTranscriptObservationPublisher.presence.resolveCurrentPublisher({
-            socket,
-            binding: trustedTranscriptObservationPublisher.binding,
-        });
-        if (publisher.status !== "current") {
+        if (!publisher) {
             callback?.({ ok: false, error: "forbidden" });
             return;
         }
@@ -205,7 +214,7 @@ export function sessionUpdateHandler(
                 sidechainId: observation.sidechainId,
                 messageRole: observation.messageRole,
                 trustedPublisherFence: {
-                    ...trustedTranscriptObservationPublisher.binding,
+                    ...trustedTranscriptObservationPublisher!.binding,
                     committedFence: publisher.committedFence,
                 },
                 trustedSourceTimestamps: { createdAt: observation.createdAt, updatedAt: observation.updatedAt },
@@ -225,7 +234,7 @@ export function sessionUpdateHandler(
                 sidechainId: observation.sidechainId,
                 messageRole: observation.messageRole,
                 trustedPublisherFence: {
-                    ...trustedTranscriptObservationPublisher.binding,
+                    ...trustedTranscriptObservationPublisher!.binding,
                     committedFence: publisher.committedFence,
                 },
                 trustedSourceTimestamps: { createdAt: observation.createdAt, updatedAt: observation.updatedAt },
@@ -750,6 +759,25 @@ export function sessionUpdateHandler(
                     return;
                 }
 
+                // Machine-bound session sockets are accepted as transcript publishers only
+                // while they remain the current runtime owner. The released `message` event
+                // is still supported for older servers, but a current server must not let a
+                // superseded provider socket keep writing transcript rows.
+                const currentTranscriptPublisher = trustedTranscriptObservationPublisher
+                    ? await resolveAuthorizedCurrentTranscriptPublisher({
+                        socket,
+                        connection,
+                        userId,
+                        sessionId: sid,
+                        trusted: trustedTranscriptObservationPublisher,
+                    })
+                    : null;
+                if (trustedTranscriptObservationPublisher && !currentTranscriptPublisher) {
+                    socketMessageAckCounter.inc({ result: 'error', error: 'forbidden' });
+                    respond({ ok: false, error: 'forbidden' });
+                    return;
+                }
+
                 // Immutable old UIs wrote user prompts directly to the transcript. The Pending
                 // Queue is now the only user-input ingress, so reject this exact release-proven shape
                 // before any transcript or provider-visible effect.
@@ -792,6 +820,14 @@ export function sessionUpdateHandler(
                     localId,
                     sidechainId,
                     messageRole,
+                    ...(currentTranscriptPublisher
+                        ? {
+                            trustedPublisherFence: {
+                                ...trustedTranscriptObservationPublisher!.binding,
+                                committedFence: currentTranscriptPublisher.committedFence,
+                            },
+                        }
+                        : {}),
                     ...(trustedSessionEventType ? { trustedSessionEventType } : {}),
                 });
 
@@ -856,17 +892,19 @@ export function sessionUpdateHandler(
     });
 
     socket.on(ACCEPTED_PENDING_SETTLEMENT_EVENT_V1, async (data: unknown, callback?: (response: unknown) => void) => {
-        const respond = (response: unknown) => {
-            callback?.(AcceptedPendingSettlementResponseV1Schema.parse(response));
+        const respond = (response: unknown, version: 1 | 2 = 1) => {
+            const schema = version === 2 ? AcceptedPendingSettlementResponseV2Schema : AcceptedPendingSettlementResponseV1Schema;
+            callback?.(schema.parse(response));
         };
         try {
             await receiveMessageLock.inLock(async () => {
-                const parsed = AcceptedPendingSettlementRequestV1Schema.safeParse(data);
+                const parsed = AcceptedPendingSettlementRequestSchema.safeParse(data);
                 if (!parsed.success || !canMutateSocketSession(connection, parsed.data.sessionId)) {
                     respond({ ok: false, error: "invalid-params" });
                     return;
                 }
-                const { sessionId, localId } = parsed.data;
+                const request = parsed.data;
+                const { v, sessionId, localId } = request;
                 const trusted = trustedTranscriptObservationPublisher;
                 if (
                     connection.connectionType !== "session-scoped"
@@ -886,6 +924,7 @@ export function sessionUpdateHandler(
                         actorUserId: userId,
                         sessionId,
                         localId,
+                        ...(request.v === 2 ? { outcome: request.outcome } : {}),
                         trustedPublisherFence: {
                             ...trusted.binding,
                             committedFence: publisher.committedFence,
@@ -915,7 +954,7 @@ export function sessionUpdateHandler(
                     pendingBlockedCount: result.pendingBlockedCount,
                     pendingVersion: result.pendingVersion,
                     ...(result.message ? { message: serializePendingMaterializedMessage(result.message) } : {}),
-                });
+                }, v);
             });
         } catch (error) {
             if (isTransactionAcquisitionUnavailableError(error)) {

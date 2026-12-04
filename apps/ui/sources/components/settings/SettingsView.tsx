@@ -1,4 +1,5 @@
 import { View, Pressable, Platform, Linking, useWindowDimensions } from 'react-native';
+import { useOpenExternalUrl } from '@/hooks/ui/useOpenExternalUrl';
 import { Image } from 'expo-image';
 import * as React from 'react';
 import { Text } from '@/components/ui/text/Text';
@@ -11,9 +12,8 @@ import { ItemGroup } from '@/components/ui/lists/ItemGroup';
 import { ItemList } from '@/components/ui/lists/ItemList';
 import { useConnectTerminal } from '@/hooks/session/useConnectTerminal';
 import { useAuth } from '@/auth/context/AuthContext';
-import { useEntitlement, useLocalSettingMutable, useSetting, useProfile } from '@/sync/domains/state/storage';
+import { useLocalSettingMutable, useSetting, useProfile } from '@/sync/domains/state/storage';
 import { sync } from '@/sync/sync';
-import { trackPaywallButtonClicked } from '@/track';
 import { Modal } from '@/modal';
 import { useMultiClick } from '@/hooks/ui/useMultiClick';
 import { useUnistyles } from 'react-native-unistyles';
@@ -25,11 +25,12 @@ import { t } from '@/text';
 import { canRequestReview, requestReview } from '@/utils/system/requestReview';
 import { DEFAULT_AGENT_ID, getAgentCore, resolveAgentIdFromConnectedServiceId } from '@/agents/catalog/catalog';
 import { AgentIcon } from '@/agents/registry/AgentIcon';
-import { resolveSupportUsAction } from '@/components/settings/supportUsBehavior';
 import { recordBugReportUserAction } from '@/utils/system/bugReportActionTrail';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { useAutomationsSupport } from '@/hooks/server/useAutomationsSupport';
 import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
+import { planSurfaceTitle, usePlanSurfaceVisibility } from '@/components/settings/plans/usePlanSurfaceVisibility';
+import { HAPPIER_GITHUB_URL } from '@/utils/url/happierGithubUrl';
 import { useScannedAuthUrlProcessor } from '@/hooks/auth/useScannedAuthUrlProcessor';
 import type { FeatureId } from '@happier-dev/protocol';
 import { getFeatureBuildPolicyDecision } from '@/sync/domains/features/featureBuildPolicy';
@@ -42,6 +43,8 @@ import { DesktopSettingsSection } from '@/components/settings/desktop/DesktopSet
 import { SettingsBelowFoldSections } from '@/components/settings/SettingsBelowFoldSections';
 import { runAfterInteractionsWithFallback } from '@/utils/timing/runAfterInteractionsWithFallback';
 import { Icon } from '@/components/ui/icons/Icon';
+import { describeUpdatesSettingsSubtitle } from '@/components/updates/describeUpdatesSummary';
+import { useSharedUpdatesSummary } from '@/updates/useUpdatesSummary';
 
 const DEFER_BELOW_FOLD_SETTINGS_SECTIONS_DELAY_MS = 0;
 const DEFER_BELOW_FOLD_SETTINGS_STAGE_DELAY_MS = 16;
@@ -54,9 +57,8 @@ export const SettingsView = React.memo(function SettingsView() {
     const auth = useAuth();
     const isPhoneSizedWeb = Platform.OS === 'web' && isWebMobileLikeQrScannerHost({ width, height });
     const [devModeEnabled, setDevModeEnabled] = useLocalSettingMutable('devModeEnabled');
-    const voiceEntitlement = useEntitlement('voice');
-    const isPro = __DEV__ || voiceEntitlement;
     const usageReportingEnabled = useFeatureEnabled('usage.reporting');
+    const planSurface = usePlanSurfaceVisibility();
     const executionRunsEnabled = useFeatureEnabled('execution.runs');
     const connectedServicesEnabled = useFeatureEnabled('connectedServices');
     const memorySearchEnabled = useFeatureEnabled('memory.search');
@@ -78,6 +80,7 @@ export const SettingsView = React.memo(function SettingsView() {
     const displayName = getDisplayName(profile);
     const avatarUrl = getAvatarUrl(profile);
     const bio = getBio(profile);
+    const updatesSubtitle = describeUpdatesSettingsSubtitle(useSharedUpdatesSummary());
     const pushRoute = React.useCallback((route: Parameters<typeof router.push>[0]) => {
         deferOnWeb(() => {
             navigateWithBlurOnWeb(() => {
@@ -154,15 +157,9 @@ export const SettingsView = React.memo(function SettingsView() {
         };
     }, []);
 
-    const handleGitHub = async () => {
-        const url = 'https://github.com/happier-dev/happier';
-        const supported = await Linking.canOpenURL(url);
-        if (supported) {
-            await Linking.openURL(url);
-        }
-    };
+    const [, handleGitHub] = useOpenExternalUrl(HAPPIER_GITHUB_URL);
 
-    const handleReportIssue = async () => {
+    const [, handleReportIssue] = useHappyAction(async () => {
         recordBugReportUserAction('settings.report_issue_open');
         const overrideUrl = String(process.env.EXPO_PUBLIC_HAPPIER_REPORT_ISSUE_URL ?? '').trim();
         if (overrideUrl.length > 0) {
@@ -173,24 +170,7 @@ export const SettingsView = React.memo(function SettingsView() {
             }
         }
         pushRoute('/settings/report-issue');
-    };
-
-    const handleSubscribe = async () => {
-        trackPaywallButtonClicked();
-        const result = await sync.presentPaywall();
-        if (!result.success) {
-            Modal.alert(t('common.error'), result.error || t('errors.unknownError'));
-        }
-    };
-
-    const handleSupportUs = async () => {
-        const action = resolveSupportUsAction({ isPro });
-        if (action === 'github') {
-            await handleGitHub();
-            return;
-        }
-        await handleSubscribe();
-    };
+    });
 
     // Use the multi-click hook for version clicks
     const handleVersionClick = useMultiClick(() => {
@@ -225,6 +205,15 @@ export const SettingsView = React.memo(function SettingsView() {
                 icon={<Icon name="user-circle" size={29} color={theme.colors.accent.blue} />}
                 onPress={() => router.push('/settings/account')}
             />
+            {planSurface.visible ? (
+                <Item
+                    testID="settings-plan-supporter"
+                    title={planSurfaceTitle(planSurface)}
+                    subtitle={planSurface.plans ? t('planSurface.rowSubtitlePlans') : t('planSurface.rowSubtitleSupport')}
+                    icon={<Icon name="heart" size={29} color={theme.colors.supporter.accent} />}
+                    onPress={() => pushRoute('/settings/plan')}
+                />
+            ) : null}
             {useProfiles && (
                 <Item
                     title={t('settings.secrets')}
@@ -248,17 +237,27 @@ export const SettingsView = React.memo(function SettingsView() {
             />
         </ItemGroup>
     ), [
+        planSurface.plans,
+        planSurface.visible,
         pushRoute,
         router,
         theme.colors.accent.blue,
         theme.colors.accent.orange,
         theme.colors.accent.purple,
+        theme.colors.supporter.accent,
         usageReportingEnabled,
         useProfiles,
     ]);
 
     const generalSection = React.useMemo(() => (
         <ItemGroup title={t('settings.general')}>
+            <Item
+                testID="settings-updates-row"
+                title={t('updates.title')}
+                subtitle={updatesSubtitle}
+                icon={<Icon name="hard-drive-download" size={29} color={theme.colors.accent.blue} />}
+                onPress={() => pushRoute('/settings/updates')}
+            />
             <Item
                 title={t('settings.appearance')}
                 subtitle={t('settings.appearanceSubtitle')}
@@ -289,6 +288,7 @@ export const SettingsView = React.memo(function SettingsView() {
             ) : null}
         </ItemGroup>
     ), [
+        updatesSubtitle,
         petsCompanionEnabled,
         petsSyncEnabled,
         pushRoute,
@@ -388,17 +388,6 @@ export const SettingsView = React.memo(function SettingsView() {
             {/* Hidden / unfinished buttons (toggle via Developer Mode) */}
             {showHiddenSettingsButtons && (
                 <>
-                    {/* Support Us */}
-                    <ItemGroup>
-                        <Item
-                            title={t('settings.supportUs')}
-                            subtitle={isPro ? t('settings.supportUsSubtitlePro') : t('settings.supportUsSubtitle')}
-                            icon={<Icon name="heart" size={29} color={theme.colors.state.danger.foreground} />}
-                            showChevron={false}
-                            onPress={handleSupportUs}
-                        />
-                    </ItemGroup>
-
                     <ItemGroup title={t('settings.connectedAccounts')}>
                         <Item
                             title={anthropicAgentCore.uiConnectedService.label}

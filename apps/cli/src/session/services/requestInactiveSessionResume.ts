@@ -1,16 +1,15 @@
 import {
   SPAWN_SESSION_ERROR_CODES,
-  type SpawnSessionErrorCode,
-  type SpawnSessionNonceResolution,
 } from '@happier-dev/protocol';
 import { RPC_METHODS } from '@happier-dev/protocol/rpc';
 import { isRpcMethodNotAvailableError, isRpcMethodNotFoundError } from '@happier-dev/protocol/rpcErrors';
 
 import { buildInactiveSessionResumeSpawnOptions } from '@/daemon/sessions/runtimeSnapshot/buildInactiveSessionResumeSpawnOptions';
+import { DEFAULT_SESSION_WEBHOOK_TIMEOUT_MS } from '@/daemon/spawn/waitForSessionWebhook';
 import type { Credentials } from '@/persistence';
 import type { RawSessionRecord } from '@/session/transport/http/sessionsHttp';
 import { callMachineRpc } from '@/session/transport/rpc/machineRpc';
-import { awaitSpawnedSessionId } from './awaitSpawnedSessionId';
+import { awaitSpawnedSessionId, readSpawnSessionNonceResolution } from './awaitSpawnedSessionId';
 
 /**
  * `unsupported` is a statement about CAPABILITY — this Session cannot be resumed
@@ -30,34 +29,6 @@ export type InactiveSessionResumeResult =
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
-}
-
-function readSpawnSessionNonceResolution(value: unknown): SpawnSessionNonceResolution {
-  if (!value || typeof value !== 'object') return { status: 'unsupported' };
-  const record = value as Record<string, unknown>;
-  if (record.status === 'success') {
-    const sessionId = readNonEmptyString(record.sessionId);
-    return sessionId ? { status: 'success', sessionId } : { status: 'pending' };
-  }
-  if (record.status === 'pending' || record.status === 'not_found' || record.status === 'unsupported') {
-    return { status: record.status };
-  }
-  if (record.status === 'error') {
-    const errorCode = readNonEmptyString(record.errorCode);
-    const errorMessage = readNonEmptyString(record.errorMessage);
-    if (
-      errorCode
-      && errorMessage
-      && (Object.values(SPAWN_SESSION_ERROR_CODES) as string[]).includes(errorCode)
-    ) {
-      return {
-        status: 'error',
-        errorCode: errorCode as SpawnSessionErrorCode,
-        errorMessage,
-      };
-    }
-  }
-  return { status: 'unsupported' };
 }
 
 function buildMachineResumeRequest(
@@ -114,6 +85,7 @@ export type EnsureSessionRuntimeForPendingInputParams = Readonly<{
   metadata: Record<string, unknown>;
   timeoutMs?: number;
   waitForReady?: boolean;
+  transitionLaunchNonce?: string;
 }>;
 
 /** Canonical full-runtime ensure for an existing Session and its persisted provider thread. */
@@ -173,6 +145,11 @@ export async function ensureSessionRuntimeForPendingInput(
   }
 
   const startedAtMs = Date.now();
+  const timeoutMs = typeof params.timeoutMs === 'number'
+    && Number.isFinite(params.timeoutMs)
+    && params.timeoutMs > 0
+    ? params.timeoutMs
+    : DEFAULT_SESSION_WEBHOOK_TIMEOUT_MS;
   const readinessSpawnNonce = params.waitForReady === true
     ? `inactive-session.resume:${params.sessionId}:${params.localId}`
     : undefined;
@@ -182,8 +159,8 @@ export async function ensureSessionRuntimeForPendingInput(
       credentials: params.credentials,
       machineId,
       method: RPC_METHODS.SPAWN_HAPPY_SESSION,
-      request: buildMachineResumeRequest(options, readinessSpawnNonce),
-      ...(params.timeoutMs ? { timeoutMs: params.timeoutMs } : {}),
+      request: buildMachineResumeRequest(options, readinessSpawnNonce ?? params.transitionLaunchNonce),
+      timeoutMs,
     });
     const responseSessionId = response && typeof response === 'object'
       ? readNonEmptyString((response as { sessionId?: unknown }).sessionId)
@@ -213,9 +190,7 @@ export async function ensureSessionRuntimeForPendingInput(
       return { ok: true };
     }
 
-    const remainingTimeoutMs = typeof params.timeoutMs === 'number'
-      ? Math.max(0, params.timeoutMs - (Date.now() - startedAtMs))
-      : undefined;
+    const remainingTimeoutMs = Math.max(0, timeoutMs - (Date.now() - startedAtMs));
     if (remainingTimeoutMs === 0) {
       return {
         ok: false,
@@ -235,10 +210,10 @@ export async function ensureSessionRuntimeForPendingInput(
           machineId,
           method: RPC_METHODS.DAEMON_SPAWN_SESSION_RESOLVE,
           request: { spawnNonce: nonce },
-          ...(typeof remainingTimeoutMs === 'number' ? { timeoutMs: remainingTimeoutMs } : {}),
+          timeoutMs: remainingTimeoutMs,
         }),
       ),
-      ...(typeof remainingTimeoutMs === 'number' ? { timeoutMs: remainingTimeoutMs } : {}),
+      timeoutMs: remainingTimeoutMs,
     });
     if (ready.type !== 'success' || ready.sessionId !== params.sessionId) {
       return {

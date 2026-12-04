@@ -184,6 +184,36 @@ describe('createOpenAiCodexQuotaFetcher', () => {
     }
   });
 
+  it('preserves additional provider allowance ids from the HTTP usage response', async () => {
+    const now = 1_000_000;
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        plan_type: 'pro',
+        rate_limit: { primary_window: { used_percent: 10 } },
+        additional_rate_limits: [{
+          limit_name: 'GPT-5.3-Codex-Spark',
+          metered_feature: 'codex_bengalfox',
+          rate_limit: {
+            primary_window: { used_percent: 80 },
+            secondary_window: { used_percent: 35 },
+          },
+        }],
+      }),
+    })) as unknown as typeof fetch);
+    const record = buildConnectedServiceCredentialRecord({
+      now, serviceId: 'openai-codex', profileId: 'work', kind: 'oauth', expiresAt: now + 60_000,
+      oauth: { accessToken: 'at', refreshToken: 'rt', idToken: null, scope: null, tokenType: null, providerAccountId: 'acct', providerEmail: null },
+    });
+    const snapshot = await createOpenAiCodexQuotaFetcher({ usageUrl: 'https://quota.test/usage', resetCreditsUrl: null })
+      .fetch({ record, now, signal: new AbortController().signal });
+    expect(snapshot?.meters).toEqual(expect.arrayContaining([
+      expect.objectContaining({ meterId: 'session', providerLimitId: 'session', utilizationPct: 10 }),
+      expect.objectContaining({ meterId: 'codex_bengalfox:primary', providerLimitId: 'codex_bengalfox', label: 'GPT-5.3-Codex-Spark · Primary', utilizationPct: 80 }),
+      expect.objectContaining({ meterId: 'codex_bengalfox:secondary', providerLimitId: 'codex_bengalfox', label: 'GPT-5.3-Codex-Spark · Secondary', utilizationPct: 35 }),
+    ]));
+  });
+
   it('fetches Codex reset-credit collection details with connected account headers', async () => {
     const now = 1_768_000_000_000;
     const usageUrl = 'https://quota.happier.dev/openai-codex/usage';
@@ -498,5 +528,30 @@ describe('createOpenAiCodexQuotaFetcher', () => {
       { meterId: 'session', resetsAt: now + 1_800_000 },
       { meterId: 'weekly', resetsAt: null },
     ]);
+  });
+});
+
+describe('OpenAI Codex usage credits', () => {
+  it('keeps the wham/usage credit balance as a credit meter beside spent windows', async () => {
+    const now = 1_000_000;
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        plan_type: 'pro',
+        rate_limit: { allowed: true, limit_reached: false, secondary_window: { used_percent: 100, reset_at: 1700000000 } },
+        credits: { has_credits: true, unlimited: false, overage_limit_reached: false, balance: '16845' },
+        spend_control: { reached: false, individual_limit: null },
+      }),
+    })) as unknown as typeof fetch);
+    const record = buildConnectedServiceCredentialRecord({
+      now, serviceId: 'openai-codex', profileId: 'work', kind: 'oauth', expiresAt: now + 60_000,
+      oauth: { accessToken: 'at', refreshToken: 'rt', idToken: null, scope: null, tokenType: null, providerAccountId: 'acct', providerEmail: null },
+    });
+    const snapshot = await createOpenAiCodexQuotaFetcher({ usageUrl: 'https://quota.happier.dev/usage', resetCreditsUrl: null })
+      .fetch({ record, now, signal: new AbortController().signal });
+    expect(ConnectedServiceQuotaSnapshotV1Schema.parse(snapshot).meters).toContainEqual(expect.objectContaining({
+      meterId: 'credits', unit: 'credits', remaining: 16_845, isExhausted: false,
+    }));
+    vi.unstubAllGlobals();
   });
 });

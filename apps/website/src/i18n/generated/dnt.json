@@ -101,7 +101,7 @@
   "agents.AGENTS.opencode.faq.0.a": {
     "dnt": [
       "`opencode`",
-      "`opencode-ai`"
+      "`@opencode/cli`"
     ]
   },
   "agents.AGENTS.opencode.faq.1.a": {
@@ -514,7 +514,8 @@
   },
   "faq.FAQ_ITEMS.server.a.1": {
     "dnt": [
-      "`happier relay host install`"
+      "`happier relay host install`",
+      "`localhost`"
     ]
   },
   "faq.FAQ_ITEMS.plan.a.1": {

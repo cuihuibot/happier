@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { darkTheme, lightTheme } from '@/theme';
+import { BUILT_IN_THEME_PROFILES } from './builtInThemeProfiles';
 import type { ThemeProfileV1 } from './themeProfileTypes';
 import { clearEffectiveThemeCache, resolveThemeProfile } from './resolveThemeProfile';
 
@@ -18,6 +19,32 @@ describe('resolveThemeProfile', () => {
     it('preserves canonical visual values when no profile is active', () => {
         expect(resolveThemeProfile({ mode: 'light', profile: null })).toBe(lightTheme);
         expect(resolveThemeProfile({ mode: 'dark', profile: null })).toBe(darkTheme);
+    });
+
+    it.each(['light', 'dark'] as const)('keeps the default selected radio visible in %s themes', (mode) => {
+        for (const activeProfile of [null, ...BUILT_IN_THEME_PROFILES.map((definition) => definition.profile)]) {
+            const effective = resolveThemeProfile({ mode, profile: activeProfile });
+            expect(effective.colors.radio.dot).toBe(effective.colors.radio.active);
+        }
+    });
+
+    it('follows the active radio ink unless the profile supplies a valid explicit dot', () => {
+        const resolve = (dot: string | undefined) => resolveThemeProfile({
+            mode: 'dark',
+            profile: profile({
+                light: {},
+                dark: {
+                    'control.radio.active': '#ABCDEF',
+                    ...(dot === undefined ? {} : { 'control.radio.dot': dot }),
+                },
+            }),
+        });
+
+        expect(resolve(undefined).colors.radio.dot).toBe('#ABCDEF');
+        expect(resolve('red').colors.radio.dot).toBe('#ABCDEF');
+        expect(resolve('#123456').colors.radio.dot).toBe('#123456');
+        // An explicit value equal to the base default is still an authored choice.
+        expect(resolve(darkTheme.colors.radio.dot).colors.radio.dot).toBe(darkTheme.colors.radio.dot);
     });
 
     it('applies valid overrides to light and dark separately and falls back for missing tokens', () => {
@@ -51,6 +78,7 @@ describe('resolveThemeProfile', () => {
                 light: {
                     'background.canvas': '#fefefe',
                     'unknown.token': '#111111',
+                    'constructor': '#222222',
                     'surface.base': 'red',
                 },
                 dark: {},
@@ -97,6 +125,20 @@ describe('resolveThemeProfile', () => {
         expect(effective.colors.feed.card.background).not.toBe(darkTheme.colors.feed.card.background);
     });
 
+    it.each(['light', 'dark'] as const)('derives the %s glass composer fill from its themed surface', (mode) => {
+        const effective = resolveThemeProfile({
+            mode,
+            profile: profile({
+                light: { 'surface.base': '#EEEAF5', 'surface.elevated': '#DDD4EB' },
+                dark: { 'surface.base': '#171526', 'surface.elevated': '#28243B' },
+            }),
+        });
+
+        expect(effective.colors.glass.composerSurface).toBe(
+            mode === 'dark' ? effective.colors.surface.elevated : effective.colors.surface.base,
+        );
+    });
+
     it('derives connection status colors from public state overrides', () => {
         const effective = resolveThemeProfile({
             mode: 'light',
@@ -136,6 +178,8 @@ describe('resolveThemeProfile', () => {
         expect(effectiveDark.colors.button.primary.gradient.colors).toEqual(darkTheme.colors.button.primary.gradient.colors);
         expect(effectiveDark.colors.fab.gradient.colors).toEqual(darkTheme.colors.fab.gradient.colors);
         expect(effectiveDark.colors.status).toEqual(darkTheme.colors.status);
+        expect(effectiveLight.colors.glass).toEqual(lightTheme.colors.glass);
+        expect(effectiveDark.colors.glass).toEqual(darkTheme.colors.glass);
     });
 
     it('caches effective themes by mode, profile id, updated timestamp, and override hash', () => {

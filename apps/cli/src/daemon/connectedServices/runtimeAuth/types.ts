@@ -4,11 +4,13 @@ import type {
   ConnectedServiceCredentialRevisionV1,
   ConnectedServiceLimitCategoryV1,
   ProviderAccountUsageRecordId,
+  SessionOpenUrlActionV1,
 } from '@happier-dev/protocol';
 import type { ConnectedServiceSharedGenerationMutationCurrentness } from '../credentials/lifecycleTypes';
 import type { ConnectedServiceAccountTransitionVerificationResult } from '../accountTransitions/connectedServiceAccountTransition';
+import { lazySchema } from '@happier-dev/protocol';
 
-export const ConnectedServiceRuntimeAuthFailureKindSchema = z.enum([
+export const ConnectedServiceRuntimeAuthFailureKindSchema = lazySchema(() => z.enum([
   'usage_limit',
   'rate_limit',
   'capacity',
@@ -22,7 +24,7 @@ export const ConnectedServiceRuntimeAuthFailureKindSchema = z.enum([
   'temporary_throttle',
   'dependency_failure',
   'unknown',
-]);
+]));
 
 export type ConnectedServiceRuntimeAuthFailureKind =
   z.infer<typeof ConnectedServiceRuntimeAuthFailureKindSchema>;
@@ -55,9 +57,14 @@ export type ConnectedServiceRuntimeFailureClassification = Readonly<{
   quotaScope?: ConnectedServiceRuntimeQuotaScope;
   providerLimitId?: string | null;
   sourceProviderAccountId?: string | null;
+  sourceProviderOrganizationId?: string | null;
+  /** Provider transcript evidence for the failed request; null explicitly means unproven. */
+  providerReportedOrganizationId?: string | null;
+  /** Exact public issue associated with this accepted runtime failure. */
+  runtimeIssueFingerprint?: string | null;
   sourceAccountLabel?: string | null;
   failingAccessTokenFingerprint?: string | null;
-  action?: Readonly<{ kind: 'open_url'; url: string }> | null;
+  action?: SessionOpenUrlActionV1 | null;
   planType: string | null;
   rateLimits: unknown | null;
   source: 'structured_provider_error' | 'stable_provider_message' | 'provider_runtime_marker';

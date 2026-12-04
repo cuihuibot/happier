@@ -218,6 +218,10 @@ Call `session_permission_mode_set`:
 }
 ```
 
+Permission-intent inputs prefer `read_only`, `default`, `auto`, and `yolo`.
+Older `read-only`, `safe-yolo`, `workspace_write`, `acceptEdits`, and
+`bypassPermissions` aliases remain accepted for mixed-version compatibility.
+
 ### Start an execution run (plan/review/delegate/voice agent)
 
 Call `execution_run_start` to start a structured Happier-managed run in a session. It requires an `intent` plus a backend target, or a saved native-worker `profileId` for a non-voice run.
@@ -229,9 +233,17 @@ Example:
   "sessionId": "sess_123",
   "intent": "plan",
   "backendTarget": { "kind": "builtInAgent", "agentId": "claude" },
-  "instructions": "Plan a safe refactor and list risks."
+  "instructions": "Plan a safe refactor and list risks.",
+  "permissionMode": "auto",
+  "retentionPolicy": "ephemeral",
+  "runClass": "bounded",
+  "ioMode": "request_response"
 }
 ```
+
+`execution_run_start.permissionMode` accepts the same preferred permission
+inputs. To preserve mixed-version execution-run contracts, Auto is returned and
+stored using the established `workspace_write` wire value.
 
 The backend target selects which provider/backend runs the execution run. It is not a capacity slot. If you choose multiple backend targets through an action that supports that shape, Happier starts one managed run per selected provider/backend.
 
@@ -441,3 +453,11 @@ Tool visibility is driven by the action spec catalog and your account settings. 
 - **Settings → MCP servers** (if you expected a *custom MCP server* tool, not a Happier action tool)
 
 If an action is discoverable-only on the MCP surface, it will not appear as a named direct tool. Use `action_spec_search`, `action_spec_get`, and `action_execute`, or change the action’s MCP exposure setting to **Direct tool**.
+
+
+## Related
+
+- [Grok Bot integration](/extending/grok-bot-integration) — install and manage Happier sessions through a shareable Grok Bot.
+- [MCP servers](/extending/mcp-servers) — MCP servers you manage inside Happier.
+- [Happier tools and actions](/extending/happier-tools) — the action catalog that powers MCP tools.
+- [Inbox and approvals](/sessions/inbox-and-approvals) — approve permission requests from MCP hosts.

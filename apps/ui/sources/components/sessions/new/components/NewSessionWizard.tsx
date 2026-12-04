@@ -45,11 +45,12 @@ import { isMachineOnline } from '@/utils/sessions/machineUtils';
 import type { HandleCreateSessionOptions } from '../hooks/useCreateNewSession';
 import { buildNewSessionProfileSelectionPopover } from '@/components/sessions/new/components/buildNewSessionProfileSelectionPopover';
 import { NewSessionProfilesBrowserContent } from '@/components/sessions/new/components/NewSessionProfilesBrowserContent';
-import type { AcpConfigOptionOverridesV1 } from '@happier-dev/protocol';
+import { resolveRequestedSessionModeId, type AcpConfigOptionOverridesV1 } from '@happier-dev/protocol';
 import { useNewSessionAttachmentsController } from '@/components/sessions/new/attachments/useNewSessionAttachmentsController';
 import { isMobileLayoutWidth } from '@/components/sessions/layout/isMobileLayoutWidth';
 import {
     ComposerKeyboardScaffold,
+    ComposerKeyboardScrollInset,
     useComposerAvailablePanelHeight,
 } from '@/components/sessions/keyboardAvoidance';
 import { computeNewSessionComposerPanelMaxHeight } from '@/components/sessions/agentInput/inputMaxHeight';
@@ -184,6 +185,8 @@ export interface NewSessionWizardFooterProps {
 export interface NewSessionWizardProps {
     composerTopContent?: React.ReactNode;
     statusBadges?: React.ComponentProps<typeof AgentInput>['statusBadges'];
+    newSessionAfterSendMode?: React.ComponentProps<typeof AgentInput>['newSessionAfterSendMode'];
+    focusOnMount?: boolean;
     statusTrailingActions?: React.ReactNode;
     popoverBoundaryRef: React.RefObject<RNView>;
     layout: NewSessionWizardLayoutProps;
@@ -573,8 +576,11 @@ export const NewSessionWizard = React.memo(function NewSessionWizard(props: NewS
                                         value={sessionPrompt}
                                         onChangeText={setSessionPrompt}
                                         onSend={handleSend}
+                                        newSessionAfterSendMode={props.newSessionAfterSendMode}
+                                        focusOnMount={props.focusOnMount}
                                         isSendDisabled={!canCreate}
                                         isSending={isCreating}
+                                        disabled={isCreating}
                                         submitAccessibilityLabel={props.footer.submitAccessibilityLabel}
                                         placeholder={t('session.inputPlaceholder')}
                                         autocompleteKinds={emptyAutocompleteKinds}
@@ -603,7 +609,7 @@ export const NewSessionWizard = React.memo(function NewSessionWizard(props: NewS
                                         acpSessionModeOptionsOverrideProbe={props.agent.acpSessionModeProbe}
                                         onAcpSessionModeChange={
                                             (props.agent.acpSessionModeOptions?.length ?? 0) > 0 && props.agent.setAcpSessionModeId
-                                                ? (modeId) => props.agent.setAcpSessionModeId?.(modeId === 'default' ? null : modeId)
+                                                ? (modeId) => props.agent.setAcpSessionModeId?.(resolveRequestedSessionModeId(modeId, props.agent.acpSessionModeOptions) || null)
                                                 : undefined
                                         }
                                         acpConfigOptionsOverride={props.agent.acpConfigOptions}
@@ -1091,6 +1097,10 @@ export const NewSessionWizard = React.memo(function NewSessionWizard(props: NewS
                             </View>
                         </View>
                     </View>
+                    {/* The native scaffold overlays the composer, so the scroll content must end with
+                        its inset for the last rows to scroll clear of it (0 on web, where the
+                        composer is laid out in flow). */}
+                    <ComposerKeyboardScrollInset testID="new-session-wizard-composer-inset" />
                 </ScrollView>
                 </ComposerKeyboardScaffold>
             </PopoverBoundaryProvider>

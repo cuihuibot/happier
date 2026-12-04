@@ -1,8 +1,11 @@
-import { access, mkdir, mkdtemp, readFile, stat, writeFile, utimes } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 
 import { describe, expect, it } from 'vitest';
+
+import { withTempDir } from '@/testkit/fs/tempDir';
 
 import { readJsonlFileBackwardPage } from '@/api/directSessions/filePaging/jsonlBackwardPager';
 import {
@@ -11,6 +14,10 @@ import {
   writeFakeCodexAppServerThreadListScript,
 } from '@/backends/codex/appServer/testkit/fakeCodexAppServer';
 import { pageCodexTranscript } from './pageCodexTranscript';
+import { DirectSessionsProviderUnavailableError } from '@/backends/directSessions/providerOps';
+import { loadDirectSessionTranscriptItems } from '@/api/directSessions/import/loadDirectSessionTranscriptItems';
+import { listCodexDirectSessionCandidatesViaRollouts } from './listCodexDirectSessionCandidatesViaRollouts';
+import { createCodexRolloutReadPaths } from '../rollout/openCompressedCodexRollout';
 
 function sessionMetaLine(payload: Record<string, unknown>): string {
   return `${JSON.stringify({ type: 'session_meta', payload })}\n`;
@@ -25,6 +32,92 @@ function eventMsgLine(params: { timestamp: string; payload: Record<string, unkno
 }
 
 describe('pageCodexTranscript', () => {
+  it('discovers an archived compressed rollout and pages its history without a native index', async () => withTempDir('happier-codex-compressed-', async root => {
+    const codexHome = join(root, 'home');
+    const archive = join(codexHome, 'archived_sessions');
+    await mkdir(archive, { recursive: true });
+    const remoteSessionId = '11111111-1111-1111-1111-111111111111';
+    const path = join(archive, `rollout-2026-01-02T00-00-00-${remoteSessionId}.jsonl.zst`);
+    const compressed = zstdCompressSync(Buffer.from(sessionMetaLine({ id: remoteSessionId, cwd: '/repo/test' })
+      + responseItemLine({ timestamp: '2026-01-02T00:00:01.000Z', payload: {
+        type: 'message', role: 'user', content: [{ type: 'text', text: 'Compressed question' }],
+      } })
+      + responseItemLine({ timestamp: '2026-01-02T00:00:02.000Z', payload: {
+        type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Compressed answer' }],
+      } })));
+    await writeFile(path, compressed);
+    const params = { source: { kind: 'codexHome', home: 'user' } as const,
+      env: { CODEX_HOME: codexHome }, activeServerDir: join(root, 'server') };
+    const candidates = await listCodexDirectSessionCandidatesViaRollouts({ ...params, limit: 10 });
+    expect(candidates.candidates).toMatchObject([{ remoteSessionId, title: 'Compressed question', archived: true,
+      details: { cwd: '/repo/test' } }]);
+    const transcriptParams = { ...params, remoteSessionId, maxBytes: 64 * 1024, maxItems: 1 };
+    const page = await pageCodexTranscript({ ...transcriptParams, direction: 'older' });
+    expect(page.items).toMatchObject([{ raw: { role: 'agent', content: { data: { message: 'Compressed answer' } } } }]);
+    expect(page.nextCursor).toBeTruthy();
+    expect((await pageCodexTranscript({ ...transcriptParams, direction: 'older', cursor: page.nextCursor! })).items)
+      .toMatchObject([{ raw: { role: 'user', content: { text: 'Compressed question' } } }]);
+    const { readAfterCodexTranscript } = await import('./readAfterCodexTranscript');
+    const follow = await readAfterCodexTranscript({ ...transcriptParams, cursor: page.tailCursor! });
+    expect(follow).toMatchObject({ items: [], truncated: false });
+    expect(await readFile(path)).toEqual(compressed);
+
+    const readPaths = createCodexRolloutReadPaths();
+    let scratchPath: string | undefined;
+    try {
+      const detached = await readPaths.resolve(path);
+      scratchPath = detached.path;
+      expect(await readPaths.resolve(path)).toEqual(detached);
+      const resolveRolloutReadPath = readPaths.resolve;
+      const followParams = { ...transcriptParams, cursor: page.tailCursor!, resolveRolloutReadPath };
+      expect(await readAfterCodexTranscript(followParams)).toMatchObject({ items: [], truncated: false });
+      expect(await readPaths.resolve(path)).toEqual(detached);
+    } finally {
+      await readPaths.dispose();
+    }
+    await expect(access(scratchPath!)).rejects.toMatchObject({ code: 'ENOENT' });
+  }));
+
+  it('preserves rollout reasoning summaries as thinking instead of ordinary assistant text', async () => withTempDir('happier-codex-reasoning-', async root => {
+    const codexHome = join(root, 'home');
+    const sessionsDir = join(codexHome, 'sessions');
+    await mkdir(sessionsDir, { recursive: true });
+    const sessionId = 'reasoning-session';
+    await writeFile(join(sessionsDir, `rollout-2026-01-02T00-00-00-${sessionId}.jsonl`),
+      responseItemLine({ timestamp: '2026-01-02T00:00:01.000Z', payload: {
+        type: 'reasoning', summary: [{ type: 'summary_text', text: 'Check the boundary' }], encrypted_content: 'opaque-private-reasoning',
+      } }) + responseItemLine({ timestamp: '2026-01-02T00:00:02.000Z', payload: {
+        type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer' }],
+      } }));
+    const page = await pageCodexTranscript({ source: { kind: 'codexHome', home: 'user' },
+      env: { CODEX_HOME: codexHome }, activeServerDir: join(root, 'server'), remoteSessionId: sessionId,
+      direction: 'older', maxItems: 10, maxBytes: 64 * 1024,
+    });
+    expect(page.items.map(item => item.raw)).toMatchObject([
+      { role: 'agent', content: { type: 'codex', data: { type: 'thinking', text: 'Check the boundary' } } },
+      { role: 'agent', content: { type: 'codex', data: { type: 'message', message: 'answer' } } },
+    ]);
+    expect(JSON.stringify(page.items)).not.toContain('opaque-private-reasoning');
+  }));
+
+  it('fails an import explicitly when a nine-MiB native record exceeds the existing read allowance', async () => withTempDir('happier-codex-direct-oversized-', async (root) => {
+    const codexHome = join(root, 'codex-home');
+    const sessionsDir = join(codexHome, 'sessions');
+    await mkdir(sessionsDir, { recursive: true });
+    const sessionId = '11111111-1111-1111-1111-111111111111';
+    await writeFile(join(sessionsDir, `rollout-2026-01-02T00-00-00-${sessionId}.jsonl`),
+      sessionMetaLine({ id: sessionId }) + responseItemLine({ timestamp: '2026-01-02T00:00:01.000Z',
+        payload: { type: 'function_call_output', call_id: 'large-result', output: 'x'.repeat(9 * 1024 * 1024) } }));
+    const candidates = await listCodexDirectSessionCandidatesViaRollouts({ source: { kind: 'codexHome', home: 'user' },
+      env: { CODEX_HOME: codexHome }, activeServerDir: join(root, 'server'), limit: 10 });
+    expect(candidates.candidates.map(candidate => candidate.remoteSessionId)).toContain(sessionId);
+    await expect(loadDirectSessionTranscriptItems({ maxPages: 2, readPage: cursor => pageCodexTranscript({
+      source: { kind: 'codexHome', home: 'user' }, env: { CODEX_HOME: codexHome },
+      activeServerDir: join(root, 'server'), remoteSessionId: sessionId, direction: 'older',
+      maxBytes: 64 * 1024, maxItems: 30, cursor,
+    }) })).rejects.toMatchObject({ code: 'JSONL_RECORD_TOO_LARGE' });
+  }));
+
   it('pages newest-first (direction=older) from a rollout jsonl transcript', async () => {
     const root = await mkdtemp(join(tmpdir(), 'happier-codex-direct-page-'));
     const codexHome = join(root, 'codex-home');
@@ -159,7 +252,7 @@ describe('pageCodexTranscript', () => {
     });
   });
 
-  it('falls back to app-server preview metadata when rollout files are missing', async () => {
+  it('rejects metadata-only history when rollout files and the native history API are unavailable', async () => {
     const root = await mkdtemp(join(tmpdir(), 'happier-codex-direct-page-app-server-'));
     const codexHome = join(root, 'codex-home');
     await mkdir(codexHome, { recursive: true });
@@ -176,7 +269,7 @@ describe('pageCodexTranscript', () => {
       }],
     });
 
-    const result = await pageCodexTranscript({
+    await expect(pageCodexTranscript({
       source: { kind: 'codexHome', home: 'user' },
       env: createCodexAppServerProcessEnv(fakeAppServer, { CODEX_HOME: codexHome }),
       activeServerDir: join(root, 'servers', 'cloud'),
@@ -184,23 +277,8 @@ describe('pageCodexTranscript', () => {
       direction: 'older',
       maxBytes: 1024 * 1024,
       maxItems: 10,
-    });
+    })).rejects.toBeInstanceOf(DirectSessionsProviderUnavailableError);
 
-    expect(result.items).toEqual([
-      expect.objectContaining({
-        raw: expect.objectContaining({
-          role: 'agent',
-          content: expect.objectContaining({
-            data: expect.objectContaining({
-              type: 'message',
-              message: 'App server preview',
-            }),
-          }),
-        }),
-      }),
-    ]);
-    expect(result.tailCursor).toBeTruthy();
-    expect(result.hasMore).toBe(false);
   });
 
   it('does not start the Codex app-server metadata fallback when rollout files exist', async () => {
@@ -295,6 +373,66 @@ describe('pageCodexTranscript', () => {
     expect(second.items).toHaveLength(1);
     expect(JSON.stringify(second.items[0] ?? null)).toContain('visible older item');
     expect(second.hasMore).toBe(false);
+  });
+
+  it('reports a source discontinuity when an unread root rollout disappears between pages', async () => withTempDir('happier-codex-missing-root-', async root => {
+    const codexHome = join(root, 'codex-home');
+    const sessions = join(codexHome, 'sessions');
+    await mkdir(sessions, { recursive: true });
+    const remoteSessionId = '11111111-1111-1111-1111-111111111111';
+    const older = join(sessions, `rollout-2026-01-02T00-00-00-${remoteSessionId}.jsonl`);
+    const newer = join(sessions, `rollout-2026-01-03T00-00-00-${remoteSessionId}.jsonl`);
+    for (const [path, day, text] of [[older, '02', 'unread older item'], [newer, '03', 'newer item']]) {
+      const timestamp = `2026-01-${day}T00:00:00.000Z`;
+      await writeFile(path, sessionMetaLine({ id: remoteSessionId, timestamp, cwd: root }) + responseItemLine({
+        timestamp, payload: { type: 'message', role: 'assistant', content: [{ type: 'text', text }] },
+      }));
+    }
+    const params = {
+      source: { kind: 'codexHome', home: 'user' } as const,
+      env: { CODEX_HOME: codexHome }, activeServerDir: join(root, 'server'),
+      remoteSessionId, direction: 'older' as const, maxBytes: 1024 * 1024, maxItems: 1,
+    };
+    const first = await pageCodexTranscript(params);
+    expect(JSON.stringify(first.items)).toContain('newer item');
+    expect(first.nextCursor).toBeTruthy();
+    const continuation = { ...params, cursor: first.nextCursor! };
+    expect(JSON.stringify((await pageCodexTranscript(continuation)).items)).toContain('unread older item');
+
+    await rm(older);
+    expect(await pageCodexTranscript(continuation)).toMatchObject({
+      items: [], nextCursor: null, hasMore: false, truncated: true, truncationReason: 'source_discontinuity',
+    });
+  }));
+
+  it('classifies an invalid backward cursor as a source discontinuity', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'happier-codex-direct-page-invalid-cursor-'));
+    const codexHome = join(root, 'codex-home');
+    const sessionsDir = join(codexHome, 'sessions');
+    await mkdir(sessionsDir, { recursive: true });
+    const sessionId = 'page-invalid-cursor-session';
+    await writeFile(
+      join(sessionsDir, `rollout-2026-01-02T00-00-00-${sessionId}.jsonl`),
+      responseItemLine({
+        timestamp: '2026-01-02T00:00:01.000Z',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'visible' }] },
+      }),
+      'utf8',
+    );
+
+    const page = await pageCodexTranscript({
+      source: { kind: 'codexHome', home: 'user' },
+      env: { CODEX_HOME: codexHome } as NodeJS.ProcessEnv,
+      activeServerDir: join(root, 'servers', 'cloud'),
+      remoteSessionId: sessionId,
+      direction: 'older',
+      cursor: 'invalid-cursor',
+      maxBytes: 1024,
+      maxItems: 10,
+    });
+
+    expect(page.truncated).toBe(true);
+    expect(page.truncationReason).toBe('source_discontinuity');
   });
 
   it('maps Codex collaboration rollout events into generic SubAgent tool rows for direct transcripts', async () => {
@@ -445,6 +583,9 @@ describe('pageCodexTranscript', () => {
       childFilePath,
       responseItemLine({
         timestamp: '2026-01-02T00:00:02.000Z',
+        payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'child reasoning' }] },
+      }) + responseItemLine({
+        timestamp: '2026-01-02T00:00:02.500Z',
         payload: { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'child summary' }] },
       }) + responseItemLine({
         timestamp: '2026-01-02T00:00:03.000Z',
@@ -465,6 +606,14 @@ describe('pageCodexTranscript', () => {
 
     expect(result.items).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({
+          raw: expect.objectContaining({
+            role: 'agent',
+            content: expect.objectContaining({ data: expect.objectContaining({
+              type: 'thinking', text: 'child reasoning', sidechainId: childThreadId,
+            }) }),
+          }),
+        }),
         expect.objectContaining({
           raw: expect.objectContaining({
             role: 'agent',

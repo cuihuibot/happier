@@ -12,15 +12,16 @@ import { loadClaudeJsonlReplayBaseline } from '../utils/loadClaudeJsonlReplayBas
 import type { SessionHookData } from '../utils/startHookServer';
 import type { ClaudeUnifiedSessionHookSubscription } from './createClaudeUnifiedHookLifecycleBridge';
 import type { ClaudeUnifiedStartableDisposable } from './_types';
-import { createJsonlFollowController, type JsonlFollowController } from '@/agent/localControl/jsonlFollowController';
-import type { JsonlFollowerMetricEvent } from '@/agent/localControl/jsonlFollowMetrics';
-import { createClaudeJsonlResetReplaySuppressor } from '../utils/claudeJsonlReplaySuppression';
+import type { ClaudeWorkflowActivityObservationContext } from '../workflows/claudeWorkflowActivitySource';
+import { readClaudeTaskLifecycleEnvelope } from '../taskNotifications/claudeTaskLifecycleEnvelope';
 import { readClaudeJsonlTimestampMs } from '../utils/claudeJsonlTimestamp';
+import { readClaudeMainChainAssistantModelId } from '../sessionModels/readClaudeMainChainAssistantModelId';
+import type { ClaudeEffectiveModelObservation } from '../sessionModels/effectiveModelUpdate';
 
 type ClaudeUnifiedTranscriptBridgeSessionFound = (sessionId: string, data: SessionHookData) => void;
 
 function readHookEventName(data: SessionHookData): string {
-  const raw = data.hook_event_name ?? data.hookEventName;
+  const raw = data.hook_event_name ?? data.hookEventName ?? data.eventName;
   return typeof raw === 'string' ? raw : '';
 }
 
@@ -29,26 +30,49 @@ function readHookString(data: SessionHookData, snakeKey: string, camelKey: strin
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
 }
 
-function readSessionStartInfo(data: SessionHookData): Readonly<{
+type ClaudeUnifiedHookTranscriptInfo = Readonly<{
   sessionId: string;
   transcriptPath: string | null;
-  source: string | null;
-}> | null {
-  if (readHookEventName(data) !== 'SessionStart') return null;
+}>;
+
+function readHookTranscriptInfo(data: SessionHookData): ClaudeUnifiedHookTranscriptInfo | null {
   const sessionId = readHookString(data, 'session_id', 'sessionId');
   if (!sessionId) return null;
   return {
     sessionId,
     transcriptPath: readHookString(data, 'transcript_path', 'transcriptPath'),
+  };
+}
+
+function readSessionStartInfo(data: SessionHookData): Readonly<ClaudeUnifiedHookTranscriptInfo & {
+  source: string | null;
+}> | null {
+  if (readHookEventName(data) !== 'SessionStart') return null;
+  const transcriptInfo = readHookTranscriptInfo(data);
+  if (!transcriptInfo) return null;
+  return {
+    ...transcriptInfo,
     source: readHookString(data, 'source', 'source'),
   };
 }
 
+function readLaterHookTranscriptInfo(data: SessionHookData): Readonly<{
+  sessionId: string;
+  transcriptPath: string;
+}> | null {
+  const hookEventName = readHookEventName(data);
+  if (!hookEventName || hookEventName === 'SessionStart') return null;
+  const transcriptInfo = readHookTranscriptInfo(data);
+  return transcriptInfo?.transcriptPath ? {
+    sessionId: transcriptInfo.sessionId,
+    transcriptPath: transcriptInfo.transcriptPath,
+  } : null;
+}
+
 type ClaudeUnifiedSessionStartInfo = NonNullable<ReturnType<typeof readSessionStartInfo>>;
 
-type PendingClaudeUnifiedSessionStart = Readonly<{
+type PendingClaudeUnifiedSessionBinding = Readonly<{
   data: SessionHookData;
-  receivedAtMs: number;
   sessionInfo: ClaudeUnifiedSessionStartInfo;
 }>;
 
@@ -140,11 +164,12 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
   workingDirectory: string;
   claudeConfigDir?: string | null | undefined;
   onMessage?: ((message: RawJSONLines) => void | Promise<void>) | undefined;
+  onEffectiveModel?: ((facts: ClaudeEffectiveModelObservation) => void) | undefined;
   onHistoricalMessage?: ((message: RawJSONLines) => void | Promise<void>) | undefined;
   onTranscriptMessage?: ((message: RawJSONLines) => void) | undefined;
   onRawTranscriptValue?: ((
     value: unknown,
-    observation: Readonly<{ historicalReplay: boolean }>,
+    observation: ClaudeWorkflowActivityObservationContext,
   ) => void) | undefined;
   onLiveProviderTaskJsonlValue?: ((input: Readonly<{
     sessionId: string;
@@ -154,12 +179,8 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
     sessionId: string;
     reason: string;
   }>) => void) | undefined;
-  /**
-   * Returns true only when a trusted transcript row proves that Happier's exact accepted prompt
-   * reached the primary Claude session. The bridge then re-reports the original SessionStart so
-   * the canonical session metadata owner can re-check the now-materialized transcript path.
-   */
-  proveAcceptedMainTranscript?: ((value: unknown) => boolean) | undefined;
+  /** Observes live primary transcript rows that can settle an exact pending prompt. */
+  onMainTranscriptForPromptAcceptance?: ((value: unknown) => void) | undefined;
   /**
    * Publishes the scanner's ONE sidechain importer for as long as that scanner is alive, and `null`
    * once it is gone. The bridge builds the scanner lazily (after the SessionStart subscription and
@@ -179,6 +200,7 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
   onTranscriptMissing?: ((info: { sessionId: string; filePath: string }) => void) | undefined;
   transcriptMissingWarningMs?: number | undefined;
   subscribeClaudeSessionHooks?: ClaudeUnifiedSessionHookSubscription | undefined;
+  onStartupReplayComplete?: (() => void) | undefined;
   /**
    * Committed Claude JSONL dedupe baseline for resume replay (Lane N4). The baseline must be
    * loaded BEFORE the scanner replays initial rows; a load FAILURE fails closed (no
@@ -199,7 +221,7 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
   let unsubscribe: (() => void) | null = null;
   const resumeLiveTranscriptAfterMsBySessionId = new Map<string, number>();
   const freshResumeLiveMessageAfterMsBySessionId = new Map<string, number>();
-  const pendingSessionStarts: PendingClaudeUnifiedSessionStart[] = [];
+  const pendingSessionBindings: PendingClaudeUnifiedSessionBinding[] = [];
   const promotedDiscoveredMainSessionIds = new Set<string>();
   const freshHookDrivenSession = isFreshHookDrivenSession(opts);
   const knownResumeSessionId =
@@ -208,13 +230,10 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
       : null;
   const knownResumeTranscript = readKnownResumeTranscriptPath(opts);
   const knownResumeTranscriptPath = knownResumeTranscript?.path ?? null;
-  let knownResumeRawFollower: JsonlFollowController | null = null;
-  const knownResumeRawFollowerReplaySuppressor = createClaudeJsonlResetReplaySuppressor();
-  let activeTrustedSessionStart: Readonly<{
+  let activeTrustedSessionBinding: Readonly<{
     data: SessionHookData;
     sessionInfo: ClaudeUnifiedSessionStartInfo;
   }> | null = null;
-  let acceptedMainTranscriptProvenForSessionId: string | null = null;
 
   const recordSessionStartBaselines = (
     sessionInfo: ClaudeUnifiedSessionStartInfo,
@@ -227,26 +246,25 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
     }
   };
 
-  const applySessionStart = (
+  const applySessionBinding = (
     sessionInfo: ClaudeUnifiedSessionStartInfo,
     data: SessionHookData,
-    receivedAtMs: number,
+    sessionStartReceivedAtMs: number | null,
   ) => {
     if (disposed) return;
-    const previousSessionInfo = activeTrustedSessionStart?.sessionInfo;
-    if (
-      !previousSessionInfo
-      || previousSessionInfo.sessionId !== sessionInfo.sessionId
-      || previousSessionInfo.transcriptPath !== sessionInfo.transcriptPath
-    ) {
-      acceptedMainTranscriptProvenForSessionId = null;
+    activeTrustedSessionBinding = { data, sessionInfo };
+    if (sessionStartReceivedAtMs !== null) {
+      recordSessionStartBaselines(sessionInfo, sessionStartReceivedAtMs);
     }
-    activeTrustedSessionStart = { data, sessionInfo };
-    recordSessionStartBaselines(sessionInfo, receivedAtMs);
     opts.onSessionFound?.(sessionInfo.sessionId, data);
 
     if (!scanner) {
-      pendingSessionStarts.push({ data, receivedAtMs, sessionInfo });
+      const pendingIndex = pendingSessionBindings.findIndex(
+        (pending) => pending.sessionInfo.sessionId === sessionInfo.sessionId,
+      );
+      const pendingBinding = { data, sessionInfo };
+      if (pendingIndex >= 0) pendingSessionBindings[pendingIndex] = pendingBinding;
+      else pendingSessionBindings.push(pendingBinding);
       return;
     }
 
@@ -256,32 +274,42 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
     });
   };
 
+  const applyLaterHookTranscriptPath = (
+    transcriptInfo: NonNullable<ReturnType<typeof readLaterHookTranscriptInfo>>,
+  ) => {
+    if (disposed) return;
+    const activeSessionStart = activeTrustedSessionBinding;
+    if (
+      !activeSessionStart
+      || activeSessionStart.sessionInfo.sessionId !== transcriptInfo.sessionId
+      || activeSessionStart.sessionInfo.transcriptPath === transcriptInfo.transcriptPath
+    ) return;
+
+    const updatedSessionInfo = {
+      ...activeSessionStart.sessionInfo,
+      transcriptPath: transcriptInfo.transcriptPath,
+    };
+    // A later hook can locate the transcript but only the admitted SessionStart owns the ID.
+    applySessionBinding(updatedSessionInfo, {
+      ...activeSessionStart.data,
+      transcript_path: transcriptInfo.transcriptPath,
+    }, null);
+  };
+
   const observeTrustedRawTranscriptValue = (
     value: unknown,
     observation: Readonly<{ historicalReplay: boolean }>,
   ): void => {
     opts.onRawTranscriptValue?.(value, observation);
-    if (observation.historicalReplay) return;
-    const activeSessionStart = activeTrustedSessionStart;
-    if (!opts.proveAcceptedMainTranscript) return;
-    // A canonical known-resume follower is already bound to the exact requested Claude session
-    // and starts at the current EOF, so its fresh authenticated rows may prove exact prompt
-    // acceptance even when an adopted provider never emits a new SessionStart. Once a real
-    // SessionStart arrives, that live identity takes precedence and the old follower cannot settle.
-    const trustedSessionId = activeSessionStart?.sessionInfo.sessionId ?? knownResumeSessionId;
-    if (!trustedSessionId) return;
+    if (observation.historicalReplay || !opts.onMainTranscriptForPromptAcceptance) return;
+    // The scanner serializes trusted raw observations behind preceding visible-message commits,
+    // including a known resume whose adopted provider emits no new SessionStart. A real
+    // SessionStart takes precedence over that initial requested identity.
+    const trustedSessionId = activeTrustedSessionBinding?.sessionInfo.sessionId ?? knownResumeSessionId;
     const sessionId = readTranscriptString(value as RawJSONLines, 'sessionId');
-    if (sessionId !== trustedSessionId) return;
-    if (!opts.proveAcceptedMainTranscript(value)) return;
-
-    // Acceptance proof is per exact Pending prompt and must keep observing every authenticated
-    // primary-session raw row. Only the metadata re-report is one-shot for a Claude session.
-    if (acceptedMainTranscriptProvenForSessionId === sessionId) return;
-
-    acceptedMainTranscriptProvenForSessionId = sessionId;
-    if (activeSessionStart) {
-      opts.onSessionFound?.(sessionId, activeSessionStart.data);
-    }
+    if (!sessionId) return;
+    if (trustedSessionId ? sessionId !== trustedSessionId : !promotedDiscoveredMainSessionIds.has(sessionId)) return;
+    opts.onMainTranscriptForPromptAcceptance(value);
   };
 
   const observeLiveProviderTaskJsonlValue = (
@@ -296,56 +324,9 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
     opts.onLiveProviderTaskJsonlValue?.(input);
   };
 
-  const startKnownResumeRawFollower = async (): Promise<void> => {
-    if (
-      !knownResumeSessionId
-      || !knownResumeTranscriptPath
-      || (!opts.onRawTranscriptValue && !opts.proveAcceptedMainTranscript)
-    ) return;
-    if (knownResumeRawFollower) return;
-    logger.debug('[unified]: known resume raw transcript follower starting', {
-      sessionId: knownResumeSessionId,
-      transcriptPath: knownResumeTranscriptPath,
-      transcriptPathSource: knownResumeTranscript?.source ?? 'none',
-    });
-    const startOffsetBytes = await stat(knownResumeTranscriptPath).then(
-      (snapshot) => snapshot.size,
-      () => 0,
-    );
-    const follower = createJsonlFollowController({
-      filePath: knownResumeTranscriptPath,
-      startOffsetBytes,
-      metrics: {
-        emit: (event: JsonlFollowerMetricEvent) => {
-          if (event.type !== 'file_reset') return;
-          const suppressBeforeMs = knownResumeRawFollowerReplaySuppressor.markReset();
-          logger.debug('[unified]: known resume raw transcript follower reset; suppressing replay-prone rows', {
-            sessionId: knownResumeSessionId,
-            reason: event.reason,
-            suppressBeforeMs,
-          });
-        },
-      },
-      onJson: (value) => {
-        if (disposed) return;
-        if (knownResumeRawFollowerReplaySuppressor.shouldSuppress(value)) return;
-        observeTrustedRawTranscriptValue(value, { historicalReplay: false });
-      },
-      onError: (error) => {
-        logger.debug('[unified]: known resume raw transcript follower error:', error);
-      },
-    });
-    knownResumeRawFollower = follower;
-    await follower.start();
-    if (disposed || knownResumeRawFollower !== follower) {
-      await follower.stop();
-    }
-  };
-
-  const flushPendingSessionStarts = () => {
+  const flushPendingSessionBindings = () => {
     if (!scanner) return;
-    for (const pending of pendingSessionStarts.splice(0)) {
-      recordSessionStartBaselines(pending.sessionInfo, pending.receivedAtMs);
+    for (const pending of pendingSessionBindings.splice(0)) {
       scanner.onNewSession({
         sessionId: pending.sessionInfo.sessionId,
         transcriptPath: pending.sessionInfo.transcriptPath,
@@ -364,7 +345,18 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
           knownResumeTranscriptPath,
           knownResumeTranscriptPathSource: knownResumeTranscript?.source ?? 'none',
         });
-        unsubscribe = opts.subscribeClaudeSessionHooks((data) => {
+        unsubscribe = opts.subscribeClaudeSessionHooks((data, observation) => {
+          const trustedSessionId = activeTrustedSessionBinding?.sessionInfo.sessionId ?? knownResumeSessionId;
+          const hookSessionId = readHookString(data, 'session_id', 'sessionId');
+          const task = readClaudeTaskLifecycleEnvelope(data);
+          if ((task?.subtype === 'agent-resume' || task?.subtype === 'async-launch')
+            && trustedSessionId && hookSessionId === trustedSessionId) {
+            opts.onRawTranscriptValue?.(data, {
+              historicalReplay: false, authenticatedHook: true,
+              ...(observation?.observedAt !== undefined ? { observedAt: observation.observedAt } : {}),
+              ...(observation?.startupReplay ? { startupReplay: true } : {}),
+            });
+          }
           // A4-MED-2: a subagent (sidechain) SessionStart must never re-key the transcript /
           // resume identity — same shared gate the hook lifecycle bridge uses.
           if (isSidechainSessionHook(data)) {
@@ -380,7 +372,11 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
               hasTranscriptPath: Boolean(readHookString(data, 'transcript_path', 'transcriptPath')),
             });
           }
-          if (!sessionInfo) return;
+          if (!sessionInfo) {
+            const transcriptInfo = readLaterHookTranscriptInfo(data);
+            if (transcriptInfo) applyLaterHookTranscriptPath(transcriptInfo);
+            return;
+          }
           logger.debug('[unified]: Claude SessionStart hook received', {
             sessionId: sessionInfo.sessionId,
             hasTranscriptPath: Boolean(sessionInfo.transcriptPath),
@@ -388,14 +384,18 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
             knownResumeSessionId,
           });
           if (opts.validateSessionStart?.(sessionInfo) === false) return;
-          applySessionStart(sessionInfo, data, Date.now());
+          applySessionBinding(sessionInfo, data, Date.now());
         }) ?? null;
       }
       let committedClaudeJsonlMessageKeys: ReadonlySet<string> = new Set<string>();
       let replaySuppressRowsBeforeMs: number | null = null;
       const resumesKnownClaudeSession = Boolean(opts.sessionId || opts.transcriptPath);
+      // Capture the live boundary before baseline loading: Claude can append queued-command
+      // evidence while the durable replay baseline is in flight. The scanner owns both paths.
+      const initialLiveTranscriptStartOffsetBytes = waitForSessionStartHook && knownResumeTranscriptPath
+        ? await stat(knownResumeTranscriptPath).then((snapshot) => snapshot.size, () => 0)
+        : undefined;
       if (waitForSessionStartHook) {
-        await startKnownResumeRawFollower();
         const baseline = await loadClaudeJsonlReplayBaseline({
           loadCommittedBaseline: opts.loadCommittedClaudeJsonlMessageBaseline,
           resumesKnownClaudeSession,
@@ -405,14 +405,13 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
         replaySuppressRowsBeforeMs = baseline.replaySuppressRowsBeforeMs;
       }
       if (disposed) {
-        pendingSessionStarts.length = 0;
+        pendingSessionBindings.length = 0;
         return;
       }
       const prebindKnownResumeTranscript = Boolean(
         waitForSessionStartHook
         && knownResumeSessionId
-        && knownResumeTranscriptPath
-        && knownResumeTranscript?.source === 'canonical',
+        && knownResumeTranscriptPath,
       );
       // An adopted terminal may not emit another SessionStart. Seed the same resume-era cutoff
       // before snapshot replay so old lifecycle rows cannot become current-runner activity.
@@ -423,13 +422,20 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
       ) {
         resumeLiveTranscriptAfterMsBySessionId.set(knownResumeSessionId, startedAtMs);
       }
+      const initialBinding = activeTrustedSessionBinding?.sessionInfo;
+      const initialSessionId = waitForSessionStartHook
+        ? (initialBinding?.sessionId ?? (prebindKnownResumeTranscript ? knownResumeSessionId : null))
+        : opts.sessionId;
+      const initialTranscriptPath = waitForSessionStartHook
+        ? (initialBinding ? initialBinding.transcriptPath : (prebindKnownResumeTranscript ? knownResumeTranscriptPath : null))
+        : opts.transcriptPath;
       const nextScanner = await createSessionScanner({
-        sessionId: waitForSessionStartHook
-          ? (prebindKnownResumeTranscript ? knownResumeSessionId : null)
-          : opts.sessionId,
-        transcriptPath: waitForSessionStartHook
-          ? (prebindKnownResumeTranscript ? knownResumeTranscriptPath : null)
-          : opts.transcriptPath,
+        sessionId: initialSessionId,
+        transcriptPath: initialTranscriptPath,
+        initialLiveTranscriptStartOffsetBytes: initialSessionId === knownResumeSessionId
+          && initialTranscriptPath === knownResumeTranscriptPath
+          ? initialLiveTranscriptStartOffsetBytes
+          : undefined,
         claudeConfigDir: opts.claudeConfigDir,
         workingDirectory: opts.workingDirectory,
         onMessage: async (message, observation) => {
@@ -437,6 +443,15 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
             message,
             resumeLiveTranscriptAfterMsBySessionId,
           );
+          if (lifecycleOwnedByCurrentRunner && observation?.historicalReplay !== true) {
+            const modelId = readClaudeMainChainAssistantModelId(message);
+            if (modelId) opts.onEffectiveModel?.({ modelId });
+          }
+          // Acceptance reserves the provider's user echo before the visible
+          // transcript path can commit it as another user message.
+          if (lifecycleOwnedByCurrentRunner) {
+            opts.onTranscriptMessage?.(message);
+          }
           if (
             shouldForwardFreshResumeTranscriptToMessage(message, freshResumeLiveMessageAfterMsBySessionId)
             && !shouldSuppressPriorEraFailedTurnVisibleReplay(message, lifecycleOwnedByCurrentRunner)
@@ -446,13 +461,17 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
               : opts.onMessage;
             await handler?.(message);
           }
-          if (lifecycleOwnedByCurrentRunner) {
-            opts.onTranscriptMessage?.(message);
-          }
         },
-        onRawJsonlValue: opts.onRawTranscriptValue || opts.proveAcceptedMainTranscript
+        onRawJsonlValue: opts.onRawTranscriptValue || opts.onMainTranscriptForPromptAcceptance
           ? observeTrustedRawTranscriptValue
           : undefined,
+        onMainTranscriptMaterialized: opts.onSessionFound ? ({ sessionId, transcriptPath }) => {
+          const binding = activeTrustedSessionBinding;
+          if (binding?.sessionInfo.sessionId !== sessionId) return;
+          opts.onSessionFound?.(sessionId, binding.sessionInfo.transcriptPath === transcriptPath
+            ? binding.data
+            : { ...binding.data, transcript_path: transcriptPath });
+        } : undefined,
         onLiveJsonlValue: opts.onLiveProviderTaskJsonlValue
           ? observeLiveProviderTaskJsonlValue
           : undefined,
@@ -482,28 +501,26 @@ export function createClaudeUnifiedTranscriptBridge(opts: Readonly<{
         },
       });
       if (disposed) {
-        pendingSessionStarts.length = 0;
+        pendingSessionBindings.length = 0;
         await nextScanner.cleanup();
         return;
       }
       scanner = nextScanner;
       opts.onSubagentFileCollectorChanged?.(nextScanner.subagentFileCollector);
-      flushPendingSessionStarts();
+      flushPendingSessionBindings();
+      opts.onStartupReplayComplete?.();
     },
     async dispose() {
       if (disposed) return;
       disposed = true;
       disposeSubscription(unsubscribe);
       unsubscribe = null;
-      pendingSessionStarts.length = 0;
+      pendingSessionBindings.length = 0;
       promotedDiscoveredMainSessionIds.clear();
-      activeTrustedSessionStart = null;
-      acceptedMainTranscriptProvenForSessionId = null;
+      activeTrustedSessionBinding = null;
       if (scanner) opts.onSubagentFileCollectorChanged?.(null);
       await scanner?.cleanup();
       scanner = null;
-      await knownResumeRawFollower?.stop();
-      knownResumeRawFollower = null;
     },
   };
 }

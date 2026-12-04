@@ -1,12 +1,13 @@
 import {
-  hasConnectedServiceAuthGroupCandidateEvidenceForSwitchReason,
   selectConnectedServiceAuthGroupCandidate,
+  hasConnectedServiceAuthGroupIncludedQuotaSelection,
   resolveConnectedServiceAuthGroupQuotaResetCandidates,
   type ConnectedServiceAuthGroupCandidateDecisionTrace,
   type ConnectedServiceAuthGroupMember,
   type ConnectedServiceAuthGroupMemberRuntimeState,
   type ConnectedServiceAuthGroupPolicyV1,
 } from '../selection/selectConnectedServiceAuthGroupCandidate';
+import { shouldHandleConnectedServiceProviderLimitFailure } from '../quotas/quotaLimitSelection';
 import { resolveConnectedServiceAuthGroupPreTurnQuotaProbeProfileIds } from '../selection/resolveConnectedServiceAuthGroupPreTurnQuotaProbeProfileIds';
 import {
   readConnectedServiceAuthGenerationApplyFailure,
@@ -14,8 +15,9 @@ import {
 } from '../../runtimeAuth/connectedServiceAuthGenerationApplyFailure';
 import type { AcceptedConnectedServiceAccountVerificationByServiceId } from '../../accountTransitions/acceptedConnectedServiceAccountVerification';
 import { evaluatePredictiveSoftSwitchSessionApplyPolicy } from './predictiveSoftSwitchPolicy';
-import type { ConnectedServiceGroupQuotaProbeResult, ConnectedServiceQuotaRecoveryCreditConsumeResult } from '../../quotas/ConnectedServiceQuotasCoordinator';
+import type { AutomaticQuotaResetContext, ConnectedServiceGroupQuotaProbeResult, ConnectedServiceQuotaRecoveryCreditConsumeResult } from '../../quotas/ConnectedServiceQuotasCoordinator';
 import { logger } from '@/ui/logger';
+import { isSameConnectedServiceAccountTarget } from '../../sessionAuthSwitch/connectedServiceAuthSwitchOutcome';
 import type { ConnectedServiceQuotaRecoveryCreditConsumeReceiptV1 } from '@happier-dev/protocol';
 import {
   buildGenerationApplyResult,
@@ -87,14 +89,44 @@ function shouldWaitForClassifiedFailure(input: Readonly<{
     && (input.recoveryMode === 'wait_until_reset' || input.recoveryMode === 'switch_or_wait');
 }
 
-export class ConnectedServiceAuthGroupQuotaProbeIncompleteError extends Error {
-  readonly code = 'connected_service_auth_group_quota_probe_incomplete';
+type ConnectedServiceAuthGroupQuotaRecoveryProof = Extract<
+  ConnectedServiceAuthGroupSwitchResult,
+  { status: 'observed_generation' }
+>['quotaRecovery'];
 
-  constructor(readonly reason: ConnectedServiceGroupQuotaProbeResult['reason']) {
-    super('Connected service auth group quota evidence could not be refreshed within the pre-turn budget');
-    this.name = 'ConnectedServiceAuthGroupQuotaProbeIncompleteError';
-  }
+function resolveCurrentProfileQuotaRecoveryProof(input: Readonly<{
+  selected: ReturnType<typeof selectConnectedServiceAuthGroupCandidate>;
+  loaded: ConnectedServiceAuthGroupSwitchState;
+  receipt?: ConnectedServiceQuotaRecoveryCreditConsumeReceiptV1;
+}>): ConnectedServiceAuthGroupQuotaRecoveryProof {
+  const chosen = input.selected.selected;
+  if (!chosen || chosen.profileId !== input.loaded.activeProfileId) return undefined;
+  const evidence = input.selected.decisionTrace.candidates.find(
+    (entry) => entry.profileId === chosen.profileId,
+  )?.quotaEvidence;
+  const snapshot = input.loaded.memberStatesByProfileId.get(chosen.profileId)?.quotaSnapshot;
+  if (
+    !snapshot
+    || evidence?.status !== 'fresh'
+    || chosen.leastLimitedScore === null
+    || chosen.leastLimitedScore <= 0
+    || input.receipt?.status === 'unknown_after_timeout'
+  ) return undefined;
+  return {
+    ...(input.receipt ? { receipt: input.receipt } : {}),
+    quotaSnapshot: {
+      capturedAtMs: snapshot.capturedAtMs,
+      effectiveRemainingPercent: snapshot.effectiveRemainingPercent,
+    },
+  };
 }
+
+type QuotaProbeSelection = Readonly<{
+  state: ConnectedServiceAuthGroupSwitchState;
+}> & (Readonly<{ status: 'ready' }> | Readonly<{
+  status: 'waiting';
+  result: Extract<ConnectedServiceAuthGroupSwitchResult, { status: 'quota_proof_unavailable' }>;
+}>);
 
 export class ConnectedServiceAuthGroupSwitchCoordinator {
   private readonly switchTimestampsBySessionKey = new Map<string, number[]>();
@@ -106,7 +138,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     consumeAvailableRecoveryCreditForProfile?(input: Readonly<{
       serviceId: string;
       profileId: string;
-      automaticResetContext: Readonly<{ groupId: string; sessionId?: string }>;
+      automaticResetContext: AutomaticQuotaResetContext;
     }>): Promise<ConnectedServiceQuotaRecoveryCreditConsumeResult>;
     loadState(input: Readonly<{
       serviceId: string;
@@ -151,6 +183,8 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       loaded: ConnectedServiceAuthGroupSwitchState;
       reason: string;
       limitCategory?: string | null;
+      quotaScope?: string | null;
+      providerLimitId?: string | null;
       observedProfileId?: string | null;
       retryAtMs?: number | null;
       retryAfterMs?: number | null;
@@ -260,11 +294,14 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     activeProfileId: string | null | undefined;
     reason: string;
     allowCurrentProfileRetry?: boolean;
+    providerLimitId?: string | null;
   }>): Promise<ReturnType<typeof selectConnectedServiceAuthGroupCandidate>> {
     const memberStatesByProfileId = new Map(input.state.memberStatesByProfileId);
     const unavailableProfileIds = new Set<string>();
     for (;;) {
       const selected = selectConnectedServiceAuthGroupCandidate({
+        lastSwitchReason: input.state.lastSwitchReason,
+        lastSwitchAt: input.state.lastSwitchAt,
         nowMs: this.deps.nowMs(),
         quotaFreshnessMs: this.deps.quotaFreshnessMs,
         activeProfileId: input.activeProfileId ?? null,
@@ -272,6 +309,10 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         members: input.state.members,
         memberStatesByProfileId,
         unavailableProfileIds,
+        switchReason: input.reason,
+        requiredModelIds: input.state.requiredModelIds,
+        quotaProbeDeferredUntilMsByProfileId: input.state.quotaProbeDeferredUntilMsByProfileId,
+        ...(input.providerLimitId === undefined ? {} : { providerLimitId: input.providerLimitId }),
         ...(input.allowCurrentProfileRetry === undefined
           ? {}
           : { allowCurrentProfileRetry: input.allowCurrentProfileRetry }),
@@ -295,7 +336,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     }
   }
 
-  private async probeQuotaSnapshotsBeforePreTurnSelection(input: Readonly<{
+  private async probeQuotaSnapshotsBeforeSelection(input: Readonly<{
     trigger: ConnectedServiceAuthGroupSwitchPipelineTrigger;
     request: Readonly<{
       serviceId: string;
@@ -306,8 +347,12 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     loaded: ConnectedServiceAuthGroupSwitchState;
     activeProfileId?: string | null;
     allowCurrentProfileRetry: boolean;
-  }>): Promise<ConnectedServiceAuthGroupSwitchState> {
-    if (!this.deps.probeQuotaSnapshotsForGroup) return input.loaded;
+  }>): Promise<QuotaProbeSelection> {
+    if (input.loaded.lastSwitchReason === 'manual' && input.activeProfileId
+      && input.activeProfileId !== input.loaded.activeProfileId) {
+      return { status: 'ready', state: input.loaded };
+    }
+    if (!this.deps.probeQuotaSnapshotsForGroup) return { status: 'ready', state: input.loaded };
     const profileIds = resolveConnectedServiceAuthGroupPreTurnQuotaProbeProfileIds({
       activeProfileId: input.activeProfileId ?? input.loaded.activeProfileId,
       members: input.loaded.members,
@@ -317,7 +362,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       quotaFreshnessMs: this.deps.quotaFreshnessMs,
       allowCurrentProfileRetry: input.allowCurrentProfileRetry,
     });
-    if (profileIds.length === 0) return input.loaded;
+    if (profileIds.length === 0) return { status: 'ready', state: input.loaded };
     const probeResult = await this.deps.probeQuotaSnapshotsForGroup({
       serviceId: input.request.serviceId,
       groupId: input.request.groupId,
@@ -325,14 +370,40 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       reason: input.request.reason,
       ...(input.request.deadlineAtMs === undefined ? {} : { deadlineAtMs: input.request.deadlineAtMs }),
     });
-    if (probeResult?.status === 'incomplete') {
-      throw new ConnectedServiceAuthGroupQuotaProbeIncompleteError(probeResult.reason);
+    const deferred = probeResult?.deferredProfiles ?? [];
+    if (probeResult?.status === 'incomplete' || (probeResult?.completedProfileCount === 0 && deferred.length > 0)) {
+      const retryAtMs = resolveEarliestRetryAtMs(deferred) ?? probeResult?.retryAtMs;
+      if (input.trigger === 'classified_failure'
+        && input.loaded.members.some((member) => member.profileId !== (input.activeProfileId ?? input.loaded.activeProfileId))
+        && (input.request.reason === 'usage_limit' || input.loaded.lastSwitchReason === 'manual')) {
+        logger.infoFile('[ConnectedServices] Pool recovery using last-known quota evidence', {
+          serviceId: input.request.serviceId, groupId: input.request.groupId,
+          reason: 'hard_limit_last_known_quota', probeReason: probeResult?.reason ?? 'provider_backoff',
+        });
+        // A partially completed probe may have published useful fresh evidence. Reload it,
+        // retaining deferred facts for other consumers; the selector owns fallback eligibility.
+        const state = await this.deps.loadState({ serviceId: input.request.serviceId, groupId: input.request.groupId, trigger: input.trigger });
+        return { status: 'ready', state: { ...state,
+          quotaProbeDeferredUntilMsByProfileId: new Map(deferred.map(({ profileId, retryAtMs }) => [profileId, retryAtMs])),
+        } };
+      }
+      logger.infoFile('[ConnectedServices] Pool quota probe waiting for evidence', {
+        serviceId: input.request.serviceId, groupId: input.request.groupId, trigger: input.trigger,
+        reason: probeResult?.reason ?? 'provider_backoff', deferredProfiles: deferred,
+      });
+      return { status: 'waiting', state: input.loaded,
+        result: { status: 'quota_proof_unavailable', activeProfileId: input.loaded.activeProfileId,
+          generation: input.loaded.generation, ...(retryAtMs == null ? {} : { retryAtMs }) },
+      };
     }
-    return await this.deps.loadState({
+    const state = await this.deps.loadState({
       serviceId: input.request.serviceId,
       groupId: input.request.groupId,
       trigger: input.trigger,
     });
+    return { status: 'ready', state: { ...state,
+      quotaProbeDeferredUntilMsByProfileId: new Map(deferred.map(({ profileId, retryAtMs }) => [profileId, retryAtMs])),
+    } };
   }
 
   private resolveSessionSwitchKey(input: Readonly<{ sessionId?: string; serviceId: string; groupId: string }>): string | null {
@@ -363,17 +434,21 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     groupId: string;
     loaded: ConnectedServiceAuthGroupSwitchState;
     reason?: string;
+    providerLimitId?: string | null;
     observedProfileId?: string | null;
     trigger: ConnectedServiceAuthGroupSwitchPipelineTrigger;
     lease: Extract<LeaseAcquireResult, { kind: 'owner' }>;
   }>): Promise<GenerationConflictResolution | null> {
     const conflictGeneration = this.deps.resolveGenerationConflict?.(input.error);
     if (typeof conflictGeneration !== 'number' || !Number.isFinite(conflictGeneration)) return null;
-    const observed = await this.deps.loadState({
+    const observedState = await this.deps.loadState({
       serviceId: input.serviceId,
       groupId: input.groupId,
       trigger: input.trigger,
     });
+    // This operation's provider admission evidence survives a server CAS reload.
+    const observed = { ...observedState, quotaProbeDeferredUntilMsByProfileId:
+      input.loaded.quotaProbeDeferredUntilMsByProfileId ?? observedState.quotaProbeDeferredUntilMsByProfileId };
     if (observed.generation <= input.loaded.generation) return null;
     if (normalizeProfileId(observed.activeProfileId) === normalizeProfileId(input.loaded.activeProfileId)) {
       return { kind: 'retry', state: observed };
@@ -385,12 +460,18 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       return { kind: 'retry', state: observed };
     }
     const observedGenerationSelection = selectConnectedServiceAuthGroupCandidate({
+      lastSwitchReason: observed.lastSwitchReason,
+      lastSwitchAt: observed.lastSwitchAt,
       nowMs: this.deps.nowMs(),
       quotaFreshnessMs: this.deps.quotaFreshnessMs,
       activeProfileId: failedProfileId,
       policy: observed.policy,
       members: observed.members,
       memberStatesByProfileId: observed.memberStatesByProfileId,
+      switchReason: input.reason,
+      providerLimitId: input.providerLimitId,
+      requiredModelIds: observed.requiredModelIds,
+      quotaProbeDeferredUntilMsByProfileId: observed.quotaProbeDeferredUntilMsByProfileId,
     });
     if (!isProfileEligibleForObservedGeneration({
       profileId: observedActiveProfileId,
@@ -469,11 +550,9 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         serviceId: completion.serviceId,
         groupId: completion.groupId,
       });
-      const revisionWasSuperseded = observedAfterApply.generation === completion.generation
-        && completion.credentialRevision != null
-        && observedAfterApply.credentialRevision != null
-        && observedAfterApply.credentialRevision !== completion.credentialRevision;
-      if (observedAfterApply.generation > completion.generation || revisionWasSuperseded) {
+      if (observedAfterApply.generation >= completion.generation && !isSameConnectedServiceAccountTarget({
+        ...completion, profileId: completion.activeProfileId,
+      }, { ...observedAfterApply, profileId: observedAfterApply.activeProfileId })) {
         return {
           status: 'superseded_after_apply',
           activeProfileId: observedAfterApply.activeProfileId,
@@ -498,7 +577,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         status: 'observed_generation',
         activeProfileId: completion.activeProfileId,
         generation: completion.generation,
-        credentialRevision: completion.credentialRevision ?? null,
+        credentialRevision: observedAfterApply.credentialRevision ?? completion.credentialRevision ?? null,
         ...(completion.result.status === 'observed_generation' && completion.result.quotaRecovery
           ? { quotaRecovery: completion.result.quotaRecovery } : {}),
         ...applyFields,
@@ -537,6 +616,8 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     loaded: ConnectedServiceAuthGroupSwitchState;
     reason: string;
     limitCategory?: string | null;
+    quotaScope?: string | null;
+    providerLimitId?: string | null;
     observedProfileId?: string | null;
     retryAtMs?: number | null;
     retryAfterMs?: number | null;
@@ -557,6 +638,8 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           loaded,
           reason: input.reason,
           limitCategory: input.limitCategory,
+          quotaScope: input.quotaScope,
+          providerLimitId: input.providerLimitId,
           observedProfileId: input.observedProfileId,
           retryAtMs: input.retryAtMs,
           retryAfterMs: input.retryAfterMs,
@@ -579,6 +662,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           groupId: input.groupId,
           loaded,
           reason: input.reason,
+          providerLimitId: input.providerLimitId,
           observedProfileId: input.observedProfileId,
           trigger: 'classified_failure',
           lease: input.lease,
@@ -653,6 +737,43 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       || phase === 'switched';
   }
 
+  private logSwitchPipelineResult(input: Readonly<{
+    trigger: ConnectedServiceAuthGroupSwitchPipelineTrigger;
+    phase: ConnectedServiceAuthGroupSwitchPipelinePhase;
+    request: ConnectedServiceAuthGroupSwitchPipelineRequest;
+    loaded: Readonly<{
+      activeProfileId: string | null;
+      generation: number | null;
+      credentialRevision?: import('@happier-dev/protocol').ConnectedServiceCredentialRevisionV1 | null;
+    }>;
+    resultStatus: ConnectedServiceAuthGroupSwitchResult['status'];
+    toProfileId: string | null;
+    toGeneration: number;
+    mode?: ConnectedServiceAuthGroupSwitchApplyMode;
+    success: boolean;
+    startedAtMs: number;
+    decisionTrace?: ConnectedServiceAuthGroupCandidateDecisionTrace;
+  }>): void {
+    logger.infoFile('[ConnectedServices] Pool switch decision', {
+      serviceId: input.request.serviceId,
+      groupId: input.request.groupId,
+      sessionId: input.request.sessionId ?? null,
+      trigger: input.trigger,
+      phase: input.phase,
+      fromProfileId: normalizeProfileId(input.request.observedProfileId) ?? input.loaded.activeProfileId,
+      toProfileId: input.toProfileId ?? input.loaded.activeProfileId,
+      fromGeneration: normalizeProfileId(input.request.observedProfileId)
+        && normalizeProfileId(input.request.observedProfileId) !== input.loaded.activeProfileId
+        ? null : input.loaded.generation,
+      toGeneration: input.toGeneration,
+      reason: input.request.reason,
+      resultStatus: input.resultStatus,
+      mode: input.mode ?? null,
+      success: input.success,
+      decisionTrace: input.decisionTrace ?? null,
+    });
+  }
+
   private maybeEmitSwitchPipelineResult(input: Readonly<{
     trigger: ConnectedServiceAuthGroupSwitchPipelineTrigger;
     phase: ConnectedServiceAuthGroupSwitchPipelinePhase;
@@ -670,6 +791,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     startedAtMs: number;
     decisionTrace?: ConnectedServiceAuthGroupCandidateDecisionTrace;
   }>): void {
+    this.logSwitchPipelineResult(input);
     if (input.resultStatus === 'predictive_apply_unavailable') return;
     if (!this.shouldEmitSwitchPipelineResult(input.trigger, input.phase)) return;
     this.emitSwitchResult(input);
@@ -685,6 +807,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       case 'generation_apply_failed':
       case 'predictive_apply_unavailable':
       case 'superseded_after_apply':
+      case 'quota_proof_unavailable':
         return input.result.activeProfileId;
       case 'auto_switch_disabled':
       case 'switch_reason_disabled':
@@ -699,7 +822,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
   private completePipelineResult(input: Readonly<{
     trigger: ConnectedServiceAuthGroupSwitchPipelineTrigger;
     phase: ConnectedServiceAuthGroupSwitchPipelinePhase;
-    lease: Extract<LeaseAcquireResult, { kind: 'owner' }>;
+    lease?: Extract<LeaseAcquireResult, { kind: 'owner' }>;
     request: ConnectedServiceAuthGroupSwitchPipelineRequest;
     loaded: Readonly<{
       activeProfileId: string | null;
@@ -709,7 +832,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     result: ConnectedServiceAuthGroupSwitchResult;
     startedAtMs: number;
   }>): ConnectedServiceAuthGroupSwitchResult {
-    input.lease.complete(buildLeaseCompletion({
+    input.lease?.complete(buildLeaseCompletion({
       ...(input.request.sessionId ? { sessionId: input.request.sessionId } : {}),
       serviceId: input.request.serviceId,
       groupId: input.request.groupId,
@@ -731,7 +854,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       startedAtMs: input.startedAtMs,
       decisionTrace: readSwitchResultDecisionTrace(input.result),
     });
-    input.lease.finish();
+    input.lease?.finish();
     return input.result;
   }
 
@@ -743,6 +866,20 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     phase: ConnectedServiceAuthGroupSwitchPipelinePhase;
     result: ConnectedServiceAuthGroupSwitchResult;
   }> | null {
+    if (
+      input.trigger === 'classified_failure'
+      && input.request.reason === 'same_provider_account_exhausted'
+      && !shouldHandleConnectedServiceProviderLimitFailure({
+        selection: input.loaded.policy.quotaLimitSelection,
+        reason: input.request.reason,
+        providerLimitId: input.request.providerLimitId,
+      })
+    ) {
+      return {
+        phase: 'policy',
+        result: { status: 'switch_reason_disabled', generation: input.loaded.generation },
+      };
+    }
     if (input.loaded.policy.recoveryMode === 'off') {
       return {
         phase: 'policy',
@@ -809,6 +946,90 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     return null;
   }
 
+  /** Observes a replacement; null leaves a failed current member to the normal switch pipeline. */
+  async observeCurrentGenerationForRecovery(input: Readonly<{
+    serviceId: string;
+    groupId: string;
+    observedProfileId: string | null;
+    failure?: Pick<ConnectedServiceAuthGroupSwitchPipelineRequest,
+      'reason' | 'limitCategory' | 'quotaScope' | 'providerLimitId' | 'retryAfterMs' | 'resetsAtMs' | 'planType'>;
+  }>): Promise<ConnectedServiceAuthGroupSwitchResult | null> {
+    const startedAtMs = this.deps.nowMs();
+    let initial = await this.deps.loadState(input);
+    if (input.failure && input.observedProfileId && input.observedProfileId === initial.activeProfileId) {
+      return null;
+    }
+    const complete = (result: ConnectedServiceAuthGroupSwitchResult, decisionTrace = readSwitchResultDecisionTrace(result)) => {
+      this.logSwitchPipelineResult({
+        trigger: 'classified_failure', phase: 'observed_divergence',
+        request: { ...input, reason: input.failure?.reason ?? 'usage_limit' }, loaded: initial,
+        resultStatus: result.status,
+        toProfileId: this.resolvePipelineResultProfileId({ result, loaded: initial }),
+        toGeneration: result.generation, success: result.status === 'observed_generation', startedAtMs,
+        decisionTrace,
+      });
+      return result;
+    };
+    if (input.failure && input.observedProfileId && this.deps.recordObservedFailureState) {
+      await this.deps.recordObservedFailureState({ ...input, ...input.failure, loaded: initial });
+      initial = await this.deps.loadState(input);
+    }
+    if (initial.activeProfileId && !initial.members.some(member => member.profileId === initial.activeProfileId)) {
+      return null;
+    }
+    const probe = await this.probeQuotaSnapshotsBeforeSelection({
+      trigger: 'classified_failure', request: { ...input, reason: input.failure?.reason ?? 'usage_limit' },
+      loaded: { ...initial, members: initial.members.filter((member) => member.profileId === initial.activeProfileId) },
+      activeProfileId: input.observedProfileId,
+      allowCurrentProfileRetry: true,
+    });
+    if (probe.status === 'waiting') return complete(probe.result);
+    const loaded = probe.state;
+    const selected = selectConnectedServiceAuthGroupCandidate({
+      nowMs: this.deps.nowMs(),
+      quotaFreshnessMs: this.deps.quotaFreshnessMs,
+      activeProfileId: loaded.activeProfileId,
+      allowCurrentProfileRetry: true,
+      policy: loaded.policy,
+      members: loaded.members.filter((member) => member.profileId === loaded.activeProfileId),
+      memberStatesByProfileId: loaded.memberStatesByProfileId,
+      providerLimitId: input.failure?.providerLimitId,
+      requiredModelIds: loaded.requiredModelIds,
+      quotaProbeDeferredUntilMsByProfileId: loaded.quotaProbeDeferredUntilMsByProfileId,
+      lastSwitchReason: loaded.lastSwitchReason,
+      lastSwitchAt: loaded.lastSwitchAt,
+      switchReason: input.failure?.reason ?? 'usage_limit',
+      acceptLastKnownQuota: loaded.lastSwitchReason === 'manual' && loaded.activeProfileId !== input.observedProfileId,
+    });
+    // Selection can allow an unknown quota when choosing a replacement. Resuming
+    // a previously stopped turn needs the existing fresh, usable-quota proof.
+    const quotaRecovery = resolveCurrentProfileQuotaRecoveryProof({ selected, loaded });
+    const acceptsReplacement = loaded.activeProfileId !== input.observedProfileId
+      && (input.failure?.reason === 'usage_limit' || loaded.lastSwitchReason === 'manual');
+    if (selected.selected && !quotaRecovery && !acceptsReplacement) {
+      return complete({
+        status: 'quota_proof_unavailable', activeProfileId: loaded.activeProfileId, generation: loaded.generation,
+        retryAtMs: loaded.activeProfileId ? loaded.quotaProbeDeferredUntilMsByProfileId?.get(loaded.activeProfileId) : undefined,
+        diagnostics: buildSwitchDecisionDiagnostics({ decisionTrace: selected.decisionTrace }),
+      });
+    }
+    if (!loaded.activeProfileId || !selected.selected || (!quotaRecovery && !acceptsReplacement)) {
+      return complete({
+        status: 'no_eligible_member', generation: loaded.generation, groupExhausted: true,
+        activeProfileId: loaded.activeProfileId,
+        retryAtMs: resolveEarliestRetryAtMs(selected.excluded), excluded: selected.excluded,
+        diagnostics: buildSwitchDecisionDiagnostics({ decisionTrace: selected.decisionTrace }),
+      });
+    }
+    return complete({
+      status: 'observed_generation', activeProfileId: loaded.activeProfileId,
+      generation: loaded.generation, credentialRevision: loaded.credentialRevision ?? null,
+      // A reset may make the original failed member current again. Reuse the
+      // existing quota-proof continuation identity only for that same-account retry.
+      ...(loaded.activeProfileId === input.observedProfileId && quotaRecovery ? { quotaRecovery } : {}),
+    }, selected.decisionTrace);
+  }
+
   async switchAfterClassifiedFailure(input: Readonly<{
     sessionId?: string;
     serviceId: string;
@@ -825,6 +1046,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     planType?: string | null;
     switchesThisTurn?: number;
     sessionSwitchesThisHour?: number;
+    allowCurrentProfileRetry?: boolean;
   }>): Promise<ConnectedServiceAuthGroupSwitchResult> {
     return await this.runSwitchPipeline(input, 'classified_failure');
   }
@@ -857,7 +1079,8 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
     reason: string;
     fromProfileId?: string | null;
   }>): Promise<ObservedGenerationApplyResult> {
-    return await this.applyObservedGeneration(buildLeaseCompletion({
+    const startedAtMs = this.deps.nowMs();
+    const result = await this.applyObservedGeneration(buildLeaseCompletion({
       sessionId: input.sessionId,
       serviceId: input.serviceId,
       groupId: input.groupId,
@@ -873,6 +1096,17 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         credentialRevision: input.credentialRevision ?? null,
       },
     }));
+    this.logSwitchPipelineResult({
+      trigger: 'pre_turn', phase: 'observed_divergence', request: input,
+      // Recipient application has no authoritative source generation. Keep it unknown rather
+      // than presenting the already-committed target generation as the previous generation.
+      loaded: { activeProfileId: input.fromProfileId ?? null, generation: null },
+      resultStatus: result.status, toProfileId: result.activeProfileId, toGeneration: result.generation,
+      ...('mode' in result && result.mode ? { mode: result.mode } : {}),
+      success: result.status === 'observed_generation', startedAtMs,
+      decisionTrace: readSwitchResultDecisionTrace(result),
+    });
+    return result;
   }
 
   private async runSwitchPipeline(
@@ -890,12 +1124,16 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         loaded: preloadedPreTurnState,
       });
       if (!policyResult) {
-        preloadedPreTurnState = await this.probeQuotaSnapshotsBeforePreTurnSelection({
+        const probe = await this.probeQuotaSnapshotsBeforeSelection({
           trigger,
           request: input,
           loaded: preloadedPreTurnState,
           allowCurrentProfileRetry: canRetryObservedProfileDuringPreTurnSelection(input.reason),
         });
+        if (probe.status === 'waiting') return this.completePipelineResult({
+          trigger, phase: 'no_candidate', request: input, loaded: probe.state, result: probe.result, startedAtMs,
+        });
+        preloadedPreTurnState = probe.state;
         didProbePreTurnQuota = true;
       }
     }
@@ -940,19 +1178,11 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         });
       }
       if (!shouldApplyLeaseCompletion(observed)) {
-        this.maybeEmitSwitchPipelineResult({
-          trigger,
-          phase: 'lease_loser_non_apply',
-          request: input,
-          loaded: observed,
-          resultStatus: observed.result.status,
-          toProfileId: observed.activeProfileId,
-          toGeneration: observed.generation,
-          success: false,
-          startedAtMs,
-          decisionTrace: readSwitchResultDecisionTrace(observed.result),
-        });
-        return observed.result;
+        // A committed generation is shared group truth; a rejected decision is
+        // specific to its request's failure evidence, policy and session budget.
+        // Re-enter the same serialized owner with this request instead of
+        // inheriting another session's rejection.
+        return await this.runSwitchPipeline(input, trigger);
       }
       if (
         trigger === 'classified_failure'
@@ -965,6 +1195,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       const result = await this.applyObservedGeneration(buildSessionApplyFromLeaseCompletion({
         completion: observed,
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        reason: input.reason,
       }));
       this.maybeEmitSwitchPipelineResult({
         trigger,
@@ -993,6 +1224,8 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           loaded,
           reason: input.reason,
           limitCategory: input.limitCategory,
+          quotaScope: input.quotaScope,
+          providerLimitId: input.providerLimitId,
           observedProfileId: input.observedProfileId,
           retryAtMs: input.retryAtMs,
           retryAfterMs: input.retryAfterMs,
@@ -1019,22 +1252,34 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         let didProbeForSelection = false;
         if (observedProfileId && loadedActiveProfileId && loadedActiveProfileId !== observedProfileId) {
           selectionActiveProfileId = observedProfileId;
-          loaded = await this.probeQuotaSnapshotsBeforePreTurnSelection({
+          const probe = await this.probeQuotaSnapshotsBeforeSelection({
             trigger,
             request: input,
             loaded,
             activeProfileId: selectionActiveProfileId,
-            allowCurrentProfileRetry: false,
+            allowCurrentProfileRetry: input.allowCurrentProfileRetry === true,
           });
+          if (probe.status === 'waiting') return this.completePipelineResult({
+            trigger, phase: 'no_candidate', lease, request: input, loaded: probe.state, result: probe.result, startedAtMs,
+          });
+          loaded = probe.state;
           didProbeForSelection = true;
           const currentLoadedActiveProfileId = normalizeProfileId(loaded.activeProfileId);
           const observedGenerationSelection = selectConnectedServiceAuthGroupCandidate({
+            lastSwitchReason: loaded.lastSwitchReason,
+            lastSwitchAt: loaded.lastSwitchAt,
             nowMs: this.deps.nowMs(),
             quotaFreshnessMs: this.deps.quotaFreshnessMs,
             activeProfileId: selectionActiveProfileId,
             policy: loaded.policy,
             members: loaded.members,
             memberStatesByProfileId: loaded.memberStatesByProfileId,
+            switchReason: input.reason,
+            providerLimitId: input.providerLimitId,
+            requiredModelIds: loaded.requiredModelIds,
+            acceptLastKnownQuota: loaded.lastSwitchReason === 'manual',
+            allowCurrentProfileRetry: input.allowCurrentProfileRetry === true,
+            quotaProbeDeferredUntilMsByProfileId: loaded.quotaProbeDeferredUntilMsByProfileId,
           });
           if (
             currentLoadedActiveProfileId
@@ -1087,13 +1332,17 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           selectionActiveProfileId = currentLoadedActiveProfileId;
         }
         if (!didProbeForSelection) {
-          loaded = await this.probeQuotaSnapshotsBeforePreTurnSelection({
+          const probe = await this.probeQuotaSnapshotsBeforeSelection({
             trigger,
             request: input,
             loaded,
             activeProfileId: selectionActiveProfileId,
-            allowCurrentProfileRetry: false,
+            allowCurrentProfileRetry: input.allowCurrentProfileRetry === true,
           });
+          if (probe.status === 'waiting') return this.completePipelineResult({
+            trigger, phase: 'no_candidate', lease, request: input, loaded: probe.state, result: probe.result, startedAtMs,
+          });
+          loaded = probe.state;
         }
       }
 
@@ -1115,24 +1364,34 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
       if (trigger === 'pre_turn') {
         const allowCurrentProfileRetry = canRetryObservedProfileDuringPreTurnSelection(input.reason);
         if (!didProbePreTurnQuota) {
-          loaded = await this.probeQuotaSnapshotsBeforePreTurnSelection({
+          const probe = await this.probeQuotaSnapshotsBeforeSelection({
             trigger,
             request: input,
             loaded,
             allowCurrentProfileRetry,
           });
+          if (probe.status === 'waiting') return this.completePipelineResult({
+            trigger, phase: 'no_candidate', lease, request: input, loaded: probe.state, result: probe.result, startedAtMs,
+          });
+          loaded = probe.state;
         }
 
         const loadedActiveProfileId = normalizeProfileId(loaded.activeProfileId);
         if (observedProfileId && loadedActiveProfileId && observedProfileId !== loadedActiveProfileId) {
           const observedGenerationSelection = selectConnectedServiceAuthGroupCandidate({
+            lastSwitchReason: loaded.lastSwitchReason,
+            lastSwitchAt: loaded.lastSwitchAt,
             nowMs: this.deps.nowMs(),
             quotaFreshnessMs: this.deps.quotaFreshnessMs,
             activeProfileId: observedProfileId,
             policy: loaded.policy,
             members: loaded.members,
             memberStatesByProfileId: loaded.memberStatesByProfileId,
+            switchReason: input.reason,
+            providerLimitId: input.providerLimitId,
+            requiredModelIds: loaded.requiredModelIds,
             allowCurrentProfileRetry,
+            quotaProbeDeferredUntilMsByProfileId: loaded.quotaProbeDeferredUntilMsByProfileId,
           });
           if (isProfileEligibleForObservedGeneration({
             profileId: loadedActiveProfileId,
@@ -1180,6 +1439,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
               ...(applied.status === 'observed_generation' && applied.mode ? { mode: applied.mode } : {}),
               success: applied.status === 'observed_generation',
               startedAtMs,
+              decisionTrace: observedGenerationSelection.decisionTrace,
             });
             return applied;
           }
@@ -1212,19 +1472,46 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         state: loaded,
         activeProfileId: trigger === 'pre_turn' ? loaded.activeProfileId : selectionActiveProfileId,
         reason: input.reason,
-        ...(trigger === 'pre_turn' ? { allowCurrentProfileRetry: allowLoadedActiveProfileRetry } : {}),
+        ...(trigger === 'classified_failure' && input.providerLimitId !== undefined
+          ? { providerLimitId: input.providerLimitId }
+          : {}),
+        ...(trigger === 'pre_turn'
+          ? { allowCurrentProfileRetry: allowLoadedActiveProfileRetry }
+          : { allowCurrentProfileRetry: input.allowCurrentProfileRetry === true }),
       });
-      let resetAttempted = false;
       let quotaRecovery: Extract<ConnectedServiceAuthGroupSwitchResult, { status: 'observed_generation' }>['quotaRecovery'];
-      if (!selected.selected && loaded.policy.autoUseQuotaResetsWhenExhausted === true
+      if (
+        trigger === 'classified_failure'
+        && input.allowCurrentProfileRetry === true
+        && selected.selected?.profileId === loaded.activeProfileId
+      ) {
+        quotaRecovery = resolveCurrentProfileQuotaRecoveryProof({ selected, loaded });
+        if (!quotaRecovery) {
+          // The exception is evidence-gated: without a current positive quota snapshot, retain the
+          // normal classified-failure exclusion instead of retrying an unproven exhausted account.
+          selected = await this.selectPreparedCandidate({
+            state: loaded,
+            activeProfileId: selectionActiveProfileId,
+            reason: input.reason,
+            ...(input.providerLimitId === undefined ? {} : { providerLimitId: input.providerLimitId }),
+          });
+        }
+      }
+      // Banked free resets outrank paid credits, so a credits-only pick still tries them first.
+      if (!hasConnectedServiceAuthGroupIncludedQuotaSelection(selected) && loaded.policy.autoUseQuotaResetsWhenExhausted === true
         && (input.reason === 'usage_limit' || input.reason === 'same_provider_account_exhausted')
         && this.deps.consumeAvailableRecoveryCreditForProfile) {
         const unavailableProfileIds = new Set(selected.excluded.filter((entry) => entry.reason === 'credential_unavailable').map((entry) => entry.profileId));
         const resetCandidates = () => resolveConnectedServiceAuthGroupQuotaResetCandidates({
+          lastSwitchReason: loaded.lastSwitchReason,
+          lastSwitchAt: loaded.lastSwitchAt,
           nowMs: this.deps.nowMs(), quotaFreshnessMs: this.deps.quotaFreshnessMs,
           activeProfileId: loaded.activeProfileId, policy: loaded.policy,
           members: loaded.members, memberStatesByProfileId: loaded.memberStatesByProfileId,
+          providerLimitId: input.providerLimitId,
+          requiredModelIds: loaded.requiredModelIds,
           unavailableProfileIds,
+          quotaProbeDeferredUntilMsByProfileId: loaded.quotaProbeDeferredUntilMsByProfileId,
         });
         const reconsider = async (receipt?: ConnectedServiceQuotaRecoveryCreditConsumeReceiptV1) => {
           loaded = await this.deps.loadState({ serviceId: input.serviceId, groupId: input.groupId, trigger });
@@ -1237,22 +1524,24 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           }
           selected = await this.selectPreparedCandidate({
             state: loaded, activeProfileId: loaded.activeProfileId, reason: input.reason, allowCurrentProfileRetry: true,
+            ...(input.providerLimitId === undefined ? {} : { providerLimitId: input.providerLimitId }),
           });
           for (const excluded of selected.excluded) {
             if (excluded.reason === 'credential_unavailable') unavailableProfileIds.add(excluded.profileId);
           }
-          resetAttempted = true;
           const chosen = selected.selected;
-          const evidence = selected.decisionTrace.candidates.find((entry) => entry.profileId === chosen?.profileId)?.quotaEvidence;
-          const snapshot = chosen ? loaded.memberStatesByProfileId.get(chosen.profileId)?.quotaSnapshot : null;
-          if (chosen?.profileId === loaded.activeProfileId && snapshot && evidence?.status === 'fresh'
-            && chosen.leastLimitedScore !== null && chosen.leastLimitedScore > 0 && receipt?.status !== 'unknown_after_timeout') {
-            quotaRecovery = {
-              ...(receipt ? { receipt } : {}),
-              quotaSnapshot: { capturedAtMs: snapshot.capturedAtMs, effectiveRemainingPercent: snapshot.effectiveRemainingPercent },
-            };
-          } else if (chosen?.profileId === loaded.activeProfileId) {
-            selected = await this.selectPreparedCandidate({ state: loaded, activeProfileId: loaded.activeProfileId, reason: input.reason });
+          quotaRecovery = resolveCurrentProfileQuotaRecoveryProof({
+            selected,
+            loaded,
+            ...(receipt ? { receipt } : {}),
+          });
+          if (chosen?.profileId === loaded.activeProfileId && !quotaRecovery) {
+            selected = await this.selectPreparedCandidate({
+              state: loaded,
+              activeProfileId: loaded.activeProfileId,
+              reason: input.reason,
+              ...(input.providerLimitId === undefined ? {} : { providerLimitId: input.providerLimitId }),
+            });
           }
           return null;
         };
@@ -1264,20 +1553,30 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           if (prepared?.status === 'ineligible') {
             unavailableProfileIds.add(candidate.profileId);
             selected = selectConnectedServiceAuthGroupCandidate({
+              lastSwitchReason: loaded.lastSwitchReason,
+              lastSwitchAt: loaded.lastSwitchAt,
               nowMs: this.deps.nowMs(), quotaFreshnessMs: this.deps.quotaFreshnessMs,
               activeProfileId: loaded.activeProfileId, allowCurrentProfileRetry: true,
               policy: loaded.policy, members: loaded.members, memberStatesByProfileId: loaded.memberStatesByProfileId,
+              providerLimitId: input.providerLimitId,
+              requiredModelIds: loaded.requiredModelIds,
               unavailableProfileIds,
+              quotaProbeDeferredUntilMsByProfileId: loaded.quotaProbeDeferredUntilMsByProfileId,
             });
             break;
           }
           const beforeResetPolicyResult = await reconsider();
           if (beforeResetPolicyResult) return beforeResetPolicyResult;
-          if (selected.selected || loaded.policy.autoUseQuotaResetsWhenExhausted !== true) break;
-          if (!resetCandidates().some((member) => member.profileId === candidate.profileId)) break;
+          if (hasConnectedServiceAuthGroupIncludedQuotaSelection(selected) || loaded.policy.autoUseQuotaResetsWhenExhausted !== true) break;
+          const currentResetCandidate = resetCandidates().find((member) => member.profileId === candidate.profileId);
+          if (!currentResetCandidate) break;
           const reset = await this.deps.consumeAvailableRecoveryCreditForProfile({
             serviceId: input.serviceId, profileId: candidate.profileId,
-            automaticResetContext: { groupId: input.groupId, ...(input.sessionId ? { sessionId: input.sessionId } : {}) },
+            automaticResetContext: {
+              groupId: input.groupId,
+              ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+              providerLimitIds: input.providerLimitId?.trim() ? [input.providerLimitId.trim()] : currentResetCandidate.providerLimitIds,
+            },
           });
           logger.info('[ConnectedServiceAuthGroupSwitch] quota reset result', {
             serviceId: input.serviceId, groupId: input.groupId, profileId: candidate.profileId,
@@ -1287,7 +1586,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           // receipts only permit normal selection after the quota owner publishes fresh evidence.
           const afterResetPolicyResult = await reconsider(reset.receipt);
           if (afterResetPolicyResult) return afterResetPolicyResult;
-          if (!selected.selected && ((!reset.ok && reset.errorCode === 'connected_service_quota_recovery_credit_not_available')
+          if (!hasConnectedServiceAuthGroupIncludedQuotaSelection(selected) && ((!reset.ok && reset.errorCode === 'connected_service_quota_recovery_credit_not_available')
             || reset.receipt?.status === 'not_available')) continue;
           break;
         }
@@ -1325,7 +1624,10 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
 
       let selectedProfileId = selected.selected.profileId;
       let selectedDecisionTrace = selected.decisionTrace;
-      if (selectedProfileId === loaded.activeProfileId && (resetAttempted || (trigger === 'pre_turn' && allowLoadedActiveProfileRetry))) {
+      if (
+        selectedProfileId === loaded.activeProfileId
+        && (quotaRecovery || (trigger === 'pre_turn' && allowLoadedActiveProfileRetry))
+      ) {
         const result: ConnectedServiceAuthGroupSwitchResult = {
           status: 'observed_generation',
           activeProfileId: loaded.activeProfileId,
@@ -1334,7 +1636,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           ...(quotaRecovery ? { quotaRecovery } : {}),
           diagnostics: buildSwitchDecisionDiagnostics({ decisionTrace: selectedDecisionTrace }),
         };
-        if (resetAttempted) {
+        if (quotaRecovery) {
           const completion = buildLeaseCompletion({
             ...(input.sessionId ? { sessionId: input.sessionId } : {}),
             serviceId: input.serviceId, groupId: input.groupId,
@@ -1434,6 +1736,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
             groupId: input.groupId,
             loaded: commitLoaded,
             reason: input.reason,
+            providerLimitId: input.providerLimitId,
             ...(trigger === 'classified_failure' ? { observedProfileId: input.observedProfileId } : {}),
             trigger,
             lease,
@@ -1460,6 +1763,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
               state: commitLoaded,
               activeProfileId: commitSelectionActiveProfileId,
               reason: input.reason,
+              providerLimitId: input.providerLimitId,
             });
             if (!retrySelected.selected) {
               const result: ConnectedServiceAuthGroupSwitchResult = retrySelected.reason === 'manual_strategy'
@@ -1641,14 +1945,11 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
         }
         const observedAfterApply = await this.loadStateAfterApply({ ...input, trigger });
         const adoptedProfileId = committed.activeProfileId ?? selectedProfileId;
-      // The server generation is the group-selection CAS epoch. Credential refresh can advance the
-      // exact application epoch without changing that number, so revision is the second fence.
-      // A lower generation remains a lagging/non-authoritative adapter observation.
-        const revisionWasSuperseded = observedAfterApply.generation === committed.generation
-          && committed.credentialRevision != null
-          && observedAfterApply.credentialRevision != null
-          && observedAfterApply.credentialRevision !== committed.credentialRevision;
-        if (observedAfterApply.generation > committed.generation || revisionWasSuperseded) {
+        // A successful application follows the selected account through token refreshes.
+        // Lower generations remain lagging adapter observations, not newer selection truth.
+        if (observedAfterApply.generation >= committed.generation && !isSameConnectedServiceAccountTarget({
+          ...committed, profileId: adoptedProfileId,
+        }, { ...observedAfterApply, profileId: observedAfterApply.activeProfileId })) {
         const applyFields = switchResultApplyFields(applyResult);
         this.maybeEmitSwitchPipelineResult({
           trigger,
@@ -1697,7 +1998,7 @@ export class ConnectedServiceAuthGroupSwitchCoordinator {
           status: 'switched',
           activeProfileId: committed.activeProfileId ?? selectedProfileId,
           generation: committed.generation,
-          credentialRevision: committed.credentialRevision ?? null,
+          credentialRevision: observedAfterApply.credentialRevision ?? committed.credentialRevision ?? null,
           ...applyFields,
           diagnostics: mergeSwitchDecisionDiagnostics({
             diagnostics: applyFields.diagnostics,

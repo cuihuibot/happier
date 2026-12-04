@@ -1,24 +1,34 @@
 import * as React from 'react';
 import { Pressable, View } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
-import { readSessionAgentTransitionDividerV1 } from '@happier-dev/protocol';
+import {
+    isConnectedServiceRuntimeAuthRecoveryCancellation,
+    readSessionAgentTransitionDividerV1,
+    readSessionEventOpenUrlActionV1,
+    SESSION_OPEN_URL_ACTION_LABEL_KEYS,
+    type SessionOpenUrlActionV1,
+} from '@happier-dev/protocol';
 import { ActivitySpinner, iconMatchedSpinnerSize } from '@/components/ui/feedback/ActivitySpinner';
 import { AgentTransitionDividerRow } from '@/components/sessions/transcript/agentTransition/AgentTransitionDividerRow';
 
 import { Text } from '@/components/ui/text/Text';
 import type { AgentEvent } from '@/sync/typesRaw';
 import { t } from '@/text';
-import { resolveConnectedServiceUxDiagnosticPresentation } from '@/components/sessions/connectedServices/diagnostics/connectedServiceUxDiagnostics';
+import { resolveConnectedServiceUxDiagnosticPresentation, resolveSessionConnectedServiceAuthSwitchErrorMessageKey } from '@/components/sessions/connectedServices/diagnostics/connectedServiceUxDiagnostics';
+import { getStorage } from '@/sync/domains/state/storage';
 import { useSettings } from '@/sync/store/hooks';
 import { buildConnectedServiceAccountSwitchMessage } from './connectedServiceAccountSwitchMessage';
 import {
     isTerminalComposerDraftBlockedEvent,
     readTerminalComposerDraftBlockedStateAtMs,
 } from '@/components/sessions/terminalComposer/terminalComposerDraftBlockedEvent';
-import { useTerminalComposerClearAction } from '@/components/sessions/terminalComposer/useTerminalComposerClearAction';
+import { canClearLiveTerminalComposerDraft, useTerminalComposerClearAction } from '@/components/sessions/terminalComposer/useTerminalComposerClearAction';
 import { getCachedIntlDateTimeFormat } from '@/utils/datetime/cachedIntlFormatters';
 import type { TranscriptEventEmphasis } from './transcriptEventEmphasis';
 import { Icon, type IconName } from '@/components/ui/icons/Icon';
+import { MarkdownSpansView } from '@/components/markdown/MarkdownSpansView';
+import { splitPlainTextWithAutoLinks } from '@/components/markdown/parseMarkdownSpans';
+import { openExternalUrl } from '@/utils/url/openExternalUrl';
 
 const EVENT_ICON_SIZE = 18;
 // Derived, not chosen: the spinner replaces the glyph in the same slot, so it must paint the same
@@ -66,7 +76,7 @@ function formatConnectedServiceSwitchAttemptFailureText(event: Extract<AgentEven
     const diagnosticPresentation = resolveConnectedServiceUxDiagnosticPresentation(event.diagnostic);
     const text = diagnosticPresentation
         ? t(diagnosticPresentation.statusKey)
-        : t('connectedServices.authSwitch.switchFailed');
+        : t(resolveSessionConnectedServiceAuthSwitchErrorMessageKey(event.errorCode));
     if (diagnosticPresentation) return text;
     return typeof event.errorCode === 'string' && event.errorCode.trim().length > 0
         ? `${text} (${event.errorCode.trim()})`
@@ -123,7 +133,9 @@ function formatRuntimeAuthRecoveryText(event: Extract<AgentEvent, { type: 'conne
         case 'recovered':
             return t('message.connectedServiceRuntimeAuthRecoveryRecovered');
         case 'cancelled':
-            return t('message.connectedServiceRuntimeAuthRecoveryCancelled');
+            return isConnectedServiceRuntimeAuthRecoveryCancellation(event.reason)
+                ? t('message.connectedServiceRuntimeAuthRecoveryCancelled')
+                : t('message.connectedServiceRuntimeAuthRecoveryStopped');
     }
 }
 
@@ -242,6 +254,8 @@ const TerminalComposerClearActionButton = React.memo(function TerminalComposerCl
 }) {
     const { theme } = useUnistyles();
     const terminalComposerClear = useTerminalComposerClearAction(props.sessionId);
+    const canClear = getStorage()((state) => canClearLiveTerminalComposerDraft(state.sessions[props.sessionId]));
+    if (!canClear) return null;
 
     return (
         <Pressable
@@ -283,6 +297,40 @@ const TerminalComposerClearActionButton = React.memo(function TerminalComposerCl
     );
 });
 
+/** A notice names its link in prose for readers without the action; the action replaces it here. */
+function stripTrailingActionUrl(message: string, url: string): string {
+    const trimmed = message.trimEnd();
+    if (!trimmed.endsWith(url)) return message;
+    return trimmed.slice(0, -url.length).replace(/[\s:]+$/u, '');
+}
+
+/** Event rows have no in-app link destinations, so every link opens externally. */
+const openEventLinkExternally = () => false;
+
+const OpenUrlActionButton = React.memo(function OpenUrlActionButton(props: { action: SessionOpenUrlActionV1 }) {
+    const { theme } = useUnistyles();
+    const verifiesAccount = props.action.labelKey === SESSION_OPEN_URL_ACTION_LABEL_KEYS.verifyAccount;
+    const label = verifiesAccount ? t('message.eventActionVerifyAccount') : t('message.eventActionOpenLink');
+    return (
+        <Pressable
+            testID="transcriptEvent.openUrlAction"
+            accessibilityRole="link"
+            accessibilityLabel={label}
+            onPress={() => { void openExternalUrl(props.action.url); }}
+            style={({ pressed }) => ([
+                styles.action,
+                {
+                    borderColor: theme.colors.border.default,
+                    backgroundColor: pressed ? theme.colors.surface.pressedOverlay : theme.colors.surface.base,
+                },
+            ])}
+        >
+            <Icon name={verifiesAccount ? 'shield-check' : 'link'} size={EVENT_INLINE_ACTION_ICON_SIZE} color={theme.colors.text.secondary} />
+            <Text style={[styles.actionText, { color: theme.colors.text.secondary }]}>{label}</Text>
+        </Pressable>
+    );
+});
+
 export const TranscriptEventRow = React.memo(function TranscriptEventRow(props: {
     event: AgentEvent;
     localId?: string | null;
@@ -315,13 +363,15 @@ export const TranscriptEventRow = React.memo(function TranscriptEventRow(props: 
     let detailText: string | undefined;
     let isLoading = false;
     let testID: string | undefined;
+    let openUrlAction: SessionOpenUrlActionV1 | null = null;
 
     if (props.event.type === 'switch') {
         iconName = 'arrows-left-right';
         text = t('message.switchedToMode', { mode: props.event.mode });
     } else if (props.event.type === 'message') {
         iconName = 'info';
-        text = props.event.message;
+        openUrlAction = readSessionEventOpenUrlActionV1(props.event);
+        text = openUrlAction ? stripTrailingActionUrl(props.event.message, openUrlAction.url) : props.event.message;
     } else if (props.event.type === 'terminal-composer-draft-blocked') {
         testID = 'transcript-event-terminal-composer-draft-blocked';
         iconName = 'pause-circle';
@@ -436,6 +486,9 @@ export const TranscriptEventRow = React.memo(function TranscriptEventRow(props: 
         text = t('message.providerStateSharingDegraded');
     }
 
+    const autoLinkSpans = splitPlainTextWithAutoLinks(text);
+    const textSpans = autoLinkSpans.some((span) => span.url) ? autoLinkSpans : null;
+
     const content = (
         <>
             <View style={styles.row}>
@@ -448,13 +501,16 @@ export const TranscriptEventRow = React.memo(function TranscriptEventRow(props: 
                 </View>
                 <View style={styles.textColumn} testID={testID ? `${testID}-body` : undefined}>
                     <Text selectable style={[styles.text, deemphasized ? styles.deemphasizedText : null]}>
-                        {text}
+                        {textSpans ? (
+                            <MarkdownSpansView spans={textSpans} onLinkPress={openEventLinkExternally} />
+                        ) : text}
                     </Text>
                     {detailText ? (
                         <Text selectable style={styles.detailText} testID={testID ? `${testID}-detail` : undefined}>
                             {detailText}
                         </Text>
                     ) : null}
+                    {openUrlAction ? <OpenUrlActionButton action={openUrlAction} /> : null}
                     {props.sessionId && isTerminalComposerDraftBlocked ? (
                         <TerminalComposerClearActionButton
                             sessionId={props.sessionId}

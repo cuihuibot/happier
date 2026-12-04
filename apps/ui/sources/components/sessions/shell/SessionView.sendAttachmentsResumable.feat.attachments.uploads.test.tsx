@@ -1,6 +1,8 @@
 import * as React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SessionAgentTransitionResultV1 } from '@happier-dev/protocol';
+import type { SessionComposerSendResolution } from '@/sync/domains/input/slashCommands/resolveSessionComposerSend';
 import { findTestInstanceByTypeWithProps, invokeTestInstanceHandler, renderScreen } from '@/dev/testkit';
 import { installSessionShellCommonModuleMocks } from './sessionShellTestHelpers';
 import { clearSessionAttachmentDrafts } from '@/components/sessions/attachments/sessionAttachmentDraftStore';
@@ -57,13 +59,11 @@ const clearArmedContinuationSubmissionSpy = vi.hoisted(() => vi.fn(() => true));
 const recordArmedContinuationSubmissionSpy = vi.hoisted(() => vi.fn());
 const useFeatureEnabledSpy = vi.hoisted(() => vi.fn());
 const useFeatureDecisionSpy = vi.hoisted(() => vi.fn());
-const runSessionAgentTransitionSpy = vi.hoisted(() => vi.fn(async (..._args: any[]) => ({
+const runSessionAgentTransitionSpy = vi.hoisted(() => vi.fn(async (..._args: any[]): Promise<SessionAgentTransitionResultV1> => ({
     type: 'accepted' as const,
     localId: 'agent-transition:armed-local-id',
 })));
-const chooseSubmitModeState = vi.hoisted(() => ({
-    mode: 'agent_queue',
-}));
+const permissionApplyTimingState = vi.hoisted(() => ({ value: 'immediate' as 'immediate' | 'next_prompt' }));
 const reviewCommentDraftsState = vi.hoisted(() => ({
     current: [] as any[],
 }));
@@ -86,9 +86,16 @@ const draftHookState = vi.hoisted(() => ({
 }));
 const chatListPropsSpy = vi.hoisted(() => vi.fn());
 
+function readLatestChatListPropsWithPendingEdit() {
+    return [...chatListPropsSpy.mock.calls]
+        .reverse()
+        .map((call) => call[0])
+        .find((props) => typeof props?.onEditPendingMessage === 'function');
+}
+
 const pendingFireAndForget: Promise<unknown>[] = [];
 
-const resolveSessionComposerSendMock = vi.fn((..._args: any[]) => ({ kind: 'send', text: 'hello' }));
+const resolveSessionComposerSendMock = vi.fn((..._args: any[]): SessionComposerSendResolution => ({ kind: 'send', text: 'hello' }));
 
 vi.mock('react-native-reanimated', async () => {
     const { createReanimatedModuleMock } = await import('@/dev/testkit/mocks/reanimated');
@@ -178,8 +185,9 @@ vi.mock('@/utils/platform/responsive', () => ({
     useIsTablet: () => false,
 }));
 vi.mock('@/hooks/session/useDraft', () => ({
-    useDraft: (_sessionId: string, value: string, onChange: (next: string) => void) => {
-        draftHookState.valuesBySessionId.set(_sessionId, value);
+    useDraft: (_sessionId: string, textStore: { getPrompt: () => string; setPrompt: (next: string) => void }) => {
+        const onChange = textStore.setPrompt;
+        draftHookState.valuesBySessionId.set(_sessionId, textStore.getPrompt());
         const address = { kind: 'session' as const, sessionId: _sessionId };
         const draftSnapshot = React.useSyncExternalStore(
             (listener) => subscribeSessionDraft(TEST_SERVER_ACCOUNT_SCOPE, address, listener),
@@ -263,7 +271,8 @@ vi.mock('@/hooks/session/useDraft', () => ({
                 onChange(remainingText);
                 return true;
             },
-            draftSnapshot,
+            draftConflict: draftSnapshot?.conflict ?? null,
+            draftStatus: draftSnapshot?.status ?? null,
             draftScope: TEST_SERVER_ACCOUNT_SCOPE,
         };
     },
@@ -290,6 +299,12 @@ vi.mock('@/sync/domains/server/serverRuntime', () => ({
     getActiveServerSnapshot: () => ({ serverId: 'server-1' }),
     subscribeActiveServer: () => () => {},
 }));
+// Machine RPC is the network boundary; capability parsing remains real.
+vi.mock('@/sync/runtime/orchestration/serverScopedRpc/serverScopedMachineRpc', () => ({
+    machineRpcWithServerScope: async () => ({ protocolVersion: 1, results: {
+        'tool.sessionAgentTransition': { ok: true, checkedAt: 1, data: { supportsInputPermissionIntent: true } },
+    } }),
+}));
 vi.mock('@/voice/session/voiceSession', () => ({
     useVoiceSessionSnapshot: () => ({ status: 'disconnected' }),
     voiceSessionManager: {},
@@ -298,14 +313,18 @@ vi.mock('@/voice/session/voiceSession', () => ({
 const sendMessageSpy = vi.fn(async (..._args: any[]) => {});
 const enqueuePendingMessageSpy = vi.fn(async (..._args: any[]) => ({ localId: 'pending-local-id' }));
 const updatePendingMessageSpy = vi.fn(async (..._args: any[]) => {});
+const machineEncryptionState = { available: false };
 
 const ensureSessionVisibleSpy = vi.hoisted(() => vi.fn(async (..._args: any[]) => ({ kind: 'available' })));
 const refreshSessionMessagesSpy = vi.hoisted(() => vi.fn(async (..._args: any[]) => {}));
-vi.mock('@/sync/sync', () => ({
+vi.mock('@/sync/sync', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/sync/sync')>();
+    return {
     sync: {
         markSessionViewed: async () => {},
         fetchPendingMessages: async () => {},
         publishSessionPermissionModeToMetadata: async () => {},
+        publishNextPromptPermissionModeAfterAdmission: actual.sync.publishNextPromptPermissionModeAfterAdmission.bind(actual.sync),
         publishSessionAcpSessionModeOverrideToMetadata: async () => {},
         publishSessionAcpConfigOptionOverrideToMetadata: async () => {},
         publishSessionModelOverrideToMetadata: async () => {},
@@ -323,12 +342,14 @@ vi.mock('@/sync/sync', () => ({
         updatePendingMessage: (...args: any[]) => updatePendingMessageSpy(...args),
         submitMessage: async () => {},
         encryption: {
-            getMachineEncryption: () => null,
+            getMachineEncryption: () => machineEncryptionState.available ? {} : null,
         },
     },
-}));
+    };
+});
 
 const resumeSessionSpy = vi.fn(async (..._args: any[]) => ({ type: 'success' }));
+const ensureSessionRuntimeForPendingInputSpy = vi.fn(async (..._args: any[]) => ({ type: 'success' }));
 const uploadSpy = vi.fn(async (..._args: any[]) => ({ success: true, path: 'p1', sizeBytes: 1, sha256: 'h1' }));
 
 vi.mock('@/sync/ops', async (importOriginal) => {
@@ -337,6 +358,7 @@ vi.mock('@/sync/ops', async (importOriginal) => {
         ...actual,
         sessionAbort: vi.fn(),
         resumeSession: (...args: any[]) => resumeSessionSpy(...args),
+        ensureSessionRuntimeForPendingInput: (...args: any[]) => ensureSessionRuntimeForPendingInputSpy(...args),
         sessionAttachmentsUploadFile: (...args: any[]) => uploadSpy(...args),
         machineCapabilitiesInvoke: vi.fn(async () => ({ type: 'success' })),
     };
@@ -474,9 +496,15 @@ installSessionShellCommonModuleMocks({
     storage: async () => {
         const { createStorageModuleStub, createStorageStoreStub } = await import('@/dev/testkit/mocks/storage');
         const { settingsDefaults } = await import('@/sync/domains/settings/settings');
-        return createStorageModuleStub({
+        const module = createStorageModuleStub({
             storage: createStorageStoreStub(() => ({
+                    profileScope: TEST_SERVER_ACCOUNT_SCOPE,
                     sessions: { s1: sessionState.session },
+                    getActiveSessions: () => sessionState.session.active ? [sessionState.session] : [],
+                    applySessions: (sessions) => {
+                        const next = sessions.find((session) => session.id === 's1');
+                        if (next) Object.assign(sessionState.session, next);
+                    },
                     sessionPending: sessionPendingStoreState.current,
                     sessionMessages: {},
                     machines: {
@@ -503,6 +531,7 @@ installSessionShellCommonModuleMocks({
                     settings: {
                         ...settingsDefaults,
                         sessionMessageSendMode: 'agent_queue',
+                        sessionPermissionModeApplyTiming: permissionApplyTimingState.value,
                     },
                     deleteWorkspaceReviewCommentDraft: deleteWorkspaceReviewCommentDraftSpy,
             })),
@@ -557,37 +586,15 @@ installSessionShellCommonModuleMocks({
             useLocalSettingMutable: () => [null, vi.fn()],
             useSettingMutable: () => [null, vi.fn()],
         });
+        const { registerStorageStateReader } = await import('@/sync/domains/state/storageStateReaderBridge');
+        registerStorageStateReader(() => module.storage.getState());
+        return module;
     },
 });
 
 vi.mock('@/hooks/server/useAutomationsSupport', () => ({
     useAutomationsSupport: () => ({ enabled: false }),
 }));
-
-vi.mock('@/utils/system/versionUtils', () => ({
-    isVersionSupported: () => true,
-    MINIMUM_CLI_VERSION: '0.0.0',
-}));
-
-vi.mock('@/agents/catalog/catalog', async (importOriginal) => {
-    const actual = await importOriginal<any>();
-    return {
-        ...actual,
-        getAgentCore: () => ({
-            model: { defaultMode: 'default' },
-            cli: { spawnAgent: 'codex' },
-            localControl: { supported: true },
-            resume: {
-                vendorResumeIdField: 'codexSessionId',
-                supportsVendorResume: true,
-                experimental: true,
-            },
-            uiConnectedService: { serviceId: null, label: 'Provider', connectRoute: null },
-        }),
-        resolveAgentIdFromFlavor: () => 'codex',
-        DEFAULT_AGENT_ID: 'codex',
-    };
-});
 
 vi.mock('@/agents/hooks/useResumeCapabilityOptions', () => ({
     useResumeCapabilityOptions: () => ({ resumeCapabilityOptions: { accountSettings: { codexBackendMode: 'acp' } } }),
@@ -638,32 +645,9 @@ vi.mock('@/sync/domains/input/slashCommands/resolveSessionComposerSend', () => (
 vi.mock('@/sync/domains/input/slashCommands/executeSessionComposerResolution', () => ({
     executeSessionComposerResolution: vi.fn(),
 }));
-vi.mock('@/sync/domains/session/control/submitMode', () => ({
-    decideSessionMessageDelivery: () => ({
-        mode: chooseSubmitModeState.mode,
-        intent: 'default',
-        reason: 'test_decision',
-        pendingSupportState: chooseSubmitModeState.mode === 'agent_queue' ? 'unsupported' : 'supported',
-        requestedAction: {
-            v: 1,
-            kind: chooseSubmitModeState.mode === 'interrupt' ? 'steer_now' : 'send_now',
-        },
-        ...(chooseSubmitModeState.mode === 'agent_queue'
-            ? { directBypassReason: 'selected_direct' }
-            : chooseSubmitModeState.mode === 'interrupt'
-                ? { directBypassReason: 'interrupt' }
-                : {}),
-    }),
-    chooseSubmitMode: () => chooseSubmitModeState.mode,
-    chooseForceImmediateSubmitMode: () => chooseSubmitModeState.mode,
-    canDirectSubmitUserMessageNow: () => true,
-    getPendingQueueSubmitSupportState: () => chooseSubmitModeState.mode === 'agent_queue' ? 'unsupported' : 'supported',
-    isPendingQueueSubmitKnownUnsupported: () => chooseSubmitModeState.mode === 'agent_queue',
-}));
-vi.mock('@/sync/domains/session/control/localControlSwitch', () => ({
+vi.mock('@/sync/domains/session/control/localControlSwitch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/sync/domains/session/control/localControlSwitch')>()),
     shouldRenderChatTimelineForSession: () => true,
-    shouldRequestRemoteControl: () => false,
-    shouldRequestRemoteControlAfterPendingEnqueue: () => false,
 }));
 vi.mock('@/sync/domains/sessionControl/sessionModeControl', () => ({
     supportsSessionModeOverrides: () => false,
@@ -678,18 +662,23 @@ vi.mock('@/sync/domains/automations/automationSessionLink', () => ({
 const { AppPaneProvider } = await import('@/components/appShell/panes/AppPaneProvider');
 const { getInactiveSessionUiState } = await import('@/components/sessions/model/inactiveSessionUi');
 const { SessionView } = await import('./SessionView');
+const { buildStructuredInputMetaOverrides } = await import('../agentInput/structuredInputMentions');
 
 describe('SessionView (attachments.uploads resumable send)', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
         sessionState.session.active = true;
         sessionState.session.presence = 'online';
         sessionMachineTargetState.available = false;
+        machineEncryptionState.available = false;
         // Most cases exercise the legacy direct-send compatibility path: an
         // agent queue whose runtime is known not to support durable pending input.
         // Pending delivery has explicit cases below.
-        chooseSubmitModeState.mode = 'agent_queue';
+        sessionState.session.metadata.version = '0.0.1';
+        sessionState.session.pendingVersion = 2;
+        permissionApplyTimingState.value = 'immediate';
         enqueuePendingMessageSpy.mockClear();
         updatePendingMessageSpy.mockClear();
+        ensureSessionRuntimeForPendingInputSpy.mockClear();
         chatListPropsSpy.mockClear();
         sessionPendingMessagesState.current = [];
         sessionPendingMessagesState.listeners.clear();
@@ -707,7 +696,10 @@ describe('SessionView (attachments.uploads resumable send)', () => {
         sessionTranscriptIdsState.current = [];
         draftHookState.valuesBySessionId.clear();
         clearSessionAttachmentDrafts('s1');
-        void deleteSessionDraft({ scope: TEST_SERVER_ACCOUNT_SCOPE, address: TEST_SESSION_DRAFT_ADDRESS });
+        const { storage } = await import('@/sync/domains/state/storage');
+        const { registerStorageStateReader } = await import('@/sync/domains/state/storageStateReaderBridge');
+        registerStorageStateReader(() => storage.getState());
+        await deleteSessionDraft({ scope: TEST_SERVER_ACCOUNT_SCOPE, address: TEST_SESSION_DRAFT_ADDRESS });
     });
 
     it('restores unsent attachment drafts when the session input remounts', async () => {
@@ -886,9 +878,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             expect(renderedTree).toBeDefined();
             if (!renderedTree) throw new Error('SessionView test renderer did not mount');
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -943,9 +933,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 invokeTestInstanceHandler(agentInput, 'onChangeText', 'unrelated draft', 'AgentInput');
             });
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -972,7 +960,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 await pendingFireAndForget[0];
             });
 
-            expect(updatePendingMessageSpy).toHaveBeenCalledWith('s1', 'p1', 'edited queued message');
+            expect(updatePendingMessageSpy).toHaveBeenCalledWith('s1', 'p1', 'edited queued message', {});
             expect(sendMessageSpy).not.toHaveBeenCalled();
             expect(enqueuePendingMessageSpy).not.toHaveBeenCalled();
 
@@ -982,6 +970,59 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             act(() => {
                 tree?.unmount();
             });
+            pendingFireAndForget.length = 0;
+        }
+    });
+
+    it.each(['save', 'cancel'] as const)('hydrates queued session bindings and restores the prior draft after %s', async (action) => {
+        const originalMention = { kind: 'session' as const, sessionId: 'draft-session', tokenText: '@draft' };
+        const queuedMention = { kind: 'session' as const, sessionId: 'queued-session', tokenText: '@queued', label: 'Queued' };
+        const nextReference = { kind: 'happier.session', ref: 'session:new-session', token: '@new' };
+        sessionPendingMessagesState.current = [{
+            id: 'p1', localId: 'p1', text: 'ask @queued', createdAt: 0, updatedAt: 0,
+            rawRecord: { role: 'user', content: { type: 'text', text: 'ask @queued' }, meta: {
+                happierStructuredInputV1: { v: 1, mentions: [{ kind: 'happier.session', ref: 'session:queued-session', token: '@queued', label: 'Queued' }] },
+            } },
+        }];
+        sessionTranscriptIdsState.current = ['m1'];
+        let tree: renderer.ReactTestRenderer | undefined;
+        try {
+            tree = (await renderScreen(<AppPaneProvider><SessionView id="s1" /></AppPaneProvider>)).tree;
+            const renderedTree = tree;
+            if (!renderedTree) throw new Error('SessionView test renderer did not mount');
+            let agentInput = findTestInstanceByTypeWithProps(renderedTree, 'AgentInput' as any, {}) as any;
+            await act(async () => {
+                invokeTestInstanceHandler(agentInput, 'onChangeText', 'prior @draft', 'AgentInput');
+                existingSessionDraftSemanticValues.write(TEST_SERVER_ACCOUNT_SCOPE, 's1', 'structuredInput.mentions', [originalMention]);
+            });
+            await act(async () => {
+                await readLatestChatListPropsWithPendingEdit().onEditPendingMessage({
+                    id: 'p1', text: 'ask @queued', message: sessionPendingMessagesState.current[0],
+                });
+            });
+            expect(existingSessionDraftSemanticValues.read(TEST_SERVER_ACCOUNT_SCOPE, 's1', 'structuredInput.mentions')).toEqual([queuedMention]);
+            agentInput = findTestInstanceByTypeWithProps(renderedTree, 'AgentInput' as any, {}) as any;
+            if (action === 'save') {
+                await act(async () => { invokeTestInstanceHandler(agentInput, 'onChangeText', 'ask @new', 'AgentInput'); });
+                agentInput = findTestInstanceByTypeWithProps(renderedTree, 'AgentInput' as any, {}) as any;
+                pendingFireAndForget.length = 0;
+                await act(async () => {
+                    invokeTestInstanceHandler(agentInput, 'onSend', {
+                        structuredInputMetaOverrides: { happierStructuredInputV1: { v: 1, mentions: [nextReference] } },
+                    }, 'AgentInput');
+                });
+                await act(async () => { await Promise.all(pendingFireAndForget); });
+                expect(updatePendingMessageSpy).toHaveBeenCalledWith('s1', 'p1', 'ask @new', {
+                    happierStructuredInputV1: { v: 1, mentions: [nextReference] },
+                });
+            } else {
+                await act(async () => { agentInput.props.statusBadges.find((badge: { key: string }) => badge.key === 'pending-message-edit').onPress(); });
+            }
+            agentInput = findTestInstanceByTypeWithProps(renderedTree, 'AgentInput' as any, {}) as any;
+            expect(agentInput.props.value).toBe('prior @draft');
+            expect(existingSessionDraftSemanticValues.read(TEST_SERVER_ACCOUNT_SCOPE, 's1', 'structuredInput.mentions')).toEqual([originalMention]);
+        } finally {
+            act(() => { tree?.unmount(); });
             pendingFireAndForget.length = 0;
         }
     });
@@ -1014,9 +1055,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 invokeTestInstanceHandler(agentInput, 'onChangeText', 'draft before edit', 'AgentInput');
             });
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -1088,9 +1127,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 expect.objectContaining({ label: 'draft-note.txt', status: 'pending' }),
             ]);
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -1141,6 +1178,11 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             'routing.executionRunDelivery',
             'interrupt',
         );
+        expect(existingSessionDraftSemanticValues.read(
+            TEST_SERVER_ACCOUNT_SCOPE,
+            's1',
+            'routing.executionRunDelivery',
+        )).toBe('interrupt');
 
         let tree: renderer.ReactTestRenderer | undefined;
         try {
@@ -1152,9 +1194,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             expect(renderedTree).toBeDefined();
             if (!renderedTree) throw new Error('SessionView test renderer did not mount');
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -1220,9 +1260,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 invokeTestInstanceHandler(agentInput, 'onChangeText', 'draft before edit', 'AgentInput');
             });
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -1279,9 +1317,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 invokeTestInstanceHandler(agentInput, 'onChangeText', 'draft before edit', 'AgentInput');
             });
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -1326,6 +1362,11 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             'routing.executionRunDelivery',
             'interrupt',
         );
+        expect(existingSessionDraftSemanticValues.read(
+            TEST_SERVER_ACCOUNT_SCOPE,
+            's1',
+            'routing.executionRunDelivery',
+        )).toBe('interrupt');
 
         let tree: renderer.ReactTestRenderer | undefined;
         try {
@@ -1355,9 +1396,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 expect.objectContaining({ label: 'draft-note.txt', status: 'pending' }),
             ]);
 
-            const latestChatListProps = chatListPropsSpy.mock.calls
-                .map((call) => call[0])
-                .find((props) => typeof props?.onEditPendingMessage === 'function');
+            const latestChatListProps = readLatestChatListPropsWithPendingEdit();
             expect(latestChatListProps?.onEditPendingMessage).toEqual(expect.any(Function));
 
             await act(async () => {
@@ -1405,13 +1444,14 @@ describe('SessionView (attachments.uploads resumable send)', () => {
         }
     });
 
-    it('resumes and queues attachments when chooseSubmitMode selects server_pending', async () => {
+    it('durably queues attachments before waking an inactive session', async () => {
         expect(getInactiveSessionUiState({ isSessionActive: true, isResumable: true, isMachineOnline: true })).toMatchObject({ shouldShowInput: true });
 
         sessionState.session.active = false;
         sessionState.session.presence = 'offline';
         sessionMachineTargetState.available = true;
-        chooseSubmitModeState.mode = 'server_pending';
+        machineEncryptionState.available = true;
+        sessionState.session.metadata.version = '999.0.0';
         featureEnabledState.reviewComments = false;
         sendMessageSpy.mockClear();
         enqueuePendingMessageSpy.mockClear();
@@ -1453,10 +1493,14 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             // Should not show the legacy "attachments require direct sending" error anymore.
             expect(modalAlertSpy.mock.calls.some((c) => String(c?.[1] ?? '').includes('Attachments require direct sending'))).toBe(false);
             expect(modalAlertSpy).not.toHaveBeenCalled();
-            expect(resumeSessionSpy).toHaveBeenCalled();
+            expect(resumeSessionSpy).not.toHaveBeenCalled();
+            expect(ensureSessionRuntimeForPendingInputSpy).toHaveBeenCalledTimes(1);
             expect(uploadSpy).toHaveBeenCalled();
             expect(sendMessageSpy).not.toHaveBeenCalled();
             expect(enqueuePendingMessageSpy).toHaveBeenCalledTimes(1);
+            expect(enqueuePendingMessageSpy.mock.invocationCallOrder[0]).toBeLessThan(
+                ensureSessionRuntimeForPendingInputSpy.mock.invocationCallOrder[0]!,
+            );
 
             const [sentSessionId, sentText, sentDisplayText, sentMetaOverrides] = enqueuePendingMessageSpy.mock.calls[0] ?? [];
             expect(sentSessionId).toBe('s1');
@@ -2102,7 +2146,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
         beforeEach(() => {
             // These cases exercise the transition-owned outbound handoff. The
             // outer suite defaults to the legacy unsupported-queue fallback.
-            chooseSubmitModeState.mode = 'interrupt';
+            sessionState.session.metadata.version = '999.0.0';
         });
 
         const armSecondAgent = () => {
@@ -2119,7 +2163,41 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             armedContinuationState.submissionIntent = null;
         };
 
-        async function sendOneAttachment(tree: renderer.ReactTestRenderer) {
+        it.each(['', ' \n\t '])('continues with a default prompt while retaining the real blank draft snapshot (%j)', async (text) => {
+            armSecondAgent();
+            sendMessageSpy.mockClear();
+            featureEnabledState.reviewComments = false;
+            reviewCommentDraftsState.current = [];
+            const realResolver = (await vi.importActual<typeof import('@/sync/domains/input/slashCommands/resolveSessionComposerSend')>(
+                '@/sync/domains/input/slashCommands/resolveSessionComposerSend',
+            )).resolveSessionComposerSend;
+            resolveSessionComposerSendMock.mockImplementationOnce(realResolver);
+            runSessionAgentTransitionSpy.mockResolvedValueOnce({ type: 'outcome_unknown', localId: 'armed-local-id' });
+            const { t } = await import('@/text');
+            const screen = await renderScreen(<AppPaneProvider><SessionView id="s1" /></AppPaneProvider>);
+            try {
+                pendingFireAndForget.length = 0;
+                const agentInput = screen.tree && findTestInstanceByTypeWithProps(screen.tree, 'AgentInput', {});
+                if (!agentInput) throw new Error('AgentInput not mounted');
+                await act(async () => { invokeTestInstanceHandler(agentInput, 'onChangeText', text, 'AgentInput'); });
+                await act(async () => { invokeTestInstanceHandler(agentInput, 'onSend', undefined, 'AgentInput'); });
+                for (const pending of [...pendingFireAndForget]) await pending;
+                expect(runSessionAgentTransitionSpy).toHaveBeenCalledWith(expect.objectContaining({
+                    request: expect.objectContaining({ input: expect.objectContaining({ text: t('common.continue') }) }),
+                }));
+                expect(armedContinuationState.submission).toMatchObject({
+                    input: { text: t('common.continue'), localId: 'armed-local-id' },
+                    currentness: { text },
+                });
+                expect(draftHookState.valuesBySessionId.get('s1') ?? '').toBe(text);
+                expect(sendMessageSpy).not.toHaveBeenCalled();
+            } finally {
+                await screen.unmount();
+                pendingFireAndForget.length = 0;
+            }
+        });
+
+        async function sendOneAttachment(tree: renderer.ReactTestRenderer, structuredInputMetaOverrides?: Record<string, unknown>) {
             const agentInput = findTestInstanceByTypeWithProps(tree, 'AgentInput' as any, {}) as any;
             await act(async () => {
                 invokeTestInstanceHandler(agentInput, 'onAttachmentsAdded', [
@@ -2127,7 +2205,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 ], 'AgentInput');
             });
             await act(async () => {
-                invokeTestInstanceHandler(agentInput, 'onSend', undefined, 'AgentInput');
+                invokeTestInstanceHandler(agentInput, 'onSend', structuredInputMetaOverrides ? { structuredInputMetaOverrides } : undefined, 'AgentInput');
             });
             expect(pendingFireAndForget.length).toBe(1);
             await pendingFireAndForget[0];
@@ -2164,6 +2242,9 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             modalAlertSpy.mockClear();
             pendingFireAndForget.length = 0;
             armSecondAgent();
+            armedContinuationState.intent.selection.sessionConfigOptionOverrides = {
+                v: 1, updatedAt: 1, overrides: { reasoning_effort: { value: 'high', updatedAt: 1 } },
+            };
 
             let tree: renderer.ReactTestRenderer | undefined;
             try {
@@ -2187,7 +2268,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                         sessionId: 's1',
                         expectedCurrentAgentId: 'codex',
                         selection: { agentId: 'claude' },
-                        input: { localId: 'armed-local-id' },
+                        input: { localId: 'armed-local-id', meta: { reasoningEffort: 'high' } },
                     },
                 });
                 expect(String((transitionInput as any)?.request?.input?.text ?? '')).toContain('a.txt');
@@ -2195,6 +2276,83 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 act(() => {
                     tree?.unmount();
                 });
+                pendingFireAndForget.length = 0;
+            }
+        });
+
+        it('freezes the Session permission intent into the retained continuation input', async () => {
+            const { getActiveServerAccountScope } = await import('@/sync/domains/scope/activeServerAccountScope');
+            expect(getActiveServerAccountScope()).toEqual(TEST_SERVER_ACCOUNT_SCOPE);
+            armSecondAgent();
+            const sourceMetadata = sessionState.session.metadata;
+            sessionState.session.permissionMode = 'yolo';
+            sessionState.session.permissionModeUpdatedAt = 2;
+            sessionState.session.metadata = { ...sourceMetadata, permissionMode: 'default', permissionModeUpdatedAt: 1 };
+            const originalEncryptionMode = sessionState.session.encryptionMode;
+            sessionState.session.encryptionMode = 'plain';
+            permissionApplyTimingState.value = 'next_prompt';
+            const { apiSocket } = await import('@/sync/api/session/apiSocket');
+            const publication = vi.spyOn(apiSocket, 'emitWithAck').mockImplementation(async <T,>(_event: string, data: unknown) => ({
+                result: 'success', version: 1, metadata: (data as { metadata: string }).metadata,
+            }) as T);
+            const screen = await renderScreen(<AppPaneProvider><SessionView id="s1" /></AppPaneProvider>);
+            try {
+                pendingFireAndForget.length = 0;
+                if (!screen.tree) throw new Error('SessionView test renderer did not mount');
+                await sendOneAttachment(screen.tree);
+                const [transitionInput] = runSessionAgentTransitionSpy.mock.calls[0] ?? [];
+                expect(transitionInput).toMatchObject({ request: { input: { meta: { permissionMode: 'yolo' } } } });
+                expect(armedContinuationState.submission?.input.meta.permissionMode).toBe('yolo');
+                const writes = publication.mock.calls.filter(([event]) => event === 'update-metadata');
+                expect(writes).toHaveLength(1);
+                expect(JSON.parse((writes[0][1] as { metadata: string }).metadata)).toMatchObject({ permissionMode: 'yolo' });
+                expect(sessionState.session.metadata.permissionMode).toBe('yolo');
+            } finally {
+                await screen.unmount();
+                sessionState.session.metadata = sourceMetadata;
+                delete sessionState.session.permissionMode;
+                delete sessionState.session.permissionModeUpdatedAt;
+                sessionState.session.encryptionMode = originalEncryptionMode;
+                permissionApplyTimingState.value = 'immediate';
+                publication.mockRestore();
+                pendingFireAndForget.length = 0;
+            }
+        });
+
+        it('keeps mentions and attachments while excluding source Claude extras from a Codex continuation', async () => {
+            armSecondAgent();
+            const sourceMetadata = sessionState.session.metadata;
+            sessionState.session.metadata = {
+                ...sourceMetadata,
+                flavor: 'claude',
+                sessionConfigOptionOverridesV1: {
+                    v: 1, updatedAt: 1, overrides: {
+                        reasoning_effort: { value: 'high', updatedAt: 1 },
+                        ultracode: { value: 'true', updatedAt: 1 },
+                    },
+                },
+            };
+            armedContinuationState.intent.sourceAgentId = 'claude';
+            armedContinuationState.intent.selection = { v: 1, agentId: 'codex' };
+            const structuredInputMetaOverrides = buildStructuredInputMetaOverrides({ mentions: [{
+                kind: 'session', tokenText: '@session:context', sessionId: 'other-session', label: 'Context',
+            }] });
+            const screen = await renderScreen(<AppPaneProvider><SessionView id="s1" /></AppPaneProvider>);
+            try {
+                pendingFireAndForget.length = 0;
+                if (!screen.tree) throw new Error('SessionView test renderer did not mount');
+                await sendOneAttachment(screen.tree, structuredInputMetaOverrides);
+                const [transitionInput] = runSessionAgentTransitionSpy.mock.calls[0] ?? [];
+                expect(transitionInput).toMatchObject({ request: {
+                    expectedCurrentAgentId: 'claude', selection: { agentId: 'codex' },
+                    input: { meta: { ...structuredInputMetaOverrides, happier: { kind: 'attachments.v1' } } },
+                } });
+                const inputMeta = transitionInput?.request?.input?.meta;
+                expect(inputMeta).not.toHaveProperty('reasoningEffort');
+                expect(inputMeta).not.toHaveProperty('ultracode');
+            } finally {
+                await screen.unmount();
+                sessionState.session.metadata = sourceMetadata;
                 pendingFireAndForget.length = 0;
             }
         });
@@ -2239,6 +2397,62 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 for (const listener of sessionPendingMessagesState.listeners) listener();
             });
         }
+
+        it('keeps same-mount Agent switching in the composer send state until the transition answers', async () => {
+            armSecondAgent();
+            resolveSessionComposerSendMock.mockImplementationOnce(() => ({
+                kind: 'send',
+                text: 'switch and send this',
+            }));
+            let settleTransition: (result: unknown) => void = () => {};
+            runSessionAgentTransitionSpy.mockImplementationOnce(() => new Promise((resolve) => {
+                settleTransition = resolve;
+            }) as any);
+
+            const screen = await renderScreen(<AppPaneProvider>
+                        <SessionView id="s1" />
+                    </AppPaneProvider>);
+            pendingFireAndForget.length = 0;
+            if (!screen.tree) throw new Error('SessionView test renderer did not mount');
+            try {
+                const agentInput = findTestInstanceByTypeWithProps(screen.tree, 'AgentInput' as any, {}) as any;
+                await act(async () => {
+                    invokeTestInstanceHandler(agentInput, 'onChangeText', 'switch and send this', 'AgentInput');
+                });
+                await act(async () => {
+                    invokeTestInstanceHandler(agentInput, 'onSend', undefined, 'AgentInput');
+                    await Promise.resolve();
+                });
+
+                expect(runSessionAgentTransitionSpy).toHaveBeenCalledTimes(1);
+                expect(screen.getTextContent()).not.toContain('session.agentContinuation.transition.unknown');
+                expect(screen.findAllByTestId('session.agentTransitionOutcome.banner')).toHaveLength(0);
+
+                // The Pending row can synchronize before the transition RPC answers.
+                // While the same-mount send still owns the operation, the generic
+                // inactive-session recovery must not compete with its spinner or
+                // imply that the reader needs to resume the source Agent.
+                syncPendingRowForLocalId('armed-local-id');
+                expect(screen.findAllByTestId('session-pendingActivation')).toHaveLength(0);
+                const inFlightInput = findTestInstanceByTypeWithProps(screen.tree, 'AgentInput' as any, {}) as any;
+                expect(inFlightInput.props.isSending).toBe(true);
+                expect((inFlightInput.props.statusBadges as readonly { testID?: string }[])
+                    .some((badge) => badge.testID === 'session.pendingActivation.badge')).toBe(false);
+
+                await act(async () => {
+                    settleTransition({ type: 'accepted', localId: 'armed-local-id' });
+                    await pendingFireAndForget[0];
+                });
+
+                // Suppression is only for the live operation. If the target has
+                // not become active yet, the existing pending-activation owner is
+                // still the post-operation recovery surface.
+                expect(screen.findAllByTestId('session-pendingActivation').length).toBeGreaterThan(0);
+            } finally {
+                act(() => { screen.tree?.unmount(); });
+                pendingFireAndForget.length = 0;
+            }
+        });
 
         it('tells the reader when the switch left their message queued behind no runtime', async () => {
             // The arm a real Session hit: the cutover committed, the exact localId
@@ -2401,7 +2615,7 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             expect((transitionDispatch as any)?.request?.input).toEqual({
                 text,
                 localId: 'armed-local-id',
-                meta: {},
+                meta: { permissionMode: 'default' },
             });
             return screen;
         }
@@ -2477,7 +2691,10 @@ describe('SessionView (attachments.uploads resumable send)', () => {
 
                 // Once custody has arrived, the canonical disposition spends
                 // the arm rather than offering the same transition again.
-                expect(clearArmedContinuationSpy).toHaveBeenCalled();
+                expect(clearArmedContinuationSubmissionSpy).toHaveBeenCalledWith(
+                    expect.objectContaining({ localId: 'armed-local-id' }),
+                );
+                expect(clearArmedContinuationSpy).not.toHaveBeenCalled();
             } finally {
                 act(() => { second.tree?.unmount(); });
                 pendingFireAndForget.length = 0;
@@ -2489,6 +2706,17 @@ describe('SessionView (attachments.uploads resumable send)', () => {
         // while leaving the message in the composer is the same duplicate one
         // tap away.
         it('compare-clears the unchanged submitted draft when custody only lands later', async () => {
+            const sourceMetadata = sessionState.session.metadata;
+            const originalEncryptionMode = sessionState.session.encryptionMode;
+            sessionState.session.metadata = { ...sourceMetadata, permissionMode: 'default', permissionModeUpdatedAt: 1 };
+            sessionState.session.permissionMode = 'default';
+            sessionState.session.permissionModeUpdatedAt = 2;
+            sessionState.session.encryptionMode = 'plain';
+            permissionApplyTimingState.value = 'next_prompt';
+            const { apiSocket } = await import('@/sync/api/session/apiSocket');
+            let finishPublication: (value: unknown) => void = () => {};
+            const metadataAck = new Promise<unknown>((resolve) => { finishPublication = resolve; });
+            const publication = vi.spyOn(apiSocket, 'emitWithAck').mockImplementation(async <T,>() => await metadataAck as T);
             const screen = await sendArmedText(
                 { type: 'outcome_unknown', localId: 'armed-local-id' },
                 'switch and send this',
@@ -2498,14 +2726,30 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 expect(draftHookState.valuesBySessionId.get('s1')).toBe('switch and send this');
 
                 syncPendingRowForLocalId('armed-local-id');
+                await act(async () => { await Promise.resolve(); });
 
                 expect(screen.getTextContent()).not.toContain('session.agentContinuation.transition.unknown');
                 expect(screen.findAllByTestId('session.agentTransitionOutcome.banner')).toHaveLength(0);
                 expect(draftHookState.valuesBySessionId.get('s1')).toBe('');
                 // The arm goes with the draft: this depth spends the switch.
-                expect(clearArmedContinuationSpy).toHaveBeenCalled();
+                expect(clearArmedContinuationSubmissionSpy).toHaveBeenCalledWith(
+                    expect.objectContaining({ localId: 'armed-local-id' }),
+                );
+                expect(clearArmedContinuationSpy).not.toHaveBeenCalled();
+                // Publication is still waiting on the socket; cleanup already happened.
+                const writes = publication.mock.calls.filter(([event]) => event === 'update-metadata');
+                expect(writes).toHaveLength(1);
+                expect(JSON.parse((writes[0][1] as { metadata: string }).metadata)).toMatchObject({ permissionMode: 'default' });
             } finally {
+                finishPublication({ result: 'success' });
+                await Promise.all([...pendingFireAndForget]);
                 act(() => { screen.tree?.unmount(); });
+                sessionState.session.metadata = sourceMetadata;
+                sessionState.session.encryptionMode = originalEncryptionMode;
+                delete sessionState.session.permissionMode;
+                delete sessionState.session.permissionModeUpdatedAt;
+                permissionApplyTimingState.value = 'immediate';
+                publication.mockRestore();
                 pendingFireAndForget.length = 0;
             }
         });
@@ -2528,7 +2772,10 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 expect(draftHookState.valuesBySessionId.get('s1')).toBe('a different message');
                 // The rewritten text is a new message, so canonical custody
                 // must spend the original arm/localId without clearing it.
-                expect(clearArmedContinuationSpy).toHaveBeenCalled();
+                expect(clearArmedContinuationSubmissionSpy).toHaveBeenCalledWith(
+                    expect.objectContaining({ localId: 'armed-local-id' }),
+                );
+                expect(clearArmedContinuationSpy).not.toHaveBeenCalled();
             } finally {
                 act(() => { screen.tree?.unmount(); });
                 pendingFireAndForget.length = 0;
@@ -2600,7 +2847,10 @@ describe('SessionView (attachments.uploads resumable send)', () => {
                 expect(agentInput.props.attachments).toEqual([
                     expect.objectContaining({ label: 'later.txt' }),
                 ]);
-                expect(clearArmedContinuationSpy).toHaveBeenCalled();
+                expect(clearArmedContinuationSubmissionSpy).toHaveBeenCalledWith(
+                    expect.objectContaining({ localId: 'armed-local-id' }),
+                );
+                expect(clearArmedContinuationSpy).not.toHaveBeenCalled();
             } finally {
                 act(() => { second.tree?.unmount(); });
                 pendingFireAndForget.length = 0;
@@ -2626,9 +2876,10 @@ describe('SessionView (attachments.uploads resumable send)', () => {
             }
         });
 
-        it('still routes an ordinary unarmed attachment send through the source resume', async () => {
+        it('routes an ordinary unarmed attachment send through durable enqueue before runtime activation', async () => {
             sessionState.session.active = false;
             sessionState.session.presence = 'offline';
+            machineEncryptionState.available = true;
             sendMessageSpy.mockClear();
             enqueuePendingMessageSpy.mockClear();
             resumeSessionSpy.mockClear();
@@ -2647,17 +2898,14 @@ describe('SessionView (attachments.uploads resumable send)', () => {
 
                 await sendOneAttachment(renderedTree);
 
-                // The control leg. This harness's resume prerequisites do not
-                // currently resolve, so an ordinary inactive send fails at the
-                // resume and says so. That is exactly what makes it a control:
-                // the unarmed send still goes through the source resume, and
-                // only the armed send skips it. If the fix had simply deleted
-                // the resume, this leg would stop failing.
                 expect(runSessionAgentTransitionSpy).not.toHaveBeenCalled();
                 expect(sendMessageSpy).not.toHaveBeenCalled();
-                expect(modalAlertSpy.mock.calls.some(
-                    (call) => String(call?.[1] ?? '').includes('session.resumeFailed'),
-                )).toBe(true);
+                expect(enqueuePendingMessageSpy).toHaveBeenCalledTimes(1);
+                expect(ensureSessionRuntimeForPendingInputSpy).toHaveBeenCalledTimes(1);
+                expect(enqueuePendingMessageSpy.mock.invocationCallOrder[0]).toBeLessThan(
+                    ensureSessionRuntimeForPendingInputSpy.mock.invocationCallOrder[0]!,
+                );
+                expect(modalAlertSpy).not.toHaveBeenCalled();
             } finally {
                 act(() => {
                     tree?.unmount();

@@ -4,6 +4,7 @@ import { readSessionRunnerLockStatus, type SessionRunnerLockStatus } from '../se
 import {
   classifySessionRunnerProcessPresence,
   isValidProcessCommandHash,
+  readTrackedSessionRunner,
   readSessionRunnerProcessIdentity,
   type SessionRunnerProcessCommandHashReader,
   type SessionRunnerProcessInstanceFingerprintReader,
@@ -74,22 +75,27 @@ async function classifyLockPresence(params: {
   });
 }
 
-async function classifyTrackedSessionPresence(params: {
-  sessionId: string;
+export async function classifyTrackedSessionRunnerPresence(params: {
   tracked: TrackedSession;
-  readProcessRunState: ReadProcessRunState;
+  readProcessRunState?: ReadProcessRunState;
   getProcessCommandHash?: SessionRunnerProcessCommandHashReader;
   getProcessInstanceFingerprint?: SessionRunnerProcessInstanceFingerprintReader;
 }): Promise<SessionRunnerProcessPresence> {
-  if (!trackedSessionMatchesSessionId(params.tracked, params.sessionId)) return 'absent';
-
-  const childPid = typeof params.tracked.childProcess?.pid === 'number' ? params.tracked.childProcess.pid : null;
-  const pidToCheck = childPid ?? params.tracked.pid;
-  const runState = await params.readProcessRunState(pidToCheck).catch(() => null);
+  // A Windows Terminal dispatcher can exit before the runner reports. Its
+  // lifetime is not evidence of runner absence; the existing startup finalizer
+  // owns failure/timeout until a correlated runner identity is available.
+  if (params.tracked.hostedTerminal?.mode === 'windows_terminal'
+    && params.tracked.startupCustody
+    && !params.tracked.sessionRunnerPid
+    && !params.tracked.happySessionMetadataFromLocalWebhook
+    && params.tracked.stopRequestedAtMs === undefined) return 'unknown';
+  const runner = readTrackedSessionRunner(params.tracked);
+  const readProcessRunState = params.readProcessRunState ?? readProcessRunStateDefault;
+  const runState = await readProcessRunState(runner.pid).catch(() => null);
   return await classifyStoredProcessPresence({
-    storedProcessCommandHash: params.tracked.processCommandHash,
-    storedProcessInstanceFingerprint: params.tracked.processInstanceFingerprint,
-    pid: pidToCheck,
+    storedProcessCommandHash: runner.processCommandHash,
+    storedProcessInstanceFingerprint: runner.processInstanceFingerprint,
+    pid: runner.pid,
     runState,
     getProcessCommandHash: params.getProcessCommandHash,
     getProcessInstanceFingerprint: params.getProcessInstanceFingerprint,
@@ -111,8 +117,8 @@ export async function isSessionRunnerActive(params: Readonly<{
   const readLockStatus = params.readSessionRunnerLockStatus ?? readSessionRunnerLockStatus;
 
   for (const tracked of params.trackedSessions) {
-    if (await classifyTrackedSessionPresence({
-      sessionId,
+    if (!trackedSessionMatchesSessionId(tracked, sessionId)) continue;
+    if (await classifyTrackedSessionRunnerPresence({
       tracked,
       readProcessRunState,
       getProcessCommandHash: params.getProcessCommandHash,
@@ -139,28 +145,43 @@ export type SessionRunnerServiceabilityProbe =
 export type SessionRunnerResumeDecision =
   | Readonly<{ action: 'spawn' }>
   | Readonly<{ action: 'adopt' }>
-  | Readonly<{ action: 'wait_for_exit'; reason: 'runtime_terminating' }>
+  | Readonly<{
+      action: 'wait_for_exit';
+      reason: 'runtime_terminating' | 'rpc_method_unavailable' | 'rpc_failed';
+    }>
   | Readonly<{ action: 'fence'; reason: string }>;
 
 export function resolveSessionRunnerResumeDecision(probe: SessionRunnerServiceabilityProbe): SessionRunnerResumeDecision {
   if (probe.state === 'runner_absent') return { action: 'spawn' };
   if (probe.state === 'runner_unknown') return { action: 'fence', reason: probe.reason };
   if (probe.control.state === 'servable') return { action: 'adopt' };
-  if (probe.control.state === 'recoverable_unservable' && probe.control.reason === 'runtime_terminating') {
-    return { action: 'wait_for_exit', reason: 'runtime_terminating' };
+  if (
+    probe.control.reason === 'runtime_terminating'
+    || probe.control.reason === 'rpc_method_unavailable'
+    || probe.control.reason === 'rpc_failed'
+  ) {
+    return { action: 'wait_for_exit', reason: probe.control.reason };
   }
   return { action: 'fence', reason: probe.control.reason };
 }
 
-export async function probeSessionRunnerServiceability(params: Readonly<{
+type SessionRunnerPresenceProbeParams = Readonly<{
   sessionId: string;
   trackedSessions: Iterable<TrackedSession>;
-  probeCapability: () => Promise<SessionRunnerServiceability>;
   readProcessRunState?: ReadProcessRunState;
   getProcessCommandHash?: SessionRunnerProcessCommandHashReader;
   getProcessInstanceFingerprint?: SessionRunnerProcessInstanceFingerprintReader;
   readSessionRunnerLockStatus?: (args: { sessionId: string }) => Promise<SessionRunnerLockStatus>;
-}>): Promise<SessionRunnerServiceabilityProbe> {
+}>;
+
+export type SessionRunnerPresenceProbe =
+  | Readonly<{ state: 'runner_present' }>
+  | Exclude<SessionRunnerServiceabilityProbe, Readonly<{ state: 'runner_present' }>>;
+
+/** Presence admission without performing or inventing a capability RPC result. */
+export async function probeSessionRunnerPresence(
+  params: SessionRunnerPresenceProbeParams,
+): Promise<SessionRunnerPresenceProbe> {
   const sessionId = normalizeSessionId(params.sessionId);
   const trackedSessions = Array.from(params.trackedSessions);
   const readProcessRunState = params.readProcessRunState ?? readProcessRunStateDefault;
@@ -168,15 +189,14 @@ export async function probeSessionRunnerServiceability(params: Readonly<{
 
   for (const tracked of trackedSessions) {
     if (!trackedSessionMatchesSessionId(tracked, sessionId)) continue;
-    const presence = await classifyTrackedSessionPresence({
-      sessionId,
+    const presence = await classifyTrackedSessionRunnerPresence({
       tracked,
       readProcessRunState,
       getProcessCommandHash: params.getProcessCommandHash,
       getProcessInstanceFingerprint: params.getProcessInstanceFingerprint,
     });
     if (presence === 'present') {
-      return { state: 'runner_present', control: await params.probeCapability() };
+      return { state: 'runner_present' };
     }
     if (presence !== 'absent') {
       return { state: 'runner_unknown', reason: 'runner_presence_unproven' };
@@ -191,10 +211,19 @@ export async function probeSessionRunnerServiceability(params: Readonly<{
     readSessionRunnerLockStatus: readLockStatus,
   });
   if (lockPresence === 'present') {
-    return { state: 'runner_present', control: await params.probeCapability() };
+    return { state: 'runner_present' };
   }
   if (lockPresence === 'absent' || lockPresence === 'recoverable_stopped') {
     return { state: 'runner_absent' };
   }
   return { state: 'runner_unknown', reason: 'runner_presence_unproven' };
+}
+
+export async function probeSessionRunnerServiceability(params: SessionRunnerPresenceProbeParams & Readonly<{
+  probeCapability: () => Promise<SessionRunnerServiceability>;
+}>): Promise<SessionRunnerServiceabilityProbe> {
+  const presence = await probeSessionRunnerPresence(params);
+  return presence.state === 'runner_present'
+    ? { ...presence, control: await params.probeCapability() }
+    : presence;
 }

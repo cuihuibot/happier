@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
-use std::process::Command;
+
+use crate::background_command::background_command;
 
 /// The platform program that hands a path or URL to the registered system handler.
 pub(crate) fn resolve_os_open_program() -> &'static str {
@@ -17,7 +18,7 @@ pub(crate) fn resolve_os_open_program() -> &'static str {
 /// Callers own validation and error phrasing: this helper deliberately keeps the raw failure text
 /// so each caller can prefix it with its own context without changing the underlying message.
 pub(crate) fn spawn_os_open(argument: &OsStr) -> Result<(), String> {
-    let status = Command::new(resolve_os_open_program())
+    let status = background_command(resolve_os_open_program())
         .arg(argument)
         .status()
         .map_err(|error| format!("{error}"))?;

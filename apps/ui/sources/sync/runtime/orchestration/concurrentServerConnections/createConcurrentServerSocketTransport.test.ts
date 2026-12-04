@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ConnectedServiceIdSchema } from '@happier-dev/protocol';
 
 type SocketHandler = (...args: any[]) => void;
 
@@ -76,9 +77,11 @@ describe('createConcurrentServerSocketTransport', () => {
             expect.objectContaining({
                 path: '/v1/updates/',
                 auth: expect.objectContaining({
+                    connectedServiceIds: ConnectedServiceIdSchema.options,
                     token: 'token-a',
                     clientType: 'user-scoped',
                     clientPurpose: 'concurrent-server-cache',
+                    liveTranscriptDisabled: true,
                 }),
                 forceNew: true,
                 multiplex: false,
@@ -88,6 +91,7 @@ describe('createConcurrentServerSocketTransport', () => {
             }),
         );
         expect(ioSpy.mock.calls[0]?.[1]?.auth).not.toHaveProperty('clientCompatibility');
+        expect(ioSpy.mock.calls[0]?.[1]?.auth).not.toHaveProperty('sessionUpdateInterest');
     });
 
     it('handles upgrade-required connect errors without classifying the server as unreachable', async () => {

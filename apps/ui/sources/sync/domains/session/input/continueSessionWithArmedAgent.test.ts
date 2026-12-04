@@ -112,6 +112,41 @@ describe('continueSessionWithArmedAgent', () => {
         expect(outcome.disposition.arm).toBe('keep');
     });
 
+    it('preserves a changed permission intent when a legacy daemon reports unknown capability', async () => {
+        machineRpcWithServerScope.mockResolvedValue({ protocolVersion: 1, results: {
+            'tool.sessionAgentTransition': { ok: false, checkedAt: 1,
+                error: { code: 'unknown-capability', message: 'Unknown capability' } },
+        } });
+        const outcome = await continueSessionWithArmedAgent(submission({
+            committedPermissionMode: 'default', input: { text: 'ship it', meta: { permissionMode: 'yolo' } },
+        }));
+        expect(machineRpcWithServerScope.mock.calls.map(([request]) => request.method)).toEqual(['capabilities.detect']);
+        expect(outcome.result).toBeNull();
+        expect(outcome.disposition).toMatchObject({ draft: 'preserve', arm: 'keep', send: 'allow' });
+    });
+
+    it('continues on an older daemon when permission aliases have the same canonical intent', async () => {
+        machineRpcWithServerScope.mockResolvedValue({ type: 'accepted', localId: 'local-1' });
+        const outcome = await continueSessionWithArmedAgent(submission({
+            committedPermissionMode: 'bypassPermissions', input: { text: 'ship it', meta: { permissionMode: 'yolo' } },
+        }));
+        expect(machineRpcWithServerScope.mock.calls.map(([request]) => request.method)).toEqual(['session.agentTransition']);
+        expect(outcome.result).toEqual({ type: 'accepted', localId: 'local-1' });
+    });
+
+    it.each([{}, { protocolVersion: 1, results: { 'tool.sessionAgentTransition': { ok: true, checkedAt: 1, data: { supportsInputPermissionIntent: 'yes' } } } }])(
+        'reports an unreadable permission capability as unavailable before attempting a transition', async (capabilities) => {
+            machineRpcWithServerScope.mockResolvedValue(capabilities);
+            const outcome = await continueSessionWithArmedAgent(submission({
+                committedPermissionMode: 'default', input: { text: 'ship it', meta: { permissionMode: 'yolo' } },
+            }));
+            expect(machineRpcWithServerScope.mock.calls.map(([request]) => request.method)).toEqual(['capabilities.detect']);
+            expect(outcome.result).toBeNull();
+            expect(outcome.disposition.notice?.message).not.toEqual(t('session.agentContinuation.transition.rejected.unsupportedOperation'));
+            expect(outcome.disposition).toMatchObject({ draft: 'preserve', arm: 'keep', send: 'allow' });
+        },
+    );
+
     it('never fabricates a rejection when the transport proves nothing', async () => {
         machineRpcWithServerScope.mockRejectedValue(new Error('socket closed'));
 
@@ -195,6 +230,36 @@ describe('resolveArmedAgentContinuationDisposition', () => {
             expect(disposition.notice).not.toBeNull();
             expect(disposition.notice?.message).not.toBe('');
         }
+    });
+
+    it('names the chosen account when the target Agent cannot use it, and keeps the armed switch', () => {
+        const disposition = resolveArmedAgentContinuationDisposition(
+            { type: 'rejected', code: 'connected_account_unsupported', sourceEffect: 'none' },
+            LABELS,
+        );
+
+        expect(disposition).toEqual(expect.objectContaining({ draft: 'preserve', arm: 'keep', send: 'allow' }));
+        expect(disposition.notice?.message).toBe(t('session.agentContinuation.transition.rejected.connectedAccountUnsupported', {
+            agent: LABELS.targetAgentLabel,
+        }));
+        // A generic "not available on this machine" would send the owner looking at the wrong thing.
+        expect(disposition.notice?.message).not.toBe(t('session.agentContinuation.transition.rejected.targetUnavailable', {
+            agent: LABELS.targetAgentLabel,
+        }));
+    });
+
+    it('identifies the missing account and says the switch did not start', () => {
+        const disposition = resolveArmedAgentContinuationDisposition({
+            type: 'rejected', code: 'connected_account_unavailable', sourceEffect: 'none',
+            connectedServiceDiagnostic: { code: 'connected_service_profile_missing', failurePhase: 'materialization',
+                serviceId: 'openai-codex', profileId: 'work-profile', source: 'spawn_resume',
+                retryable: false, suggestedActions: [] },
+        }, LABELS);
+        expect(disposition).toMatchObject({ draft: 'preserve', arm: 'keep', send: 'allow' });
+        expect(disposition.notice?.message).toContain('work-profile');
+        expect(disposition.notice?.message).toBe(t('session.agentContinuation.transition.rejected.connectedAccountMissing', {
+            account: 'work-profile',
+        }));
     });
 
     it('says nothing at all when the switch completed and the message landed', () => {
@@ -496,5 +561,34 @@ describe('reconcileArmedAgentContinuationDisposition', () => {
         };
         expect(reconcile({ currentAgentId: 'codex', sessionActive: true, input: 'delivered' as const }, sourceStopped).notice)
             .toEqual(resolveArmedAgentContinuationDisposition(sourceStopped, LABELS).notice);
+    });
+});
+
+
+describe('configured continuation identity', () => {
+    it('does not reconcile configured A as a completed switch to B', () => {
+        const reconcile = (backendId: string) => reconcileArmedAgentContinuationDisposition({
+            result: { type: 'outcome_unknown', localId: 'local-1' },
+            labels: { sourceAgentLabel: 'A', targetAgentLabel: 'B' },
+            targetAgentId: 'customAcp',
+            targetBackendTarget: { kind: 'configuredAcpBackend', backendId: 'b' },
+            facts: { currentAgentId: 'customAcp', currentBackendTarget: { kind: 'configuredAcpBackend', backendId }, sessionActive: false, input: 'absent' },
+        });
+        expect(reconcile('a').arm).toBe('keep');
+        expect(reconcile('b').arm).toBe('clear');
+    });
+    it('dispatches exact source and target identities without reducing them to customAcp', async () => {
+        machineRpcWithServerScope.mockReset();
+        machineRpcWithServerScope.mockResolvedValue({ type: 'accepted', localId: 'local-1' });
+        const sourceBackendTarget = { kind: 'configuredAcpBackend', backendId: 'a' } as const;
+        const backendTarget = { kind: 'configuredAcpBackend', backendId: 'b' } as const;
+        await continueSessionWithArmedAgent(submission({
+            intent: { v: 1, mode: 'same_session', sourceAgentId: 'customAcp', sourceBackendTarget,
+                selection: { v: 1, agentId: 'customAcp', backendTarget } },
+        }));
+        expect(machineRpcWithServerScope).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({
+            expectedCurrentBackendTarget: sourceBackendTarget,
+            selection: expect.objectContaining({ backendTarget }),
+        }) }));
     });
 });

@@ -1,8 +1,12 @@
-import type {
-    ConnectedServiceQuotaRecoveryCreditsV1,
-    PrimaryTurnStatusV1,
-    SessionRuntimeIssueV1,
-    SessionUsageLimitRecoveryV1,
+import {
+    buildUsageLimitIssueFingerprint,
+    isSessionUsageLimitRecoveryForIssue,
+    isSessionUsageLimitRecoveryStoppedByPolicy,
+    type ConnectedServiceQuotaRecoveryCreditsV1,
+    type PrimaryTurnStatusV1,
+    type SessionRuntimeIssueV1,
+    type SessionUsageLimitRecoveryV1,
+    type SessionUsageLimitRecoveryOperationResultV1,
 } from '@happier-dev/protocol';
 
 import type { AgentInputStatusBadgeTone } from '@/components/sessions/agentInput/agentInputContracts';
@@ -13,7 +17,34 @@ import {
 import { t, type TranslationParams } from '@/text';
 
 export type UsageLimitRecoveryRememberedMode = 'ask' | 'auto_wait';
-export type UsageLimitRecoveryOperationStatus = 'checking' | 'ready' | 'waiting' | 'resumed' | 'exhausted' | 'inactive';
+export type UsageLimitRecoveryOperationStatus = 'checking' | 'ready' | 'waiting' | 'exhausted' | 'inactive';
+
+/** Control acknowledgements do not prove that the provider accepted another turn. */
+export function resolveSessionUsageLimitRecoveryOperationStatus(
+    status: SessionUsageLimitRecoveryOperationResultV1['status'] | undefined,
+): UsageLimitRecoveryOperationStatus | 'cancelled' | null {
+    switch (status) {
+        case 'ready':
+        case 'already_ready':
+        case 'no_recovery_needed':
+            return 'ready';
+        case 'resumed':
+        case 'switch_attempted':
+        case 'switch_applied':
+        case 'switch_observed':
+        case 'waiting':
+        case 'rate_limited':
+            return 'waiting';
+        case 'exhausted':
+            return 'exhausted';
+        case 'inactive':
+            return 'inactive';
+        case 'cancelled':
+            return 'cancelled';
+        default:
+            return null;
+    }
+}
 
 export type SessionUsageLimitRecoveryActionKind =
     | 'enable'
@@ -36,6 +67,7 @@ export type SessionUsageLimitRecoveryActionPresentation = Readonly<{
 
 export type SessionUsageLimitRecoveryBannerPresentation = Readonly<{
     temporaryThrottle?: Readonly<{ nextCheckAtMs: number | null; attemptCount: number }>;
+    quotaWait?: Readonly<{ deadlineMs: number; renderBody: (duration: string) => string }>;
     actionsDisabled?: boolean;
     testID: string;
     title: string;
@@ -72,6 +104,7 @@ export type SessionUsageLimitRecoveryTranslationKey =
     | 'session.usageLimitRecovery.readyTitle'
     | 'session.usageLimitRecovery.resetBody'
     | 'session.usageLimitRecovery.genericBody'
+    | 'session.usageLimitRecovery.stoppedBody'
     | 'session.usageLimitRecovery.readyBody'
     | 'session.usageLimitRecovery.enableAction'
     | 'session.usageLimitRecovery.cancelAction'
@@ -96,7 +129,7 @@ export type SessionUsageLimitRecoveryTranslationKey =
     | 'session.usageLimitRecovery.resetCreditBody'
     | 'session.usageLimitRecovery.resetCreditExpiresBody';
 
-type SessionUsageLimitRecoveryTranslationParams = Readonly<{ count?: number; time?: string }>;
+type SessionUsageLimitRecoveryTranslationParams = Readonly<{ count?: number; time?: string; duration?: string }>;
 
 type SessionUsageLimitRecoveryParameterizedTranslationKey = {
     [K in SessionUsageLimitRecoveryTranslationKey]: [TranslationParams<K>] extends [never] ? never : K;
@@ -114,7 +147,7 @@ export type SessionUsageLimitRecoveryTranslate = (
 
 const parameterizedSessionUsageLimitRecoveryTranslations = {
     'session.usageLimitRecovery.resetBody': (params: SessionUsageLimitRecoveryTranslationParams) => (
-        t('session.usageLimitRecovery.resetBody', { time: params.time ?? '' })
+        t('session.usageLimitRecovery.resetBody', { time: params.time ?? '', duration: params.duration })
     ),
     'session.usageLimitRecovery.statusWaitingUntil': (params: SessionUsageLimitRecoveryTranslationParams) => (
         t('session.usageLimitRecovery.statusWaitingUntil', { time: params.time ?? '' })
@@ -207,14 +240,16 @@ function shouldSurfaceRecoveryIssue(params: Readonly<{
         const hasProjection = params.recovery?.issueFingerprint.startsWith('temporary-throttle:');
         return params.latestTurnStatus !== 'completed' && (hasProjection || params.hasActivityAfterRuntimeIssue !== true);
     }
-    // A cancelled durable recovery intent is a genuine terminal resolution: hide it.
-    if (params.recovery?.status === 'cancelled') return false;
+    // A user-cancelled or settled recovery is a genuine terminal resolution: hide it. A recovery the
+    // daemon stopped by policy stays visible so the existing enable/switch actions can retry it.
+    if (params.recovery?.status === 'cancelled' && !isSessionUsageLimitRecoveryStoppedByPolicy(params.recovery)) return false;
     // `runtimeWorking` only proves the runtime is live and ticking thinking/in-progress signals; it is
     // NOT proof that the provider accepted the recovered state or moved to a fresh quota. An unproven,
     // in-progress recovery (waiting-for-reset / provider-outcome-waiting / action-required / exhausted)
-    // must stay visible even while the runtime resumes "working" after a local switch. Only genuine
-    // provider activity after the issue (`hasActivityAfterRuntimeIssue`) proves the recovery resolved.
-    if (params.hasActivityAfterRuntimeIssue === true && params.latestTurnStatus !== 'cancelled') return false;
+    // must stay visible even while the runtime resumes "working" after a local switch. Provider
+    // activity only proves recovery once the current lifecycle has advanced to an in-progress turn;
+    // terminal text emitted by the failed turn (including the provider's own limit notice) does not.
+    if (params.hasActivityAfterRuntimeIssue === true && params.latestTurnStatus === 'in_progress') return false;
     if (
         params.latestTurnStatus != null
         && params.latestTurnStatus !== 'failed'
@@ -264,18 +299,6 @@ function appendRecoveryCreditSummaryBody(params: Readonly<{
     return `${params.body}\n${creditBody}`;
 }
 
-function buildIssueFingerprint(issue: SessionRuntimeIssueV1): string {
-    return [
-        'usage-limit',
-        issue.provider ?? 'provider',
-        issue.providerTurnId ?? 'unknown-turn',
-        String(issue.occurredAt),
-        issue.usageLimit?.resetAtMs === null || issue.usageLimit?.resetAtMs === undefined
-            ? 'no-reset'
-            : String(issue.usageLimit.resetAtMs),
-    ].join(':');
-}
-
 function buildAction(
     kind: SessionUsageLimitRecoveryActionKind,
     labelKey: SessionUsageLimitRecoveryStaticTranslationKey,
@@ -312,7 +335,6 @@ function isReadyForResume(params: Readonly<{
     hasInterruptedWorkToResume?: boolean;
 }>): boolean {
     return params.operationStatus === 'ready'
-        || params.operationStatus === 'resumed'
         || (
             params.hasInterruptedWorkToResume === true
             && isResetElapsed(params.resetAtMs, params.nowMs)
@@ -333,7 +355,6 @@ function resolveVisibleRecoveryStatus(params: Readonly<{
         case 'inactive':
             return 'paused';
         case 'ready':
-        case 'resumed':
         case null:
         case undefined:
             return params.recoveryStatus ?? null;
@@ -373,10 +394,11 @@ function resolvePrimaryRecoveryAction(params: Readonly<{
     recovery: SessionUsageLimitRecoveryV1 | null | undefined;
     ready: boolean;
     activeRecovery: boolean;
+    stopped: boolean;
     checkNowSupported: boolean;
     translate: SessionUsageLimitRecoveryTranslate;
 }>): SessionUsageLimitRecoveryActionPresentation {
-    if (params.ready) {
+    if (params.ready && !params.stopped) {
         return buildAction('resume_now', 'session.usageLimitRecovery.resumeNowAction', 'session-usageLimit-recovery-resumeNow', params.translate);
     }
     if (params.activeRecovery) {
@@ -412,11 +434,17 @@ function resolvePrimaryRecoveryAction(params: Readonly<{
                 params.translate,
             );
     }
-    return buildAction('enable', 'session.usageLimitRecovery.enableAction', 'session-usageLimit-recovery-enable', params.translate);
+    return buildAction(
+        'enable',
+        params.stopped && params.ready ? 'session.usageLimitRecovery.resumeNowAction' : 'session.usageLimitRecovery.enableAction',
+        'session-usageLimit-recovery-enable',
+        params.translate,
+    );
 }
 
 function shouldOfferCheckNowSecondary(params: Readonly<{
     ready: boolean;
+    stopped: boolean;
     checkNowSupported: boolean;
     primaryAction: SessionUsageLimitRecoveryActionPresentation;
 }>): boolean {
@@ -424,7 +452,9 @@ function shouldOfferCheckNowSecondary(params: Readonly<{
     // check-now secondary: a fresh quota probe can clear stale limiter fields
     // (F7) without attempting a switch. Temporary-throttle retries are already
     // a cheap re-probe, so a second probe button would be redundant there.
+    // A check on a stopped daemon recovery would route to its finished attempt.
     return !params.ready
+        && !params.stopped
         && params.checkNowSupported
         && params.primaryAction.kind !== 'retry_temporary_throttle';
 }
@@ -432,6 +462,10 @@ function shouldOfferCheckNowSecondary(params: Readonly<{
 export function buildSessionUsageLimitRecoveryPresentation(
     params: PresentationParams,
 ): SessionUsageLimitRecoveryPresentation | null {
+    if (isUsageLimitIssue(params.issue) && params.recovery
+        && !isSessionUsageLimitRecoveryForIssue(params.issue, params.recovery)) {
+        params = { ...params, recovery: null };
+    }
     if (!params.featureEnabled || !shouldSurfaceRecoveryIssue(params)) return null;
 
     if (isTemporaryThrottleIssue(params.issue)) {
@@ -444,7 +478,7 @@ export function buildSessionUsageLimitRecoveryPresentation(
             ? buildAction('cancel', 'session.usageLimitRecovery.stopRetrying', 'session-usageLimit-recovery-cancel', params.translate)
             : buildAction('retry_temporary_throttle', 'session.usageLimitRecovery.retryTemporaryThrottleAction', 'session-usageLimit-recovery-retryTemporaryThrottle', params.translate);
         return {
-            issueFingerprint: recovery?.issueFingerprint ?? buildIssueFingerprint(params.issue),
+            issueFingerprint: recovery?.issueFingerprint ?? buildUsageLimitIssueFingerprint(params.issue),
             armedAtMs: recovery?.armedAtMs ?? params.issue.occurredAt,
             banner: {
                 testID: 'session-usageLimit-recovery', title: params.translate('session.usageLimitRecovery.overloadTitle'),
@@ -472,6 +506,7 @@ export function buildSessionUsageLimitRecoveryPresentation(
         hasInterruptedWorkToResume: params.hasInterruptedWorkToResume,
     });
     const activeRecovery = isActiveRecovery(params.recovery);
+    const stopped = params.recovery != null && isSessionUsageLimitRecoveryStoppedByPolicy(params.recovery);
     const checkNowSupported = params.checkNowSupported === true;
     const recoveryCreditSummary = summarizeConnectedServiceQuotaRecoveryCredits(
         params.recoveryCredits ?? params.recovery?.recoveryCredits ?? null,
@@ -482,6 +517,7 @@ export function buildSessionUsageLimitRecoveryPresentation(
         recovery: params.recovery,
         ready,
         activeRecovery,
+        stopped,
         checkNowSupported,
         translate: params.translate,
     });
@@ -490,7 +526,9 @@ export function buildSessionUsageLimitRecoveryPresentation(
         operationStatus: params.operationStatus,
         operationRetryAtMs: params.operationRetryAtMs,
     });
-    const body = ready
+    const body = stopped
+        ? params.translate('session.usageLimitRecovery.stoppedBody')
+        : ready
         ? params.translate('session.usageLimitRecovery.readyBody')
         : waitUntilMs !== null
         ? params.translate('session.usageLimitRecovery.resetBody', {
@@ -505,17 +543,30 @@ export function buildSessionUsageLimitRecoveryPresentation(
     });
 
     return {
-        issueFingerprint: params.recovery?.issueFingerprint ?? buildIssueFingerprint(params.issue),
+        issueFingerprint: params.recovery?.issueFingerprint ?? buildUsageLimitIssueFingerprint(params.issue),
         armedAtMs: params.recovery?.armedAtMs ?? params.issue.occurredAt,
         ...(params.recovery?.runtimeAuthRecoveryAttemptId
             ? { runtimeAuthRecoveryAttemptId: params.recovery.runtimeAuthRecoveryAttemptId }
             : {}),
         banner: {
             testID: 'session-usageLimit-recovery',
-            title: ready
+            title: ready && !stopped
                 ? params.translate('session.usageLimitRecovery.readyTitle')
                 : params.translate('session.usageLimitRecovery.title'),
             body: bodyWithRecoveryCredits,
+            ...(!stopped && !ready && waitUntilMs !== null ? {
+                quotaWait: {
+                    deadlineMs: waitUntilMs,
+                    renderBody: (duration: string) => appendRecoveryCreditSummaryBody({
+                        body: params.translate('session.usageLimitRecovery.resetBody', {
+                            time: params.formatTime(waitUntilMs), duration,
+                        }),
+                        summary: recoveryCreditSummary,
+                        translate: params.translate,
+                        formatTime: params.formatTime,
+                    }),
+                },
+            } : {}),
             primaryAction,
             secondaryActions: [
                 ...(!ready && recoveryCreditSummary && checkNowSupported ? [
@@ -526,8 +577,11 @@ export function buildSessionUsageLimitRecoveryPresentation(
                         params.translate,
                     ),
                 ] : []),
-                ...(shouldOfferCheckNowSecondary({ ready, checkNowSupported, primaryAction }) ? [
+                ...(shouldOfferCheckNowSecondary({ ready, stopped, checkNowSupported, primaryAction }) ? [
                     buildAction('check_now', 'session.usageLimitRecovery.checkNowAction', 'session-usageLimit-recovery-checkNow', params.translate),
+                ] : []),
+                ...(!checkNowSupported && !ready && !stopped && resetAtMs === null && params.hasInterruptedWorkToResume ? [
+                    buildAction('resume_now', 'session.usageLimitRecovery.resumeNowAction', 'session-usageLimit-recovery-resumeNow', params.translate),
                 ] : []),
                 params.rememberedMode === 'auto_wait'
                     ? buildAction('forget', 'session.usageLimitRecovery.forgetAction', 'session-usageLimit-recovery-forget', params.translate)
@@ -540,6 +594,10 @@ export function buildSessionUsageLimitRecoveryPresentation(
 export function buildSessionUsageLimitStatusBadgePresentation(
     params: Omit<PresentationParams, 'rememberedMode'>,
 ): SessionUsageLimitStatusBadgePresentation | null {
+    if (isUsageLimitIssue(params.issue) && params.recovery
+        && !isSessionUsageLimitRecoveryForIssue(params.issue, params.recovery)) {
+        params = { ...params, recovery: null };
+    }
     if (!params.featureEnabled || !shouldSurfaceRecoveryIssue(params)) return null;
 
     const resetAtMs = readResetAtMs(params.issue, params.recovery);

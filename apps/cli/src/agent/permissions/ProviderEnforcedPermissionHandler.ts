@@ -10,6 +10,7 @@
  */
 
 import { logger } from '@/ui/logger';
+import type { AcpPermissionCallContext } from '@/agent/acp/AcpBackend';
 import type { ApiSessionClient } from '@/api/session/sessionClient';
 import type { PermissionMode } from '@/api/types';
 import {
@@ -20,10 +21,9 @@ import {
 } from '@/agent/permissions/BasePermissionHandler';
 import type { ToolTraceProtocol } from '@/agent/tools/trace/toolTrace';
 import {
-  resolveHappierActionForMcpToolName,
-  shouldSuppressProviderPermissionForHappierApproval,
+  isSafeFirstPartyHappierActionToolCall,
 } from '@/agent/tools/happierTools/resolveHappierActionForMcpToolName';
-import type { AccountSettings, ActionId } from '@happier-dev/protocol';
+import type { AccountSettings } from '@happier-dev/protocol';
 import { shouldDenyAgentSessionTitleToolCall } from './codingPromptTitlePermission';
 import { resolveSessionCodingPromptSettingsFromSession } from '../prompting/coding/resolveSessionCodingPromptSettings';
 import { resolveAgentRequestKind } from './requestKind';
@@ -57,13 +57,6 @@ const DEFAULT_ALWAYS_AUTO_APPROVE_TOOL_NAME_INCLUDES = [
   'read_text_file',
   'write_text_file',
 ] as const;
-
-const ALWAYS_AUTO_APPROVE_HAPPIER_ACTION_IDS = new Set<ActionId>([
-  'session.title.set',
-  'action.spec.search',
-  'action.spec.get',
-  'action.options.resolve',
-]);
 
 function isFullAccessPermissionMode(mode: PermissionMode): boolean {
   return mode === 'yolo' || mode === 'bypassPermissions';
@@ -106,23 +99,31 @@ export class ProviderEnforcedPermissionHandler extends BasePermissionHandler {
     this.resolvePendingRequestsIfNowDecidable();
   }
 
+  /** Reevaluate pending requests through their captured policy, preserving continuation ceilings across later mode changes. */
   private resolvePendingRequestsIfNowDecidable(): void {
     if (this.pendingRequests.size === 0) return;
 
     for (const [toolCallId, pending] of Array.from(this.pendingRequests.entries())) {
-      const decision = this.getImmediateDecision(toolCallId, pending.toolName, pending.input);
+      const decision = pending.resolveDecisionIfPolicyChanges
+        ? pending.resolveDecisionIfPolicyChanges()
+        : this.getImmediateDecision(toolCallId, pending.toolName, pending.input);
       if (!decision) continue;
       this.resolvePendingPermissionRequest(toolCallId, decision);
     }
   }
 
   private isAlwaysAutoApprove(toolName: string, input: unknown): boolean {
-    const happierActionId = resolveHappierActionForMcpToolName({ toolName, input });
-    if (happierActionId && ALWAYS_AUTO_APPROVE_HAPPIER_ACTION_IDS.has(happierActionId)) return true;
+    if (isSafeFirstPartyHappierActionToolCall({ toolName, input })) return true;
     return isTrustedAlwaysAutoApproveToolName(toolName, this.alwaysAutoApproveToolNameIncludes);
   }
 
-  getImmediateDecision(toolCallId: string, toolName: string, input: unknown): PermissionResult | null {
+  /** Apply explicit denials before safe-tool or full-access approval, using the admitted turn policy when supplied. */
+  getImmediateDecision(
+    toolCallId: string,
+    toolName: string,
+    input: unknown,
+    context?: AcpPermissionCallContext,
+  ): PermissionResult | null {
     if (this.isPermissionRequestClaimed(toolCallId)) {
       return null;
     }
@@ -133,31 +134,35 @@ export class ProviderEnforcedPermissionHandler extends BasePermissionHandler {
         settings: this.getAccountSettingsSnapshot() ?? {},
         session: this.session,
       }),
+      sessionMetadata: this.session.getMetadataSnapshot?.() ?? null,
       toolName,
       input,
     })) {
       return { decision: 'denied' };
     }
-    if (isFullAccessPermissionMode(this.currentPermissionMode) && resolveAgentRequestKind(toolName) === 'permission') {
+    if (context?.requiresExplicitDecision) return null;
+    if (isFullAccessPermissionMode(context?.permissionMode ?? this.currentPermissionMode) && resolveAgentRequestKind(toolName) === 'permission') {
       return { decision: 'approved' };
     }
     if (this.isAlwaysAutoApprove(toolName, input)) {
       return { decision: 'approved' };
     }
-    const approvalSuppression = shouldSuppressProviderPermissionForHappierApproval({
-      toolName,
-      input,
-      accountSettings: this.getAccountSettingsSnapshot(),
-      surface: 'session_agent',
-    });
-    return approvalSuppression.suppress ? { decision: 'approved' } : null;
+    return null;
   }
 
-  async handleToolCall(toolCallId: string, toolName: string, input: unknown): Promise<PermissionResult> {
-    if (this.isPermissionRequestClaimed(toolCallId)) {
+  /** Freeze the admitted policy before prompting so a later foreground mode cannot broaden this continuation's pending decision. */
+  async handleToolCall(
+    toolCallId: string,
+    toolName: string,
+    input: unknown,
+    context?: AcpPermissionCallContext,
+  ): Promise<PermissionResult> {
+    if (this.isPermissionRequestClaimed(toolCallId) || this.pendingRequests.has(toolCallId)) {
       return await this.requestPermissionDecision(toolCallId, toolName, input);
     }
-    const immediateDecision = this.getImmediateDecision(toolCallId, toolName, input);
+    // Provider continuations retain the policy of their admitted input.
+    const admittedContext = context ? Object.freeze({ ...context }) : undefined;
+    const immediateDecision = this.getImmediateDecision(toolCallId, toolName, input, admittedContext);
     if (immediateDecision) {
       this.recordAutoDecision(toolCallId, toolName, input, immediateDecision.decision);
       logger.debug(`${this.getLogPrefix()} Auto-approving safe tool ${toolName} (${toolCallId})`);
@@ -165,13 +170,22 @@ export class ProviderEnforcedPermissionHandler extends BasePermissionHandler {
     }
 
     // Respect user "don't ask again for session" choices captured via our permission UI.
-    if (this.isAllowedForSession(toolName, input)) {
+    if (!admittedContext?.requiresExplicitDecision && this.isAllowedForSession(toolName, input)) {
       logger.debug(`${this.getLogPrefix()} Auto-approving (allowed for session) tool ${toolName} (${toolCallId})`);
       this.recordAutoDecision(toolCallId, toolName, input, 'approved_for_session');
       return { decision: 'approved_for_session' };
     }
 
-    const pending = this.requestPermissionDecision(toolCallId, toolName, input);
+    // A request of the user's own turn is re-decided under the mode the user switches the session to.
+    const pending = this.requestPermissionDecision(
+      toolCallId,
+      toolName,
+      input,
+      admittedContext ? () => this.getImmediateDecision(toolCallId, toolName, input, admittedContext.followsSessionPolicy
+        ? { ...admittedContext, permissionMode: this.currentPermissionMode }
+        : admittedContext) : undefined,
+      admittedContext?.requiresExplicitDecision,
+    );
     logger.debug(`${this.getLogPrefix()} Permission request sent for tool: ${toolName} (${toolCallId})`);
     return await pending;
   }

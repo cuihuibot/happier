@@ -1,14 +1,16 @@
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react-test-renderer';
 import type { PermissionMode, ModelMode } from '@/sync/domains/permissions/permissionTypes';
 import type { Settings } from '@/sync/domains/settings/settings';
+import { localSettingsDefaults } from '@/sync/domains/settings/localSettings';
+import { profileDefaults } from '@/sync/domains/profiles/profile';
 import type { UseMachineEnvPresenceResult } from '@/hooks/machine/useMachineEnvPresence';
-import { SPAWN_SESSION_ERROR_CODES } from '@happier-dev/protocol';
+import { SPAWN_SESSION_ERROR_CODES, type SpawnSessionErrorDetail } from '@happier-dev/protocol';
 import { flushHookEffects, renderHook } from '@/dev/testkit';
 import { createStorageModuleStub } from '@/dev/testkit/mocks/storage';
 import { createTextModuleMock } from '@/dev/testkit/mocks/text';
-import { createSocketIoAckTimeoutError } from '@/sync/runtime/socketIoAckTimeout';
+import { createSocketIoAckTimeoutError } from '@happier-dev/protocol/rpcErrors';
 
 import { installNewSessionScreenModelCommonModuleMocks } from './newSessionScreenModelTestHelpers';
 import { createNewSessionPromptStore } from '@/components/sessions/new/hooks/screenModel/newSessionPromptStore';
@@ -16,7 +18,7 @@ import { createNewSessionPromptStore } from '@/components/sessions/new/hooks/scr
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-async function setupHarness() {
+async function createHarness() {
   const modalAlertSpy = vi.fn((..._args: unknown[]) => {});
   type SpawnAttemptCustodyTestResult = Readonly<{
     status: 'unresolved' | 'completed';
@@ -36,6 +38,7 @@ async function setupHarness() {
           | typeof SPAWN_SESSION_ERROR_CODES.SPAWN_FAILED
           | typeof SPAWN_SESSION_ERROR_CODES.INVALID_REQUEST;
         errorMessage: string;
+        errorDetail?: SpawnSessionErrorDetail;
         spawnAttemptCustody?: SpawnAttemptCustodyTestResult;
       }>
     | Readonly<{
@@ -146,51 +149,53 @@ async function setupHarness() {
   vi.doMock('@/sync/store/settingsWriters', () => ({
     useApplySettings: () => vi.fn(),
   }));
-  vi.doMock('@/sync/domains/state/persistence', () => ({
-    clearNewSessionDraft: vi.fn(),
-    loadSettings: () => ({ settings: {}, version: null }),
-    loadDeviceAnalyticsId: () => null,
-    saveDeviceAnalyticsId: vi.fn(),
-    saveSettings: vi.fn(),
-    loadPendingSettings: () => ({}),
-    savePendingSettings: vi.fn(),
-    loadLocalSettings: () => ({}),
-    saveLocalSettings: vi.fn(),
-    loadThemePreference: () => 'adaptive',
-    loadPurchases: () => ({}),
-    savePurchases: vi.fn(),
-    loadSessionDrafts: () => ({}),
-    saveSessionDrafts: vi.fn(),
-    loadSessionReviewCommentsDrafts: () => ({}),
-    saveSessionReviewCommentsDrafts: vi.fn(),
-    loadWorkspaceReviewCommentsDrafts: () => ({}),
-    saveWorkspaceReviewCommentsDrafts: vi.fn(),
-    loadSessionActionDrafts: () => ({}),
-    saveSessionActionDrafts: vi.fn(),
-    loadLocalPetSourcesBySourceKey: () => ({}),
-    saveLocalPetSourcesBySourceKey: vi.fn(),
-    loadNewSessionDraft: () => null,
-    saveNewSessionDraft: vi.fn(),
-    loadSessionPermissionModes: () => ({}),
-    saveSessionPermissionModes: vi.fn(),
-    loadSessionPermissionModeUpdatedAts: () => ({}),
-    saveSessionPermissionModeUpdatedAts: vi.fn(),
-    loadSessionLastViewed: () => ({}),
-    saveSessionLastViewed: vi.fn(),
-    loadSessionModelModes: () => ({}),
-    saveSessionModelModes: vi.fn(),
-    loadSessionModelModeUpdatedAts: () => ({}),
-    saveSessionModelModeUpdatedAts: vi.fn(),
-    loadSessionMaterializedMaxSeqById: () => ({}),
-    saveSessionMaterializedMaxSeqById: vi.fn(),
-    loadChangesCursor: () => null,
-    saveChangesCursor: vi.fn(),
-    loadLastChangesCursorByAccountId: () => ({}),
-    saveLastChangesCursorByAccountId: vi.fn(),
-    loadProfile: () => ({}),
-    saveProfile: vi.fn(),
-    clearPersistence: vi.fn(),
-  }));
+  vi.doMock('@/sync/domains/state/persistence', async (importOriginal) =>
+    (await import('@/dev/testkit/mocks/persistence')).createPersistenceModuleMock({
+      importOriginal,
+      overrides: {
+        clearNewSessionDraft: vi.fn(),
+        loadSettings: () => ({ settings: {}, version: null }),
+        loadDeviceAnalyticsId: () => null,
+        saveDeviceAnalyticsId: vi.fn(),
+        saveSettings: vi.fn(),
+        loadPendingSettings: () => ({}),
+        savePendingSettings: vi.fn(),
+        loadLocalSettings: () => ({ ...localSettingsDefaults }),
+        saveLocalSettings: vi.fn(),
+        loadThemePreference: () => 'adaptive',
+        loadSessionDrafts: () => ({}),
+        saveSessionDrafts: vi.fn(),
+        loadSessionReviewCommentsDrafts: () => ({}),
+        saveSessionReviewCommentsDrafts: vi.fn(),
+        loadWorkspaceReviewCommentsDrafts: () => ({}),
+        saveWorkspaceReviewCommentsDrafts: vi.fn(),
+        loadSessionActionDrafts: () => ({}),
+        saveSessionActionDrafts: vi.fn(),
+        loadLocalPetSourcesBySourceKey: () => ({}),
+        saveLocalPetSourcesBySourceKey: vi.fn(),
+        loadNewSessionDraft: () => null,
+        saveNewSessionDraft: vi.fn(),
+        loadSessionPermissionModes: () => ({}),
+        saveSessionPermissionModes: vi.fn(),
+        loadSessionPermissionModeUpdatedAts: () => ({}),
+        saveSessionPermissionModeUpdatedAts: vi.fn(),
+        loadSessionLastViewed: () => ({}),
+        saveSessionLastViewed: vi.fn(),
+        loadSessionModelModes: () => ({}),
+        saveSessionModelModes: vi.fn(),
+        loadSessionModelModeUpdatedAts: () => ({}),
+        saveSessionModelModeUpdatedAts: vi.fn(),
+        loadSessionMaterializedMaxSeqById: () => ({}),
+        saveSessionMaterializedMaxSeqById: vi.fn(),
+        loadChangesCursor: () => null,
+        saveChangesCursor: vi.fn(),
+        loadLastChangesCursorByAccountId: () => ({}),
+        saveLastChangesCursorByAccountId: vi.fn(),
+        loadProfile: () => ({ ...profileDefaults }),
+        saveProfile: vi.fn(),
+        clearPersistence: vi.fn(),
+      },
+    }));
   vi.doMock('@/sync/domains/server/serverRuntime', () => ({
     getActiveServerSnapshot: vi.fn(() => ({
       serverId: 'server-a',
@@ -296,6 +301,64 @@ async function setupHarness() {
     getSessionDraftSnapshot: vi.fn(() => null),
   }));
   const { useCreateNewSession } = await import('./useCreateNewSession');
+  const reset = () => {
+    modalAlertSpy.mockReset();
+    modalConfirmSpy.mockReset().mockResolvedValue(false);
+    machineSpawnNewSessionSpy.mockReset().mockResolvedValue({
+      type: 'error',
+      errorCode: SPAWN_SESSION_ERROR_CODES.DAEMON_RPC_UNAVAILABLE,
+      errorMessage: 'Daemon RPC is not available',
+    });
+    machineResolveSpawnSessionByNonceSpy.mockReset().mockResolvedValue({ status: 'not_found' });
+    machineResolveSpawnSessionByNonceUntilSettledSpy.mockReset().mockResolvedValue({ status: 'not_found' });
+    completeMachineSpawnAttemptCustodySpy.mockReset().mockResolvedValue(true);
+    reconcileSpawnAttemptCustodyFromOperationSpy.mockReset().mockImplementation(async (params: {
+      outcome: { kind: 'succeeded'; createdSessionId: string } | { kind: 'failed' | 'cancelled' };
+    }) => params.outcome.kind === 'succeeded'
+      ? {
+          status: 'reconciled' as const,
+          record: {
+            v: 2 as const,
+            scope: { serverId: 'server-a', accountId: 'account-a' },
+            machineId: 'm1',
+            targetFingerprint: 'target-1',
+            userAttemptId: 'attempt-reentry',
+            nonce: 'request-reentry',
+            phase: 'post_spawn' as const,
+            createdSessionId: params.outcome.createdSessionId,
+            firstTurnLocalId: 'first-turn-reentry',
+            attachmentMessageLocalId: 'attachments-reentry',
+          },
+        }
+      : { status: 'removed' as const });
+    followUpSpawnedSessionWithServerScopeSpy.mockReset().mockResolvedValue(undefined);
+    captureSessionDraftCurrentnessSpy.mockReset().mockImplementation((params: Readonly<{
+      scope: Readonly<{ serverId: string; accountId: string }>;
+      address: Readonly<{ kind: 'newSession'; draftId: string }>;
+    }>) => ({
+      address: params.address,
+      mutationIds: { 'composer.text': 'mutation-before-launch' },
+    }));
+    captureSessionDraftLaunchCurrentnessSpy.mockReset().mockImplementation((params: Readonly<{
+      scope: Readonly<{ serverId: string; accountId: string }>;
+      address: Readonly<{ kind: 'newSession'; draftId: string }>;
+      userAttemptId: string;
+    }>) => ({
+      address: params.address,
+      mutationIds: { 'composer.text': 'mutation-before-launch' },
+    }));
+    clearSessionDraftCurrentnessSpy.mockReset().mockResolvedValue(true);
+    clearSessionDraftLaunchCurrentnessSpy.mockReset().mockReturnValue(true);
+    markActionOperationSeenSpy.mockReset().mockReturnValue(true);
+    storageState.updateSessionPermissionMode.mockReset();
+    storageState.updateSessionModelMode.mockReset();
+    storageState.updateSessionDraft.mockReset();
+    storageState.markSessionOptimisticThinking.mockReset();
+    storageState.upsertPendingMessage.mockReset();
+    for (const sessionId of Object.keys(storageState.sessions)) {
+      delete storageState.sessions[sessionId];
+    }
+  };
   return {
     useCreateNewSession,
     modalAlertSpy,
@@ -312,29 +375,54 @@ async function setupHarness() {
     clearSessionDraftCurrentnessSpy,
     clearSessionDraftLaunchCurrentnessSpy,
     markActionOperationSeenSpy,
+    reset,
   };
+}
+
+type Harness = Awaited<ReturnType<typeof createHarness>>;
+let sharedHarness: Harness | null = null;
+
+// Resolve the existing boundary harness outside the interaction timeout.
+sharedHarness = await createHarness();
+
+async function setupHarness(): Promise<Harness> {
+  sharedHarness ??= await createHarness();
+  sharedHarness.reset();
+  return sharedHarness;
 }
 
 describe('useCreateNewSession (daemon unavailable UX)', () => {
   beforeEach(() => {
-    vi.resetModules();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-02-05T00:00:00.000Z'));
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  afterAll(() => {
+    sharedHarness = null;
     vi.restoreAllMocks();
   });
 
-  it('shows a daemon-unavailable alert with a Retry action', async () => {
+  it.each(['daemon', 'terminal_host'] as const)('preserves the draft with actionable %s startup recovery', async (failure) => {
     const {
       useCreateNewSession,
       modalAlertSpy,
       captureSessionDraftLaunchCurrentnessSpy,
       clearSessionDraftCurrentnessSpy,
       clearSessionDraftLaunchCurrentnessSpy,
+      machineSpawnNewSessionSpy,
     } = await setupHarness();
+
+    if (failure === 'terminal_host') {
+      machineSpawnNewSessionSpy.mockResolvedValue({
+        type: 'error', errorCode: SPAWN_SESSION_ERROR_CODES.SPAWN_FAILED, errorMessage: 'Host launch failed',
+        errorDetail: { kind: 'terminal_host_unavailable', host: 'herdr', reason: 'installation_unavailable' },
+      });
+    }
 
     const setIsCreating = vi.fn();
     const persistDraftForLaunch = vi.fn();
@@ -391,6 +479,15 @@ describe('useCreateNewSession (daemon unavailable UX)', () => {
 
     expect(modalAlertSpy).toHaveBeenCalled();
     const args = modalAlertSpy.mock.calls[0] ?? [];
+    if (failure === 'terminal_host') {
+      expect(args[0]).toBe('newSession.terminalHostUnavailableTitle');
+      expect(args[1]).toBe('newSession.terminalHostUnavailableBody');
+      expect(persistDraftForLaunch).toHaveBeenCalledTimes(1);
+      expect(clearSessionDraftCurrentnessSpy).not.toHaveBeenCalled();
+      expect(clearSessionDraftLaunchCurrentnessSpy).not.toHaveBeenCalled();
+      expect(setIsCreating).toHaveBeenLastCalledWith(false);
+      return;
+    }
     expect(args[0]).toBe('newSession.daemonRpcUnavailableTitle');
     expect(String(args[1] ?? '')).toContain('newSession.daemonRpcUnavailableBody');
     expect(String(args[1] ?? '')).toContain('status.lastSeen:time.minutesAgo:5');
@@ -732,7 +829,70 @@ describe('useCreateNewSession (daemon unavailable UX)', () => {
     expect(modalAlertSpy).toHaveBeenCalled();
   });
 
+  it('opens a fresh draft at Send and reports the started Session instead of navigating', async () => {
+    vi.useRealTimers();
+    const { useCreateNewSession, machineSpawnNewSessionSpy, storageState } = await setupHarness();
+    const { readNewSessionStartedNotice, resetNewSessionStartedNoticeForTests, subscribeNewSessionStartedNotice } = await import(
+      '@/components/sessions/new/modules/newSessionStartedNotice'
+    );
+    resetNewSessionStartedNoticeForTests();
+    const stopListening = subscribeNewSessionStartedNotice(() => {});
+    let resolveSpawn!: (value: Readonly<{ type: 'success'; sessionId: string }>) => void;
+    machineSpawnNewSessionSpy.mockImplementationOnce(() => new Promise((resolve) => { resolveSpawn = resolve; }));
+    storageState.sessions['session-created'] = { id: 'session-created' };
+    const router = { push: vi.fn(), replace: vi.fn() };
+    const onStartAnother = vi.fn();
+    const hook = await renderHook(() => useCreateNewSession({
+      draftId: '8e0a5dd1-b1df-43dd-b51e-b7787b30362e',
+      launchIntentSignature: 'direct-launch-intent',
+      router,
+      onStartAnother,
+      selectedMachineId: 'm1',
+      selectedPath: '/tmp',
+      selectedMachine: { id: 'm1', active: true, activeAt: Date.now(), metadata: { host: 'devbox', homeDir: '/Users/alice' } },
+      setIsCreating: vi.fn(),
+      setIsResumeSupportChecking: vi.fn(),
+      settings: { experiments: false, newSessionAfterSendV1: 'open' } as unknown as Settings,
+      useProfiles: false,
+      selectedProfileId: null,
+      profileMap: new Map(),
+      recentMachinePaths: [],
+      agentType: 'opencode' as any,
+      permissionMode: 'default' as PermissionMode,
+      modelMode: 'default' as ModelMode,
+      promptStore: createNewSessionPromptStore('First turn'),
+      resumeSessionId: '',
+      agentNewSessionOptions: null,
+      machineEnvPresence: { isPreviewEnvSupported: false, isLoading: false, meta: {}, refreshedAt: null, refresh: () => {} },
+      secrets: [],
+      secretBindingsByProfileId: {},
+      selectedSecretIdByProfileIdByEnvVarName: {},
+      sessionOnlySecretValueByProfileIdByEnvVarName: {},
+      selectedMachineCapabilities: {},
+      targetServerId: null,
+      allowedTargetServerIds: undefined,
+      draftScope: { serverId: 'server-a', accountId: 'account-a' },
+    }));
+
+    let createPromise: Promise<void> | void | null = null;
+    await act(async () => {
+      createPromise = hook.getCurrent().handleCreateSession({ afterSend: 'startAnother' });
+      await flushHookEffects({ cycles: 1, turns: 2 });
+    });
+    expect(onStartAnother).toHaveBeenCalledTimes(1);
+
+    await hook.unmount();
+    resolveSpawn({ type: 'success', sessionId: 'session-created' });
+    await createPromise;
+
+    expect(machineSpawnNewSessionSpy).toHaveBeenCalledTimes(1);
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(readNewSessionStartedNotice()?.href).toContain('session-created');
+    stopListening();
+  });
+
   it('continues outer follow-up without navigating after direct spawn custody settles when the launcher unmounts', async () => {
+    vi.useRealTimers();
     const {
       useCreateNewSession,
       machineSpawnNewSessionSpy,
@@ -895,6 +1055,7 @@ describe('useCreateNewSession (daemon unavailable UX)', () => {
   }, 120_000);
 
   it('consumes the operation settlement and actual custody identity without a hook-level resolver', async () => {
+    vi.useRealTimers();
     const {
       useCreateNewSession,
       machineSpawnNewSessionSpy,
@@ -961,7 +1122,7 @@ describe('useCreateNewSession (daemon unavailable UX)', () => {
     await act(async () => {
       await hook.getCurrent().handleCreateSession();
     });
-    await flushHookEffects({ runAllTimers: true });
+    await flushHookEffects();
 
     expect(machineSpawnNewSessionSpy).toHaveBeenCalledTimes(1);
     const spawnOptions = machineSpawnNewSessionSpy.mock.calls[0]?.[0] as {
@@ -975,11 +1136,6 @@ describe('useCreateNewSession (daemon unavailable UX)', () => {
       sessionId: 'session-created-from-nonce',
       initialMessageText: 'First turn',
     }));
-    expect(router.replace).toHaveBeenCalledWith(
-      '/session/session-created-from-nonce?serverId=server-a',
-      expect.anything(),
-    );
-
     await hook.unmount();
   });
 

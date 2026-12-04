@@ -45,6 +45,21 @@ export const MOTION_ANIMATIONS = [
     'spinner',
     /** The once-a-second elapsed clock on a running row. */
     'elapsedTick',
+    /** The highlight travelling inside the desktop setup mark's ring while a stage is in progress. */
+    'setupActivity',
+    /** A determinate progress bar's fill catching up with a new value. */
+    'progressFill',
+    /** The Supporter pass turning over to the person's number when they join (Plans & Supporter). */
+    'supporterPassJoin',
+    /**
+     * The Supporter thank-you around the pass: glyphs converging into it, then its slow float and
+     * pointer tilt once it has landed.
+     */
+    'supporterCelebration',
+    /** The in-session star ask acknowledging a star: the star's lift and the count rolling over by one. */
+    'starAcknowledge',
+    /** The check arriving on the chosen picture tile (`SelectionTiles` visual variant). */
+    'selectionMark',
 ] as const;
 
 export type MotionAnimationId = (typeof MOTION_ANIMATIONS)[number];
@@ -99,6 +114,29 @@ const MOTION_REDUCED_MOTION_TABLE = {
     // stopping it. This is the *essential* exception in 4.8, and it is paid for by the cadence drop
     // and by the shared clock's own pause gates (hidden document, backgrounded app).
     elapsedTick: { springRole: null, reduced: 'slowCadence' },
+    // A rotation, not a spring, and the setup surface's only moving object: a short highlight
+    // travelling round the ring track while a stage is in progress (`SetupMark`). Under reduced
+    // motion the track is tinted instead — the same "this is working" fact carried by colour on a
+    // surface whose status sentence already says so in words, so nothing rests on the tint alone.
+    // Hiding the highlight would leave a ring that reads as paused; keeping it turning is exactly
+    // the vestibular travel the preference asks to remove.
+    setupActivity: { springRole: null, reduced: 'substitute' },
+    // A short timing, not a spring. Under reduced motion the fill jumps to the new value: the bar
+    // and its accessible value still report every change, only the glide between them is removed.
+    progressFill: { springRole: null, reduced: 'settleInstantly' },
+    // A one-shot turn of a card, which is rotation travel. Under reduced motion the blank face
+    // cross-fades into the numbered one: the pass still becomes yours in front of you, without
+    // the turn.
+    supporterPassJoin: { springRole: null, reduced: 'substitute' },
+    // Travel and perpetual drift, so under reduced motion the pass and its words simply fade in and
+    // the pass rests still: the thank-you and the number are all there, without the flight.
+    supporterCelebration: { springRole: null, reduced: 'substitute' },
+    // A mark resolving in place on the chosen tile, the same settle as a status mark: under reduced
+    // motion the check is simply there; the tile's outline already carries the choice.
+    selectionMark: { springRole: 'statusSettle' },
+    // Feedback travel of a few pixels. Under reduced motion the star simply is filled and the count
+    // simply reads one higher: the confirmation is all there, without the lift or the roll.
+    starAcknowledge: { springRole: null, reduced: 'settleInstantly' },
 } as const satisfies Record<MotionAnimationId, MotionReducedMotionEntry>;
 
 /**

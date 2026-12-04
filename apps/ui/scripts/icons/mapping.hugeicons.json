@@ -1,4 +1,5 @@
 {
+  "file-diff": "FileDiffIcon",
   "archive": "Archive01Icon",
   "arrow-arc-left": "ArrowTurnBackwardIcon",
   "arrow-circle-down": "CircleArrowDown01Icon",
@@ -133,6 +134,7 @@
   "lock": "LockIcon",
   "magic-wand": "MagicWand01Icon",
   "magnifying-glass": "Search01Icon",
+  "medal": "Medal01Icon",
   "mailbox": "InboxIcon",
   "map-pin": "MapPinIcon",
   "microphone": "Mic01Icon",
@@ -231,5 +233,6 @@
   "windows-logo": "WindowsNewIcon",
   "wrench": "Wrench01Icon",
   "x": "Cancel01Icon",
-  "x-circle": "CancelCircleIcon"
+  "x-circle": "CancelCircleIcon",
+  "hard-drive-download": "HardDriveDownloadIcon"
 }

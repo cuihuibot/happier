@@ -24,7 +24,7 @@ import { createCopilotRuntime } from '@/backends/copilot/runtimeFactory';
 import { createCopilotSdkBackend } from '@/backends/copilot/sdk/backend';
 import { createSpikeScratchDir } from '@/backends/copilot/sdk/spikeScratch';
 import { CopilotPermissionHandler } from '@/backends/copilot/utils/permissionHandler';
-import { createApprovedPermissionHandler } from '@/testkit/backends/permissionHandler';
+import { createApprovedPermissionHandler, FakePermissionSession } from '@/testkit/backends/permissionHandler';
 import { createMutableApiSessionClientFixture } from '@/testkit/backends/sessionFixtures';
 import { createTestMetadata } from '@/testkit/backends/sessionMetadata';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
@@ -557,19 +557,10 @@ describe('copilot SDK backend fault, settlement and permission boundaries', () =
   // D5: approve-once must not be reused across distinct native requests.
   it('D5: distinct native permission requests each need their own host approval', async () => {
     const requests: string[] = [];
-    const rpcHandlers = new Map<string, (payload: unknown) => Promise<unknown>>();
-    const session = createMutableApiSessionClientFixture({
-      metadata: createTestMetadata({ permissionMode: 'default' }),
-      overrides: {
-        updateAgentState: vi.fn(),
-        rpcHandlerManager: {
-          registerHandler: (name: string, fn: (payload: unknown) => Promise<unknown>) => {
-            rpcHandlers.set(name, fn);
-          },
-        } as ReturnType<typeof createMutableApiSessionClientFixture>['rpcHandlerManager'],
-      },
-    });
-    const owner = new CopilotPermissionHandler(session);
+    // Upstream permission settlement is owned by the agent-state request store, so the owner runs
+    // against the shared fake permission session rather than a no-op agent-state writer.
+    const session = new FakePermissionSession();
+    const owner = new CopilotPermissionHandler(session.asApiSessionClient());
     const b = backend({
       onPermissionRequest: async (id, name, input) => {
         requests.push(id);
@@ -596,9 +587,9 @@ describe('copilot SDK backend fault, settlement and permission boundaries', () =
 
     const first = callback(request, { sessionId: NATIVE_SESSION_ID });
     await tick();
-    const respond = rpcHandlers.get('permission');
-    if (!respond) throw new Error('permission RPC handler was never registered');
-    await respond({ id: requests[0], approved: true, decision: 'approved' });
+    const respond = (payload: { id: string; approved: boolean; decision: 'approved' | 'denied' }) =>
+      session.rpcHandlerManager.dispatchPermission(payload);
+    await respond({ id: requests[0]!, approved: true, decision: 'approved' });
     expect(await first).toMatchObject({ kind: 'approve-once' });
 
     let secondResolved = false;
@@ -610,7 +601,7 @@ describe('copilot SDK backend fault, settlement and permission boundaries', () =
     );
     await tick();
     const autoResolved = secondResolved;
-    await respond({ id: requests[1], approved: false, decision: 'denied' });
+    await respond({ id: requests[1]!, approved: false, decision: 'denied' });
     await second;
 
     expect({ uniqueIds: new Set(requests).size, autoResolved }).toEqual({

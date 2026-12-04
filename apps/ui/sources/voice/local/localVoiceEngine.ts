@@ -7,12 +7,13 @@ import { isRpcMethodNotAvailableError, isRpcMethodNotFoundError, type RpcErrorCa
 import { createDeviceSttController } from '@/voice/input/DeviceSttController';
 import { createSherpaStreamingSttController } from '@/voice/input/SherpaStreamingSttController';
 import { MissingGeminiApiKeyError, MissingSttBaseUrlError, transcribeRecordedAudioWithProvider } from '@/voice/input/transcribeRecordedAudioWithProvider';
+import { resolveSttFailureCode } from '@/voice/input/sttRequestError';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { findVoiceConversationSessionId } from '@/voice/sessionBinding/voiceConversationSession';
 import { voiceAgentSessions } from '@/voice/agent/voiceAgentSessions';
 import { speakAssistantText } from '@/voice/output/speakAssistantText';
 import { resolveVoiceNetworkTimeoutMs } from '@/voice/runtime/fetchWithTimeout';
-import { createVoicePlaybackController } from '@/voice/runtime/VoicePlaybackController';
+import { localVoicePlaybackController as playbackController } from '@/voice/runtime/VoicePlaybackController';
 import { voiceActivityController } from '@/voice/activity/voiceActivityController';
 import { resetVoiceAgentPersistenceState } from '@/voice/persistence/resetVoiceAgentPersistenceState';
 import { appendVoiceConversationAssistantText } from '@/voice/sessionBinding/voiceConversationTranscript';
@@ -25,39 +26,54 @@ import type { LocalVoiceState, LocalVoiceStatus } from './localVoiceState';
 import {
   getLocalVoiceState,
   patchLocalVoiceState,
+  resolveLocalVoiceError,
 } from './localVoiceState';
 import {
-  isHandsFreeDeviceSttEnabled,
-  isHandsFreeLocalNeuralSttEnabled,
+  isHandsFreeSttEnabled,
   isVoiceBargeInEnabled,
   resolveLocalSttProvider,
   resolveLocalVoiceAdapterSettings,
 } from './localVoiceSettings';
-import { sendVoiceTextTurn as sendVoiceTextTurnImpl } from './sendVoiceTextTurn';
+import { prepareVoiceTextTurn, sendVoiceTextTurn as sendVoiceTextTurnImpl } from './sendVoiceTextTurn';
+import { stopReadAloud } from './readAloudState';
 
 export type { LocalVoiceState, LocalVoiceStatus } from './localVoiceState';
 export { getLocalVoiceState, useLocalVoiceStatus, subscribeLocalVoiceState } from './localVoiceState';
 
 let recorder: InstanceType<typeof AudioModule.AudioRecorder> | null = null;
 let inFlight: Promise<void> | null = null;
+// Input startup can be awaiting native permission/preparation before status becomes recording.
+let inputStartup: Promise<void> | null = null;
+let inputShutdown: Promise<unknown> | null = null;
 let activeTurnAbortController: AbortController | null = null;
 let activeTurnAbortSessionId: string | null = null;
 
-const playbackController = createVoicePlaybackController();
 const deviceSttController = createDeviceSttController({
   setState: patchLocalVoiceState,
   getSettings: () => storage.getState().settings as any,
   canAutoStopTurn: () => !inFlight,
   onAutoStopTurn: (sessionId: string) => {
     if (inFlight) return;
-    inFlight = stopDeviceSpeechRecognitionAndSend(sessionId).finally(() => {
-      inFlight = null;
-    });
+    inFlight = stopDeviceSpeechRecognitionAndSend(sessionId)
+      .catch((error) => {
+        // Hands-free auto-stop has no awaiting caller; surface the failure on the voice surface.
+        patchLocalVoiceState({ status: 'idle', ...resolveLocalVoiceError(error, 'stt_failed') });
+      })
+      .finally(() => {
+        inFlight = null;
+      });
   },
 });
 const sherpaSttController = createSherpaStreamingSttController({
   setState: patchLocalVoiceState,
   getSettings: () => storage.getState().settings as any,
+  canAutoStopTurn: () => !inFlight,
+  onAutoStopTurn: (sessionId: string) => {
+    if (inFlight) return;
+    inFlight = stopSherpaSpeechRecognitionAndSend(sessionId).finally(() => {
+      inFlight = null;
+    });
+  },
 });
 
 function isUnsupportedVoiceAgentPrewarmError(error: unknown): boolean {
@@ -74,24 +90,30 @@ function isAbortedVoiceTurnError(error: unknown): boolean {
   return error instanceof Error && error.message === 'turn_aborted';
 }
 
+/**
+ * Runs one voice turn. Failures never reject: they are surfaced through the local voice error state
+ * (rendered by the voice surface) so hands-free loops keep running and fire-and-forget callers do
+ * not produce unhandled rejections. A more specific error already recorded by the turn is kept.
+ */
 async function runVoiceTurnWithSendFailureHandling(
   sessionId: string,
-  settings: any,
   runner: (signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
+  patchLocalVoiceState({ error: null });
+  let signal: AbortSignal | null = null;
   try {
-    await runAbortableVoiceTurn(sessionId, runner);
+    await runAbortableVoiceTurn(sessionId, (turnSignal) => {
+      signal = turnSignal;
+      return runner(turnSignal);
+    });
   } catch (error) {
-    if (isAbortedVoiceTurnError(error)) {
+    if (isAbortedVoiceTurnError(error) || (signal as AbortSignal | null)?.aborted) {
       return;
     }
-    patchLocalVoiceState({ status: 'idle', sessionId, error: 'send_failed' });
-    const { adapterId, config } = resolveLocalVoiceAdapterSettings(settings);
-    const shouldSwallowSendFailure = adapterId === 'local_conversation' && config?.conversationMode === 'agent';
-    if (!shouldSwallowSendFailure) {
-      throw error;
+    if (getLocalVoiceState().error) {
+      return;
     }
-    return;
+    patchLocalVoiceState({ status: 'idle', sessionId, ...resolveLocalVoiceError(error, 'send_failed') });
   }
 }
 
@@ -102,7 +124,12 @@ async function startRecording(sessionId: string): Promise<void> {
     return;
   }
 
-  const nextRecorder = new AudioModule.AudioRecorder(RecordingPresets.HIGH_QUALITY);
+  // Expo's types describe the native module; its web namespace exposes AudioRecorderWeb.
+  const audioModule = AudioModule as typeof AudioModule & {
+    AudioRecorderWeb?: typeof AudioModule.AudioRecorder;
+  };
+  const Recorder = audioModule.AudioRecorderWeb ?? audioModule.AudioRecorder;
+  const nextRecorder = new Recorder(RecordingPresets.HIGH_QUALITY);
   try {
     await nextRecorder.prepareToRecordAsync();
     nextRecorder.record();
@@ -120,16 +147,29 @@ async function startRecording(sessionId: string): Promise<void> {
   }
 }
 
+function prepareLocalVoiceTextTurn(sessionId: string) {
+  return prepareVoiceTextTurn({ sessionId, playbackController, voiceAgentSessions });
+}
+
+function trackInputShutdown<T>(stopping: Promise<T>): Promise<T> {
+  const owned = stopping.finally(() => {
+    if (inputShutdown === owned) inputShutdown = null;
+  });
+  inputShutdown = owned;
+  return owned;
+}
+
 async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
   if (!recorder) {
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
     return;
   }
 
+  const dispatch = prepareLocalVoiceTextTurn(sessionId);
   patchLocalVoiceState({ status: 'transcribing', error: null });
   let uri: string | null = null;
   try {
-    await recorder.stop();
+    await trackInputShutdown(recorder.stop());
     uri = recorder.uri;
   } catch {
     recorder = null;
@@ -156,7 +196,7 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
       patchLocalVoiceState({ status: 'idle', sessionId, error: 'missing_stt_api_key' });
       throw error;
     }
-    patchLocalVoiceState({ status: 'idle', sessionId, error: 'stt_failed' });
+    patchLocalVoiceState({ status: 'idle', sessionId, error: resolveSttFailureCode(error) });
     return;
   }
 
@@ -165,25 +205,52 @@ async function stopAndSendRecordedTurn(sessionId: string): Promise<void> {
     return;
   }
 
-  await runVoiceTurnWithSendFailureHandling(sessionId, settings, (signal) =>
-    sendVoiceTextTurnImpl({
-      sessionId,
+  await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
+    dispatch({
       settings,
       userText: text,
-      playbackController,
-      voiceAgentSessions,
       signal,
     }),
   );
 }
 
+async function startLocalVoiceInput(sessionId: string, provider: ReturnType<typeof resolveLocalSttProvider>): Promise<void> {
+  stopReadAloud();
+  const starting = provider === 'device' ? deviceSttController.start(sessionId)
+    : provider === 'local_neural' ? sherpaSttController.start(sessionId) : startRecording(sessionId);
+  inputStartup = starting;
+  try {
+    await starting;
+  } finally {
+    if (inputStartup === starting) inputStartup = null;
+  }
+}
+
+async function stopLocalVoiceInput(sessionId: string): Promise<void> {
+  // Disable endpointing before stopping recognition so discarded input cannot submit or re-arm.
+  deviceSttController.clearHandsFreeSession(sessionId);
+  sherpaSttController.clearHandsFreeSession(sessionId);
+  const activeRecorder = recorder;
+  const stopRecorder = async () => {
+    if (!activeRecorder) return;
+    await activeRecorder.stop();
+    if (recorder === activeRecorder) recorder = null;
+  };
+  await trackInputShutdown(Promise.all([
+    stopRecorder(),
+    deviceSttController.stop(sessionId),
+    sherpaSttController.stop(sessionId),
+  ]));
+}
+
 async function stopDeviceSpeechRecognitionAndSend(sessionId: string): Promise<void> {
+  const dispatch = prepareLocalVoiceTextTurn(sessionId);
   patchLocalVoiceState({ status: 'transcribing', error: null });
 
-  const text = await deviceSttController.stop(sessionId);
+  const text = await trackInputShutdown(deviceSttController.stop(sessionId));
   if (!text) {
-    if (deviceSttController.isHandsFreeSession(sessionId) && isHandsFreeDeviceSttEnabled(storage.getState().settings)) {
-      await deviceSttController.start(sessionId);
+    if (deviceSttController.isHandsFreeSession(sessionId) && isHandsFreeSttEnabled(storage.getState().settings)) {
+      await startLocalVoiceInput(sessionId, 'device');
       return;
     }
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
@@ -191,29 +258,27 @@ async function stopDeviceSpeechRecognitionAndSend(sessionId: string): Promise<vo
   }
 
   const settings = storage.getState().settings as any;
-  await runVoiceTurnWithSendFailureHandling(sessionId, settings, (signal) =>
-    sendVoiceTextTurnImpl({
-      sessionId,
+  await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
+    dispatch({
       settings,
       userText: text,
-      playbackController,
-      voiceAgentSessions,
       signal,
     }),
   );
 
-  if (deviceSttController.isHandsFreeSession(sessionId) && isHandsFreeDeviceSttEnabled(storage.getState().settings)) {
-    await deviceSttController.start(sessionId);
+  if (deviceSttController.isHandsFreeSession(sessionId) && isHandsFreeSttEnabled(storage.getState().settings)) {
+    await startLocalVoiceInput(sessionId, 'device');
   }
 }
 
 async function stopSherpaSpeechRecognitionAndSend(sessionId: string): Promise<void> {
+  const dispatch = prepareLocalVoiceTextTurn(sessionId);
   patchLocalVoiceState({ status: 'transcribing', error: null });
 
-  const text = await sherpaSttController.stop(sessionId);
+  const text = await trackInputShutdown(sherpaSttController.stop(sessionId));
   if (!text) {
-    if (sherpaSttController.isHandsFreeSession(sessionId) && isHandsFreeLocalNeuralSttEnabled(storage.getState().settings)) {
-      await sherpaSttController.start(sessionId);
+    if (sherpaSttController.isHandsFreeSession(sessionId) && isHandsFreeSttEnabled(storage.getState().settings)) {
+      await startLocalVoiceInput(sessionId, 'local_neural');
       return;
     }
     patchLocalVoiceState({ status: 'idle', sessionId, error: null });
@@ -221,19 +286,16 @@ async function stopSherpaSpeechRecognitionAndSend(sessionId: string): Promise<vo
   }
 
   const settings = storage.getState().settings as any;
-  await runVoiceTurnWithSendFailureHandling(sessionId, settings, (signal) =>
-    sendVoiceTextTurnImpl({
-      sessionId,
+  await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
+    dispatch({
       settings,
       userText: text,
-      playbackController,
-      voiceAgentSessions,
       signal,
     }),
   );
 
-  if (sherpaSttController.isHandsFreeSession(sessionId) && isHandsFreeLocalNeuralSttEnabled(storage.getState().settings)) {
-    await sherpaSttController.start(sessionId);
+  if (sherpaSttController.isHandsFreeSession(sessionId) && isHandsFreeSttEnabled(storage.getState().settings)) {
+    await startLocalVoiceInput(sessionId, 'local_neural');
   }
 }
 
@@ -281,7 +343,7 @@ export async function sendLocalVoiceAgentTextUpdate(sessionId: string, update: s
   if (!text) return;
 
   const settings = storage.getState().settings as any;
-  await runVoiceTurnWithSendFailureHandling(sessionId, settings, (signal) =>
+  await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
     sendVoiceTextTurnImpl({
       sessionId,
       settings,
@@ -317,6 +379,44 @@ async function runAbortableVoiceTurn(sessionId: string, runner: (signal: AbortSi
   }
 }
 
+/** Disarms automatic input and discards recording without ending live voice; null means no input to await. */
+export function cancelLocalVoiceRecording(): Promise<void> | null {
+  deviceSttController.clearHandsFreeSession();
+  sherpaSttController.clearHandsFreeSession();
+  if (inputShutdown) return inputShutdown.then(() => {});
+  const starting = inputStartup;
+  if (!starting && getLocalVoiceState().status !== 'recording') return null;
+  return cancelRecording();
+
+  async function cancelRecording(): Promise<void> {
+    if (starting) await starting;
+    if (inputShutdown) await inputShutdown;
+    const current = getLocalVoiceState();
+    const sessionId = current.sessionId;
+    if (!sessionId) return;
+    if (current.status === 'recording') {
+      while (inFlight) await inFlight;
+      const recording = getLocalVoiceState();
+      if (recording.status === 'recording' && recording.sessionId === sessionId) {
+        const stopping = stopLocalVoiceInput(sessionId);
+        inFlight = stopping;
+        try {
+          await stopping;
+        } catch (error) {
+          patchLocalVoiceState(resolveLocalVoiceError(error, 'recording_stop_failed'));
+          throw error;
+        } finally {
+          if (inFlight === stopping) inFlight = null;
+        }
+      }
+    }
+
+    if (getLocalVoiceState().status === 'recording' && getLocalVoiceState().sessionId === sessionId) {
+      patchLocalVoiceState({ status: 'idle', sessionId, error: null });
+    }
+  }
+}
+
 export async function abortLocalVoiceTurn(sessionId: string): Promise<void> {
   const current = getLocalVoiceState();
   if (!current.sessionId) return;
@@ -330,8 +430,10 @@ export async function abortLocalVoiceTurn(sessionId: string): Promise<void> {
       // ignore
     }
   }
-
-  patchLocalVoiceState({ status: 'idle', sessionId, error: null });
+  await cancelLocalVoiceRecording();
+  if (getLocalVoiceState().sessionId === sessionId) {
+    patchLocalVoiceState({ status: 'idle', sessionId, error: null });
+  }
 }
 
 export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
@@ -352,13 +454,16 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
   }
 
   if (inFlight && !canAttemptBargeIn) {
-    await inFlight;
+    // A tap while a turn is starting, transcribing, or waiting for its reply is not a request to
+    // record once that turn finishes; cancelling a pending reply is the surface's cancel control.
+    return;
   }
 
   const current = getLocalVoiceState();
   const prewarmLocalVoiceAgentOnConnect = (params: Readonly<{ settings: any; config: any }>): void => {
     const { config } = params;
     if (config?.conversationMode !== 'agent' || config?.agent?.prewarmOnConnect !== true) return;
+    const playbackEpoch = playbackController.captureEpoch();
 
     fireAndForget(
       (async () => {
@@ -372,13 +477,26 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
           const text = typeof assistantText === 'string' ? assistantText.trim() : '';
           if (text) {
             voiceActivityController.appendAssistantText(sessionId, 'local_conversation', text);
+            if (!playbackController.isEpochCurrent(playbackEpoch)) return;
+            // The welcome plays while the mic is already being armed for the first turn. It only
+            // owns the status when nothing else does, and hands it back when it finishes.
+            let welcomeOwnsSpeakingStatus = false;
             await speakAssistantText({
               text,
               settings: params.settings,
               networkTimeoutMs,
               registerPlaybackStopper: playbackController.registerStopper,
-              onSpeaking: () => patchLocalVoiceState({ status: 'speaking' }),
+              onSpeaking: () => {
+                const state = getLocalVoiceState();
+                if (state.status !== 'idle' || state.sessionId !== sessionId) return;
+                welcomeOwnsSpeakingStatus = true;
+                patchLocalVoiceState({ status: 'speaking' });
+              },
             });
+            const state = getLocalVoiceState();
+            if (welcomeOwnsSpeakingStatus && state.status === 'speaking' && state.sessionId === sessionId) {
+              patchLocalVoiceState({ status: 'idle' });
+            }
           }
           return;
         }
@@ -405,23 +523,9 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     if (inFlight) {
       await inFlight.catch(() => {});
     }
-
-    const settings = storage.getState().settings as any;
-    const { config } = resolveLocalVoiceAdapterSettings(settings);
-    prewarmLocalVoiceAgentOnConnect({ settings, config });
-    const sttProvider = resolveLocalSttProvider(settings);
-    const useDeviceStt = sttProvider === 'device';
-    const useSherpaStt = sttProvider === 'local_neural';
-    deviceSttController.setHandsFreeSession(useDeviceStt && config?.handsFree?.enabled === true ? sessionId : null);
-    sherpaSttController.setHandsFreeSession(useSherpaStt && config?.handsFree?.enabled === true ? sessionId : null);
-    inFlight = (useDeviceStt ? deviceSttController.start(sessionId) : useSherpaStt ? sherpaSttController.start(sessionId) : startRecording(sessionId)).finally(() => {
-      inFlight = null;
-    });
-    await inFlight;
-    return;
   }
 
-  if (current.status === 'idle') {
+  if (current.status === 'idle' || current.status === 'speaking') {
     const settings = storage.getState().settings as any;
     const { config } = resolveLocalVoiceAdapterSettings(settings);
     prewarmLocalVoiceAgentOnConnect({ settings, config });
@@ -430,7 +534,7 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
     const useSherpaStt = sttProvider === 'local_neural';
     deviceSttController.setHandsFreeSession(useDeviceStt && config?.handsFree?.enabled === true ? sessionId : null);
     sherpaSttController.setHandsFreeSession(useSherpaStt && config?.handsFree?.enabled === true ? sessionId : null);
-    inFlight = (useDeviceStt ? deviceSttController.start(sessionId) : useSherpaStt ? sherpaSttController.start(sessionId) : startRecording(sessionId)).finally(() => {
+    inFlight = startLocalVoiceInput(sessionId, sttProvider).finally(() => {
       inFlight = null;
     });
     await inFlight;
@@ -483,30 +587,13 @@ export async function stopLocalVoiceSession(): Promise<void> {
     activeTurnAbortSessionId = null;
   }
 
-  // Best-effort stop any recording (we intentionally do not send).
-  if (recorder) {
-    try {
-      await recorder.stop();
-    } catch {
-      // ignore
-    }
-    recorder = null;
-  }
-
   if (typeof activeSessionId === 'string' && activeSessionId.trim().length > 0) {
     try {
-      await deviceSttController.stop(activeSessionId);
+      if (current.status === 'recording') await cancelLocalVoiceRecording();
+      else await stopLocalVoiceInput(activeSessionId);
     } catch {
       // ignore
     }
-    deviceSttController.clearHandsFreeSession(activeSessionId);
-
-    try {
-      await sherpaSttController.stop(activeSessionId);
-    } catch {
-      // ignore
-    }
-    sherpaSttController.clearHandsFreeSession(activeSessionId);
 
     try {
       await voiceAgentSessions.stop(activeSessionId);

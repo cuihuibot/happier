@@ -304,7 +304,7 @@ describe('registerMachineRpcHandlers', () => {
     });
 
     await expect(registered.get(RPC_METHODS.STOP_SESSION)?.({ sessionId: 'session-1' })).resolves.toEqual(result);
-    expect(stopSession).toHaveBeenCalledWith('session-1');
+    expect(stopSession).toHaveBeenCalledWith('session-1', { source: undefined, transport: 'machine_rpc' });
   });
 
   it('emits ONE attribution info line per spawn/resume request carrying caller-source fields, never secrets (WAVE-E-F01)', async () => {
@@ -1706,6 +1706,17 @@ describe('registerMachineRpcHandlers', () => {
     expect(registered.has(RPC_METHODS.BUGREPORT_COLLECT_DIAGNOSTICS)).toBe(true);
     expect(registered.has(RPC_METHODS.BUGREPORT_GET_LOG_TAIL)).toBe(true);
     expect(registered.has(RPC_METHODS.BUGREPORT_UPLOAD_ARTIFACT)).toBe(true);
+    const collectHandler = registered.get(RPC_METHODS.BUGREPORT_COLLECT_DIAGNOSTICS)!;
+    const selected = await collectHandler({ logSelection: { daemon: false, session: false, provider: false } });
+    expect(selected.doctorSnapshot).toBeNull();
+    expect(selected.stackContext).toBeNull();
+    expect(selected.daemonLogs).toEqual([]);
+    expect(selected.sessionDiagnostics.logs).toEqual([
+      { kind: 'daemon', status: 'disabled' },
+      { kind: 'session', status: 'disabled' },
+      { kind: 'provider', status: 'disabled' },
+    ]);
+    await expect(collectHandler({ logSelection: { daemon: 'false' } })).rejects.toThrow('Invalid bug report diagnostics request');
   });
 
   it('registers session log tail handler (machine-scoped)', async () => {
@@ -1965,6 +1976,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { createdAt: 1, content: { t: 'encrypted', c: encryptedOne } },
             { createdAt: 2, content: { t: 'encrypted', c: encryptedTwo } },
@@ -2105,6 +2117,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { createdAt: 2, content: { t: 'encrypted', c: encryptedTwo } },
             { createdAt: 3, content: { t: 'encrypted', c: encryptedThree } },
@@ -2204,6 +2217,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello' } } } },
           ],
@@ -2281,6 +2295,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello' } } } },
           ],
@@ -2376,7 +2391,7 @@ describe('registerMachineRpcHandlers', () => {
       } as any)
       .mockResolvedValueOnce({
         status: 200,
-        data: { messages },
+        data: { hasMore: false, messages },
       } as any);
 
     postSpy.mockImplementationOnce(echoCreatedSessionRow({
@@ -2496,6 +2511,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'encrypted', c: encryptedOne } },
             { seq: 2, createdAt: 2, content: { t: 'encrypted', c: encryptedTwo } },
@@ -2867,6 +2883,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'one' } } } },
             { seq: 2, createdAt: 2, content: { t: 'plain', v: { role: 'agent', content: { type: 'text', text: 'two' } } } },
@@ -2916,7 +2933,12 @@ describe('registerMachineRpcHandlers', () => {
     expect(String(createdMeta.replaySeedV1?.seedText ?? '')).toContain('ON_DEMAND_SUMMARY');
   });
 
-  it('forks a session by replaying transcript context and storing forkV1/replaySeedV1 in child metadata', async () => {
+  it.each([
+    { path: '/repo', machineId: 'machine-1', directory: '/repo' },
+    { path: '', machineId: 'machine-1', directory: '/repo' },
+    { path: '', machineId: 'replacement-machine', directory: null },
+    { path: '', machineId: undefined, directory: null },
+  ])('forks a session by replaying transcript context with workspace $path on $machineId', async ({ path, machineId, directory }) => {
     const registered = new Map<string, (params: any) => Promise<any>>();
     const rpcHandlerManager = {
       registerHandler: (method: string, handler: (params: any) => Promise<any>) => {
@@ -2928,6 +2950,7 @@ describe('registerMachineRpcHandlers', () => {
     const stopSession = vi.fn(async () => true);
     registerMachineRpcHandlers({
       rpcHandlerManager,
+      machineId,
       handlers: {
         spawnSession,
         stopSession,
@@ -2953,7 +2976,11 @@ describe('registerMachineRpcHandlers', () => {
     });
 
     const parentMetadataCiphertext = encodeBase64(
-      encrypt(sessionEncryptionKey, 'dataKey', { path: '/repo', flavor: 'claude', permissionMode: { v: 1, mode: 'default', updatedAt: 1 } }),
+      encrypt(sessionEncryptionKey, 'dataKey', {
+        path, machineId: 'machine-1', flavor: 'claude',
+        sessionWorkspaceLocationV1: { v: 1, machineId: 'machine-1', agentPath: '/agent/repo', machinePath: '/repo' },
+        permissionMode: { v: 1, mode: 'default', updatedAt: 1 },
+      }),
     );
 
     const encryptedMessages: string[] = [];
@@ -2993,6 +3020,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 20,
@@ -3025,6 +3053,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             ...encryptedMessages.map((ciphertext, idx) => ({
               seq: idx + 1,
@@ -3063,9 +3092,15 @@ describe('registerMachineRpcHandlers', () => {
       forkPoint: { type: 'seq', upToSeqInclusive: 20 },
       strategy: 'replay',
     });
+    if (directory === null) {
+      expect(result).toMatchObject({ ok: false, errorCode: SPAWN_SESSION_ERROR_CODES.INVALID_REQUEST, errorMessage: 'Session metadata missing path' });
+      expect(spawnSession).not.toHaveBeenCalled();
+      expect(postSpy).not.toHaveBeenCalled();
+      return;
+    }
     expect(result).toMatchObject({ ok: true, childSessionId: 'sess_child' });
     expect(spawnSession).toHaveBeenCalledWith(expect.objectContaining({
-      directory: '/repo',
+      directory,
       backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
       existingSessionId: 'sess_child',
     }));
@@ -3159,6 +3194,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 2, createdAt: 2, content: { t: 'plain', v: { role: 'agent', content: { type: 'text', text: 'hi fork' } } } },
           ],
@@ -3186,6 +3222,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello fork' } } } },
             { seq: 2, createdAt: 2, content: { t: 'plain', v: { role: 'agent', content: { type: 'text', text: 'hi fork' } } } },
@@ -3318,7 +3355,7 @@ describe('registerMachineRpcHandlers', () => {
       // hydrateReplayDialogFromForkChain -> fetchEncryptedTranscriptMessages (beforeSeq=1 yields empty)
       .mockResolvedValueOnce({
         status: 200,
-        data: { messages: [] },
+        data: { hasMore: false, messages: [] },
       } as any);
 
     const result = await handler!({
@@ -3438,6 +3475,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             ...encryptedMessages.map((ciphertext, idx) => ({
               seq: idx + 1,
@@ -3565,6 +3603,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'encrypted', c: encryptedOne } },
             { seq: 2, createdAt: 2, content: { t: 'encrypted', c: encryptedTwo } },
@@ -3688,6 +3727,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 1,
@@ -3831,6 +3871,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 1,
@@ -4516,6 +4557,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello' } } } },
           ],
@@ -4894,6 +4936,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 1,
@@ -5032,6 +5075,7 @@ describe('registerMachineRpcHandlers', () => {
 	      .mockResolvedValueOnce({
 	        status: 200,
 	        data: {
+	          hasMore: false,
 	          messages: [{ seq: 2, createdAt: 21, content: { t: 'encrypted', c: encryptedChildMessages[1] } }],
 	        },
 	      } as any)
@@ -5077,6 +5121,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: encryptedChildMessages.map((ciphertext, idx) => ({
             seq: idx + 1,
             createdAt: 20 + idx,
@@ -5088,6 +5133,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: encryptedRootMessages.map((ciphertext, idx) => ({
             seq: idx + 1,
             createdAt: idx + 1,
@@ -5663,6 +5709,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 1,
@@ -6175,6 +6222,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 3,
@@ -6443,6 +6491,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello fork' } } } },
           ],
@@ -6535,6 +6584,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello fork' } } } },
           ],
@@ -6662,6 +6712,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             {
               seq: 1,
@@ -6866,6 +6917,7 @@ describe('registerMachineRpcHandlers', () => {
 	      .mockResolvedValueOnce({
 	        status: 200,
 	        data: {
+	          hasMore: false,
 	          messages: [
 	            { seq: 2, createdAt: 2, content: { t: 'plain', v: { role: 'agent', content: { type: 'text', text: 'hi fork' } } } },
 	          ],
@@ -6895,6 +6947,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello fork' } } } },
             { seq: 2, createdAt: 2, content: { t: 'plain', v: { role: 'agent', content: { type: 'text', text: 'hi fork' } } } },
@@ -7076,6 +7129,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [
             { seq: 1, createdAt: 1, content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello fork' } } } },
           ],
@@ -7237,6 +7291,7 @@ describe('registerMachineRpcHandlers', () => {
       .mockResolvedValueOnce({
         status: 200,
         data: {
+          hasMore: false,
           messages: [{ seq: 1, createdAt: 1, content: { t: 'encrypted', c: encryptedOne } }],
         },
       } as any);

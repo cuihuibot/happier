@@ -1,16 +1,28 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { rmSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { EventEmitter } from 'node:events';
+import * as childProcess from 'node:child_process';
 
+import type { Metadata } from '@/api/types';
 import type { Credentials } from '@/persistence';
+import { createTestMetadata } from '@/testkit/backends/sessionMetadata';
+import { createEnvKeyScope } from '@/testkit/env/envScope';
+import { HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY } from '@/daemon/spawn/pendingFirstInput';
 import { configuration } from '@/configuration';
 import type { registerRunnerTerminationHandlers as registerRunnerTerminationHandlersFn } from '@/agent/runtime/runnerTerminationHandlers';
 import type { RunnerTerminationEvent, RunnerTerminationOutcome } from '@/agent/runtime/runnerTerminationOutcome';
 import type { AgentModelDescriptor } from '@happier-dev/agents';
 import { SESSION_RPC_METHODS } from '@happier-dev/protocol/rpc';
+
+// Observe/replace only the OS child boundary; the startup regression runs the real provider loop.
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void };
 
@@ -78,6 +90,32 @@ function createLegacyCredentials(): Credentials {
   };
 }
 
+const readySessions = new Set<import('./session').Session>();
+
+afterEach(() => {
+  for (const session of readySessions) session.cleanup();
+  readySessions.clear();
+});
+
+async function createReadySession(opts: Parameters<typeof import('./loop').loop>[0]) {
+  const { Session } = await import('./session');
+  const session = new Session({
+    client: opts.session,
+    path: opts.path,
+    logPath: '/tmp/happier.log',
+    sessionId: null,
+    messageQueue: opts.messageQueue,
+    onModeChange: opts.onModeChange,
+    hookSettingsPath: opts.hookSettingsPath,
+    hookPluginDir: opts.hookPluginDir,
+    pushSender: opts.pushSender,
+    accountSettings: opts.accountSettings,
+    startedBy: opts.startedBy,
+  });
+  readySessions.add(session);
+  return session;
+}
+
 async function waitFor<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timeout: NodeJS.Timeout | null = null;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -126,7 +164,8 @@ async function findAvailablePort(): Promise<number> {
   return port;
 }
 
-vi.mock('@/persistence', () => ({
+vi.mock('@/persistence', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/persistence')>(),
   readSettings: vi.fn(async () => {
     readSettingsCalls += 1;
     return { machineId: 'machine_1' };
@@ -146,17 +185,7 @@ vi.mock('@/backends/claude/loop', () => ({
     invocationLoopEntered.resolve();
     if (invocationBeforeLoopCapture) await invocationBeforeLoopCapture;
     if (invocationAutoSessionReady) {
-      const sessionReady = opts?.onSessionReady?.({
-        cleanup: vi.fn(),
-        drainCriticalMetadataWrites: vi.fn(async () => {}),
-        ensureMetadataSnapshot: vi.fn(async () => ({})),
-        updateMetadata: vi.fn(async () => {}),
-        setPushSender: vi.fn(),
-        client: {
-          getMetadataSnapshot: vi.fn(() => ({})),
-        },
-        getOrCreatePermissionRpcRouter: () => ({ registerConsumer: vi.fn() }),
-      });
+      const sessionReady = opts?.onSessionReady?.(await createReadySession(opts));
       if (invocationAwaitAutoSessionReadyCallback) {
         await sessionReady;
       }
@@ -168,7 +197,7 @@ vi.mock('@/backends/claude/loop', () => ({
 
 let initResolved = false;
 let backendInitDelayMs = 200;
-const getOrCreateSessionSpy = vi.fn(async () => ({ id: 'sess_1', metadataVersion: 1 }));
+const getOrCreateSessionSpy = vi.fn<() => Promise<{ id: string; metadataVersion: number } | null>>(async () => ({ id: 'sess_1', metadataVersion: 1 }));
 const sendSessionEventSpy = vi.fn();
 let lastRuntimeSessionClient: {
   rpcHandlerManager: { registerHandler: ReturnType<typeof vi.fn>; invokeLocal: ReturnType<typeof vi.fn> };
@@ -179,6 +208,7 @@ let lastRuntimeSessionClient: {
   sendSessionDeath: ReturnType<typeof vi.fn>;
   flush: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
+  updateMetadata: ReturnType<typeof vi.fn>;
 } | null = null;
 function getLastRuntimeSessionClient(): typeof lastRuntimeSessionClient {
   return lastRuntimeSessionClient;
@@ -311,12 +341,17 @@ vi.mock('@/rpc/handlers/killSession', () => ({
   registerKillSessionHandler: vi.fn(),
 }));
 
-vi.mock('@/agent/runtime/startupSideEffects', () => ({
-  primeAgentStateForUi: vi.fn(),
-  persistTerminalAttachmentInfoIfNeeded: persistTerminalAttachmentInfoIfNeededSpy,
-  reportSessionToDaemonIfRunning: reportSessionToDaemonIfRunningSpy,
-  sendTerminalFallbackMessageIfNeeded: vi.fn(),
-}));
+vi.mock('@/agent/runtime/startupSideEffects', async () => {
+  const actual = await vi.importActual<typeof import('@/agent/runtime/startupSideEffects')>(
+    '@/agent/runtime/startupSideEffects',
+  );
+  return {
+    primeAgentStateForUi: vi.fn(),
+    persistTerminalAttachmentInfoIfNeeded: persistTerminalAttachmentInfoIfNeededSpy,
+    reportSessionToDaemonIfRunning: reportSessionToDaemonIfRunningSpy,
+    sendTerminalFallbackMessageIfNeeded: actual.sendTerminalFallbackMessageIfNeeded,
+  };
+});
 
 vi.mock('@/agent/runtime/startupMetadataUpdate', () => ({
   applyStartupMetadataUpdateToSession: vi.fn(),
@@ -327,10 +362,6 @@ vi.mock('@/agent/runtime/startupMetadataUpdate', () => ({
 
 vi.mock('@/agent/runtime/permission/startupPermissionModeSeed', () => ({
   resolveStartupPermissionModeFromSession: vi.fn(async () => null),
-}));
-
-vi.mock('@/agent/runtime/runnerTerminationOutcome', () => ({
-  computeRunnerTerminationOutcome: vi.fn(() => ({ exitCode: 0, terminationReason: 'Exited normally' })),
 }));
 
 vi.mock('@/backends/claude/sdk/metadataExtractor', () => ({
@@ -376,6 +407,7 @@ vi.mock('@/api/session/sessionWritesBestEffort', () => ({
 }));
 
 describe('runClaude fast-start', () => {
+  const launchEnvScope = createEnvKeyScope([HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY]);
   const loopStartWaitMs = 30_000;
   const prevTiming = process.env.HAPPIER_STARTUP_TIMING_ENABLED;
   const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
@@ -384,17 +416,233 @@ describe('runClaude fast-start', () => {
   }) as any);
 
   beforeAll(async () => {
+    launchEnvScope.patch({ [HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY]: undefined });
     process.env.HAPPIER_STARTUP_TIMING_ENABLED = '1';
     const { reloadConfiguration } = await import('@/configuration');
     reloadConfiguration();
   });
 
   afterAll(async () => {
+    launchEnvScope.restore();
     if (prevTiming === undefined) delete process.env.HAPPIER_STARTUP_TIMING_ENABLED;
     else process.env.HAPPIER_STARTUP_TIMING_ENABLED = prevTiming;
     const { reloadConfiguration } = await import('@/configuration');
     reloadConfiguration();
     exitSpy.mockRestore();
+  });
+
+  it('does not start provider work when termination is accepted during main MCP startup', async () => {
+    vi.resetModules();
+    backendInitDelayMs = 0;
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_terminating_startup', metadataVersion: 1 }));
+    const mcpStarted = createDeferred<void>();
+    const releaseMcp = createDeferred<void>();
+    const flushStarted = createDeferred<void>();
+    const releaseFlush = createDeferred<void>();
+    const providerStarted = createDeferred<void>();
+    const fakeProcess = new EventEmitter();
+    let providerWorkStarted = false;
+    let terminationAccepted = false;
+    const environment = createEnvKeyScope(['HAPPIER_CLAUDE_PATH', 'CLAUDE_CONFIG_DIR']);
+    const root = await mkdtemp(join(tmpdir(), 'happier-claude-startup-stop-'));
+    environment.patch({ HAPPIER_CLAUDE_PATH: process.execPath, CLAUDE_CONFIG_DIR: root });
+    const originalServer = startHappyServerSpy.getMockImplementation();
+    if (!originalServer) throw new Error('MCP server boundary fixture is missing');
+    startHappyServerSpy.mockImplementationOnce(async (client) => {
+      mcpStarted.resolve();
+      await releaseMcp.promise;
+      return originalServer(client);
+    });
+    const originalSession = sessionSyncClientSpy.getMockImplementation();
+    if (!originalSession) throw new Error('Session transport fixture is missing');
+    sessionSyncClientSpy.mockImplementationOnce(response => {
+      const client = originalSession(response);
+      let terminating = false;
+      Object.assign(client, {
+        beginRuntimeTermination: () => { terminating = true; },
+        hasRuntimeTerminationStarted: () => terminating,
+        peekPendingMessageQueueV2Count: async () => 0,
+        waitForPendingEligibilityUpdate: (signal: AbortSignal) => new Promise<boolean>(resolve => {
+          if (signal.aborted) resolve(false);
+          else signal.addEventListener('abort', () => resolve(false), { once: true });
+        }),
+      });
+      client.flush.mockImplementation(async () => {
+        flushStarted.resolve();
+        await releaseFlush.promise;
+      });
+      return client;
+    });
+    const actualLoop = await vi.importActual<typeof import('./loop')>('./loop');
+    const { loop } = await import('./loop');
+    const originalLoop = vi.mocked(loop).getMockImplementation();
+    if (!originalLoop) throw new Error('Provider loop fixture is missing');
+    vi.mocked(loop).mockImplementationOnce(opts => actualLoop.loop({
+      ...opts,
+      onSessionReady: async session => {
+        readySessions.add(session);
+        await opts.onSessionReady?.(session);
+      },
+    }));
+    const actualTermination = await vi.importActual<typeof import('@/agent/runtime/runnerTerminationHandlers')>(
+      '@/agent/runtime/runnerTerminationHandlers',
+    );
+    const { registerRunnerTerminationHandlers } = await import('@/agent/runtime/runnerTerminationHandlers');
+    vi.mocked(registerRunnerTerminationHandlers).mockImplementationOnce(params => actualTermination.registerRunnerTerminationHandlers({
+      ...params,
+      process: fakeProcess,
+      exit: code => { process.exit(code); },
+    }));
+    const originalSpawn = vi.mocked(childProcess.spawn).getMockImplementation();
+    if (!originalSpawn) throw new Error('OS process boundary fixture is missing');
+    vi.mocked(childProcess.spawn).mockImplementation((command, args, options) => {
+      if (command !== process.execPath) return originalSpawn(command, args, options);
+      if (terminationAccepted) {
+        providerWorkStarted = true;
+        providerStarted.resolve();
+      }
+      const child = new childProcess.ChildProcess();
+      Object.assign(child, { pid: 12345, stdio: [] });
+      queueMicrotask(() => child.emit('exit', 0, null));
+      return child;
+    });
+    const { runClaude } = await import('./runClaude');
+    const run = runClaude(createLegacyCredentials(), {
+      startedBy: 'daemon',
+      startingMode: 'local',
+      terminalRuntime: {
+        mode: 'herdr',
+        herdrSessionName: 'startup-stop',
+        herdrSocketPath: '/tmp/herdr-startup-stop.sock',
+        herdrTerminalId: 'startup-stop',
+      },
+    });
+    try {
+      await waitFor(Promise.race([
+        mcpStarted.promise,
+        run.then(() => { throw new Error('Runner ended before MCP startup'); }),
+      ]), loopStartWaitMs);
+      terminationAccepted = true;
+      fakeProcess.emit('SIGTERM');
+      await waitFor(flushStarted.promise, loopStartWaitMs);
+      releaseMcp.resolve();
+      // Keep transport cleanup in flight while the resumed startup can reach the real OS boundary.
+      await Promise.race([providerStarted.promise, new Promise(resolve => setTimeout(resolve, 1_000))]);
+      expect(providerWorkStarted).toBe(false);
+    } finally {
+      releaseMcp.resolve();
+      releaseFlush.resolve();
+      try {
+        await run;
+      } finally {
+        vi.mocked(loop).mockReset().mockImplementation(originalLoop);
+        vi.mocked(childProcess.spawn).mockImplementation(originalSpawn);
+        environment.restore();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('reports a failed session close through default diagnostics while completing best-effort cleanup', async () => {
+    vi.resetModules();
+    loopStarted = createDeferred<void>();
+    loopExit = createDeferred<number>();
+    lastLoopOpts = null;
+    autoSessionReady = true;
+    backendInitDelayMs = 0;
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_cleanup_failure', metadataVersion: 1 }));
+    const previousSessionImpl = sessionSyncClientSpy.getMockImplementation();
+    if (!previousSessionImpl) throw new Error('Session transport fixture is missing');
+    const error = new Error('injected session close failure');
+    let failedClose: ReturnType<typeof vi.fn<() => Promise<void>>> | undefined;
+    sessionSyncClientSpy.mockImplementation((response) => {
+      const client = previousSessionImpl(response);
+      client.close.mockRejectedValueOnce(error);
+      failedClose = client.close;
+      return client;
+    });
+    const { logger } = await import('@/ui/logger');
+    vi.mocked(logger.infoFile).mockClear();
+    exitSpy.mockClear();
+    const { runClaude } = await import('./runClaude');
+    const run = runClaude(createLegacyCredentials(), { startedBy: 'terminal', startingMode: 'local' });
+    try {
+      await waitFor(Promise.race([
+        loopStarted.promise,
+        run.then(() => { throw new Error('Runner ended before the provider loop started'); }),
+      ]), loopStartWaitMs);
+      loopExit.resolve(0);
+      await expect(run).resolves.toBeUndefined();
+      expect(exitSpy).toHaveBeenCalledWith(0);
+      expect(failedClose).toHaveBeenCalledTimes(1);
+      expect(logger.infoFile).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        phase: 'session',
+        cause: expect.stringContaining(error.message),
+      }));
+    } finally {
+      loopExit.resolve(0);
+      try {
+        await run;
+      } finally {
+        sessionSyncClientSpy.mockImplementation(previousSessionImpl);
+      }
+    }
+  });
+
+  it('removes main-path hook resources after session close fails while preserving the error', async () => {
+    vi.resetModules();
+    loopStarted = createDeferred<void>();
+    loopExit = createDeferred<number>();
+    autoSessionReady = true;
+    backendInitDelayMs = 0;
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_main_cleanup_failure', metadataVersion: 1 }));
+    const originalSession = sessionSyncClientSpy.getMockImplementation();
+    if (!originalSession) throw new Error('Session transport fixture is missing');
+    const error = new Error('injected main session close failure');
+    sessionSyncClientSpy.mockImplementationOnce(response => {
+      const client = originalSession(response);
+      client.close.mockRejectedValueOnce(error);
+      return client;
+    });
+    const root = await mkdtemp(join(tmpdir(), 'happier-main-cleanup-failure-'));
+    const settingsPath = join(root, 'hooks.json');
+    const pluginDir = join(root, 'plugin');
+    const resourcePaths = [settingsPath, join(root, 'hooks.overlay.json'), join(root, 'hooks.statusline-secret'), pluginDir];
+    await Promise.all(resourcePaths.slice(0, 3).map(path => writeFile(path, 'synthetic hook fixture')));
+    await mkdir(pluginDir);
+    const hookServer = createServer();
+    await new Promise<void>((resolve, reject) => {
+      hookServer.once('error', reject);
+      hookServer.listen(0, '127.0.0.1', resolve);
+    });
+    const address = hookServer.address();
+    if (!address || typeof address === 'string') throw new Error('Hook server boundary was not listening');
+    const hookBoundary = await import('./utils/startHookServer');
+    vi.mocked(hookBoundary.startHookServer).mockResolvedValueOnce({ port: address.port, stop: () => { hookServer.close(); } });
+    const settingsBoundary = await import('./utils/generateHookSettings');
+    const actualSettings = await vi.importActual<typeof import('./utils/generateHookSettings')>('./utils/generateHookSettings');
+    const hookGenerator = await import('./utils/generateHookSettingsFileWithEnsuredRuntime');
+    vi.mocked(hookGenerator.generateHookSettingsFileWithEnsuredRuntime).mockResolvedValueOnce(settingsPath);
+    vi.mocked(hookGenerator.generateHookPluginDirWithEnsuredRuntime).mockResolvedValueOnce(pluginDir);
+    vi.mocked(settingsBoundary.cleanupHookSettingsFile).mockImplementation(actualSettings.cleanupHookSettingsFile);
+    vi.mocked(settingsBoundary.cleanupHookPluginDir).mockImplementation(actualSettings.cleanupHookPluginDir);
+    const { runClaude } = await import('./runClaude');
+    const outcome = runClaude(createLegacyCredentials(), { startedBy: 'terminal', startingMode: 'remote' })
+      .then(() => null, failure => failure);
+    try {
+      await waitFor(loopStarted.promise, loopStartWaitMs);
+      loopExit.resolve(0);
+      await expect(outcome).resolves.toBe(error);
+      expect(hookServer.listening).toBe(false);
+      for (const path of resourcePaths) await expect(access(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      loopExit.resolve(0);
+      await outcome;
+      if (hookServer.listening) hookServer.close();
+      vi.mocked(settingsBoundary.cleanupHookSettingsFile).mockReset();
+      vi.mocked(settingsBoundary.cleanupHookPluginDir).mockReset();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   async function assertUnifiedHookIdentityRouting(branch: 'regular' | 'fast-start'): Promise<void> {
@@ -413,18 +661,6 @@ describe('runClaude fast-start', () => {
     ));
 
     const { runClaude } = await import('./runClaude');
-    const onSessionFound = vi.fn<(sessionId: string, data?: unknown) => void>();
-    const onClaudeSessionHook = vi.fn();
-    const sessionStub: any = {
-      sessionId: null,
-      cleanup: vi.fn(),
-      drainCriticalMetadataWrites: vi.fn(async () => {}),
-      setPushSender: vi.fn(),
-      onSessionFound,
-      onClaudeSessionHook,
-      client: { getMetadataSnapshot: vi.fn(() => ({})) },
-      getOrCreatePermissionRpcRouter: () => ({ registerConsumer: vi.fn() }),
-    };
 
     let testError: unknown = null;
     const runPromise = runClaude(createLegacyCredentials(), {
@@ -439,7 +675,10 @@ describe('runClaude fast-start', () => {
     try {
       await expect(waitFor(loopStarted.promise, loopStartWaitMs)).resolves.toBeUndefined();
       if (testError) throw testError;
-      lastLoopOpts?.onSessionReady?.(sessionStub);
+      const sessionStub = await createReadySession(lastLoopOpts);
+      const onSessionFound = vi.spyOn(sessionStub, 'onSessionFound');
+      const onClaudeSessionHook = vi.spyOn(sessionStub, 'onClaudeSessionHook');
+      await lastLoopOpts?.onSessionReady?.(sessionStub);
 
       const sessionId = '31313131-3131-4131-8131-313131313131';
       const transcriptPath = `/tmp/${sessionId}.jsonl`;
@@ -549,6 +788,50 @@ describe('runClaude fast-start', () => {
     if (testError) {
       throw testError;
     }
+  });
+
+  it('passes an inherited Herdr runtime to the unified terminal loop', async () => {
+    loopStarted = createDeferred<void>();
+    loopExit = createDeferred<number>();
+    lastLoopOpts = null;
+    autoSessionReady = true;
+    initResolved = false;
+    backendInitDelayMs = 0;
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_herdr_borrowed', metadataVersion: 1 }));
+
+    const { runClaude } = await import('./runClaude');
+    const terminalRuntime = {
+      mode: 'herdr' as const,
+      requested: 'herdr' as const,
+      herdrSessionName: 'work',
+      herdrSocketPath: '/tmp/herdr-work.sock',
+      herdrTerminalId: 'term_wrapper',
+      herdrPaneId: 'w1:p8',
+    };
+    let testError: unknown = null;
+    const runPromise = runClaude(createLegacyCredentials(), {
+      startedBy: 'terminal',
+      startingMode: 'local',
+      terminalRuntime,
+      claudeRemoteMetaDefaults: {
+        claudeUnifiedTerminalEnabled: true,
+        claudeUnifiedTerminalHost: 'herdr',
+      },
+    }).catch((error) => {
+      testError = error;
+      loopStarted.resolve();
+    });
+
+    try {
+      await expect(waitFor(loopStarted.promise, loopStartWaitMs)).resolves.toBeUndefined();
+      if (testError) throw testError;
+      expect(lastLoopOpts?.terminalRuntime).toEqual(terminalRuntime);
+    } finally {
+      loopExit.resolve(0);
+      await runPromise;
+    }
+
+    if (testError) throw testError;
   });
 
   it('does not complete true fast-start readiness before the selected model effort catalog settles', async () => {
@@ -1239,6 +1522,154 @@ describe('runClaude fast-start', () => {
     }
   });
 
+  it.each(['online', 'initially unavailable', 'reconnected'])('does not send the tmux fallback message when the unified terminal runtime owns the terminal host (%s)', async (connection) => {
+    vi.resetModules();
+    loopStarted = createDeferred<void>();
+    loopExit = createDeferred<number>();
+    lastLoopOpts = null;
+    autoSessionReady = true;
+    initResolved = false;
+    backendInitDelayMs = 0;
+    sendSessionEventSpy.mockClear();
+    lastRuntimeSessionClient = null;
+    lastOfflineReconnectionConfig = null;
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_1', metadataVersion: 1 }));
+
+    if (connection !== 'online') getOrCreateSessionSpy.mockResolvedValueOnce(null);
+    if (connection === 'reconnected') getOrCreateSessionSpy.mockResolvedValueOnce(null);
+
+    const { runClaude } = await import('./runClaude');
+    let testError: unknown = null;
+    const runPromise = runClaude(createLegacyCredentials(), {
+      startedBy: 'daemon',
+      startingMode: 'remote',
+      terminalRuntime: { mode: 'plain', requested: 'tmux', tmuxTarget: 'happy' },
+      claudeRemoteMetaDefaults: { claudeUnifiedTerminalEnabled: true },
+    }).catch((e) => {
+      testError = e;
+      loopStarted.resolve();
+    });
+
+    try {
+      await expect(waitFor(loopStarted.promise, loopStartWaitMs)).resolves.toBeUndefined();
+      if (testError) throw testError;
+      if (connection === 'reconnected') {
+        await expect.poll(() => lastOfflineReconnectionConfig, { timeout: loopStartWaitMs }).not.toBeNull();
+        const reconnection = lastOfflineReconnectionConfig as OfflineReconnectionConfig<unknown> | null;
+        if (!reconnection) throw new Error('Offline reconnection was not scheduled');
+        await reconnection.onReconnected();
+      }
+      await expect.poll(() => lastRuntimeSessionClient?.onUserMessage.mock.calls.length ?? 0, { timeout: loopStartWaitMs }).toBeGreaterThan(0);
+      expect(sendSessionEventSpy).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'message', message: expect.stringContaining('tmux') }),
+      );
+    } finally {
+      loopExit.resolve(0);
+      await runPromise;
+    }
+
+    if (testError) throw testError;
+  });
+
+  it.each(['online', 'offline fast-start'])('appends the Happier coding prompt once to a fresh unified terminal launch (%s)', async (connection) => {
+    vi.resetModules();
+    loopStarted = createDeferred<void>();
+    loopExit = createDeferred<number>();
+    lastLoopOpts = null;
+    backendInitDelayMs = 0;
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_1', metadataVersion: 1 }));
+    if (connection === 'offline fast-start') getOrCreateSessionSpy.mockResolvedValueOnce(null);
+
+    const codingPrompt = 'Happier coding instructions';
+    const { resolveEffectiveCodingPromptText } = await import('@/agent/prompting/coding/resolveEffectiveCodingPrompt');
+    const resolvePrompt = vi.mocked(resolveEffectiveCodingPromptText);
+    const previousResolvePrompt = resolvePrompt.getMockImplementation()!;
+    resolvePrompt.mockResolvedValue(codingPrompt);
+    const { runClaude } = await import('./runClaude');
+    const { buildClaudeUnifiedTerminalSpawn } = await import('./unifiedTerminal/buildClaudeUnifiedTerminalSpawn');
+    const run = runClaude(createLegacyCredentials(), {
+      startedBy: 'daemon',
+      startingMode: 'remote',
+      terminalRuntime: { mode: 'plain', requested: 'tmux', tmuxTarget: 'happy' },
+      claudeRemoteMetaDefaults: { claudeUnifiedTerminalEnabled: true, claudeRemoteDisableTodos: true },
+    });
+
+    try {
+      await waitFor(Promise.race([
+        loopStarted.promise,
+        run.then(() => { throw new Error('Runner exited before terminal launch'); }),
+      ]), loopStartWaitMs);
+      const opts: Parameters<typeof import('./loop').loop>[0] = lastLoopOpts;
+      const mode = opts.initialClaudeUnifiedTerminalMode;
+      if (!mode) throw new Error('Unified terminal launch mode is missing');
+      const spawn = await buildClaudeUnifiedTerminalSpawn({
+        path: opts.path,
+        first: { message: '', mode },
+        systemPromptText: opts.defaultSystemPromptText,
+        deps: {
+          resolveClaudeCliPath: () => '/fixture/claude',
+          isClaudeCliJavaScriptFile: () => false,
+          ensureClaudeJsRuntimeExecutable: async () => process.execPath,
+        },
+      });
+      const launchSpecPath = spawn.spawnArgv.at(-1)!;
+      try {
+        const { args } = JSON.parse(await readFile(launchSpecPath, 'utf8')) as { args: string[] };
+        const promptIndex = args.indexOf('--append-system-prompt');
+        expect(promptIndex).toBeGreaterThanOrEqual(0);
+        const prompt = args[promptIndex + 1];
+        expect(prompt.split(codingPrompt)).toHaveLength(2);
+        expect(prompt).toContain('Do not create TODO');
+      } finally {
+        await rm(dirname(launchSpecPath), { recursive: true, force: true });
+      }
+    } finally {
+      loopExit.resolve(0);
+      resolvePrompt.mockImplementation(previousResolvePrompt);
+      await run;
+    }
+  });
+
+  it('sends the tmux fallback message when the daemon fell back to plain outside the unified terminal runtime', async () => {
+    vi.resetModules();
+    loopStarted = createDeferred<void>();
+    loopExit = createDeferred<number>();
+    lastLoopOpts = null;
+    autoSessionReady = true;
+    initResolved = false;
+    backendInitDelayMs = 0;
+    sendSessionEventSpy.mockClear();
+    getOrCreateSessionSpy.mockImplementation(async () => ({ id: 'sess_1', metadataVersion: 1 }));
+
+    const { runClaude } = await import('./runClaude');
+    let testError: unknown = null;
+    const runPromise = runClaude(createLegacyCredentials(), {
+      startedBy: 'daemon',
+      startingMode: 'remote',
+      terminalRuntime: { mode: 'plain', requested: 'tmux', fallbackReason: 'tmux is not available on this machine' },
+      claudeRemoteMetaDefaults: { claudeUnifiedTerminalEnabled: false },
+    }).catch((e) => {
+      testError = e;
+      loopStarted.resolve();
+    });
+
+    try {
+      await expect(waitFor(loopStarted.promise, loopStartWaitMs)).resolves.toBeUndefined();
+      if (testError) throw testError;
+      expect(sendSessionEventSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'message',
+          message: expect.stringMatching(/couldn't be started in tmux.*Reason: tmux is not available on this machine\./),
+        }),
+      );
+    } finally {
+      loopExit.resolve(0);
+      await runPromise;
+    }
+
+    if (testError) throw testError;
+  });
+
   it('publishes fast-start user-message readiness only after the startup-only RPC handler is registered', async () => {
     vi.resetModules();
     agentStateUpdateSnapshots.length = 0;
@@ -1403,6 +1834,8 @@ describe('runClaude fast-start', () => {
       const event: RunnerTerminationEvent = { kind: 'signal', signal: 'SIGTERM' };
       const outcome: RunnerTerminationOutcome = { exitCode: 0, terminationReason: 'Signal SIGTERM' };
       let cleanupCompleted = false;
+      // Match the real registration contract: the synchronous admission fence precedes cleanup.
+      lastTerminationHandlerParams!.onTerminationRequested?.(event);
       const cleanupPromise = Promise.resolve(lastTerminationHandlerParams!.onTerminate(event, outcome))
         .then(() => {
           cleanupCompleted = true;
@@ -1472,14 +1905,7 @@ describe('runClaude fast-start', () => {
         }),
         5_000,
       );
-      lastLoopOpts?.onSessionReady?.({
-        cleanup: vi.fn(),
-        closeProviderInputAdmissionAndWaitForDispatches: vi.fn(async () => {}),
-        drainCriticalMetadataWrites: vi.fn(async () => {}),
-        setPushSender: vi.fn(),
-        client: { getMetadataSnapshot: vi.fn(() => ({})) },
-        getOrCreatePermissionRpcRouter: () => ({ registerConsumer: vi.fn() }),
-      });
+      await lastLoopOpts?.onSessionReady?.(await createReadySession(lastLoopOpts));
     } catch (e) {
       testError = e;
     } finally {
@@ -1519,7 +1945,10 @@ describe('runClaude fast-start', () => {
     const runPromise = runClaude(credentials, {
       startedBy: 'terminal',
       startingMode: 'local',
-      claudeRemoteMetaDefaults: { claudeUnifiedTerminalEnabled: true },
+      claudeRemoteMetaDefaults: {
+        claudeUnifiedTerminalEnabled: true,
+        claudeUnifiedTerminalPermissionResponseLocation: 'app_only',
+      },
     }).catch((e) => {
       testError = e;
       loopStarted.resolve();
@@ -1528,16 +1957,9 @@ describe('runClaude fast-start', () => {
     try {
       await expect(waitFor(loopStarted.promise, loopStartWaitMs)).resolves.toBeUndefined();
       if (testError) throw testError;
-      lastLoopOpts?.onSessionReady?.({
-        cleanup: vi.fn(),
-        drainCriticalMetadataWrites: vi.fn(async () => {}),
-        setPushSender: vi.fn(),
-        onClaudeSessionHook: (data: unknown) => {
-          observedHooks.push(data);
-        },
-        client: { getMetadataSnapshot: vi.fn(() => ({})) },
-        getOrCreatePermissionRpcRouter: () => ({ registerConsumer: vi.fn() }),
-      });
+      const readySession = await createReadySession(lastLoopOpts);
+      readySession.addClaudeSessionHookCallback(data => { observedHooks.push(data); });
+      await lastLoopOpts?.onSessionReady?.(readySession);
 
       await lastStartHookServerOptions?.onPermissionHook?.({
         hook_event_name: 'PermissionRequest',
@@ -1661,8 +2083,15 @@ describe('runClaude fast-start', () => {
     const { persistTerminalAttachmentInfoIfNeeded } = await import('@/agent/runtime/startupSideEffects');
     const credentials = createLegacyCredentials();
 
+    const environment = createEnvKeyScope(['ANTHROPIC_BASE_URL']);
+    environment.patch({ ANTHROPIC_BASE_URL: 'invalid-test-url' });
     let testError: unknown = null;
-    const runPromise = runClaude(credentials, { startedBy: 'terminal', startingMode: 'local', terminalRuntime: { mode: 'tmux' } }).catch((e) => {
+    const runPromise = runClaude(credentials, {
+      startedBy: 'terminal',
+      startingMode: 'local',
+      terminalRuntime: { mode: 'tmux' },
+      modelId: 'claude-haiku-4-5',
+    }).catch((e) => {
       testError = e;
     });
 
@@ -1736,6 +2165,14 @@ describe('runClaude fast-start', () => {
         ),
       ).resolves.toBeUndefined();
 
+      await vi.waitFor(() => {
+        const metadata = getLastRuntimeSessionClient()?.updateMetadata.mock.calls.reduce(
+          (previous: Metadata, [update]) => update(previous),
+          createTestMetadata({ flavor: 'claude' }),
+        );
+        expect(metadata?.sessionModelsV1).toMatchObject({ provider: 'claude', currentModelId: 'claude-haiku-4-5' });
+      });
+
       // Startup side effects should run once the real session is available (persist terminal attachment, etc).
       expect(persistTerminalAttachmentInfoIfNeeded).toHaveBeenCalledWith(
         expect.objectContaining({ sessionId: 'sess_2' }),
@@ -1747,6 +2184,7 @@ describe('runClaude fast-start', () => {
     } finally {
       loopExit.resolve(0);
       await runPromise;
+      environment.restore();
     }
 
     if (testError) {
@@ -1835,16 +2273,6 @@ describe('runClaude fast-start', () => {
       testError = e;
     });
 
-    const sessionReady = {
-      cleanup: vi.fn(),
-      drainCriticalMetadataWrites: vi.fn(async () => {}),
-      setPushSender: vi.fn(),
-      client: {
-        getMetadataSnapshot: vi.fn(() => ({})),
-      },
-      getOrCreatePermissionRpcRouter: () => ({ registerConsumer: vi.fn() }),
-    };
-
     try {
       await expect(waitFor(loopStarted.promise, loopStartWaitMs)).resolves.toBeUndefined();
 
@@ -1867,8 +2295,10 @@ describe('runClaude fast-start', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
       expect(lastLoopOpts).not.toBeNull();
+      const sessionReady = await createReadySession(lastLoopOpts);
+      const setPushSender = vi.spyOn(sessionReady, 'setPushSender');
       await lastLoopOpts?.onSessionReady?.(sessionReady);
-      expect(sessionReady.setPushSender).toHaveBeenCalled();
+      expect(setPushSender).toHaveBeenCalled();
     } catch (e) {
       testError = e;
     } finally {

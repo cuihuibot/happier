@@ -5,6 +5,17 @@ import { resolveConnectedServicesProviderStateSharingPolicyV1 } from './connecte
 import { isActionEnabledByActionsSettings } from '../../actions/actionSettings.js';
 
 describe('accountSettings', () => {
+  it('leaves Claude retention unmanaged until selected and rejects invalid day counts without resetting provider settings', () => {
+    expect(accountSettingsParse({}).claudeSessionRetentionV1).toBeUndefined();
+    expect(accountSettingsParse({ claudeSessionRetentionV1: null }).claudeSessionRetentionV1).toBeNull();
+    expect(accountSettingsParse({ claudeSessionRetentionV1: { mode: 'providerDefault' } }).claudeSessionRetentionV1)
+      .toEqual({ mode: 'providerDefault' });
+    expect(accountSettingsParse({ claudeSessionRetentionV1: { mode: 'days', days: 36500 } }).claudeSessionRetentionV1)
+      .toEqual({ mode: 'days', days: 36500 });
+    for (const days of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.POSITIVE_INFINITY, '365']) {
+      expect(accountSettingsParse({ claudeSessionRetentionV1: { mode: 'days', days } }).claudeSessionRetentionV1).toBeNull();
+    }
+  });
   it('defaults execution-run parent completion notifications off and accepts an explicit value', () => {
     expect(accountSettingsParse({}).executionRunsNotifyParentOnCompletionDefault).toBe(false);
     expect(accountSettingsParse({ executionRunsNotifyParentOnCompletionDefault: true }).executionRunsNotifyParentOnCompletionDefault).toBe(true);
@@ -443,12 +454,14 @@ describe('accountSettings', () => {
     });
   });
 
-  it('defaults coding prompt behavior to current agent-managed behavior', () => {
+  it('defaults coding prompt title updates to session start', () => {
     const parsed = accountSettingsParse({});
 
     expect(parsed.codingPromptBehaviorV1).toEqual({
       v: 1,
-      sessionTitleUpdates: 'ongoing',
+      sessionTitleUpdates: 'initial',
+      planStepsGuidance: true,
+      visualSuggestions: true,
       responseOptions: 'agent',
     });
   });
@@ -465,6 +478,8 @@ describe('accountSettings', () => {
     expect(parsed.codingPromptBehaviorV1).toEqual({
       v: 1,
       sessionTitleUpdates: 'ongoing',
+      planStepsGuidance: true,
+      visualSuggestions: true,
       responseOptions: 'agent',
     });
   });
@@ -481,6 +496,8 @@ describe('accountSettings', () => {
     expect(parsed.codingPromptBehaviorV1).toEqual({
       v: 1,
       sessionTitleUpdates: 'initial',
+      planStepsGuidance: true,
+      visualSuggestions: true,
       responseOptions: 'agent',
     });
   });
@@ -497,6 +514,8 @@ describe('accountSettings', () => {
     expect(parsed.codingPromptBehaviorV1).toEqual({
       v: 1,
       sessionTitleUpdates: 'disabled',
+      planStepsGuidance: true,
+      visualSuggestions: true,
       responseOptions: 'disabled',
     });
   });
@@ -848,5 +867,14 @@ describe('isExpoPushNotificationChannelEnabled', () => {
         { v: 1, id: 'secondary', kind: 'expo_push', enabled: true },
       ],
     })).toBe(true);
+  });
+});
+
+
+describe('focused computer notification preference', () => {
+  it('keeps suppression off for legacy/malformed settings and preserves explicit opt-in', () => {
+    expect(accountSettingsParse({}).notificationsSettingsV1.mutePhoneWhenComputerFocused).not.toBe(true);
+    expect(accountSettingsParse({ notificationsSettingsV1: { mutePhoneWhenComputerFocused: 'true' } }).notificationsSettingsV1.mutePhoneWhenComputerFocused).not.toBe(true);
+    expect(accountSettingsParse({ notificationsSettingsV1: { mutePhoneWhenComputerFocused: true } }).notificationsSettingsV1.mutePhoneWhenComputerFocused).toBe(true);
   });
 });

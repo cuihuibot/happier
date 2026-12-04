@@ -1,24 +1,35 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { reconcileAcpCatalogRows } from '@/agent/acp/reconcileAcpCatalogRows';
 
 import { logger } from '@/ui/logger';
 import type { AgentBackend, AgentMessage, McpServerConfig } from '@/agent';
 import type { AgentPromptPayload } from '@/agent/core/AgentPromptPayload';
+import type { AgentCancelOptions } from '@/agent/core/AgentBackend';
+import type { InFlightSteerPromptOptions } from '@/agent/runtime/permission/bindPermissionModeQueue';
 import type { CatalogAgentId } from '@/backends/types';
 import {
   AcpPromptSubmissionPhaseError,
+  type AcpBackend,
   type AcpPermissionHandler,
   type AcpPromptSubmissionEvidence,
   type AcpRetiredProviderSession,
   type SessionConfigOption,
 } from '@/agent/acp/AcpBackend';
-import type { RunnerAbortIntent } from '@/agent/runtime/runnerAbortIntent';
 import type { AcpTurnOutcome } from '@/agent/acp/backend/turn/_types';
 import type { MessageBuffer } from '@/ui/ink/messageBuffer';
 import {
   handleAcpModelOutputDelta,
   handleAcpStatusRunning,
 } from '@/agent/acp/bridge/acpCommonHandlers';
+import {
+  isModelOutputSegmentBoundary,
+  reconcileModelOutput,
+  resetModelOutputSegment,
+  type ModelOutputReconciliationState,
+} from '@/agent/core/reconcileModelOutput';
 import { createAcpAgentMessageForwarder } from '@/agent/acp/bridge/createAcpAgentMessageForwarder';
+import type { AcpSendFn } from '@/agent/acp/bridge/acpSessionForwarding';
 import { isThinkingToolName } from '@/agent/acp/bridge/thinkingToolCall';
 import { recordToolTraceEvent } from '@/agent/tools/trace/toolTrace';
 import { normalizeAvailableCommands, publishSlashCommandsToMetadata } from '@/agent/acp/commands/publishSlashCommands';
@@ -28,10 +39,10 @@ import { abortPendingAcpPermissionRequests } from '@/agent/acp/backend/permissio
 import { createCatalogAcpBackend } from '@/agent/acp/createCatalogAcpBackend';
 import { extractAcpMediaContentBlocks } from '@/agent/acp/media/extractAcpMediaContentBlocks';
 import type { AcpRuntimeSessionClient } from '@/agent/acp/sessionClient';
-import { createSanitizedBoundaryFailure, isAbortLikeError } from '@/agent/executionRuns/runtime/turnDelivery';
+import { createSanitizedBoundaryFailure } from '@/agent/executionRuns/runtime/turnDelivery';
 import type { ACPMessageData } from '@/api/session/sessionMessageTypes';
 import type { AgentState, Metadata } from '@/api/types';
-import { getAgentModelConfig, getAgentSessionModeDescriptor, type AgentId } from '@happier-dev/agents';
+import { getAgentModelConfig, getAgentSessionModeDescriptor, readNewestSessionModelsMetadataStateV1, type AgentId } from '@happier-dev/agents';
 import { updateAgentStateBestEffort, updateMetadataBestEffort } from '@/api/session/sessionWritesBestEffort';
 import { createStreamedTranscriptWriter } from '@/api/session/streamedTranscriptWriter';
 import type { TurnAssistantPreviewTracker } from '@/agent/runtime/turnAssistantPreviewTracker';
@@ -50,22 +61,26 @@ import {
   PI_PROVIDER_SESSION_FAILURE_AFTER_PROMPT_ACCEPTANCE_DIAGNOSTIC,
 } from '@/agent/runtime/session/errors/classifyPrimarySessionRuntimeIssue';
 import {
+  applyObservedAcpModelOptions,
   collectAcpModelScopedConfigOptions,
   normalizeConfigOptionsArray,
   publishAcpSessionModelsState,
 } from '@/agent/acp/runtime/sessionModelsState';
 import {
   isAcpModeConfigOptionLike,
-  isAcpModelConfigOptionLike,
+  resolveAcpModelConfigOption,
 } from '@/agent/acp/configOptionChoiceNormalization';
 import { readNonBlankSessionControlIdentifier } from '@/agent/runtime/sessionControlIdentifiers';
 import { readNonBlankOpaqueIdentifier } from '@/utils/opaqueIdentifiers';
-import { readPendingLocalId } from '@happier-dev/protocol';
+import { isGenericSubAgentToolName, readPendingLocalId } from '@happier-dev/protocol';
+import { canonicalizeToolNameV2 } from '@/agent/tools/normalization';
 import type {
   ProviderPromptSubmissionCallbacks,
+  ProviderPromptTurnOwner,
   ProviderPromptWithMeta,
+  ProviderTurnCompletionResult,
 } from '@/agent/runtime/providerPromptSubmission';
-import { ProviderPromptSubmissionRejectedBeforeEffectError } from '@/agent/runtime/providerPromptSubmission';
+import { ProviderPromptSubmissionRejectedBeforeEffectError, ProviderPromptSubmissionUnconfirmedError } from '@/agent/runtime/providerPromptSubmission';
 import {
   computePendingModelOverrideApplication,
   computePendingSessionModeOverrideApplication,
@@ -90,14 +105,9 @@ import {
   type NormalizedAcpPlanSnapshot,
 } from '@/agent/acp/plans';
 import { applyProviderSessionInfoUpdate } from '@/agent/acp/runtime/providerSessionInfoState';
-import { createSessionMediaTurnState } from '@/agent/acp/runtime/sessionMediaTurnState';
+import { createSessionMediaTurnState, type SessionMediaTurnState } from '@/agent/acp/runtime/sessionMediaTurnState';
 
-const DEFAULT_SESSION_CONTROL_TIMEOUT_MS = 15_000;
 const ACP_FAILURE_TRACE_ENV = 'HAPPIER_ACP_FAILURE_TRACE';
-
-type RuntimeSessionMediaMessage = Extract<AgentMessage, { type: 'session-media' }>;
-type RuntimeSessionMediaSource = RuntimeSessionMediaMessage['media'][number];
-type RuntimeSessionMediaPersistResult = SessionMediaPersistResult;
 
 /**
  * Stable transcript identity for a projected `task_complete` summary row.
@@ -144,8 +154,20 @@ function readTaskCompleteSummary(msg: Extract<AgentMessage, { type: 'tool-call' 
   return isTaskComplete ? summary : null;
 }
 
+/** Returns the sidechain id for subagent tool activity, or null for the main thread. */
+export type AcpToolCallSidechainResolver = (call: Readonly<{
+  callId: string;
+  /** Null for permission requests and tool-start statuses, which carry only the call id. */
+  toolName: string | null;
+  input: unknown;
+  /** The main vendor session id. */
+  sessionId: string | null;
+}>) => string | null;
+
+type RuntimeSessionMediaMessage = Extract<AgentMessage, { type: 'session-media' }>;
+type RuntimeSessionMediaSource = RuntimeSessionMediaMessage['media'][number];
+type RuntimeSessionMediaPersistResult = SessionMediaPersistResult;
 type AcpPendingQueueCommon = {
-  maxPopPerWake?: number;
   drainDuringTurn?: boolean;
   drainAfterStartOrLoad?: boolean;
 };
@@ -179,14 +201,6 @@ type DerivedSessionModelsFromConfigOptions = Readonly<{
     modelOptions?: ReadonlyArray<SessionConfigOption>;
   }>>;
 }>;
-
-function resolveSessionControlTimeoutMs(): number {
-  const raw = (process.env.HAPPIER_ACP_SESSION_CONTROL_TIMEOUT_MS ?? '').toString().trim();
-  if (!raw) return DEFAULT_SESSION_CONTROL_TIMEOUT_MS;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_SESSION_CONTROL_TIMEOUT_MS;
-  return Math.trunc(parsed);
-}
 
 function readAcpPromptFailureErrorMessage(error: unknown): string {
   return error instanceof Error
@@ -235,6 +249,9 @@ function normalizeAcpPromptFailureRuntimeIssueError(params: Readonly<{
   error: unknown;
   turnInFlight: boolean;
 }>): unknown {
+  if (params.error instanceof AcpPromptSubmissionPhaseError) {
+    return normalizeAcpPromptFailureRuntimeIssueError({ ...params, error: params.error.cause });
+  }
   if (params.provider !== 'pi') return params.error;
   const brokerReadinessCarrier = findPiRuntimeIssueCarrier(params.error, 'piBrokerReadinessFailure');
   if (brokerReadinessCarrier) return brokerReadinessCarrier;
@@ -304,6 +321,7 @@ function stringifySessionConfigOptionValue(value: string | number | boolean | nu
 }
 
 export type AcpRuntime = Readonly<{
+  promptTurnOwner?: ProviderPromptTurnOwner;
   getSessionId: () => string | null;
   /** True only once the provider connection was force-closed and must be reopened. */
   isProviderConnectionForceClosed: () => boolean;
@@ -313,7 +331,8 @@ export type AcpRuntime = Readonly<{
    */
   isProviderSessionResumePoisoned: () => boolean;
   /**
-   * Whether this runtime supports "steering" additional user input into an already running turn.
+   * Whether this runtime can "steer" additional user input into an already running turn now; false while
+   * the backend's running prompt waits on a provider permission or question answer.
    */
   supportsInFlightSteer: () => boolean;
   /**
@@ -334,7 +353,7 @@ export type AcpRuntime = Readonly<{
    * caller takes ownership of runtime turn state.
    */
   settleAutonomousContinuation: () => Promise<void>;
-  cancel: (options?: Readonly<{ intent?: RunnerAbortIntent }>) => Promise<void>;
+  cancel: (options?: AgentCancelOptions) => Promise<void>;
   reset: () => Promise<void>;
   startOrLoad: (opts: { resumeId?: string | null; importHistory?: boolean; deferPendingDrain?: boolean }) => Promise<string>;
   /**
@@ -346,6 +365,10 @@ export type AcpRuntime = Readonly<{
    * No-op when unsupported or when the session has not been started/loaded.
    */
   setSessionMode: (modeId: string) => Promise<void>;
+  /** Restore the backend's mapped permission policy when a native mode override is cleared. */
+  clearSessionModeOverride?: () => Promise<void>;
+  /** Apply the session's current permission mode to the running provider session; false means it needs a restart. */
+  applyPermissionModeInPlace?: () => Promise<boolean>;
   /**
    * Request a provider-native ACP session model change when supported.
    * No-op when unsupported or when the session has not been started/loaded.
@@ -367,18 +390,17 @@ export type AcpRuntime = Readonly<{
   sendPrompt: (prompt: string) => Promise<void>;
   sendPromptWithMeta: (params: ProviderPromptWithMeta) => Promise<void>;
   failTurn: (error: unknown) => Promise<boolean>;
-  flushTurn: () => Promise<void>;
+  flushTurn: () => Promise<ProviderTurnCompletionResult>;
 }>;
 
-export type AcpRuntimeSteerPromptOptions = Readonly<{
-  localId?: string | null;
-  localIds?: readonly string[];
-  userMessageSeq?: number | null;
-  userMessageSeqs?: readonly number[];
+export type AcpRuntimeSteerPromptOptions = InFlightSteerPromptOptions & Readonly<{
   onProviderPromptAccepted?: () => void;
+  /** The provider refused this steer before it took effect; the running turn continues without it. */
+  onProviderPromptRejected?: () => void;
 }>;
 
-export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete'> & {
+export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | 'dispose'> & {
+  dispose: AcpBackend['dispose'];
   waitForResponseComplete?: (timeoutMs?: number | null) => Promise<AcpTurnOutcome | void>;
   /**
    * ACP-owned prompt evidence. Unlike sendPrompt(), first-update liveness remains
@@ -393,30 +415,12 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete'> & 
     payload: AgentPromptPayload,
   ) => Promise<AcpPromptSubmissionEvidence>;
   /**
-   * True only once the bounded cancellation fallback closed an unresponsive provider process.
-   */
-  isProviderConnectionForceClosed?: () => boolean;
-  /**
-   * True only once a cancellation retired the connection while the provider still owned
-   * uncancellable autonomous work, so its session must not be resumed.
-   */
-  isProviderSessionResumePoisoned?: () => boolean;
-  /**
-   * Whether a completed `dispose()` actually proved the owned runtime process
-   * exited.
-   *
-   * A backend whose transport hides process ownership can complete shutdown
-   * without ever observing an exit. Reporting `false` keeps the owner from
-   * starting a replacement on top of a runtime that may still be alive.
-   * Backends that do not implement this are unchanged: an absent reporter is
-   * treated exactly as before, so existing ACP callers keep their behavior.
-   */
-  reportsVerifiedTermination?: () => boolean;
-
-  /**
    * Optional provider-native ACP session mode change (e.g. "plan" vs "code").
    */
   setSessionMode?: (sessionId: string, modeId: string) => Promise<void>;
+  clearSessionModeOverride?: (sessionId: string) => Promise<void>;
+  /** Take the current permission mode without a restart; false when the agent cannot. */
+  applyPermissionModeInPlace?: (sessionId: string) => Promise<boolean>;
   /**
    * Optional provider-native ACP session model change (UNSTABLE in ACP; may be unsupported).
    */
@@ -438,6 +442,28 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete'> & 
     prompt: string,
     options?: AcpRuntimeSteerPromptOptions,
   ) => Promise<AcpPromptSubmissionEvidence>;
+  /** Optional: false while a steer prompt cannot reach the running turn (see AcpBackend). */
+  isInFlightSteerWindowOpen?: () => boolean;
+  /**
+   * True only once the bounded cancellation fallback closed an unresponsive provider process.
+   */
+  isProviderConnectionForceClosed?: () => boolean;
+  /**
+   * True only once a cancellation retired the connection while the provider still owned
+   * uncancellable autonomous work, so its session must not be resumed.
+   */
+  isProviderSessionResumePoisoned?: () => boolean;
+  /**
+   * Whether a completed `dispose()` actually proved the owned runtime process
+   * exited.
+   *
+   * A backend whose transport hides process ownership can complete shutdown
+   * without ever observing an exit. Reporting `false` keeps the owner from
+   * starting a replacement on top of a runtime that may still be alive.
+   * Backends that do not implement this are unchanged: an absent reporter is
+   * treated exactly as before, so existing ACP callers keep their behavior.
+   */
+  reportsVerifiedTermination?: () => boolean;
   setPlanStatePublisher?: (
     publisher: (snapshot: NormalizedAcpPlanSnapshot) => Promise<void>,
   ) => void;
@@ -450,6 +476,15 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete'> & 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
+}
+
+function sidechainFailureDetails(phase: 'replay' | 'fallback' | 'dispose', error: unknown) {
+  const code = asRecord(error)?.code;
+  return {
+    phase,
+    errorType: error instanceof Error ? 'Error' : typeof error,
+    ...(typeof code === 'number' && Number.isFinite(code) ? { errorCode: code } : {}),
+  };
 }
 
 function readNonEmptyString(value: unknown): string | undefined {
@@ -545,15 +580,21 @@ export async function abortAcpRuntimeTurnIfNeeded(
   return true;
 }
 
+/** Own transcript publication and turn settlement for both host prompts and provider-initiated continuations. */
 export function createAcpRuntime(params: {
   provider: string;
   directory: string;
   happierSessionId?: string;
+  processEnv?: NodeJS.ProcessEnv;
   session: AcpRuntimeSessionClient;
   messageBuffer: MessageBuffer;
   mcpServers: Record<string, McpServerConfig>;
   permissionHandler: AcpPermissionHandler;
   onThinkingChange: (thinking: boolean) => void;
+  /** Hosts that publish presence from onThinkingChange own both its mode and delivery. */
+  keepAliveOwner?: 'host' | 'runtime';
+  promptTurnOwner?: ProviderPromptTurnOwner;
+  onProviderTurnCompleted?: (result: ProviderTurnCompletionResult) => void;
   ensureBackend: () => Promise<AcpRuntimeBackend>;
   /** Provider opt-in for binding backend session open to the enclosing runner cancellation. */
   getSessionOpenAbortSignal?: () => AbortSignal | undefined;
@@ -579,7 +620,7 @@ export function createAcpRuntime(params: {
    * session id that a successful load must return. The provider still receives
    * the original reference; the generic identity binder remains strict.
    */
-  resolveExpectedVendorSessionIdForResume?: (resumeReference: string) => string | null;
+  resolveExpectedVendorSessionIdForResume?: (resumeReference: string) => string | null | Promise<string | null>;
   /**
    * Optional in-flight steer support.
    *
@@ -601,9 +642,19 @@ export function createAcpRuntime(params: {
    * backend folders.
    */
   hooks?: {
+    classifyAssistantTurnFailure?: (params: Readonly<{ text: string; lastMessageText: string; processEnv: NodeJS.ProcessEnv }>) => Error | null;
+    onTurnFailure?: (params: Readonly<{ error: unknown; issue?: SessionRuntimeIssueV1 | null; sessionId: string | null; session: AcpRuntimeSessionClient; processEnv: NodeJS.ProcessEnv }>) => Promise<void>;
     onBeginTurn?: () => void;
     onToolResult?: (params: { toolName: string; callId: string; result: unknown }) => void;
     onPermissionRequest?: (params: { permissionId: string; toolName: string; payload: unknown; reason: string }) => void;
+    /**
+     * Provider-owned attribution of tool activity that a provider subagent streams into the main
+     * session. Created per attached backend; the resolver sees every tool call, result and permission
+     * request and returns the sidechain id (the launching tool call's id when it can be correlated)
+     * for subagent activity, or null for the main thread. Sidechain activity never splits the main
+     * assistant reply, and its provider call ids must already be unique across threads.
+     */
+    createToolCallSidechainResolver?: (context: Readonly<{ processEnv: NodeJS.ProcessEnv }>) => AcpToolCallSidechainResolver;
     onBeforeFlushTurn?: (params: {
       /**
        * Send an additional tool-call into the session transcript.
@@ -641,7 +692,8 @@ export function createAcpRuntime(params: {
   }>) => SessionModelConfigUpdate;
   /**
    * Optional provider-owned derivation for ACP agents whose model config values encode
-   * model-scoped parameters (for example Cursor's `gpt-5.5[reasoning=medium]` values).
+   * model-scoped parameters. A supplied hook owns derivation: null means no catalog
+   * publication, including when a backend publishes its own merged model state.
    */
   deriveSessionModelsFromConfigOptions?: (
     configOptions: ReadonlyArray<SessionConfigOption>,
@@ -661,6 +713,10 @@ export function createAcpRuntime(params: {
   };
   turnAssistantPreviewTracker?: TurnAssistantPreviewTracker;
 }): AcpRuntime {
+  const setThinking = (thinking: boolean): void => {
+    params.onThinkingChange(thinking);
+    if (params.keepAliveOwner !== 'host') params.session.keepAlive(thinking, 'remote');
+  };
   let backend: AcpRuntimeBackend | null = null;
   let backendPromise: Promise<AcpRuntimeBackend> | null = null;
   /**
@@ -670,19 +726,57 @@ export function createAcpRuntime(params: {
    */
   let unresolvedBackendCleanup = false;
   let messageForwarder: ReturnType<typeof createAcpAgentMessageForwarder> | null = null;
+  let stopObservingProviderTurnEvents: (() => void) | null = null;
   let sessionId: string | null = null;
   let runtimeMetadataPublicationGeneration = 0;
   let pendingProviderSessionInfo: Readonly<{
     update: { title?: string | null; updatedAt?: string | null };
     observedAt: number;
   }> | null = null;
-  let accumulatedResponse = '';
-  let accumulatedAssistantSegmentResponse = '';
-  let accumulatedThinkingText = '';
-  let isResponseInProgress = false;
-  let taskStartedSent = false;
-  let taskCompleteSummaryFallback: string | null = null;
-  let taskCompleteSummaryCallId: string | null = null;
+  type RuntimeTurnState = {
+    modelOutputState: ModelOutputReconciliationState;
+    lastModelOutputText: string;
+    accumulatedThinkingText: string;
+    isResponseInProgress: boolean;
+    taskStartedSent: boolean;
+    /** The canonical `task_complete` summary observed in this turn, if any. */
+    taskCompleteSummaryFallback: string | null;
+    taskCompleteSummaryCallId: string | null;
+    turnAborted: boolean;
+    pendingTurnOutcome: AcpTurnOutcome | null;
+    turnInFlight: boolean;
+    currentTurnId: string | null;
+    responseCompletion: Promise<AcpTurnOutcome | void> | null;
+    settlement: Promise<void> | null;
+    persistedSessionMediaItems: SessionMediaItemV1[];
+    unavailableSessionMediaByDedupeKey: Map<string, SessionMediaUnavailableV1[]>;
+    sessionMediaTurnState: SessionMediaTurnState<RuntimeSessionMediaSource>;
+  };
+  const createTurnState = (): RuntimeTurnState => ({
+    modelOutputState: { turnText: '', segmentText: '' },
+    lastModelOutputText: '',
+    accumulatedThinkingText: '',
+    isResponseInProgress: false,
+    taskStartedSent: false,
+    taskCompleteSummaryFallback: null,
+    taskCompleteSummaryCallId: null,
+    turnAborted: false,
+    pendingTurnOutcome: null,
+    turnInFlight: false,
+    currentTurnId: null,
+    responseCompletion: null,
+    settlement: null,
+    persistedSessionMediaItems: [],
+    unavailableSessionMediaByDedupeKey: new Map(),
+    sessionMediaTurnState: createSessionMediaTurnState<RuntimeSessionMediaSource>({
+      maxEntries: SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
+      resolveDedupeKey: resolveSessionMediaDedupeKey,
+    }),
+  });
+  let turnState = createTurnState();
+  // The host caller may finish after a provider-started successor is already active.
+  // Keep its reference to the same canonical context until its explicit flush consumes it.
+  let hostCallerTurn: RuntimeTurnState | null = null;
   /**
    * `task_complete` summaries already published as their own transcript row, keyed by the
    * durable row identity. Guarantees exactly-once projection across segments and retries.
@@ -698,10 +792,6 @@ export function createAcpRuntime(params: {
    * so a summary that merely mentions earlier text is still published.
    */
   const dispatchDeliveredAssistantAnswers = new Set<string>();
-  let turnAborted = false;
-  let pendingTurnOutcome: AcpTurnOutcome | null = null;
-  let loadingSession = false;
-  let turnInFlight = false;
   /**
    * Provider-autonomous continuation projection state.
    *
@@ -713,8 +803,6 @@ export function createAcpRuntime(params: {
   let autonomousContinuationInFlight = false;
   let autonomousContinuationTail: Promise<void> = Promise.resolve();
   let runtimeRef: AcpRuntime | null = null;
-  let currentTurnId: string | null = null;
-  let turnMediaGeneration = 0;
   let startOrLoadFlight: Readonly<{ intentKey: string; promise: Promise<string> }> | null = null;
   let postStartPendingDrainFlight: Promise<void> | null = null;
   let startupDrainController: AbortController | null = null;
@@ -777,12 +865,6 @@ export function createAcpRuntime(params: {
     ? params.pendingQueue.inputConsumer
     : null;
   let sessionMediaPersistenceQueueTail: Promise<void> = Promise.resolve();
-  let persistedSessionMediaItems: SessionMediaItemV1[] = [];
-  const unavailableSessionMediaByDedupeKey = new Map<string, SessionMediaUnavailableV1[]>();
-  const sessionMediaTurnState = createSessionMediaTurnState<RuntimeSessionMediaSource>({
-    maxEntries: SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
-    resolveDedupeKey: resolveSessionMediaDedupeKey,
-  });
   const identityBinding = createAcpSessionIdentityBinding({
     persistBound: params.sessionIdentity.kind === 'persist-bound'
       ? params.sessionIdentity.persistBound
@@ -867,7 +949,6 @@ export function createAcpRuntime(params: {
     let result;
     try {
       result = await pendingQueueInputConsumer.drainPending({
-        maxPopPerWake: params.pendingQueue.maxPopPerWake,
         abortSignal: controller?.signal,
         logPrefix: '[ACP]',
         reason: controller ? 'acp-pending-pump' : 'acp-start-or-load',
@@ -892,8 +973,7 @@ export function createAcpRuntime(params: {
     pendingPumpController = controller;
     void pendingQueueInputConsumer.pumpPendingWhileActive({
       abortSignal: controller.signal,
-      maxPopPerWake: params.pendingQueue.maxPopPerWake,
-      shouldContinue: () => turnInFlight && pendingPumpController === controller,
+      shouldContinue: () => turnState.turnInFlight && pendingPumpController === controller,
       logPrefix: '[ACP]',
       reason: 'acp-active-turn',
     }).catch((error) => {
@@ -909,29 +989,43 @@ export function createAcpRuntime(params: {
   const toolCallCacheTtlMs = Math.max(1, params.toolCallCache?.ttlMs ?? 10 * 60_000);
   const toolNameByCallId = new Map<string, { toolName: string; createdAtMs: number }>();
   const toolCallIdQueue: string[] = [];
-  const streamedTranscriptWriter = createStreamedTranscriptWriter({
-    provider: params.provider,
-    session: params.session,
-  });
-  let pendingTurnBoundaryStreamFlush: Promise<void> | null = null;
+  const streamedTranscriptWriter = createStreamedTranscriptWriter({ provider: params.provider, session: params.session });
+  const observedTranscriptProvenance = { kind: 'non_dependent', source: 'external' } as const;
+  // Provider output has already happened, whether its turn began in Happier or externally.
+  // The session journal owns its retention and ordering with subsequent turn mutations.
+  streamedTranscriptWriter.setCommitProvenance(observedTranscriptProvenance);
+  let pendingTurnSettlement: Promise<void> | null = null;
 
-  const closeOpenStreamedTranscriptSegmentsBeforeTurn = () => {
-    const boundaryFlush = streamedTranscriptWriter.flushAll({ reason: 'turn-end' }).then(
-      () => undefined,
-      (error) => {
-        logger.debug(`[${params.provider}] Failed to flush streamed transcript segments at turn boundary (non-fatal)`, error);
-      },
-    );
-    const trackedBoundaryFlush = boundaryFlush.finally(() => {
-      if (pendingTurnBoundaryStreamFlush === trackedBoundaryFlush) {
-        pendingTurnBoundaryStreamFlush = null;
-      }
+  // Transcript boundaries and lifecycle publication share one settlement order. Activity
+  // changes stay synchronous: a delayed transcript commit must never restore thinking.
+  const enqueueTurnSettlement = <T>(settle: () => T | Promise<T>): Promise<T> => {
+    const result = pendingTurnSettlement ? pendingTurnSettlement.then(settle) : settle();
+    if (!(result instanceof Promise)) return Promise.resolve(result);
+    const tracked = result.then(() => undefined, () => undefined).finally(() => {
+      if (pendingTurnSettlement === tracked) pendingTurnSettlement = null;
     });
-    pendingTurnBoundaryStreamFlush = trackedBoundaryFlush;
+    pendingTurnSettlement = tracked;
+    return result;
   };
 
-  const waitForPendingTurnBoundaryStreamFlush = async () => {
-    await pendingTurnBoundaryStreamFlush;
+  const closeModelOutputSegment = (turn: RuntimeTurnState): void | Promise<void> => {
+    resetModelOutputSegment(turn.modelOutputState);
+    turn.lastModelOutputText = '';
+    turn.accumulatedThinkingText = '';
+    if (streamedTranscriptWriter.hasPendingSegments()) {
+      return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined);
+    }
+  };
+
+  const closeOpenStreamedTranscriptSegmentsBeforeTurn = () => {
+    if (!streamedTranscriptWriter.hasPendingSegments()) return;
+    void enqueueTurnSettlement(async () => {
+      try {
+        await streamedTranscriptWriter.flushAll({ reason: 'turn-end' });
+      } catch (error) {
+        logger.debug(`[${params.provider}] Failed to flush streamed transcript segments at turn boundary (non-fatal)`, error);
+      }
+    });
   };
 
   const clearToolCallCache = () => {
@@ -993,41 +1087,75 @@ export function createAcpRuntime(params: {
   };
 
   const ensureCurrentTurnId = (): string => {
-    if (!currentTurnId) currentTurnId = randomUUID();
-    return currentTurnId;
+    if (!turnState.currentTurnId) turnState.currentTurnId = randomUUID();
+    return turnState.currentTurnId;
+  };
+
+  const publishTaskStarted = (): void => {
+    const turn = turnState;
+    handleAcpStatusRunning({
+      session: {
+        keepAlive: params.session.keepAlive.bind(params.session),
+        sendAgentMessage: (provider, body) => {
+          void enqueueTurnSettlement(() => { params.session.sendAgentMessage(provider, body); }).catch((error) => {
+            logger.infoFile(`[${params.provider}] Failed to publish ACP task start`, error);
+          });
+        },
+      },
+      agent: params.provider,
+      getTaskStartedSent: () => turn.taskStartedSent,
+      setTaskStartedSent: (value) => { turn.taskStartedSent = value; },
+      makeId: () => ensureCurrentTurnId(),
+    });
+  };
+
+  const reportTurnMediaOverflow = (turn: RuntimeTurnState): void => {
+    const droppedCount = turn.sessionMediaTurnState.takeOverflowCount();
+    if (droppedCount > 0) {
+      logger.debug(`[${params.provider}] Bounded excess session media sources for the turn`, {
+        droppedCount, maxEntries: SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
+      });
+    }
   };
 
   const resetTurnState = () => {
-    const droppedSessionMediaCount = sessionMediaTurnState.takeOverflowCount();
-    if (droppedSessionMediaCount > 0) {
-      logger.debug(`[${params.provider}] Bounded excess session media sources for the turn`, {
-        droppedCount: droppedSessionMediaCount,
-        maxEntries: SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
-      });
-    }
-    accumulatedResponse = '';
-    accumulatedAssistantSegmentResponse = '';
-    accumulatedThinkingText = '';
-    isResponseInProgress = false;
-    taskStartedSent = false;
-    taskCompleteSummaryFallback = null;
-    taskCompleteSummaryCallId = null;
-    turnAborted = false;
-    pendingTurnOutcome = null;
-    currentTurnId = null;
-    turnMediaGeneration += 1;
-    persistedSessionMediaItems = [];
-    unavailableSessionMediaByDedupeKey.clear();
-    sessionMediaTurnState.reset();
+    turnState = createTurnState();
     params.turnAssistantPreviewTracker?.reset();
   };
 
-  const rememberTurnOutcome = (outcome: AcpTurnOutcome | void): void => {
-    if (!outcome) return;
-    pendingTurnOutcome = outcome;
-    if (outcome.kind !== 'completed') {
-      turnAborted = true;
+  const retireCurrentTurn = (): RuntimeTurnState => {
+    const turn = turnState;
+    stopPendingPump();
+    publishInFlightSteerCapabilities(false);
+    resetTurnState();
+    setThinking(false);
+    return turn;
+  };
+
+  const rememberTurnOutcome = (outcome: AcpTurnOutcome | void, turn: RuntimeTurnState = turnState): void => {
+    // A response callback racing the abort acknowledgement cannot replace cancellation.
+    if (turn.pendingTurnOutcome?.kind === 'aborted') return;
+    if (turn.pendingTurnOutcome?.kind === 'failed') throw turn.pendingTurnOutcome.error;
+    if (!turn.turnAborted && (!outcome || outcome.kind === 'completed' || outcome.kind === 'refused')) {
+      const failure = params.hooks?.classifyAssistantTurnFailure?.({ text: turn.modelOutputState.segmentText, lastMessageText: turn.lastModelOutputText, processEnv: params.processEnv ?? process.env });
+      if (failure) throw failure;
     }
+    if (!outcome) return;
+    turn.pendingTurnOutcome = outcome;
+    if (outcome.kind !== 'completed') {
+      turn.turnAborted = true;
+    }
+  };
+
+  /** Share one completion promise per turn and observe rejection while publication delays its settlement consumer. */
+  const waitForTurnResponse = (b: AcpRuntimeBackend, turn: RuntimeTurnState): Promise<AcpTurnOutcome | void> => {
+    if (!turn.responseCompletion) {
+      turn.responseCompletion = b.waitForResponseComplete?.() ?? Promise.resolve();
+      // Publication can defer the settlement consumer; keep the rejection observed
+      // while that consumer still receives the original completion promise.
+      void turn.responseCompletion.catch(() => {});
+    }
+    return turn.responseCompletion;
   };
 
   const createRuntimeHandledTurnAbortError = (cause: unknown): Error => {
@@ -1036,8 +1164,13 @@ export function createAcpRuntime(params: {
     return error;
   };
 
-  const rethrowPromptError = (error: unknown): never => {
-    if (turnAborted && !isAbortLikeError(error)) {
+  /** Classify cancellation by its error type; provider error prose cannot establish user intent. */
+  const isTurnCancellationError = (error: unknown): boolean => error instanceof Error && error.name === 'AbortError';
+
+  /** Preserve typed cancellation while distinguishing failures already surfaced by this turn from a fresh prompt error. */
+  const rethrowPromptError = (error: unknown, turn: RuntimeTurnState = turnState): never => {
+    if (isTurnCancellationError(error)) rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+    if (turn.turnAborted && !isTurnCancellationError(error)) {
       throw createRuntimeHandledTurnAbortError(error);
     }
     throw error;
@@ -1054,35 +1187,42 @@ export function createAcpRuntime(params: {
           cause,
         );
 
-  const rethrowAcpPromptSubmissionError = (error: unknown): never => {
+  const rethrowAcpPromptSubmissionError = (error: unknown, turn: RuntimeTurnState): never => {
     if (
       error instanceof AcpPromptSubmissionPhaseError
       && error.phase === 'rejected_before_effect'
     ) {
-      throw createRejectedBeforeProviderEffectError(error, 'provider_rejected_before_acceptance');
+      // A backend that knows why it refused (e.g. temporarily unavailable) keeps that reason.
+      throw createRejectedBeforeProviderEffectError(
+        error.cause instanceof ProviderPromptSubmissionRejectedBeforeEffectError ? error.cause : error,
+        'provider_rejected_before_acceptance',
+      );
     }
-    return rethrowPromptError(error);
+    if (error instanceof AcpPromptSubmissionPhaseError && error.phase === 'effect_may_have_occurred') {
+      throw new ProviderPromptSubmissionUnconfirmedError();
+    }
+    return rethrowPromptError(error, turn);
   };
 
-  const rebalanceTurnUnavailableSessionMedia = (): void => {
-    const unavailable = [...unavailableSessionMediaByDedupeKey.values()].flat();
+  const rebalanceTurnUnavailableSessionMedia = (turn: RuntimeTurnState): void => {
+    const unavailable = [...turn.unavailableSessionMediaByDedupeKey.values()].flat();
     const bounded = boundSessionMediaEnvelopeEntries({
-      media: persistedSessionMediaItems,
+      media: turn.persistedSessionMediaItems,
       unavailable,
       maxEntries: SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
     });
-    sessionMediaTurnState.recordOverflow(bounded.droppedCount);
+    turn.sessionMediaTurnState.recordOverflow(bounded.droppedCount);
     let remainingUnavailable = bounded.unavailable.length;
     const retainedByDedupeKey = new Map<string, SessionMediaUnavailableV1[]>();
-    for (const [dedupeKey, entries] of unavailableSessionMediaByDedupeKey) {
+    for (const [dedupeKey, entries] of turn.unavailableSessionMediaByDedupeKey) {
       if (remainingUnavailable <= 0) break;
       const retained = entries.slice(0, remainingUnavailable);
       if (retained.length > 0) retainedByDedupeKey.set(dedupeKey, retained);
       remainingUnavailable -= retained.length;
     }
-    unavailableSessionMediaByDedupeKey.clear();
+    turn.unavailableSessionMediaByDedupeKey.clear();
     for (const [dedupeKey, entries] of retainedByDedupeKey) {
-      unavailableSessionMediaByDedupeKey.set(dedupeKey, entries);
+      turn.unavailableSessionMediaByDedupeKey.set(dedupeKey, entries);
     }
   };
 
@@ -1090,24 +1230,25 @@ export function createAcpRuntime(params: {
     source: string,
     items: readonly RuntimeSessionMediaSource[],
     recordUnavailableForTurn = true,
+    turn: RuntimeTurnState = turnState,
   ): Promise<RuntimeSessionMediaPersistResult> => {
     if (!params.sessionMedia) {
       logger.debug(`[${params.provider}] Session media emitted before media persister is wired; dropping transient sources`);
       return { media: [], unavailable: [] };
     }
-    const generation = turnMediaGeneration;
+    const generation = runtimeGeneration;
     const persistedItems: SessionMediaItemV1[] = [];
     const unavailableItems: SessionMediaUnavailableV1[] = [];
-    for (const { item, dedupeKey } of sessionMediaTurnState.admit(items)) {
+    for (const { item, dedupeKey } of turn.sessionMediaTurnState.admit(items)) {
       const persistence = sessionMediaPersistenceQueueTail.then(async () => {
-        if (generation !== turnMediaGeneration) return;
+        if (generation !== runtimeGeneration) return;
         try {
           const persisted = await Promise.resolve(params.sessionMedia!.persist({
             type: 'session-media',
             source,
             media: [item],
           }));
-          if (generation !== turnMediaGeneration) return;
+          if (generation !== runtimeGeneration) return;
           if (!recordUnavailableForTurn) {
             const bounded = boundSessionMediaEnvelopeEntries({
               media: persisted.media,
@@ -1116,8 +1257,8 @@ export function createAcpRuntime(params: {
             });
             persistedItems.push(...bounded.media);
             unavailableItems.push(...bounded.unavailable);
-            sessionMediaTurnState.recordOverflow(bounded.droppedCount);
-            sessionMediaTurnState.finish(
+            turn.sessionMediaTurnState.recordOverflow(bounded.droppedCount);
+            turn.sessionMediaTurnState.finish(
               dedupeKey,
               persisted.media.length > 0
                 ? 'persisted'
@@ -1128,38 +1269,38 @@ export function createAcpRuntime(params: {
             return;
           }
           if (persisted.media.length > 0) {
-            unavailableSessionMediaByDedupeKey.delete(dedupeKey);
+            turn.unavailableSessionMediaByDedupeKey.delete(dedupeKey);
             const bounded = boundSessionMediaEnvelopeEntries({
-              media: [...persistedSessionMediaItems, ...persisted.media],
+              media: [...turn.persistedSessionMediaItems, ...persisted.media],
               unavailable: [],
               maxEntries: SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
             });
-            const acceptedMedia = bounded.media.slice(persistedSessionMediaItems.length);
-            sessionMediaTurnState.recordOverflow(bounded.droppedCount);
+            const acceptedMedia = bounded.media.slice(turn.persistedSessionMediaItems.length);
+            turn.sessionMediaTurnState.recordOverflow(bounded.droppedCount);
             if (acceptedMedia.length === 0) {
               // Persistence already completed for this admitted key. Keep the slot terminal even
               // when a multi-item result exceeded the remaining durable-envelope capacity, so a
               // provider cannot force repeated persistence work with the same dropped source.
-              sessionMediaTurnState.finish(dedupeKey, 'persisted');
+              turn.sessionMediaTurnState.finish(dedupeKey, 'persisted');
               return;
             }
             persistedItems.push(...acceptedMedia);
-            persistedSessionMediaItems.push(...acceptedMedia);
-            rebalanceTurnUnavailableSessionMedia();
-            sessionMediaTurnState.finish(dedupeKey, 'persisted');
+            turn.persistedSessionMediaItems.push(...acceptedMedia);
+            rebalanceTurnUnavailableSessionMedia(turn);
+            turn.sessionMediaTurnState.finish(dedupeKey, 'persisted');
             return;
           }
           if (persisted.unavailable.length > 0) {
-            unavailableSessionMediaByDedupeKey.set(dedupeKey, [...persisted.unavailable]);
-            rebalanceTurnUnavailableSessionMedia();
-            const acceptedUnavailable = unavailableSessionMediaByDedupeKey.get(dedupeKey) ?? [];
+            turn.unavailableSessionMediaByDedupeKey.set(dedupeKey, [...persisted.unavailable]);
+            rebalanceTurnUnavailableSessionMedia(turn);
+            const acceptedUnavailable = turn.unavailableSessionMediaByDedupeKey.get(dedupeKey) ?? [];
             unavailableItems.push(...acceptedUnavailable);
-            sessionMediaTurnState.finish(dedupeKey, 'unavailable');
+            turn.sessionMediaTurnState.finish(dedupeKey, 'unavailable');
             return;
           }
-          sessionMediaTurnState.finish(dedupeKey, 'release');
+          turn.sessionMediaTurnState.finish(dedupeKey, 'release');
         } catch (error) {
-          sessionMediaTurnState.finish(dedupeKey, 'release');
+          turn.sessionMediaTurnState.finish(dedupeKey, 'release');
           throw error;
         }
       });
@@ -1172,17 +1313,17 @@ export function createAcpRuntime(params: {
     return { media: persistedItems, unavailable: unavailableItems };
   };
 
-  const persistSessionMediaMessage = (msg: RuntimeSessionMediaMessage): void => {
-    const persistPromise = persistSessionMediaSources(msg.source, msg.media)
+  const persistSessionMediaMessage = (msg: RuntimeSessionMediaMessage, turn: RuntimeTurnState): void => {
+    const persistPromise = persistSessionMediaSources(msg.source, msg.media, true, turn)
       .then(() => undefined)
       .catch((error) => {
         logger.debug(`[${params.provider}] Failed to persist session media (non-fatal)`, error);
       });
-    sessionMediaTurnState.track(persistPromise);
+    turn.sessionMediaTurnState.track(persistPromise);
   };
 
-  const drainPendingSessionMediaPersistence = async (): Promise<void> => {
-    await sessionMediaTurnState.drain();
+  const drainPendingSessionMediaPersistence = async (turn: RuntimeTurnState): Promise<void> => {
+    await turn.sessionMediaTurnState.drain();
   };
 
   const buildSessionMediaEnvelope = (
@@ -1245,6 +1386,7 @@ export function createAcpRuntime(params: {
   const forwardToolResultWithMedia = (
     msg: Extract<AgentMessage, { type: 'tool-result' }>,
     forward: (next: AgentMessage) => void,
+    turn: RuntimeTurnState,
   ): void => {
     const media = extractToolResultSessionMedia(msg.callId, msg.result);
     if (media.length === 0 || !params.sessionMedia) {
@@ -1252,7 +1394,7 @@ export function createAcpRuntime(params: {
       return;
     }
 
-    const forwardPromise = persistSessionMediaSources('acp-tool-result', media, false)
+    const forwardPromise = persistSessionMediaSources('acp-tool-result', media, false, turn)
       .then((result) => {
         if (result.media.length === 0 && result.unavailable.length === 0) {
           forward(msg);
@@ -1267,7 +1409,7 @@ export function createAcpRuntime(params: {
         logger.debug(`[${params.provider}] Failed to persist tool-result session media (non-fatal)`, error);
         forward(msg);
       });
-    sessionMediaTurnState.track(forwardPromise);
+    turn.sessionMediaTurnState.track(forwardPromise);
   };
 
   type TerminalTurnSnapshot = Readonly<{
@@ -1276,10 +1418,10 @@ export function createAcpRuntime(params: {
     taskStartedSent: boolean;
   }>;
 
-  const captureTerminalTurn = (): TerminalTurnSnapshot => ({
-    providerTurnId: currentTurnId ?? (turnInFlight ? ensureCurrentTurnId() : null),
-    turnInFlight,
-    taskStartedSent,
+  const captureTerminalTurn = (turn: RuntimeTurnState = turnState): TerminalTurnSnapshot => ({
+    providerTurnId: turn.currentTurnId ?? (turn.turnInFlight ? (turn.currentTurnId ??= randomUUID()) : null),
+    turnInFlight: turn.turnInFlight || turn.currentTurnId !== null,
+    taskStartedSent: turn.taskStartedSent,
   });
 
   const beginCapturedLifecycleTurn = (turn: TerminalTurnSnapshot): Promise<string | null> => {
@@ -1290,6 +1432,17 @@ export function createAcpRuntime(params: {
       }).then((handle) => handle.turnId);
     }
     return Promise.resolve(turn.providerTurnId);
+  };
+
+  const completeCapturedTurn = async (turn: TerminalTurnSnapshot): Promise<void> => {
+    await beginCapturedLifecycleTurn(turn);
+    if (!turn.providerTurnId) return;
+    params.session.sendAgentMessage(params.provider, { type: 'task_complete', id: turn.providerTurnId });
+    await recordSessionTurnCompleted({
+      session: params.session,
+      provider: params.provider,
+      providerTurnId: turn.providerTurnId,
+    });
   };
 
   const publishTerminalCompatibilityMarker = (
@@ -1309,24 +1462,41 @@ export function createAcpRuntime(params: {
     });
   };
 
+  const notifyAcceptedTurnFailure = (error: unknown, issue: SessionRuntimeIssueV1): void => {
+    void params.hooks?.onTurnFailure?.({ error, issue, sessionId: params.happierSessionId ?? null,
+      session: params.session, processEnv: params.processEnv ?? process.env }).catch(() => {
+      logger.infoFile('[ACP] accepted_turn_failure_report_unavailable');
+    });
+  };
+
+  /** Publish a provider failure against its captured turn; only a typed cancellation suppresses the failure record. */
   const beginStatusErrorSurface = (
     detailRaw: unknown,
     turn: TerminalTurnSnapshot = captureTerminalTurn(),
+    cause: 'status_error' | 'session_error' = 'status_error',
   ): Promise<Extract<ACPMessageData, { type: 'turn_failed' }> | null> | null => {
-    if (isAbortLikeError(detailRaw)) return null;
+    if (isTurnCancellationError(detailRaw)) return null;
     const compatibilityMarkerId = beginCapturedLifecycleTurn(turn);
+    let failureTurnId: string | null = null;
     const issuePromise = surfacePrimarySessionRuntimeIssue({
-      cause: 'status_error',
+      cause,
       provider: params.provider,
       providerTurnId: turn.providerTurnId,
       error: detailRaw,
-      session: params.session,
+      session: { sessionTurnLifecycle: params.session.sessionTurnLifecycle },
+      allocateTurnWhenIdle: true,
+      onFailureTurn: ({ turnId, issue }) => {
+        failureTurnId = turnId;
+        notifyAcceptedTurnFailure(detailRaw, issue);
+      },
     });
     return Promise.all([compatibilityMarkerId, issuePromise]).then(([markerId, issue]) => {
-      if (turn.turnInFlight && markerId && params.session.sessionTurnLifecycle) {
+      if (!params.session.sessionTurnLifecycle && issue) notifyAcceptedTurnFailure(detailRaw, issue);
+      const id = markerId ?? failureTurnId;
+      if (id || !params.session.sessionTurnLifecycle) {
         return {
           type: 'turn_failed',
-          id: markerId,
+          id: id ?? randomUUID(),
           ...(issue ? { issue } : {}),
         };
       }
@@ -1357,31 +1527,67 @@ export function createAcpRuntime(params: {
     });
   };
 
-  const surfacePromptFailure = async (detailRaw: unknown): Promise<boolean> => {
-    if (isAbortLikeError(detailRaw)) return false;
-    if (turnAborted) return true;
+  const flushCapturedTurnTranscript = async (
+    turn: RuntimeTurnState,
+    options: Parameters<typeof streamedTranscriptWriter.flushAll>[0],
+    /**
+     * Text whose assistant-root row must be durable even if the streamed commit was not: the
+     * `task_complete` summary fallback retries with the same segment `localId`, so a later stream
+     * retry or ambiguous acknowledgement cannot create a duplicate row.
+     */
+    durableAssistantRootText: string | null = null,
+  ): Promise<Awaited<ReturnType<typeof streamedTranscriptWriter.flushAll>>> => {
+    await drainPendingSessionMediaPersistence(turn);
+    const unavailable = [...turn.unavailableSessionMediaByDedupeKey.values()].flat();
+    const mediaMeta = turn.persistedSessionMediaItems.length > 0 || unavailable.length > 0
+      ? buildSessionMediaMeta(turn.persistedSessionMediaItems, undefined, unavailable)
+      : null;
+    const attachedMedia = mediaMeta ? streamedTranscriptWriter.mergeAssistantMeta(mediaMeta) : false;
+    const summary = await streamedTranscriptWriter.flushAll(options);
+    if (mediaMeta && !attachedMedia) {
+      await params.session.sendAgentMessageCommitted(
+        params.provider,
+        { type: 'message', message: '' },
+        { localId: randomUUID(), meta: mediaMeta, provenance: observedTranscriptProvenance },
+      );
+    }
+    let retriedAssistantRootLocalId: string | null = null;
+    if (durableAssistantRootText && !summary.assistantRoot.didDurablyFlush) {
+      const assistantRootSegment = summary.segments.find(
+        (segment) => segment.kind === 'assistant' && segment.sidechainId === null && segment.sawText,
+      );
+      retriedAssistantRootLocalId = assistantRootSegment?.localId ?? null;
+      await params.session.sendAgentMessageCommitted(
+        params.provider,
+        { type: 'message', message: durableAssistantRootText },
+        { localId: assistantRootSegment?.localId ?? randomUUID() },
+      );
+    }
+    if (summary.segments.some((segment) => segment.sawText && !segment.didDurablyFlush
+      && (retriedAssistantRootLocalId === null || segment.localId !== retriedAssistantRootLocalId))) {
+      throw new Error('ACP transcript publication remains unresolved');
+    }
+    return summary;
+  };
 
-    const failedTurn = captureTerminalTurn();
-    const compatibilityMarkerId = beginCapturedLifecycleTurn(failedTurn);
+  const settlePromptFailure = async (detailRaw: unknown, turn: RuntimeTurnState): Promise<boolean> => {
+    const failedTurn = captureTerminalTurn(turn);
     const issueError = normalizeAcpPromptFailureRuntimeIssueError({
       provider: params.provider,
       error: detailRaw,
       turnInFlight: failedTurn.turnInFlight,
     });
+    const compatibilityMarkerId = beginCapturedLifecycleTurn(failedTurn);
     const issuePromise = surfacePrimarySessionRuntimeIssue({
       cause: 'session_error',
       provider: params.provider,
       providerTurnId: failedTurn.providerTurnId,
       error: issueError,
-      session: params.session,
+      session: { sessionTurnLifecycle: params.session.sessionTurnLifecycle },
+      onFailureTurn: ({ issue }) => notifyAcceptedTurnFailure(detailRaw, issue),
     });
-    turnAborted = true;
-    clearToolCallCache();
-    params.onThinkingChange(false);
-    params.session.keepAlive(false, 'remote');
-
     try {
-      await streamedTranscriptWriter.flushAll({ reason: 'abort', interruptedReason: 'prompt-error' });
+      await flushCapturedTurnTranscript(turn, { reason: 'abort', interruptedReason: 'prompt-error' });
     } catch (error) {
       logger.debug(`[${params.provider}] Failed to flush streamed transcript after prompt failure`, error);
     }
@@ -1395,7 +1601,7 @@ export function createAcpRuntime(params: {
 
     const [markerId, issue] = await Promise.all([compatibilityMarkerId, issuePromise]);
     let compatibilityMarkerSent = false;
-    if (failedTurn.turnInFlight && markerId && params.session.sessionTurnLifecycle) {
+    if (failedTurn.turnInFlight && markerId) {
       publishTerminalCompatibilityMarker({
         type: 'turn_failed',
         id: markerId,
@@ -1411,7 +1617,215 @@ export function createAcpRuntime(params: {
       lifecycleAvailable: !!params.session.sessionTurnLifecycle,
       compatibilityMarkerSent,
     });
+    if (!params.session.sessionTurnLifecycle && issue) notifyAcceptedTurnFailure(detailRaw, issue);
+    clearToolCallCache();
+    params.turnAssistantPreviewTracker?.reset();
     return true;
+  };
+
+  /** Queue failure settlement once for the originating turn without stopping a newer turn's activity indicator. */
+  const surfacePromptFailure = async (detailRaw: unknown, turn = hostCallerTurn ?? turnState): Promise<boolean> => {
+    if (isTurnCancellationError(detailRaw)) return false;
+    if (turn.turnAborted) return true;
+    turn.turnAborted = true;
+    if (turn === turnState) {
+      setThinking(false);
+    }
+    return enqueueTurnSettlement(() => settlePromptFailure(detailRaw, turn));
+  };
+
+  /** Retire the captured turn before awaiting completion so late settlement cannot borrow a successor's transcript identity. */
+  const flushCapturedTurn = (turn: RuntimeTurnState, completion?: Promise<AcpTurnOutcome | void>): Promise<void> => {
+    if (turn.settlement) return turn.settlement;
+    if (!turn.currentTurnId && !turn.turnInFlight) {
+      // An idle cancellation has no task to terminalize, but its aborted context
+      // must retire before the next provider input is observed.
+      if (turn === turnState && turn.turnAborted) retireCurrentTurn();
+      return enqueueTurnSettlement(clearToolCallCache);
+    }
+    const terminalTurn = captureTerminalTurn(turn);
+    if (turn === turnState) retireCurrentTurn();
+    const nextTurnState = turnState;
+    const permissionSettlement = abortPendingAcpPermissionRequests(
+      params.permissionHandler,
+      turn.turnAborted ? 'ACP runtime turn aborted' : 'ACP runtime turn ended',
+      (error) => {
+        logger.debug(`[${params.provider}] Failed to abort pending permission requests at turn boundary`, error);
+      },
+      { keepRetainedPastTurn: !turn.turnAborted },
+    );
+    turn.settlement = enqueueTurnSettlement(async () => {
+      if (turn.pendingTurnOutcome?.kind === 'failed') {
+        if (!turn.turnAborted) {
+          turn.turnAborted = true;
+          await settlePromptFailure(turn.pendingTurnOutcome.error, turn);
+        }
+        return;
+      }
+      if (completion) {
+        try {
+          rememberTurnOutcome(await completion, turn);
+        } catch (error) {
+          if (isTurnCancellationError(error)) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+          } else if (!turn.turnAborted) {
+            turn.pendingTurnOutcome = { kind: 'failed', error: error instanceof Error ? error : new Error(String(error)) };
+            turn.turnAborted = true;
+            await settlePromptFailure(error, turn);
+            return;
+          }
+        }
+      }
+      try {
+        // Cuihui customization (Copilot completion persistence): a turn that finishes only through
+        // `task_complete` still produces a visible assistant row, committed before completion.
+        const summaryRestatesDispatchAnswer = turn.taskCompleteSummaryFallback !== null
+          && dispatchDeliveredAssistantAnswers.has(turn.taskCompleteSummaryFallback.trim());
+        let taskCompleteSummaryForDurableFallback: string | null = null;
+        if (
+          !turn.turnAborted
+          && !turn.modelOutputState.turnText.trim()
+          && turn.taskCompleteSummaryFallback
+          && !summaryRestatesDispatchAnswer
+        ) {
+          const summary = turn.taskCompleteSummaryFallback;
+          taskCompleteSummaryForDurableFallback = summary;
+          handleAcpModelOutputDelta({
+            delta: summary,
+            messageBuffer: params.messageBuffer,
+            getIsResponseInProgress: () => turn.isResponseInProgress,
+            setIsResponseInProgress: (value) => { turn.isResponseInProgress = value; },
+            appendToAccumulatedResponse: () => {},
+          });
+          turn.modelOutputState.turnText += summary;
+          turn.modelOutputState.segmentText += summary;
+          params.turnAssistantPreviewTracker?.replace(turn.modelOutputState.turnText);
+          streamedTranscriptWriter.appendAssistantDelta(summary);
+        }
+        const transcriptError = await flushCapturedTurnTranscript(
+          turn,
+          turn.turnAborted
+            ? { reason: 'abort', interruptedReason: 'turn-aborted' }
+            : { reason: 'turn-end' },
+          taskCompleteSummaryForDurableFallback,
+        ).then(() => null, (error: unknown) => ({ error }));
+        // A provider that narrates first and then finishes with `task_complete` used to lose its
+        // final summary: the stream segment was already claimed by the commentary, so the
+        // empty-response fallback above never ran. Publish the summary as its own durable row
+        // instead of appending to (or overwriting) the commentary segment.
+        if (
+          !transcriptError
+          && !turn.turnAborted
+          && (!turn.pendingTurnOutcome || turn.pendingTurnOutcome.kind === 'completed')
+          && !taskCompleteSummaryForDurableFallback
+          && turn.taskCompleteSummaryFallback
+          && turn.taskCompleteSummaryCallId
+          && !summaryRestatesDispatchAnswer
+        ) {
+          const summary = turn.taskCompleteSummaryFallback;
+          const alreadyVisible = turn.modelOutputState.turnText.includes(summary.trim());
+          const localId = taskCompleteSummaryLocalId(turn.taskCompleteSummaryCallId);
+          if (!alreadyVisible && !publishedTaskCompleteSummaryLocalIds.has(localId)) {
+            publishedTaskCompleteSummaryLocalIds.add(localId);
+            await params.session.sendAgentMessageCommitted(
+              params.provider,
+              { type: 'message', message: summary },
+              { localId },
+            );
+            dispatchDeliveredAssistantAnswers.add(summary.trim());
+          }
+        }
+        if (!transcriptError && !turn.turnAborted) {
+          // Remember what this turn actually delivered so a later continuation in the same
+          // dispatch can recognise its own answer being restated as a `task_complete` summary.
+          const deliveredAnswer = turn.modelOutputState.turnText.trim();
+          if (deliveredAnswer) dispatchDeliveredAssistantAnswers.add(deliveredAnswer);
+        }
+        await permissionSettlement;
+        if (!transcriptError && !turn.turnAborted) {
+          await confirmVendorSessionDurableAtTurnBoundary();
+        }
+        if (turn.pendingTurnOutcome && turn.pendingTurnOutcome.kind !== 'completed') {
+          const providerTurnId = turn.currentTurnId ??= randomUUID();
+          if (!turn.taskStartedSent && params.session.sessionTurnLifecycle) {
+            await params.session.sessionTurnLifecycle.beginTurn({
+              provider: params.provider,
+              providerTurnId,
+            });
+          }
+          const markerType = turn.pendingTurnOutcome.kind === 'aborted' ? 'turn_cancelled' : 'turn_aborted';
+          params.session.sendAgentMessage(params.provider, { type: markerType, id: providerTurnId });
+          if (params.session.sessionTurnLifecycle) {
+            await params.session.sessionTurnLifecycle.cancelTurn({
+              provider: params.provider,
+              providerTurnId,
+            });
+          }
+        }
+        if (transcriptError) throw transcriptError.error;
+        if (!turn.turnAborted && turn.turnInFlight) {
+          try {
+            params.hooks?.onBeforeFlushTurn?.({
+              sendToolCall: ({ toolName, input, callId }) => {
+                const resolvedCallId = typeof callId === 'string' && callId.length > 0 ? callId : randomUUID();
+                params.session.sendAgentMessage(params.provider, {
+                  type: 'tool-call',
+                  callId: resolvedCallId,
+                  name: toolName,
+                  input,
+                  id: randomUUID(),
+                });
+                return resolvedCallId;
+              },
+              sendToolResult: ({ callId, output }) => {
+                params.session.sendAgentMessage(params.provider, {
+                  type: 'tool-result',
+                  callId,
+                  output,
+                  id: randomUUID(),
+                });
+              },
+            });
+          } catch (e) {
+            logger.debug(`[${params.provider}] onBeforeFlushTurn hook failed (non-fatal)`, e);
+          }
+        }
+
+        if (!turn.turnAborted) {
+          await completeCapturedTurn(terminalTurn);
+        }
+      } catch (error) {
+        if (!turn.turnAborted) {
+          turn.turnAborted = true;
+          const marker = await beginStatusErrorSurface(error, terminalTurn, 'session_error');
+          if (marker) publishTerminalCompatibilityMarker(marker);
+        }
+        throw error;
+      } finally {
+        clearToolCallCache();
+        reportTurnMediaOverflow(turn);
+        params.turnAssistantPreviewTracker?.reset();
+      }
+
+      if (
+        params.promptTurnOwner === 'provider'
+        && terminalTurn.providerTurnId
+        && turnState === nextTurnState
+        && turnState.currentTurnId === null
+        && !turn.turnAborted
+        && (!turn.pendingTurnOutcome || turn.pendingTurnOutcome.kind === 'completed')
+      ) {
+        params.onProviderTurnCompleted?.({ assistantText: turn.modelOutputState.turnText || null });
+      }
+    });
+    return turn.settlement;
+  };
+
+  const flushTurn = async (): Promise<ProviderTurnCompletionResult> => {
+    const turn = hostCallerTurn ?? turnState;
+    hostCallerTurn = null;
+    await flushCapturedTurn(turn);
+    return { assistantText: turn.modelOutputState.turnText || null };
   };
 
   const publishRuntimeMetadataBestEffort = (
@@ -1527,7 +1941,16 @@ export function createAcpRuntime(params: {
       logger.debug(
         `[${params.provider}] Projecting provider-autonomous continuation as an incomplete turn (${outcome.kind})`,
       );
-      rememberTurnOutcome(outcome);
+      const turn = hostCallerTurn ?? turnState;
+      if (outcome.kind === 'failed') {
+        // The shared settlement treats `failed` as a prompt error and returns before the
+        // transcript flush. A continuation end is a provider-side interruption whose produced
+        // text must persist, so it is projected as an incomplete (`turn_aborted`) turn instead.
+        logger.debug(`[${params.provider}] Autonomous continuation ended incomplete: ${outcome.error.message}`);
+        rememberTurnOutcome({ kind: 'timed_out', capMs: 0 }, turn);
+      } else {
+        rememberTurnOutcome(outcome, turn);
+      }
     }
     await runtime.flushTurn();
   };
@@ -1550,7 +1973,7 @@ export function createAcpRuntime(params: {
 
     if (phase === 'started') {
       // A client-owned turn always keeps ownership of its own output.
-      if (turnInFlight || loadingSession || autonomousContinuationInFlight) return true;
+      if (turnState.turnInFlight || autonomousContinuationInFlight) return true;
       autonomousContinuationInFlight = true;
       logger.debug(`[${params.provider}] Projecting provider-autonomous continuation as a new turn`);
       runtime.beginTurn();
@@ -1576,13 +1999,61 @@ export function createAcpRuntime(params: {
 
   const attachMessageHandler = (b: AcpRuntimeBackend) => {
     messageForwarder?.dispose();
+    stopObservingProviderTurnEvents?.();
     const handlerGeneration = runtimeMetadataPublicationGeneration;
+    stopObservingProviderTurnEvents = b.onProviderTurnEvent?.(() => {
+      if (handlerGeneration !== runtimeMetadataPublicationGeneration) return;
+      params.session.sessionTurnLifecycle?.observeProviderTurnEvent();
+    }) ?? null;
+    const sendAcp: AcpSendFn = (provider, body, opts) => params.session.sendAgentMessage(provider, body, opts);
     const forwarder = createAcpAgentMessageForwarder({
-      sendAcp: (provider, body, opts) => params.session.sendAgentMessage(provider, body, opts),
+      sendAcp,
       provider: params.provider,
       makeId: () => randomUUID(),
     });
-    messageForwarder = forwarder;
+    const resolveToolCallSidechainId = params.hooks?.createToolCallSidechainResolver?.({ processEnv: params.processEnv ?? process.env }) ?? null;
+    const sidechainForwarders = new Map<string, ReturnType<typeof createAcpAgentMessageForwarder>>();
+    const forwarderFor = (sidechainId: string | null): ReturnType<typeof createAcpAgentMessageForwarder> => {
+      if (!sidechainId) return forwarder;
+      let sidechainForwarder = sidechainForwarders.get(sidechainId);
+      if (!sidechainForwarder) {
+        sidechainForwarder = createAcpAgentMessageForwarder({
+          sendAcp,
+          provider: params.provider,
+          sidechainId,
+          preserveProviderCallIds: true,
+          makeId: () => randomUUID(),
+        });
+        sidechainForwarders.set(sidechainId, sidechainForwarder);
+      }
+      return sidechainForwarder;
+    };
+    const readMessageSidechainId = (msg: AgentMessage): string | null => {
+      if (!resolveToolCallSidechainId) return null;
+      try {
+        if (msg.type === 'tool-call') {
+          return resolveToolCallSidechainId({ callId: msg.callId, toolName: msg.toolName, input: msg.args, sessionId });
+        }
+        if (msg.type === 'tool-result') {
+          return resolveToolCallSidechainId({ callId: msg.callId, toolName: msg.toolName, input: undefined, sessionId });
+        }
+        const callId = msg.type === 'permission-request' ? readNonBlankOpaqueIdentifier(msg.id)
+          : msg.type === 'status' ? readNonBlankOpaqueIdentifier(msg.toolCallId)
+            : null;
+        if (callId) return resolveToolCallSidechainId({ callId, toolName: null, input: undefined, sessionId });
+      } catch (error) {
+        logger.warn(`[${params.provider}] Subagent tool attribution failed; keeping the call in the main thread`, error);
+      }
+      return null;
+    };
+    messageForwarder = {
+      forward: forwarder.forward,
+      dispose: () => {
+        forwarder.dispose();
+        for (const sidechainForwarder of sidechainForwarders.values()) sidechainForwarder.dispose();
+        sidechainForwarders.clear();
+      },
+    };
 
     const handleProviderSessionInfoMessage = (msg: AgentMessage): boolean => {
       if (msg.type !== 'event' || msg.name !== 'session_info_update') return false;
@@ -1605,569 +2076,613 @@ export function createAcpRuntime(params: {
       if (handlerGeneration !== runtimeMetadataPublicationGeneration) return;
       if (handleProviderSessionInfoMessage(msg)) return;
       if (handleAutonomousContinuationMessage(msg)) return;
-      if (loadingSession) {
-        if (msg.type === 'status' && msg.status === 'error') {
-          turnAborted = true;
-          const statusErrorSurface = beginStatusErrorSurface(msg.detail);
-          if (!statusErrorSurface) {
-            params.session.sendAgentMessage(params.provider, { type: 'turn_aborted', id: ensureCurrentTurnId() });
-          } else {
-            void statusErrorSurface.then((marker) => {
-              if (marker) publishTerminalCompatibilityMarker(marker);
-            }).catch((error) => {
-              logger.debug(`[${params.provider}] Failed to persist primary session runtime issue (non-fatal)`, error);
-            });
-          }
+      if (msg.type === 'status') {
+        if (msg.status === 'running' && !turnState.turnInFlight && !turnState.currentTurnId) {
+          ensureCurrentTurnId();
+          setThinking(true);
         }
-        return;
-      }
-
-      switch (msg.type) {
-        case 'model-output': {
-          const fullText = typeof (msg as any).fullText === 'string' ? String((msg as any).fullText) : '';
-          let deltaRaw = typeof (msg as any).textDelta === 'string' ? String((msg as any).textDelta) : '';
-          if (!deltaRaw && fullText) {
-            const fullTextScope = msg.fullTextScope ?? 'turn';
-            const reconciledText = fullTextScope === 'segment'
-              ? accumulatedAssistantSegmentResponse
-              : accumulatedResponse;
-            if (fullText.startsWith(reconciledText)) {
-              deltaRaw = fullText.slice(reconciledText.length);
-            } else {
-              // Defensive: if a provider restarts and sends divergent fullText, restart snapshot reconciliation.
-              if (fullTextScope === 'turn') {
-                accumulatedResponse = '';
-              }
-              accumulatedAssistantSegmentResponse = '';
-              deltaRaw = fullText;
-            }
-          }
-          if (acpTraceMarkersEnabled && sessionId && deltaRaw.includes('ACP_STUB_')) {
-            // Trace only deterministic stub markers (never arbitrary assistant text) so provider harness
-            // can coordinate mid-turn steer without requiring tool-calls or vendor credentials.
+        if (isModelOutputSegmentBoundary(msg, turnState.modelOutputState) && !readMessageSidechainId(msg)) {
+          const turn = turnState;
+          void enqueueTurnSettlement(() => closeModelOutputSegment(turn));
+        }
+        if (msg.status === 'running') {
+          publishTaskStarted();
+          if (turnState.turnInFlight && acpTraceMarkersEnabled && sessionId) {
             recordToolTraceEvent({
               direction: 'inbound',
               sessionId,
               protocol: 'acp',
               provider: params.provider,
               kind: 'trace-marker',
-              payload: { text: deltaRaw },
+              payload: { event: 'acp_status_running' },
             });
           }
-          handleAcpModelOutputDelta({
-            delta: deltaRaw,
-            messageBuffer: params.messageBuffer,
-            getIsResponseInProgress: () => isResponseInProgress,
-            setIsResponseInProgress: (value) => { isResponseInProgress = value; },
-            appendToAccumulatedResponse: (delta) => {
-              accumulatedResponse += delta;
-              accumulatedAssistantSegmentResponse += delta;
-            },
-          });
-          params.turnAssistantPreviewTracker?.replace(accumulatedResponse);
-
-          if (deltaRaw) {
-            streamedTranscriptWriter.appendAssistantDelta(deltaRaw);
-          }
-          break;
         }
 
-        case 'status': {
-          if (msg.status === 'running') {
-            if (turnInFlight) {
-              handleAcpStatusRunning({
-                session: params.session,
-                agent: params.provider,
-                getTaskStartedSent: () => taskStartedSent,
-                setTaskStartedSent: (value) => { taskStartedSent = value; },
-                makeId: () => ensureCurrentTurnId(),
+        if (msg.status === 'error') {
+          const statusErrorTurn = captureTerminalTurn();
+          const turn = turnState;
+          const failureError = msg.error ?? msg.detail;
+          const shouldSurfaceFailure = !turn.turnAborted && !isTurnCancellationError(failureError);
+          turn.turnAborted = true;
+          if (!turn.turnInFlight) retireCurrentTurn();
+          void enqueueTurnSettlement(async () => {
+            const transcriptFlush = flushCapturedTurnTranscript(turn, { reason: 'abort', interruptedReason: 'status-error' });
+            const statusErrorSettlement = shouldSurfaceFailure
+              ? beginStatusErrorSurface(failureError, statusErrorTurn)
+              : beginStatusAbortSurface(statusErrorTurn);
+            try {
+              await transcriptFlush;
+            } catch (error) {
+              logger.debug(`[${params.provider}] Failed to flush streamed transcript after status:error`, error);
+            }
+            const marker = await statusErrorSettlement;
+            if (marker) publishTerminalCompatibilityMarker(marker);
+            clearToolCallCache();
+            reportTurnMediaOverflow(turn);
+            params.turnAssistantPreviewTracker?.reset();
+          }).catch((error) => {
+            logger.debug(`[${params.provider}] Failed to persist primary session runtime issue (non-fatal)`, error);
+          });
+          void abortPendingAcpPermissionRequests(params.permissionHandler, 'ACP runtime status:error', (error) => {
+            logger.debug(`[${params.provider}] Failed to abort pending permission requests after status:error`, error);
+          });
+          setThinking(false);
+        }
+        if (msg.status === 'idle' && (!turnState.turnInFlight || msg.turnFinished || msg.turnCancelled)) {
+          const turn = turnState;
+          if (msg.turnCancelled && !turn.turnAborted && (turn.currentTurnId || turn.turnInFlight)) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+          }
+          const completion = msg.turnFinished && !msg.turnCancelled ? waitForTurnResponse(b, turn) : undefined;
+          void flushCapturedTurn(turn, completion).catch((error) => {
+            logger.infoFile(`[${params.provider}] Failed to settle provider turn`, error);
+          });
+        }
+        return;
+      }
+      const turn = turnState;
+      const sidechainId = readMessageSidechainId(msg);
+      const threadForwarder = forwarderFor(sidechainId);
+      const applyMessage = (): void | Promise<void> => {
+        switch (msg.type) {
+          case 'model-output': {
+            turn.lastModelOutputText = msg.textDelta ?? msg.fullText ?? '';
+            const change = reconcileModelOutput(turn.modelOutputState, msg);
+            const deltaRaw = change.kind === 'append' ? change.text : '';
+            if (acpTraceMarkersEnabled && sessionId && deltaRaw.includes('ACP_STUB_')) {
+              // Trace only deterministic stub markers (never arbitrary assistant text) so provider harness
+              // can coordinate mid-turn steer without requiring tool-calls or vendor credentials.
+              recordToolTraceEvent({
+                direction: 'inbound',
+                sessionId,
+                protocol: 'acp',
+                provider: params.provider,
+                kind: 'trace-marker',
+                payload: { text: deltaRaw },
               });
+            }
+            handleAcpModelOutputDelta({
+              delta: deltaRaw,
+              messageBuffer: params.messageBuffer,
+              getIsResponseInProgress: () => turn.isResponseInProgress,
+              setIsResponseInProgress: (value) => { turn.isResponseInProgress = value; },
+              appendToAccumulatedResponse: () => {},
+            });
+            params.turnAssistantPreviewTracker?.replace(turn.modelOutputState.turnText);
 
-              if (acpTraceMarkersEnabled && sessionId) {
-                // Provider-agnostic trace marker used by the e2e harness to enqueue an in-flight steer
-                // step while the turn is running (without relying on vendor-specific assistant output).
-                recordToolTraceEvent({
-                  direction: 'inbound',
-                  sessionId,
-                  protocol: 'acp',
-                  provider: params.provider,
-                  kind: 'trace-marker',
-                  payload: { event: 'acp_status_running' },
-                });
+            if (change.kind === 'replace') {
+              params.messageBuffer.updateLastMessage(turn.modelOutputState.turnText, 'assistant', { replace: true });
+              if (!streamedTranscriptWriter.overrideAssistantText(turn.modelOutputState.segmentText)) {
+                streamedTranscriptWriter.appendAssistantDelta(turn.modelOutputState.segmentText);
+              }
+            } else if (deltaRaw) {
+              streamedTranscriptWriter.appendAssistantDelta(deltaRaw);
+            }
+            break;
+          }
+
+          case 'user-message': {
+            // A user prompt observed on the provider side (extension-injected). Commit it as
+            // a user transcript row so Happier clients show why the provider kept working.
+            // The localId is occurrence-unique: pi message events carry no provider id, and a
+            // text-derived id would collapse legitimate repeats of identical prompt text
+            // (e.g. two "continue" injections) into one transcript row. Commit retries reuse
+            // the localId captured by this single enqueue, so delivery stays idempotent.
+            return params.session.sendUserTextMessageCommitted(msg.text, {
+              localId: `provider-user-prompt:${randomUUID()}`,
+              meta: { providerObservedUserPrompt: true, provider: params.provider },
+              provenance: observedTranscriptProvenance,
+            }).catch((error) => {
+              if (!turn.turnAborted) {
+                turn.pendingTurnOutcome = {
+                  kind: 'failed',
+                  error: error instanceof Error ? error : new Error('ACP observed input publication failed', { cause: error }),
+                };
+              }
+              throw error;
+            });
+          }
+
+          case 'tool-call': {
+            if (isThinkingToolName(msg.toolName)) {
+              forwarder.forward(msg);
+              break;
+            }
+
+            if (!sidechainId) {
+              const summary = readTaskCompleteSummary(msg);
+              if (summary !== null) {
+                turn.taskCompleteSummaryFallback = summary;
+                turn.taskCompleteSummaryCallId = msg.callId;
               }
             }
-          }
 
-          if (msg.status === 'error') {
-            const statusErrorTurn = captureTerminalTurn();
-            const shouldSurfaceFailure = !turnAborted && !isAbortLikeError(msg.detail);
-            const statusErrorSettlement = shouldSurfaceFailure
-              ? beginStatusErrorSurface(msg.detail, statusErrorTurn)
-              : beginStatusAbortSurface(statusErrorTurn);
-            void abortPendingAcpPermissionRequests(params.permissionHandler, 'ACP runtime status:error', (error) => {
-              logger.debug(`[${params.provider}] Failed to abort pending permission requests after status:error`, error);
-            });
-            void streamedTranscriptWriter.flushAll({ reason: 'abort', interruptedReason: 'status-error' })
-              .catch((error) => {
-                logger.debug(`[${params.provider}] Failed to flush streamed transcript after status:error`, error);
-              })
-              .then(async () => {
-                const marker = await statusErrorSettlement;
-                if (marker) publishTerminalCompatibilityMarker(marker);
-              })
-              .catch((error) => {
-                logger.debug(`[${params.provider}] Failed to persist primary session runtime issue (non-fatal)`, error);
-              });
-            turnAborted = true;
-            clearToolCallCache();
-            params.onThinkingChange(false);
-            params.session.keepAlive(false, 'remote');
-          }
-          if (msg.status === 'idle' && !turnInFlight) {
-            params.onThinkingChange(false);
-            params.session.keepAlive(false, 'remote');
-          }
-          break;
-        }
-
-        case 'tool-call': {
-          if (isThinkingToolName(msg.toolName)) {
-            forwarder.forward(msg);
+            params.messageBuffer.addMessage(`Executing: ${msg.toolName}`, 'tool');
+            recordToolCall(msg.callId, msg.toolName);
+            threadForwarder.forward(msg);
             break;
           }
 
-          {
-            const summary = readTaskCompleteSummary(msg);
-            if (summary !== null) {
-              taskCompleteSummaryFallback = summary;
-              taskCompleteSummaryCallId = msg.callId;
+          case 'tool-result': {
+            const callId = msg.callId;
+            const originToolName = toolNameByCallId.get(callId)?.toolName ?? msg.toolName;
+            if (typeof originToolName === 'string' && isThinkingToolName(originToolName)) {
+              forwarder.forward(msg);
+              break;
             }
-          }
-
-          accumulatedAssistantSegmentResponse = '';
-          void streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' });
-          params.messageBuffer.addMessage(`Executing: ${msg.toolName}`, 'tool');
-          recordToolCall(msg.callId, msg.toolName);
-          forwarder.forward(msg);
-          break;
-        }
-
-        case 'tool-result': {
-          const callId = msg.callId;
-          evictToolCallCache(Date.now());
-          const originToolName = toolNameByCallId.get(callId)?.toolName ?? msg.toolName;
-          if (typeof originToolName === 'string' && isThinkingToolName(originToolName)) {
-            forwarder.forward(msg);
-            break;
-          }
-          const resultRecord =
-            msg.result && typeof msg.result === 'object' && !Array.isArray(msg.result)
-              ? (msg.result as Record<string, unknown>)
-              : null;
-          const maybeStream =
-            !!resultRecord && (typeof resultRecord.stdoutChunk === 'string' || resultRecord._stream === true);
-          if (!maybeStream) {
-            const outputText = typeof msg.result === 'string'
-              ? msg.result
-              : JSON.stringify(msg.result ?? '').slice(0, 200);
-            params.messageBuffer.addMessage(`Result: ${outputText}`, 'result');
-          }
-          if (taskCompleteSummaryCallId !== null && callId === taskCompleteSummaryCallId && isFailedToolResult(msg.result)) {
-            // A failed or refused `task_complete` is not a successful answer.
-            taskCompleteSummaryFallback = null;
-            taskCompleteSummaryCallId = null;
-          }
-          forwardToolResultWithMedia(msg, (next) => forwarder.forward(next));
-
-          if (typeof originToolName === 'string' && originToolName.length > 0) {
-            try {
-              params.hooks?.onToolResult?.({ toolName: originToolName, callId, result: msg.result });
-            } catch (e) {
-              logger.debug(`[${params.provider}] onToolResult hook failed (non-fatal)`, e);
+            const resultRecord =
+              msg.result && typeof msg.result === 'object' && !Array.isArray(msg.result)
+                ? (msg.result as Record<string, unknown>)
+                : null;
+            const maybeStream =
+              !!resultRecord && (typeof resultRecord.stdoutChunk === 'string' || resultRecord._stream === true);
+            if (!maybeStream) {
+              const outputText = typeof msg.result === 'string'
+                ? msg.result
+                : JSON.stringify(msg.result ?? '').slice(0, 200);
+              params.messageBuffer.addMessage(`Result: ${outputText}`, 'result');
             }
-          }
+            if (turn.taskCompleteSummaryCallId !== null && callId === turn.taskCompleteSummaryCallId && isFailedToolResult(msg.result)) {
+              // A failed or refused `task_complete` is not a successful answer.
+              turn.taskCompleteSummaryFallback = null;
+              turn.taskCompleteSummaryCallId = null;
+            }
+            forwardToolResultWithMedia(msg, (next) => threadForwarder.forward(next), turn);
 
-          // Provider-agnostic sidechain import: if a Task tool-result includes a vendor session id,
-          // capture its replay in a separate backend and import it as a sidechain thread.
-          if (typeof originToolName === 'string' && originToolName.toLowerCase() === 'task') {
-            const record = asRecord(msg.result);
-            const metadata = record ? asRecord(record.metadata) : null;
-            const metadataSessionIdRaw = metadata?.sessionId;
-            const metadataSessionId = typeof metadataSessionIdRaw === 'string' ? metadataSessionIdRaw : null;
-            const outputValue = record?.output;
-            const outputText = typeof outputValue === 'string' ? outputValue : null;
-            const contentText = typeof (record as any)?.content === 'string' ? String((record as any).content) : null;
-            const fallbackSidechainText = (() => {
-              const raw = (contentText ?? outputText ?? '').trim();
-              if (!raw) return '';
-              // Strip embedded task metadata blocks so the sidechain preview is mostly the assistant output.
-              return raw.replace(/<task_metadata>[\s\S]*?<\/task_metadata>/gi, '').trim();
-            })();
-            const embeddedSessionId = outputText
-              ? (() => {
-                  const match = outputText.match(/<task_metadata>[\s\S]*?session_id:\s*([^\s<]+)[\s\S]*?<\/task_metadata>/i);
-                  return match?.[1] ? String(match[1]) : null;
-                })()
-              : null;
-            const remoteSessionId = readNonBlankOpaqueIdentifier(metadataSessionId ?? embeddedSessionId) ?? '';
+            if (typeof originToolName === 'string' && originToolName.length > 0) {
+              try {
+                params.hooks?.onToolResult?.({ toolName: originToolName, callId, result: msg.result });
+              } catch (e) {
+                logger.debug(`[${params.provider}] onToolResult hook failed (non-fatal)`, e);
+              }
+            }
 
-            if (remoteSessionId) {
-              const createReplayBackend = params.createReplayBackend ?? (async () => {
-                    const created = await createCatalogAcpBackend(params.provider as CatalogAgentId, {
-                  cwd: params.directory,
-                  mcpServers: params.mcpServers,
-                  permissionHandler: params.permissionHandler,
-                });
-                return created.backend as AcpRuntimeBackend;
-              });
-
-              void (async () => {
-                let replayBackend: AcpRuntimeBackend | null = null;
-                let replayImported = false;
-                try {
-                  replayBackend = await createReplayBackend();
-                  const canReplay = Boolean(replayBackend.loadSessionWithReplayCapture);
-                  if (canReplay) {
-                    const loaded = await replayBackend.loadSessionWithReplayCapture!(remoteSessionId);
-                    const replay = loaded.replay;
-                    if (Array.isArray(replay) && replay.length > 0) {
-                      await importAcpReplaySidechainV1({
-                        session: params.session,
-                        provider: params.provider,
-                        remoteSessionId,
-                        sidechainId: callId,
-                        replay: replay as unknown[],
-                      });
-                      replayImported = true;
-                      return;
-                    }
-                  }
-                } catch (e) {
-                  logger.debug(`[${params.provider}] Failed to import Task sidechain replay (non-fatal)`, e);
-                } finally {
-                  // Fallback: if we can't replay-import, at least persist the Task output as a sidechain message.
-                  if (!replayImported && fallbackSidechainText) {
-                    try {
-                      await params.session.sendAgentMessageCommitted(
-                        params.provider,
-                        { type: 'message', message: fallbackSidechainText, sidechainId: callId },
-                        { localId: randomUUID(), meta: { importedFrom: 'acp-sidechain', remoteSessionId, sidechainId: callId } },
-                      );
-                    } catch (e) {
-                      logger.debug(`[${params.provider}] Failed to persist Task sidechain fallback message (non-fatal)`, e);
-                    }
-                  }
-                  toolNameByCallId.delete(callId);
-                  if (replayBackend) {
-                    try {
-                      await replayBackend.dispose();
-                    } catch (e) {
-                      logger.debug(`[${params.provider}] Failed to dispose replay backend (non-fatal)`, e);
-                    }
-                  }
-                }
+            // Provider-agnostic sidechain import: if a subagent result includes a vendor session id,
+            // capture its replay in a separate backend and import it as a sidechain thread.
+            if (typeof originToolName === 'string' && isGenericSubAgentToolName(canonicalizeToolNameV2({ protocol: 'acp', toolName: originToolName }))) {
+              const record = asRecord(msg.result);
+              const metadata = record ? asRecord(record.metadata) : null;
+              const metadataSessionIdRaw = metadata?.sessionId;
+              const metadataSessionId = typeof metadataSessionIdRaw === 'string' ? metadataSessionIdRaw : null;
+              const outputValue = record?.output;
+              const outputText = typeof outputValue === 'string' ? outputValue : null;
+              const contentText = typeof record?.content === 'string' ? record.content : null;
+              const fallbackSidechainText = (() => {
+                const raw = (contentText ?? outputText ?? '').trim();
+                if (!raw) return '';
+                // Strip embedded task metadata blocks so the sidechain preview is mostly the assistant output.
+                return raw.replace(/<task_metadata>[\s\S]*?<\/task_metadata>/gi, '').trim();
               })();
+              const embeddedSessionId = outputText
+                ? (() => {
+                    const match = outputText.match(/<task_metadata>[\s\S]*?session_id:\s*([^\s<]+)[\s\S]*?<\/task_metadata>/i);
+                    return match?.[1] ? String(match[1]) : null;
+                  })()
+                : null;
+              const remoteSessionId = readNonBlankOpaqueIdentifier(metadataSessionId ?? embeddedSessionId) ?? '';
+
+              if (remoteSessionId) {
+                const createReplayBackend = params.createReplayBackend ?? (async () => {
+                  const created = await createCatalogAcpBackend(params.provider as CatalogAgentId, {
+                    cwd: params.directory,
+                    env: params.processEnv,
+                    happierSessionId: params.happierSessionId,
+                    mcpServers: params.mcpServers,
+                    permissionHandler: undefined,
+                  });
+                  return created.backend as AcpRuntimeBackend;
+                });
+
+                void (async () => {
+                  let replayBackend: AcpRuntimeBackend | null = null;
+                  let replayImported = false;
+                  try {
+                    replayBackend = await createReplayBackend();
+                    const canReplay = Boolean(replayBackend.loadSessionWithReplayCapture);
+                    if (canReplay) {
+                      const loaded = await replayBackend.loadSessionWithReplayCapture!(remoteSessionId);
+                      const replay = loaded.replay;
+                      if (Array.isArray(replay) && replay.length > 0) {
+                        await importAcpReplaySidechainV1({
+                          session: params.session,
+                          provider: params.provider,
+                          remoteSessionId,
+                          sidechainId: callId,
+                          replay: replay as unknown[],
+                        });
+                        replayImported = true;
+                        return;
+                      }
+                    }
+                  } catch (e) {
+                    logger.warn(`[${params.provider}] Child replay unavailable; using launch output fallback`, sidechainFailureDetails('replay', e));
+                  } finally {
+                    // Fallback: if we can't replay-import, at least persist the Task output as a sidechain message.
+                    if (!replayImported && fallbackSidechainText) {
+                      try {
+                        await params.session.sendAgentMessageCommitted(
+                          params.provider,
+                          { type: 'message', message: fallbackSidechainText, sidechainId: callId },
+                          { localId: randomUUID(), meta: { importedFrom: 'acp-sidechain', remoteSessionId, sidechainId: callId } },
+                        );
+                      } catch (e) {
+                        logger.warn(`[${params.provider}] Child replay fallback could not be persisted`, sidechainFailureDetails('fallback', e));
+                      }
+                    }
+                    toolNameByCallId.delete(callId);
+                    if (replayBackend) {
+                      try {
+                        await replayBackend.dispose({ preserveProviderSession: true });
+                      } catch (e) {
+                        logger.warn(`[${params.provider}] Child replay attachment could not be disposed`, sidechainFailureDetails('dispose', e));
+                      }
+                    }
+                  }
+                })();
+              } else {
+                toolNameByCallId.delete(callId);
+              }
             } else {
               toolNameByCallId.delete(callId);
             }
-          } else {
-            toolNameByCallId.delete(callId);
+            break;
           }
-          break;
-        }
 
-        case 'session-media': {
-          persistSessionMediaMessage(msg);
-          break;
-        }
-
-        case 'fs-edit': {
-          params.messageBuffer.addMessage(`File edit: ${msg.description}`, 'tool');
-          forwarder.forward(msg);
-          break;
-        }
-
-        case 'terminal-output': {
-          const data = typeof (msg as any).data === 'string' ? String((msg as any).data) : '';
-          if (data) {
-            params.messageBuffer.addMessage(data, 'result');
+          case 'session-media': {
+            persistSessionMediaMessage(msg, turn);
+            break;
           }
-          forwarder.forward(msg);
-          break;
-        }
 
-        case 'token-count': {
-          forwarder.forward(msg);
-          break;
-        }
-
-        case 'permission-request': {
-          const payloadRecord = asRecord((msg as any).payload);
-          const toolNameRaw = typeof payloadRecord?.toolName === 'string' ? payloadRecord.toolName : typeof (msg as any).reason === 'string' ? (msg as any).reason : '';
-          const toolName = typeof toolNameRaw === 'string' && toolNameRaw.trim() ? toolNameRaw.trim() : 'unknown_tool';
-          const permissionId = readNonBlankOpaqueIdentifier((msg as any).id) ?? randomUUID();
-          const reason = typeof (msg as any).reason === 'string' ? String((msg as any).reason) : toolName;
-          try {
-            params.hooks?.onPermissionRequest?.({ permissionId, toolName, payload: (msg as any).payload, reason });
-          } catch (e) {
-            logger.debug(`[${params.provider}] Failed to run permission-request hook (non-fatal)`, e);
-          }
-          accumulatedAssistantSegmentResponse = '';
-          void streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).finally(() => {
+          case 'fs-edit': {
+            params.messageBuffer.addMessage(`File edit: ${msg.description}`, 'tool');
             forwarder.forward(msg);
-          });
-          break;
-        }
+            break;
+          }
 
-        case 'event': {
-          const name = msg.name;
-          if (name === 'connected-service-runtime-auth-recovery') {
-            const recoveryEvent = parseConnectedServiceRuntimeAuthRecoveryEvent(msg.payload);
-            if (recoveryEvent) {
-              params.session.sendSessionEvent?.(recoveryEvent);
+          case 'terminal-output': {
+            const data = typeof (msg as any).data === 'string' ? String((msg as any).data) : '';
+            if (data) {
+              params.messageBuffer.addMessage(data, 'result');
             }
+            forwarder.forward(msg);
+            break;
           }
-          if (name === 'context_compaction') {
-            const payloadRecord = asRecord(msg.payload);
-            const normalizedPayload = payloadRecord ? normalizeContextCompactionPayload(payloadRecord) : null;
-            if (normalizedPayload) {
-              params.session.sendAgentMessage(params.provider, normalizedPayload);
+
+          case 'token-count': {
+            forwarder.forward(msg);
+            break;
+          }
+
+          case 'permission-request': {
+            const payloadRecord = asRecord((msg as any).payload);
+            const toolNameRaw = typeof payloadRecord?.toolName === 'string' ? payloadRecord.toolName : typeof (msg as any).reason === 'string' ? (msg as any).reason : '';
+            const toolName = typeof toolNameRaw === 'string' && toolNameRaw.trim() ? toolNameRaw.trim() : 'unknown_tool';
+            const permissionId = readNonBlankOpaqueIdentifier((msg as any).id) ?? randomUUID();
+            const reason = typeof (msg as any).reason === 'string' ? String((msg as any).reason) : toolName;
+            try {
+              params.hooks?.onPermissionRequest?.({ permissionId, toolName, payload: (msg as any).payload, reason });
+            } catch (e) {
+              logger.debug(`[${params.provider}] Failed to run permission-request hook (non-fatal)`, e);
             }
-          }
-          if (name === 'available_commands_update') {
-            const payload = msg.payload;
-            const payloadRecord = asRecord(payload);
-            const details = normalizeAvailableCommands(payloadRecord?.availableCommands ?? payload);
-            publishSlashCommandsToMetadata({
-              session: {
-                updateMetadata: (updater) => publishRuntimeMetadataBestEffort(
-                  updater,
-                  'available_commands_update',
-                ),
-              },
-              details,
+            if (sidechainId) {
+              threadForwarder.forward(msg);
+              break;
+            }
+            return Promise.resolve(closeModelOutputSegment(turn)).finally(() => {
+              forwarder.forward(msg);
             });
           }
-          if (name === 'session_modes_state') {
-            const payloadRecord = asRecord(msg.payload);
-            const currentModeIdRaw = payloadRecord?.currentModeId;
-            const currentModeId = typeof currentModeIdRaw === 'string' ? currentModeIdRaw : '';
-            const availableModesRaw = payloadRecord?.availableModes;
-            const availableModes = Array.isArray(availableModesRaw)
-              ? availableModesRaw
-                  .filter((m: any) => m && typeof m.id === 'string' && typeof m.name === 'string')
-                  .map((m: any) => ({
-                    id: String(m.id),
-                    name: String(m.name),
-                    ...(typeof m.description === 'string' ? { description: String(m.description) } : {}),
-                  }))
-              : [];
-            if (currentModeId && availableModes.length > 0) {
-              publishRuntimeMetadataBestEffort(
-                (metadata) => {
-                  const sessionModes = {
-                    v: 1 as const,
-                    provider: params.provider,
-                    updatedAt: Date.now(),
-                    currentModeId,
-                    availableModes,
-                  };
-                  return {
-                    ...metadata,
-                    sessionModesV1: sessionModes,
-                    acpSessionModesV1: sessionModes,
-                  };
-                },
-                'session_modes_state',
-              );
+
+          case 'event': {
+            const name = msg.name;
+            if (name === 'message') {
+              const message = asRecord(msg.payload)?.message;
+              if (typeof message === 'string' && message.trim()) {
+                params.messageBuffer.addMessage(message, 'status');
+                params.session.sendSessionEvent?.({ type: 'message', message });
+              }
             }
-          }
-          if (name === 'session_models_state') {
-            publishAcpSessionModelsState({
-              session: {
-                updateMetadata: (updater) => publishRuntimeMetadataBestEffort(
-                  updater,
-                  'session_models_state',
-                ),
-              },
-              provider: params.provider,
-              payload: msg.payload,
-              logPrefix: `[${params.provider}]`,
-              reason: 'session_models_state',
-              requireAvailableModels: true,
-            });
-          }
-          if (name === 'config_options_state' || name === 'config_options_update') {
-            const payloadRecord = asRecord(msg.payload);
-            const configOptions = normalizeConfigOptionsArray(payloadRecord?.configOptions);
-            const derivedModels = (() => {
-              const providerDerivedModels = params.deriveSessionModelsFromConfigOptions?.(configOptions) ?? null;
-              if (providerDerivedModels) return providerDerivedModels;
-
-              const modelOpt = configOptions.find(isAcpModelConfigOptionLike) as any;
-              if (!modelOpt || !Array.isArray(modelOpt.options) || modelOpt.options.length === 0) return null;
-              const modelScopedOptions = collectAcpModelScopedConfigOptions(configOptions);
-
-              const currentValue = modelOpt.currentValue;
-              const currentModelId =
-                typeof currentValue === 'string'
-                  ? currentValue
-                  : (typeof currentValue === 'number' && Number.isFinite(currentValue) ? String(currentValue) : (typeof currentValue === 'boolean' ? (currentValue ? 'true' : 'false') : ''));
-              if (!currentModelId) return null;
-
-              const availableModels = modelOpt.options
-                .filter((opt: any) => opt && opt.value !== undefined && typeof opt.name === 'string')
-                .map((opt: any) => ({
-                  id: String(opt.value),
-                  name: String(opt.name),
-                  ...(typeof opt.description === 'string' ? { description: String(opt.description) } : {}),
-                  ...(modelScopedOptions.length > 0 ? { modelOptions: modelScopedOptions } : {}),
-                }))
-                .filter((m: any) => m.id && m.name);
-              if (availableModels.length === 0) return null;
-
-              return { currentModelId, availableModels };
-            })();
-            const derivedModes = (() => {
-              const modeOpt = configOptions.find(isAcpModeConfigOptionLike);
-              if (!modeOpt || !Array.isArray(modeOpt.options) || modeOpt.options.length === 0) return null;
-
-              const currentModeId = stringifySessionConfigOptionValue(modeOpt.currentValue);
-              if (!currentModeId) return null;
-
-              const availableModes = modeOpt.options
-                .map((opt) => ({
-                  id: stringifySessionConfigOptionValue(opt.value),
-                  name: opt.name,
-                  ...(typeof opt.description === 'string' ? { description: opt.description } : {}),
-                }))
-                .filter((mode) => mode.id && mode.name);
-              if (availableModes.length === 0) return null;
-
-              return { currentModeId, availableModes };
-            })();
-
-            publishRuntimeMetadataBestEffort(
-              (metadata) => {
-                const now = Date.now();
-                const next: any = {
-                  ...metadata,
-                  sessionConfigOptionsV1: {
-                    v: 1,
-                    provider: params.provider,
-                    updatedAt: now,
-                    configOptions,
-                  },
-                };
-                next.acpConfigOptionsV1 = next.sessionConfigOptionsV1;
-
-                if (derivedModels) {
-                  next.sessionModelsV1 = {
-                    v: 1,
-                    provider: params.provider,
-                    updatedAt: now,
-                    currentModelId: derivedModels.currentModelId,
-                    availableModels: derivedModels.availableModels,
-                  };
-                  next.acpSessionModelsV1 = next.sessionModelsV1;
-                }
-                if (derivedModes) {
-                  const sessionModes = {
-                    v: 1 as const,
-                    provider: params.provider,
-                    updatedAt: now,
-                    currentModeId: derivedModes.currentModeId,
-                    availableModes: derivedModes.availableModes,
-                  };
-                  next.sessionModesV1 = sessionModes;
-                  next.acpSessionModesV1 = sessionModes;
-                }
-
-                return next as any;
-              },
-              'config_options_state',
-            );
-          }
-          if (name === 'current_mode_update') {
-            const payloadRecord = asRecord(msg.payload);
-            const currentModeIdRaw = payloadRecord?.currentModeId;
-            const currentModeId = typeof currentModeIdRaw === 'string' ? currentModeIdRaw : '';
-            if (currentModeId) {
-              publishRuntimeMetadataBestEffort(
-                (metadata) => {
-                  const prev = metadata.sessionModesV1 ?? metadata.acpSessionModesV1;
-                  const availableModes = Array.isArray(prev?.availableModes) ? prev.availableModes : [];
-                  const sessionModes = {
-                    v: 1 as const,
-                    provider: params.provider,
-                    updatedAt: Date.now(),
-                    currentModeId,
-                    availableModes,
-                  };
-                  return {
-                    ...metadata,
-                    sessionModesV1: sessionModes,
-                    acpSessionModesV1: sessionModes,
-                  };
-                },
-                'current_mode_update',
-              );
+            if (name === 'connected-service-runtime-auth-recovery') {
+              const recoveryEvent = parseConnectedServiceRuntimeAuthRecoveryEvent(msg.payload);
+              if (recoveryEvent) {
+                params.session.sendSessionEvent?.(recoveryEvent);
+              }
             }
-          }
-          if (name === 'current_model_update') {
-            const payloadRecord = asRecord(msg.payload);
-            const currentModelIdRaw = payloadRecord?.currentModelId;
-            const currentModelId = typeof currentModelIdRaw === 'string' ? currentModelIdRaw : '';
-            if (currentModelId) {
-              publishRuntimeMetadataBestEffort(
-                (metadata) => {
-                  const prev = (metadata as any).acpSessionModelsV1 as any;
-                  const availableModels = Array.isArray(prev?.availableModels) ? prev.availableModels : [];
-                  return {
-                    ...metadata,
-                    acpSessionModelsV1: {
-                      v: 1,
+            if (name === 'context_compaction') {
+              const payloadRecord = asRecord(msg.payload);
+              const normalizedPayload = payloadRecord ? normalizeContextCompactionPayload(payloadRecord) : null;
+              if (normalizedPayload) {
+                params.session.sendAgentMessage(params.provider, normalizedPayload);
+              }
+            }
+            if (name === 'available_commands_update') {
+              const payload = msg.payload;
+              const payloadRecord = asRecord(payload);
+              const details = normalizeAvailableCommands(payloadRecord?.availableCommands ?? payload);
+              publishSlashCommandsToMetadata({
+                session: {
+                  updateMetadata: (updater) => publishRuntimeMetadataBestEffort(
+                    updater,
+                    'available_commands_update',
+                  ),
+                },
+                details,
+              });
+            }
+            if (name === 'session_modes_state') {
+              const payloadRecord = asRecord(msg.payload);
+              const currentModeIdRaw = payloadRecord?.currentModeId;
+              const currentModeId = typeof currentModeIdRaw === 'string' ? currentModeIdRaw : '';
+              const availableModesRaw = payloadRecord?.availableModes;
+              const availableModes = Array.isArray(availableModesRaw)
+                ? availableModesRaw
+                    .filter((m: any) => m && typeof m.id === 'string' && typeof m.name === 'string')
+                    .map((m: any) => ({
+                      id: String(m.id),
+                      name: String(m.name),
+                      ...(typeof m.description === 'string' ? { description: String(m.description) } : {}),
+                    }))
+                : [];
+              if (currentModeId && availableModes.length > 0) {
+                publishRuntimeMetadataBestEffort(
+                  (metadata) => {
+                    const sessionModes = {
+                      v: 1 as const,
                       provider: params.provider,
                       updatedAt: Date.now(),
-                      currentModelId,
-                      availableModels,
-                    },
-                  };
+                      currentModeId,
+                      availableModes,
+                    };
+                    return {
+                      ...metadata,
+                      sessionModesV1: sessionModes,
+                      acpSessionModesV1: sessionModes,
+                    };
+                  },
+                  'session_modes_state',
+                );
+              }
+            }
+            if (name === 'session_models_state') {
+              publishAcpSessionModelsState({
+                session: {
+                  updateMetadata: (updater) => publishRuntimeMetadataBestEffort(
+                    updater,
+                    'session_models_state',
+                  ),
                 },
-                'current_model_update',
+                provider: params.provider,
+                payload: msg.payload,
+                logPrefix: `[${params.provider}]`,
+                reason: 'session_models_state',
+                requireAvailableModels: true,
+              });
+            }
+            if ((name === 'config_options_state' || name === 'config_options_update')
+              && Array.isArray(asRecord(msg.payload)?.configOptions)) {
+              const payloadRecord = asRecord(msg.payload);
+              const configOptions = normalizeConfigOptionsArray(payloadRecord?.configOptions);
+              const modelOpt = resolveAcpModelConfigOption(configOptions, resolveAcpModelConfigOptionId());
+              const derivedModels = (() => {
+                if (params.deriveSessionModelsFromConfigOptions) {
+                  return params.deriveSessionModelsFromConfigOptions(configOptions);
+                }
+
+                if (!modelOpt || !Array.isArray(modelOpt.options)) return null;
+
+                const currentValue = modelOpt.currentValue;
+                const currentModelId =
+                  typeof currentValue === 'string'
+                    ? currentValue
+                    : (typeof currentValue === 'number' && Number.isFinite(currentValue) ? String(currentValue) : (typeof currentValue === 'boolean' ? (currentValue ? 'true' : 'false') : ''));
+                if (!currentModelId) return null;
+
+                const availableModels = modelOpt.options
+                  .filter((opt) => opt.value !== undefined && typeof opt.name === 'string')
+                  .map((opt) => ({
+                    id: String(opt.value),
+                    name: String(opt.name),
+                    ...(typeof opt.description === 'string' ? { description: String(opt.description) } : {}),
+                  }))
+                  .filter((m) => m.id && m.name);
+                if (modelOpt.options.length > 0 && availableModels.length === 0) return null;
+
+                return { currentModelId, availableModels };
+              })();
+              const derivedModes = (() => {
+                const modeOpt = configOptions.find(isAcpModeConfigOptionLike);
+                if (!modeOpt || !Array.isArray(modeOpt.options) || modeOpt.options.length === 0) return null;
+
+                const currentModeId = stringifySessionConfigOptionValue(modeOpt.currentValue);
+                if (!currentModeId) return null;
+
+                const availableModes = modeOpt.options
+                  .map((opt) => ({
+                    id: stringifySessionConfigOptionValue(opt.value),
+                    name: opt.name,
+                    ...(typeof opt.description === 'string' ? { description: opt.description } : {}),
+                  }))
+                  .filter((mode) => mode.id && mode.name);
+                if (availableModes.length === 0) return null;
+
+                return { currentModeId, availableModes };
+              })();
+
+              publishRuntimeMetadataBestEffort(
+                (metadata) => {
+                  const now = Date.now();
+                  let next = metadata;
+                  const previousConfig = metadata.sessionConfigOptionsV1 ?? metadata.acpConfigOptionsV1;
+                  if (previousConfig?.provider !== params.provider
+                    || !isDeepStrictEqual(previousConfig.configOptions, configOptions)) {
+                    const sessionConfigOptions = {
+                      v: 1 as const,
+                      provider: params.provider,
+                      updatedAt: now,
+                      configOptions: reconcileAcpCatalogRows(previousConfig?.configOptions, configOptions),
+                    };
+                    next = { ...next, sessionConfigOptionsV1: sessionConfigOptions, acpConfigOptionsV1: sessionConfigOptions };
+                  }
+
+                  const previousModels = readNewestSessionModelsMetadataStateV1(metadata as unknown as Record<string, unknown>);
+                  const modelSnapshot = derivedModels ?? (
+                    !params.deriveSessionModelsFromConfigOptions
+                      && Array.isArray(payloadRecord?.configOptions)
+                      && !modelOpt
+                      && previousModels?.provider === params.provider
+                      ? previousModels
+                      : null
+                  );
+                  if (modelSnapshot) {
+                    const availableModels = params.deriveSessionModelsFromConfigOptions
+                      ? modelSnapshot.availableModels
+                      : applyObservedAcpModelOptions(
+                        modelSnapshot.availableModels,
+                        modelSnapshot.currentModelId,
+                        collectAcpModelScopedConfigOptions(configOptions.filter((option) => option !== modelOpt)),
+                        previousModels?.provider === params.provider ? previousModels.availableModels : [],
+                      );
+                    if (previousModels?.provider !== params.provider
+                      || previousModels.currentModelId !== modelSnapshot.currentModelId
+                      || !isDeepStrictEqual(previousModels.availableModels, availableModels)) {
+                      const sessionModels = {
+                        v: 1 as const,
+                        provider: params.provider,
+                        updatedAt: derivedModels ? now : previousModels?.updatedAt ?? 0,
+                        currentModelId: modelSnapshot.currentModelId,
+                        availableModels: reconcileAcpCatalogRows(previousModels?.availableModels, availableModels),
+                      };
+                      next = { ...next, sessionModelsV1: sessionModels, acpSessionModelsV1: sessionModels };
+                    }
+                  }
+                  const previousModes = metadata.sessionModesV1 ?? metadata.acpSessionModesV1;
+                  if (derivedModes && (previousModes?.provider !== params.provider
+                    || previousModes.currentModeId !== derivedModes.currentModeId
+                    || !isDeepStrictEqual(previousModes.availableModes, derivedModes.availableModes))) {
+                    const sessionModes = {
+                      v: 1 as const,
+                      provider: params.provider,
+                      updatedAt: now,
+                      currentModeId: derivedModes.currentModeId,
+                      availableModes: reconcileAcpCatalogRows(previousModes?.availableModes, derivedModes.availableModes),
+                    };
+                    next = { ...next, sessionModesV1: sessionModes, acpSessionModesV1: sessionModes };
+                  }
+
+                  return next;
+                },
+                'config_options_state',
               );
             }
-          }
-          if (name === 'thinking') {
-            const payloadRecord = asRecord(msg.payload);
-            const fullTextRaw = payloadRecord?.fullText;
-            if (typeof fullTextRaw === 'string' && fullTextRaw.length > 0) {
-              // Authoritative snapshot (e.g. pi message_end): append only what streamed deltas
-              // have not already delivered, mirroring the model-output fullText reconciliation.
-              if (accumulatedThinkingText && fullTextRaw.startsWith(accumulatedThinkingText)) {
-                const suffix = fullTextRaw.slice(accumulatedThinkingText.length);
-                if (suffix) {
-                  streamedTranscriptWriter.appendThinkingDelta(suffix);
-                }
-              } else if (!accumulatedThinkingText) {
-                streamedTranscriptWriter.appendThinkingDelta(fullTextRaw);
-              } else {
-                // Defensive: divergent authoritative text — surface it rather than lose reasoning.
-                streamedTranscriptWriter.appendThinkingDelta('\n\n');
-                streamedTranscriptWriter.appendThinkingDelta(fullTextRaw);
-              }
-              accumulatedThinkingText = '';
-            } else {
-              const textRaw = payloadRecord?.text;
-              const text = typeof textRaw === 'string' ? textRaw : '';
-              if (text) {
-                streamedTranscriptWriter.appendThinkingDelta(text);
-                accumulatedThinkingText += text;
+            if (name === 'current_mode_update') {
+              const payloadRecord = asRecord(msg.payload);
+              const currentModeIdRaw = payloadRecord?.currentModeId;
+              const currentModeId = typeof currentModeIdRaw === 'string' ? currentModeIdRaw : '';
+              if (currentModeId) {
+                publishRuntimeMetadataBestEffort(
+                  (metadata) => {
+                    const prev = metadata.sessionModesV1 ?? metadata.acpSessionModesV1;
+                    const availableModes = Array.isArray(prev?.availableModes) ? prev.availableModes : [];
+                    const sessionModes = {
+                      v: 1 as const,
+                      provider: params.provider,
+                      updatedAt: Date.now(),
+                      currentModeId,
+                      availableModes,
+                    };
+                    return {
+                      ...metadata,
+                      sessionModesV1: sessionModes,
+                      acpSessionModesV1: sessionModes,
+                    };
+                  },
+                  'current_mode_update',
+                );
               }
             }
+            if (name === 'current_model_update') {
+              publishAcpSessionModelsState({
+                session: { updateMetadata: (updater) => publishRuntimeMetadataBestEffort(updater, 'current_model_update') },
+                provider: params.provider,
+                payload: msg.payload,
+                logPrefix: `[${params.provider}]`,
+                reason: 'current_model_update',
+                preservePreviousAvailableModels: true,
+              });
+            }
+            if (name === 'thinking') {
+              const payloadRecord = asRecord(msg.payload);
+              const fullTextRaw = payloadRecord?.fullText;
+              if (typeof fullTextRaw === 'string' && fullTextRaw.length > 0) {
+                // Authoritative snapshot (e.g. pi message_end): append only what streamed deltas
+                // have not already delivered, mirroring the model-output fullText reconciliation.
+                if (turn.accumulatedThinkingText && fullTextRaw.startsWith(turn.accumulatedThinkingText)) {
+                  const suffix = fullTextRaw.slice(turn.accumulatedThinkingText.length);
+                  if (suffix) {
+                    streamedTranscriptWriter.appendThinkingDelta(suffix);
+                  }
+                } else if (!turn.accumulatedThinkingText) {
+                  streamedTranscriptWriter.appendThinkingDelta(fullTextRaw);
+                } else {
+                  // Defensive: divergent authoritative text — surface it rather than lose reasoning.
+                  streamedTranscriptWriter.appendThinkingDelta('\n\n');
+                  streamedTranscriptWriter.appendThinkingDelta(fullTextRaw);
+                }
+                turn.accumulatedThinkingText = '';
+              } else {
+                const textRaw = payloadRecord?.text;
+                const text = typeof textRaw === 'string' ? textRaw : '';
+                if (text) {
+                  streamedTranscriptWriter.appendThinkingDelta(text);
+                  turn.accumulatedThinkingText += text;
+                }
+              }
+            }
+            break;
           }
-          break;
         }
+      };
+      const processMessage = (): void | Promise<void> => {
+        if (msg.type === 'tool-result') evictToolCallCache(Date.now());
+        const thinkingToolBoundary = (msg.type === 'tool-call' || msg.type === 'tool-result')
+          && isThinkingToolName(msg.type === 'tool-result'
+            ? toolNameByCallId.get(msg.callId)?.toolName ?? msg.toolName
+            : msg.toolName);
+        if (isModelOutputSegmentBoundary(msg, turn.modelOutputState) && !thinkingToolBoundary && !sidechainId) {
+          const segmentFlush = closeModelOutputSegment(turn);
+          if (segmentFlush) return segmentFlush.then(applyMessage);
+        }
+        return applyMessage();
+
+      };
+      const isMetadataEvent = msg.type === 'event' && msg.name !== 'thinking' && msg.name !== 'context_compaction';
+      if (!isMetadataEvent) {
+        void enqueueTurnSettlement(processMessage).catch((error) => {
+          logger.infoFile(`[${params.provider}] Failed to process ACP turn output`, error);
+        });
+      } else {
+        processMessage();
       }
     });
   };
@@ -2260,31 +2775,17 @@ export function createAcpRuntime(params: {
     }
 
     if (b.setSessionMode) {
-      const controlTimeoutMs = resolveSessionControlTimeoutMs();
-      const timeoutPromise = new Promise<{ ok: false; error: Error }>((resolve) => {
-        const timer = setTimeout(
-          () => resolve({ ok: false, error: new Error('ACP session/set_mode timed out') }),
-          controlTimeoutMs,
-        );
-        timer.unref?.();
-      });
-
-      const outcome = await Promise.race([
-        b
-          .setSessionMode(activeSessionId, normalizedModeId)
-          .then(() => ({ ok: true as const }))
-          .catch((error) => ({ ok: false as const, error })),
-        timeoutPromise,
-      ]);
-      if (outcome.ok) return;
-
-      const e = outcome.error;
-      if (!b.setSessionConfigOption) throw e;
       try {
-        await b.setSessionConfigOption(activeSessionId, modeConfigOptionId, normalizedModeId);
+        await b.setSessionMode(activeSessionId, normalizedModeId);
         return;
-      } catch {
-        throw e;
+      } catch (error) {
+        if (!b.setSessionConfigOption) throw error;
+        try {
+          await b.setSessionConfigOption(activeSessionId, modeConfigOptionId, normalizedModeId);
+          return;
+        } catch {
+          throw error;
+        }
       }
     }
 
@@ -2293,6 +2794,18 @@ export function createAcpRuntime(params: {
     }
   };
 
+  function resolveAcpModelConfigOptionId(): string | null {
+    try {
+      return getAgentModelConfig(params.provider as AgentId).acpModelConfigOptionId ?? null;
+    } catch (error) {
+      logger.debug(
+        `[${params.provider}] Failed to resolve provider model config option id; config-option fallback is unavailable`,
+        error
+      );
+      return null;
+    }
+  }
+
   const applySessionModelControl = async (modelId: string): Promise<void> => {
     const normalizedModelId = readNonBlankSessionControlIdentifier(modelId) ?? '';
     if (!normalizedModelId) return;
@@ -2300,19 +2813,7 @@ export function createAcpRuntime(params: {
       throw new Error(`${params.provider} ACP session was not started`);
     }
     const activeSessionId = sessionId;
-
-    const controlTimeoutMs = resolveSessionControlTimeoutMs();
-    const modelConfigOptionId = (() => {
-      try {
-        return getAgentModelConfig(params.provider as AgentId).acpModelConfigOptionId ?? null;
-      } catch (error) {
-        logger.debug(
-          `[${params.provider}] Failed to resolve provider model config option id; config-option fallback is unavailable`,
-          error
-        );
-        return null;
-      }
-    })();
+    const modelConfigOptionId = resolveAcpModelConfigOptionId();
     const modelSetMethod = (() => {
       try {
         return getAgentModelConfig(params.provider as AgentId).acpModelSetMethod ?? 'set_model';
@@ -2345,7 +2846,11 @@ export function createAcpRuntime(params: {
         await b.setSessionConfigOption(activeSessionId, configId, value);
       }
     };
-    if (modelSetMethod === 'config_option') {
+    // A provider applying models through its model config option still uses session/set_model on a
+    // session that does not advertise that option (e.g. an older CLI that only lists legacy models).
+    const sessionAdvertisesModelOption = modelConfigOptionId !== null && (typeof b.getSessionConfigOptionsState !== 'function'
+      || (b.getSessionConfigOptionsState() ?? []).some((option) => option.id === modelConfigOptionId));
+    if (modelSetMethod === 'config_option' && sessionAdvertisesModelOption) {
       if (b.setSessionConfigOption && modelConfigOptionId) {
         await b.setSessionConfigOption(activeSessionId, modelConfigOptionId, resolvedModelId);
         await applyCompanionConfigUpdates();
@@ -2355,38 +2860,21 @@ export function createAcpRuntime(params: {
     }
 
     if (b.setSessionModel) {
-      const timeoutPromise = new Promise<{ ok: false; error: Error }>((resolve) => {
-        const timer = setTimeout(
-          () => resolve({ ok: false, error: new Error('ACP session/set_model timed out') }),
-          controlTimeoutMs,
-        );
-        timer.unref?.();
-      });
-
-      const outcome = await Promise.race([
-        b
-          .setSessionModel(activeSessionId, resolvedModelId)
-          .then(() => ({ ok: true as const }))
-          .catch((error) => ({ ok: false as const, error })),
-        timeoutPromise,
-      ]);
-      if (outcome.ok) {
-        await applyCompanionConfigUpdates();
-        return;
-      }
-
-      const e = outcome.error;
-      // Some ACP agents may not support `session/set_model` but may expose an equivalent
-      // `model` config option. Fall back best-effort; callers already treat this as non-fatal.
-      if (!b.setSessionConfigOption || !modelConfigOptionId) throw e;
-
       try {
-        await b.setSessionConfigOption(activeSessionId, modelConfigOptionId, resolvedModelId);
+        await b.setSessionModel(activeSessionId, resolvedModelId);
         await applyCompanionConfigUpdates();
         return;
-      } catch {
-        // If the fallback also fails, surface the original error so callers can retry.
-        throw e;
+      } catch (error) {
+        // A provider rejection has settled the primary request. Only then may the compatibility
+        // config-option path run; racing a timer here can duplicate an effect still in flight.
+        if (!b.setSessionConfigOption || !modelConfigOptionId) throw error;
+        try {
+          await b.setSessionConfigOption(activeSessionId, modelConfigOptionId, resolvedModelId);
+          await applyCompanionConfigUpdates();
+          return;
+        } catch {
+          throw error;
+        }
       }
     }
 
@@ -2433,6 +2921,7 @@ export function createAcpRuntime(params: {
     callbacks: ProviderPromptSubmissionCallbacks = {},
     metadata?: Record<string, unknown>,
   ): Promise<void> => {
+    const turn = turnState;
     if (!sessionId) {
       throw createRejectedBeforeProviderEffectError(
         new Error(`${params.provider} ACP session was not started`),
@@ -2457,14 +2946,18 @@ export function createAcpRuntime(params: {
         await b.sendPrompt(sessionId, prompt);
       }
     } catch (error) {
-      rethrowAcpPromptSubmissionError(error);
+      rethrowAcpPromptSubmissionError(error, turn);
     }
     await callbacks.onProviderPromptSubmitted?.();
+    if (submissionEvidence?.kind === 'terminal_handoff') {
+      callbacks.onProviderPromptHandedOff?.();
+      return;
+    }
 
     let responseCompletion: Promise<AcpTurnOutcome | void> | null = null;
     try {
       if (b.waitForResponseComplete) {
-        responseCompletion = b.waitForResponseComplete();
+        responseCompletion = waitForTurnResponse(b, turn);
       }
 
       if (submissionEvidence?.kind === 'effect_may_have_occurred') {
@@ -2486,10 +2979,18 @@ export function createAcpRuntime(params: {
         callbacks.onProviderPromptAccepted?.();
       }
       if (responseCompletion) {
-        rememberTurnOutcome(await responseCompletion);
+        const outcome = await responseCompletion;
+        if (turn.settlement) {
+          await turn.settlement;
+          if (turn.pendingTurnOutcome?.kind === 'failed') throw turn.pendingTurnOutcome.error;
+        }
+        else {
+          await pendingTurnSettlement;
+          rememberTurnOutcome(outcome, turn);
+        }
       }
     } catch (error) {
-      rethrowPromptError(error);
+      rethrowPromptError(error, turn);
     }
   };
 
@@ -2505,8 +3006,9 @@ export function createAcpRuntime(params: {
       if (!sessionId) return false;
       return backend?.isProviderSessionResumePoisoned?.() === true;
     },
-    supportsInFlightSteer: () => inFlightSteerEnabled,
-    isTurnInFlight: () => turnInFlight,
+    promptTurnOwner: params.promptTurnOwner ?? 'host',
+    supportsInFlightSteer: () => inFlightSteerEnabled && backend?.isInFlightSteerWindowOpen?.() !== false,
+    isTurnInFlight: () => turnState.turnInFlight,
 
     async isProviderNativeCommand(prompt: string): Promise<boolean> {
       const b = await ensureBackend();
@@ -2514,18 +3016,22 @@ export function createAcpRuntime(params: {
     },
 
     beginTurn(): void {
-      closeOpenStreamedTranscriptSegmentsBeforeTurn();
+      // A host prompt may steer a provider-started run. Preserve its canonical turn
+      // identity, transcript and media rather than opening a competing task lifecycle.
+      const adoptingTurn = !turnState.turnInFlight && turnState.currentTurnId !== null && !turnState.turnAborted;
       // A client prompt opens a new logical dispatch; a projected autonomous continuation stays
       // inside the dispatch that produced it and keeps its delivered answers.
       if (!autonomousContinuationInFlight) dispatchDeliveredAssistantAnswers.clear();
-      turnInFlight = true;
+      if (!adoptingTurn) {
+        closeOpenStreamedTranscriptSegmentsBeforeTurn();
+        resetTurnState();
+      }
+      turnState.turnInFlight = true;
+      hostCallerTurn = turnState;
       publishInFlightSteerCapabilities(true);
-      turnAborted = false;
-      resetTurnState();
       ensureCurrentTurnId();
       startPendingPumpIfNeeded();
-      params.onThinkingChange(true);
-      params.session.keepAlive(true, 'remote');
+      setThinking(true);
       try {
         params.hooks?.onBeginTurn?.();
       } catch (e) {
@@ -2533,43 +3039,37 @@ export function createAcpRuntime(params: {
       }
     },
 
-    async cancel(options?: Readonly<{ intent?: RunnerAbortIntent }>): Promise<void> {
+    async cancel(options?: AgentCancelOptions): Promise<void> {
       if (!sessionId) return;
-      if (turnInFlight) {
-        turnAborted = true;
-      }
-      await streamedTranscriptWriter.flushAll({ reason: 'abort', interruptedReason: 'cancelled' });
-      const b = await ensureBackend();
-      try {
-        await b.cancel(sessionId, options);
-      } finally {
-        await abortPendingAcpPermissionRequests(params.permissionHandler, 'ACP runtime cancelled', (error) => {
-          logger.debug(`[${params.provider}] Failed to abort pending permission requests after cancel`, error);
-        });
-        if (turnInFlight && params.session.sessionTurnLifecycle) {
-          const providerTurnId = currentTurnId ?? ensureCurrentTurnId();
-          try {
-            if (!taskStartedSent) {
-              await params.session.sessionTurnLifecycle.beginTurn({
-                provider: params.provider,
-                providerTurnId,
-              });
-            }
-            await params.session.sessionTurnLifecycle.cancelTurn({
-              provider: params.provider,
-              providerTurnId,
-            });
-          } catch (error) {
-            logger.debug(`[${params.provider}] Failed to persist ACP runtime cancellation (non-fatal)`, error);
+      const providerSessionId = sessionId;
+      const turn = turnState;
+      if (params.promptTurnOwner === 'provider') {
+        const requestedTurnId = turn.currentTurnId;
+        // The loaded provider owns this Stop. Do not reopen the backend or wait on Session I/O
+        // before dispatching, since a replacement terminal connection could own another turn.
+        const cancellation = backend?.cancel(providerSessionId);
+        const permissionSettlement = abortPendingAcpPermissionRequests(params.permissionHandler, 'Aborted by user');
+        try {
+          await cancellation;
+          if (requestedTurnId && turnState === turn && turn.currentTurnId === requestedTurnId && !turn.settlement) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
           }
+        } finally {
+          await permissionSettlement;
         }
-        // Cancel should behave like a turn boundary: don't keep steering/pending state alive.
-        turnInFlight = false;
-        publishInFlightSteerCapabilities(false);
-        params.onThinkingChange(false);
-        params.session.keepAlive(false, 'remote');
-        stopPendingPump();
-        clearToolCallCache();
+        return;
+      }
+      turn.turnAborted = true;
+      turn.pendingTurnOutcome = { kind: 'aborted', stopReason: 'cancelled' };
+      stopPendingPump();
+      publishInFlightSteerCapabilities(false);
+      setThinking(false);
+      try {
+        const b = await ensureBackend();
+        await b.cancel(providerSessionId, options);
+      } finally {
+        if (turnState === turn) await flushCapturedTurn(turn);
+        else await pendingTurnSettlement;
       }
     },
 
@@ -2581,6 +3081,7 @@ export function createAcpRuntime(params: {
         const startupFlight = startOrLoadFlight?.promise ?? null;
         const deferredDrainFlight = postStartPendingDrainFlight;
         runtimeGeneration += 1;
+        hostCallerTurn = null;
         runtimeMetadataPublicationGeneration += 1;
         const identityReset = identityBinding.reset();
         startupDrainController?.abort('acp-runtime:generation-reset');
@@ -2590,16 +3091,16 @@ export function createAcpRuntime(params: {
         completedStartOrLoadIntentKey = null;
         sessionId = null;
         pendingProviderSessionInfo = null;
-        turnInFlight = false;
+        turnState.turnInFlight = false;
         publishInFlightSteerCapabilities(false);
         resetTurnState();
-        loadingSession = false;
         clearToolCallCache();
         stopPendingPump();
-        params.onThinkingChange(false);
-        params.session.keepAlive(false, 'remote');
+        setThinking(false);
         messageForwarder?.dispose();
         messageForwarder = null;
+        stopObservingProviderTurnEvents?.();
+        stopObservingProviderTurnEvents = null;
 
         try {
           const backendCreation = backendPromise;
@@ -2631,12 +3132,9 @@ export function createAcpRuntime(params: {
               }
             } catch {
               // Canonical cleanup contract: a backend we could not prove
-              // stopped must keep its owner. Dropping the reference here made
-              // the failure unreachable — no later reset could retry, and a
-              // fresh startup would silently succeed on top of a runtime that
-              // may still be alive. The backend is retained so cleanup remains
-              // reachable, startup is blocked until it resolves, and the caller
-              // is told the reset failed instead of being handed a success.
+              // stopped must keep its owner. The backend is retained so cleanup
+              // remains reachable, startup is blocked until it resolves, and the
+              // caller is told the reset failed instead of being handed a success.
               unresolvedBackendCleanup = true;
               cleanupFailure = createSanitizedBoundaryFailure({
                 provider: params.provider,
@@ -2705,10 +3203,11 @@ export function createAcpRuntime(params: {
           ? {
               kind: 'resume',
               expectedVendorSessionId: params.resolveExpectedVendorSessionIdForResume
-                ? params.resolveExpectedVendorSessionIdForResume(resumeReference) ?? ''
+                ? (await params.resolveExpectedVendorSessionIdForResume(resumeReference)) ?? ''
                 : resumeReference,
             }
           : { kind: 'create' };
+        assertRuntimeGeneration(operationGeneration);
         const opened = await identityBinding.open({
           intent,
           openSession: async (identityContext) => {
@@ -2720,16 +3219,13 @@ export function createAcpRuntime(params: {
             if (!b.loadSession && !b.loadSessionWithReplayCapture) {
               throw new Error(`${params.provider} ACP backend does not support loading sessions`);
             }
-            loadingSession = true;
-            try {
-              if (b.loadSessionWithReplayCapture && importHistory) {
-                return await b.loadSessionWithReplayCapture(resumeReference);
-              }
-              if (b.loadSession) return await b.loadSession(resumeReference, sessionOpenOptions);
-              return await b.loadSessionWithReplayCapture!(resumeReference);
-            } finally {
-              loadingSession = false;
+            // The backend owns replay suppression. A native resume can emit fresh
+            // extension input and output before opening completes, so the runtime
+            // must not blanket-drop the live message stream during session load.
+            if (b.loadSessionWithReplayCapture) {
+              return await b.loadSessionWithReplayCapture(resumeReference);
             }
+            return await b.loadSession!(resumeReference, sessionOpenOptions);
           },
         });
         assertRuntimeGeneration(operationGeneration);
@@ -2800,6 +3296,18 @@ export function createAcpRuntime(params: {
       await applySessionModeControl(modeId);
     },
 
+    async clearSessionModeOverride(): Promise<void> {
+      if (!sessionId) return;
+      const b = await ensureBackend();
+      await b.clearSessionModeOverride?.(sessionId);
+    },
+
+    async applyPermissionModeInPlace(): Promise<boolean> {
+      if (!sessionId) return false;
+      const b = await ensureBackend();
+      return await b.applyPermissionModeInPlace?.(sessionId) === true;
+    },
+
     async setSessionModel(modelId: string): Promise<void> {
       await applySessionModelControl(modelId);
     },
@@ -2859,7 +3367,14 @@ export function createAcpRuntime(params: {
       if (!b.sendSteerPrompt && !b.sendSteerPromptWithEvidence) {
         throw new Error(`${params.provider} ACP backend does not support in-flight steer`);
       }
-      const { onProviderPromptAccepted, ...deliveryIdentity } = options ?? {};
+      // ACP output carries no message identity, so the reply to a steered message would extend
+      // the assistant row streamed before it. Cut that row in provider-event order; the steer is
+      // not held behind the row's durable commit.
+      const steeredTurn = turnState;
+      void enqueueTurnSettlement(() => closeModelOutputSegment(steeredTurn)).catch((error) => {
+        logger.infoFile(`[${params.provider}] Failed to close the assistant row before a steer`, error);
+      });
+      const { onProviderPromptAccepted, onProviderPromptRejected, ...deliveryIdentity } = options ?? {};
       let submissionEvidence: AcpPromptSubmissionEvidence | null = null;
       if (b.sendSteerPromptWithEvidence) {
         submissionEvidence = await b.sendSteerPromptWithEvidence(
@@ -2875,7 +3390,11 @@ export function createAcpRuntime(params: {
       if (submissionEvidence?.kind === 'effect_may_have_occurred') {
         void submissionEvidence.finalResponseEvidence.then(
           () => onProviderPromptAccepted?.(),
-          () => undefined,
+          (error: unknown) => {
+            if (error instanceof AcpPromptSubmissionPhaseError && error.phase === 'rejected_before_effect') {
+              onProviderPromptRejected?.();
+            }
+          },
         );
       } else {
         onProviderPromptAccepted?.();
@@ -2895,6 +3414,7 @@ export function createAcpRuntime(params: {
         throw new Error(`${params.provider} ACP session was not started`);
       }
 
+      const turn = turnState;
       const b = await ensureBackend();
       try {
         if (b.compactContext) {
@@ -2903,10 +3423,18 @@ export function createAcpRuntime(params: {
           await b.sendPrompt(sessionId, command);
         }
         if (b.waitForResponseComplete) {
-          rememberTurnOutcome(await b.waitForResponseComplete());
+          const outcome = await waitForTurnResponse(b, turn);
+          if (turn.settlement) {
+            await turn.settlement;
+            if (turn.pendingTurnOutcome?.kind === 'failed') throw turn.pendingTurnOutcome.error;
+          }
+          else {
+            await pendingTurnSettlement;
+            rememberTurnOutcome(outcome, turn);
+          }
         }
       } catch (error) {
-        rethrowPromptError(error);
+        rethrowPromptError(error, turn);
       }
     },
 
@@ -2914,178 +3442,7 @@ export function createAcpRuntime(params: {
       return surfacePromptFailure(error);
     },
 
-    async flushTurn(): Promise<void> {
-      let taskCompleteSummaryForDurableFallback: string | null = null;
-      // A `task_complete` summary that exactly repeats an answer this dispatch already
-      // delivered is a restatement of the finished answer, not new output, so projecting it
-      // would publish the same answer twice for one prompt.
-      const summaryRestatesDispatchAnswer = taskCompleteSummaryFallback !== null
-        && dispatchDeliveredAssistantAnswers.has(taskCompleteSummaryFallback.trim());
-      if (
-        !turnAborted
-        && !accumulatedResponse.trim()
-        && taskCompleteSummaryFallback
-        && !summaryRestatesDispatchAnswer
-      ) {
-        const summary = taskCompleteSummaryFallback;
-        taskCompleteSummaryForDurableFallback = summary;
-        handleAcpModelOutputDelta({
-          delta: summary,
-          messageBuffer: params.messageBuffer,
-          getIsResponseInProgress: () => isResponseInProgress,
-          setIsResponseInProgress: (value) => { isResponseInProgress = value; },
-          appendToAccumulatedResponse: (delta) => {
-            accumulatedResponse += delta;
-            accumulatedAssistantSegmentResponse += delta;
-          },
-        });
-        params.turnAssistantPreviewTracker?.replace(accumulatedResponse);
-        streamedTranscriptWriter.appendAssistantDelta(summary);
-      }
-      await waitForPendingTurnBoundaryStreamFlush();
-      await drainPendingSessionMediaPersistence();
-      const unavailableSessionMedia = [...unavailableSessionMediaByDedupeKey.values()].flat();
-      const sessionMediaMeta = persistedSessionMediaItems.length > 0 || unavailableSessionMedia.length > 0
-        ? buildSessionMediaMeta(persistedSessionMediaItems, undefined, unavailableSessionMedia)
-        : null;
-      const attachedSessionMediaToAssistantRow = sessionMediaMeta
-        ? streamedTranscriptWriter.mergeAssistantMeta(sessionMediaMeta)
-        : false;
-      const transcriptFlushSummary = await streamedTranscriptWriter.flushAll(
-        turnAborted
-          ? { reason: 'abort', interruptedReason: 'turn-aborted' }
-          : { reason: 'turn-end' },
-      );
-      if (
-        taskCompleteSummaryForDurableFallback
-        && !transcriptFlushSummary.assistantRoot.didDurablyFlush
-      ) {
-        const assistantRootSegment = transcriptFlushSummary.segments.find(
-          (segment) => segment.kind === 'assistant' && segment.sidechainId === null && segment.sawText,
-        );
-        await params.session.sendAgentMessageCommitted(
-          params.provider,
-          { type: 'message', message: taskCompleteSummaryForDurableFallback },
-          { localId: assistantRootSegment?.localId ?? randomUUID() },
-        );
-      }
-      // A provider that narrates first and then finishes with `task_complete` used to lose its
-      // final summary: the stream segment was already claimed by the commentary, so the
-      // existing empty-response fallback above never ran. Publish the summary as its own
-      // durable row instead of appending to (or overwriting) the commentary segment.
-      if (
-        !turnAborted
-        && (!pendingTurnOutcome || pendingTurnOutcome.kind === 'completed')
-        && !taskCompleteSummaryForDurableFallback
-        && taskCompleteSummaryFallback
-        && taskCompleteSummaryCallId
-        && !summaryRestatesDispatchAnswer
-      ) {
-        const summary = taskCompleteSummaryFallback;
-        const alreadyVisible = accumulatedResponse.includes(summary.trim());
-        const localId = taskCompleteSummaryLocalId(taskCompleteSummaryCallId);
-        if (!alreadyVisible && !publishedTaskCompleteSummaryLocalIds.has(localId)) {
-          publishedTaskCompleteSummaryLocalIds.add(localId);
-          await params.session.sendAgentMessageCommitted(
-            params.provider,
-            { type: 'message', message: summary },
-            { localId },
-          );
-          dispatchDeliveredAssistantAnswers.add(summary.trim());
-        }
-      }
-      if (!turnAborted) {
-        // Remember what this turn actually delivered so a later continuation in the same
-        // dispatch can recognise its own answer being restated as a `task_complete` summary.
-        const deliveredAnswer = accumulatedResponse.trim();
-        if (deliveredAnswer) dispatchDeliveredAssistantAnswers.add(deliveredAnswer);
-      }
-      await abortPendingAcpPermissionRequests(
-        params.permissionHandler,
-        turnAborted ? 'ACP runtime turn aborted' : 'ACP runtime turn ended',
-        (error) => {
-          logger.debug(`[${params.provider}] Failed to abort pending permission requests at turn boundary`, error);
-        },
-      );
-      if (sessionMediaMeta && !attachedSessionMediaToAssistantRow && !turnAborted) {
-        await params.session.sendAgentMessageCommitted(
-          params.provider,
-          { type: 'message', message: '' },
-          { localId: randomUUID(), meta: sessionMediaMeta },
-        );
-      }
-      turnInFlight = false;
-      publishInFlightSteerCapabilities(false);
-      stopPendingPump();
-      params.onThinkingChange(false);
-      params.session.keepAlive(false, 'remote');
-      if (!turnAborted) {
-        await confirmVendorSessionDurableAtTurnBoundary();
-      }
-      if (pendingTurnOutcome && pendingTurnOutcome.kind !== 'completed') {
-        const providerTurnId = ensureCurrentTurnId();
-        if (!taskStartedSent && params.session.sessionTurnLifecycle) {
-          await params.session.sessionTurnLifecycle.beginTurn({
-            provider: params.provider,
-            providerTurnId,
-          });
-        }
-        const markerType = pendingTurnOutcome.kind === 'aborted' ? 'turn_cancelled' : 'turn_aborted';
-        params.session.sendAgentMessage(params.provider, { type: markerType, id: providerTurnId });
-        if (params.session.sessionTurnLifecycle) {
-          await params.session.sessionTurnLifecycle.cancelTurn({
-            provider: params.provider,
-            providerTurnId,
-          });
-        }
-      }
-      if (!turnAborted) {
-        try {
-          params.hooks?.onBeforeFlushTurn?.({
-            sendToolCall: ({ toolName, input, callId }) => {
-              const resolvedCallId = typeof callId === 'string' && callId.length > 0 ? callId : randomUUID();
-              params.session.sendAgentMessage(params.provider, {
-                type: 'tool-call',
-                callId: resolvedCallId,
-                name: toolName,
-                input,
-                id: randomUUID(),
-              });
-              return resolvedCallId;
-            },
-            sendToolResult: ({ callId, output }) => {
-              params.session.sendAgentMessage(params.provider, {
-                type: 'tool-result',
-                callId,
-                output,
-                id: randomUUID(),
-              });
-            },
-          });
-        } catch (e) {
-          logger.debug(`[${params.provider}] onBeforeFlushTurn hook failed (non-fatal)`, e);
-        }
-      }
-
-      if (!turnAborted) {
-        const providerTurnId = ensureCurrentTurnId();
-        if (!taskStartedSent && params.session.sessionTurnLifecycle) {
-          await params.session.sessionTurnLifecycle.beginTurn({
-            provider: params.provider,
-            providerTurnId,
-          });
-        }
-        params.session.sendAgentMessage(params.provider, { type: 'task_complete', id: providerTurnId });
-        await recordSessionTurnCompleted({
-          session: params.session,
-          provider: params.provider,
-          providerTurnId,
-        });
-      }
-
-      clearToolCallCache();
-      resetTurnState();
-    },
+    flushTurn,
 
     /**
      * Settle any in-flight provider-autonomous continuation projection.

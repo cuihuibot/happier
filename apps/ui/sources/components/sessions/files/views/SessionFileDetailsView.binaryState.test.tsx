@@ -1,11 +1,17 @@
 import * as React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSessionFixture, pressTestInstanceAsync, renderScreen } from '@/dev/testkit';
+import { createMachineFixture, createRootLayoutFeaturesResponse, createSessionFixture, pressTestInstanceAsync, renderScreen } from '@/dev/testkit';
+import { RPC_METHODS } from '@happier-dev/protocol/rpc';
 import type { Session, ScmWorkingSnapshot } from '@/sync/domains/state/storageTypes';
 import type { Project } from '@/sync/runtime/orchestration/projectManager';
 import { installSessionFilesViewCommonModuleMocks } from './sessionFilesViewsTestHelpers';
+import { FileBinaryState } from '@/components/sessions/files/file/FileScreenState';
 
+vi.mock('@react-navigation/native', async () => {
+    const { createReactNavigationNativeMock } = await import('@/dev/testkit/mocks/reactNavigation');
+    return createReactNavigationNativeMock();
+});
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 (globalThis as any).__DEV__ = false;
 
@@ -14,14 +20,16 @@ installSessionFilesViewCommonModuleMocks({
         const { createReactNativeWebMock } = await import('@/dev/testkit/mocks/reactNative');
         return createReactNativeWebMock({
             Platform: {
-                OS: 'ios',
-                select: (spec: any) => spec?.ios ?? spec?.default,
+                OS: 'web',
+                select: (spec: any) => spec?.web ?? spec?.default,
             },
         });
     },
     storage: async (importOriginal) => {
         const { createStorageModuleStub } = await import('@/dev/testkit/mocks/storage');
+        const { storage } = await importOriginal<typeof import('@/sync/domains/state/storage')>();
         return createStorageModuleStub({
+            storage,
             useSession: () => binarySession,
             useProjectForSession: () => binaryProject,
             useSessionWorkspacePath: () => '/workspace',
@@ -36,6 +44,38 @@ installSessionFilesViewCommonModuleMocks({
         });
     },
 });
+
+// File metadata is now verified through the real RPC routing path before showing a binary preview.
+vi.mock('@/sync/http/client', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/sync/http/client')>()),
+    serverFetch: async (path: string) => {
+        if (path.split('?')[0] !== '/v1/features') throw new Error(`Unexpected request: ${path}`);
+        return Response.json(createRootLayoutFeaturesResponse({
+            features: {
+                machines: {
+                    enabled: true,
+                    transfer: {
+                        enabled: true,
+                        directPeer: { enabled: true },
+                        serverRouted: { enabled: true },
+                    },
+                },
+            },
+        }));
+    },
+}));
+
+vi.mock('@/sync/api/session/apiSocket', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/sync/api/session/apiSocket')>()),
+    apiSocket: {
+        machineRPC: async (machineId: string, method: string, payload: unknown) => {
+            expect(machineId).toBe('m1');
+            expect(method).toBe(RPC_METHODS.STAT_FILE);
+            expect(payload).toEqual({ path: '/workspace/bin.zip' });
+            return { success: true, exists: true, kind: 'file', sizeBytes: 1, modifiedMs: 1 };
+        },
+    },
+}));
 
 vi.mock('@expo/vector-icons', () => ({
   Ionicons: 'Ionicons',
@@ -63,12 +103,6 @@ vi.mock('@/components/sessions/files/file/editor/FileEditorPanel', () => ({
 
 vi.mock('@/components/ui/markdown/editor/RichMarkdownEditorPanel', () => ({
   RichMarkdownEditorPanel: (props: any) => React.createElement('RichMarkdownEditorPanel', props),
-}));
-
-vi.mock('@/components/sessions/files/file/FileScreenState', () => ({
-  FileLoadingState: (props: any) => React.createElement('FileLoadingState', props),
-  FileErrorState: (props: any) => React.createElement('FileErrorState', props),
-  FileBinaryState: (props: any) => React.createElement('FileBinaryState', props),
 }));
 
 vi.mock('@/hooks/ui/useMountedRef', () => ({
@@ -119,7 +153,7 @@ const binaryProject: Project = {
     updatedAt: 1,
 };
 const binaryEntry: ScmWorkingSnapshot['entries'][number] = {
-    path: 'bin.dat',
+    path: 'bin.zip',
     kind: 'modified',
     includeStatus: 'unmodified',
     pendingStatus: 'modified',
@@ -134,7 +168,7 @@ const binaryEntry: ScmWorkingSnapshot['entries'][number] = {
         isBinary: true,
     },
 };
-const binarySnapshot: ScmWorkingSnapshot = {
+let binarySnapshot: ScmWorkingSnapshot = {
     projectKey: 'project-1',
     fetchedAt: 1,
     repo: {
@@ -174,18 +208,6 @@ vi.mock('@/hooks/session/files/useWorkspaceFileTransfers', () => ({
     startDownload: (input: any) => startDownloadSpy(input),
     cancelDownload: vi.fn(),
   }),
-}));
-
-const refreshSpy = vi.fn(async (..._args: any[]) => ({
-  status: 'ready' as const,
-  error: null,
-  diffContent: null,
-  fileContent: { content: '', isBinary: true },
-  fileWriteSupported: true,
-}));
-
-vi.mock('./sessionFileDetails/refreshSessionFileDetails', () => ({
-  refreshSessionFileDetails: (input: any) => refreshSpy(input),
 }));
 
 vi.mock('@/hooks/session/files/useFileScmStageActions', () => ({
@@ -257,8 +279,12 @@ vi.mock('@/components/sessions/files/useSessionFileDownloadAvailability', () => 
   useSessionFileDownloadAvailability: () => downloadAvailabilityState.value,
 }));
 
-beforeEach(() => {
+beforeEach(async () => {
+  const { storage } = await import('@/sync/domains/state/storage');
+  storage.setState({ sessions: { s1: binarySession }, machines: { m1: createMachineFixture({ id: 'm1' }) } });
   downloadAvailabilityState.value = true;
+  binarySnapshot = { ...binarySnapshot, fetchedAt: 1, entries: [binaryEntry] };
+
 });
 
 describe('SessionFileDetailsView (binary)', () => {
@@ -267,7 +293,7 @@ describe('SessionFileDetailsView (binary)', () => {
     const { SessionFileDetailsView } = await import('./SessionFileDetailsView');
 
     let tree!: renderer.ReactTestRenderer;
-    tree = (await renderScreen(<SessionFileDetailsView sessionId="s1" scopeId="session:s1" filePath="bin.dat" />)).tree;
+    tree = (await renderScreen(<SessionFileDetailsView sessionId="s1" scopeId="session:s1" filePath="bin.zip" />)).tree;
 
     await act(async () => {});
 
@@ -279,22 +305,22 @@ describe('SessionFileDetailsView (binary)', () => {
     const { SessionFileDetailsView } = await import('./SessionFileDetailsView');
 
     let tree!: renderer.ReactTestRenderer;
-    tree = (await renderScreen(<SessionFileDetailsView sessionId="s1" scopeId="session:s1" filePath="bin.dat" />)).tree;
+    tree = (await renderScreen(<SessionFileDetailsView sessionId="s1" scopeId="session:s1" filePath="bin.zip" />)).tree;
 
     // Flush the refresh effect.
     await act(async () => {});
 
-    expect(refreshSpy).toHaveBeenCalled();
     expect(tree.findAllByType('FileActionToolbar' as any).length).toBe(1);
     expect(tree.findByType('FileActionToolbar' as any).props.showWrapLinesToggle).toBe(false);
     expect(tree.findAllByType('ScmChangeDiscardButton' as any).length).toBe(1);
     expect(tree.findAllByProps({ testID: 'file-header-download', accessibilityRole: 'button' }).length).toBe(1);
-    expect(tree.findAllByType('FileBinaryState' as any).length).toBe(1);
+    expect(tree.findAllByType(FileBinaryState).length).toBe(1);
 
     await act(async () => {
       await pressTestInstanceAsync(tree.findByProps({ testID: 'file-header-download', accessibilityRole: 'button' }));
     });
 
-    expect(startDownloadSpy).toHaveBeenCalledWith({ path: 'bin.dat', asZip: false });
+    expect(startDownloadSpy).toHaveBeenCalledWith({ path: 'bin.zip', asZip: false });
   });
+
 });

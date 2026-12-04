@@ -60,7 +60,7 @@ if (appLocalConfigModule && typeof appLocalConfigModule === 'object') {
 
 const DEFAULTS = {
     ...EXPO_PROJECT_CONFIG,
-    linkHost: "app.happier.dev",
+    linkHost: "cloud.happier.dev",
 };
 
 // Allow opt-in overrides for local dev tooling without changing upstream defaults.
@@ -137,6 +137,21 @@ const androidReleaseShrinkerPlugin = shouldUseAndroidReleaseShrinkerPlugin
     : null;
 const appVariant = appEnvironmentConfig.logicalVariant;
 const appIdentityVariant = appEnvironmentConfig.id;
+
+// The one owner of which PostHog key a build sends to. Only production (store) builds use the shared
+// EXPO_PUBLIC_POSTHOG_KEY; a dev or preview identity (internaldev, internalpreview, publicdev,
+// preview) sends nowhere unless a key is set for that identity, e.g. EXPO_PUBLIC_POSTHOG_KEY_PREVIEW,
+// so test builds never land in the production project.
+function resolvePostHogKey(identityVariant) {
+    const names = identityVariant === 'production'
+        ? ['EXPO_PUBLIC_POSTHOG_KEY', 'EXPO_PUBLIC_POSTHOG_API_KEY']
+        : [`EXPO_PUBLIC_POSTHOG_KEY_${String(identityVariant).toUpperCase()}`];
+    for (const name of names) {
+        const value = String(process.env[name] ?? '').trim();
+        if (value) return value;
+    }
+    return undefined;
+}
 
 // If APP_ENV is unknown, fall back to development-safe defaults to avoid generating
 // an invalid Expo config with undefined identifiers.
@@ -225,10 +240,13 @@ if (!process.env.EXPO_PUBLIC_HAPPIER_FEATURE_POLICY_ENV && resolvedFeaturePolicy
 }
 
 const linkHost = (process.env.EXPO_APP_LINK_HOST || DEFAULTS.linkHost).trim();
+const linkHosts = linkHost === DEFAULTS.linkHost
+    ? [linkHost, 'app.happier.dev']
+    : [linkHost];
 const iosAssociatedDomainsRaw = (process.env.EXPO_IOS_ASSOCIATED_DOMAINS || '').trim();
 const iosAssociatedDomains = iosAssociatedDomainsRaw
     ? iosAssociatedDomainsRaw.split(/[\s,]+/).map(v => v.trim()).filter(Boolean)
-    : [`applinks:${linkHost}`];
+    : linkHosts.map(host => `applinks:${host}`);
 
 // NOTE:
 // The URL scheme is used for deep linking *and* by the Expo development client launcher flow.
@@ -344,13 +362,11 @@ const baseExpoConfig = {
                 {
                     "action": "VIEW",
                     "autoVerify": true,
-                    "data": [
-                        {
-                            "scheme": "https",
-                            "host": linkHost,
-                            "pathPrefix": "/"
-                        }
-                    ],
+                    "data": linkHosts.map(host => ({
+                        "scheme": "https",
+                        "host": host,
+                        "pathPrefix": "/"
+                    })),
                     "category": ["BROWSABLE", "DEFAULT"]
                 }
             ] : []
@@ -362,6 +378,7 @@ const baseExpoConfig = {
         },
         plugins: [
             expoBuildPropertiesPlugin,
+            ["./plugins/withAndroidNetworkSecurityConfig.js", expoBuildPropertiesPlugin[1].android],
             require("./plugins/withEinkCompatibility.js"),
             require("./plugins/withAndroidReactNativeArchitectures.js"),
             require("./modules/happier-hardware-keyboard-shortcuts/app.plugin.js"),
@@ -447,7 +464,11 @@ const baseExpoConfig = {
                         }
                     }
                 }
-            ]
+            ],
+            // The eight app icons (Appearance › App icon); the list lives in appIcons.json.
+            require("./plugins/withAppIcons.js"),
+            require("./plugins/withIosPodDeploymentTargetFloor.js"),
+            require("./plugins/withIosSceneLifecycle.js"),
         ],
         updates: updatesConfig,
         ...(devClientSilentLaunch === true && !iosMemoryProfilingRuntime ? { developmentClient: { silentLaunch: true } } : {}),
@@ -465,10 +486,9 @@ const baseExpoConfig = {
                 // production bundle IDs without disabling production-only native configuration.
                 variant: appVariantOverride || appVariant,
                 identityVariant: appIdentityVariant,
-                postHogKey: process.env.EXPO_PUBLIC_POSTHOG_KEY || process.env.EXPO_PUBLIC_POSTHOG_API_KEY,
+                postHogKey: resolvePostHogKey(appIdentityVariant),
                 revenueCatAppleKey: process.env.EXPO_PUBLIC_REVENUE_CAT_APPLE,
                 revenueCatGoogleKey: process.env.EXPO_PUBLIC_REVENUE_CAT_GOOGLE,
-                revenueCatStripeKey: process.env.EXPO_PUBLIC_REVENUE_CAT_STRIPE,
                 ...(syncTuningJson ? { syncTuningJson } : {})
             }
         },

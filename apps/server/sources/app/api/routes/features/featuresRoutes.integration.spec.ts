@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConnectedServiceIdSchema } from "@happier-dev/protocol";
 
 import { createEnvReset } from "../../testkit/env";
 import { createRouteTestBuilder } from "../../testkit/routeTestBuilder";
+import { withAuthenticatedTestApp } from "../../testkit/sqliteFastify";
 
 const resetEnv = createEnvReset();
 
-async function getFeaturesPayload() {
+async function getFeaturesPayload(query?: Record<string, unknown>) {
     const { featuresRoutes } = await import("./featuresRoutes");
     const route = createRouteTestBuilder({
         method: "GET",
@@ -14,7 +16,7 @@ async function getFeaturesPayload() {
             featuresRoutes(app as any);
         },
     });
-    const { response } = await route.invoke();
+    const { response } = await route.invoke({ query });
     return response as any;
 }
 
@@ -64,6 +66,44 @@ describe("featuresRoutes", () => {
     });
 
     describe('retention policy', () => {
+        it('publishes the enforcement date only to readers that accept the expanded feature schema', async () => {
+            resetEnv({
+                HAPPIER_SERVER_RETENTION__ENABLED: 'true',
+                HAPPIER_SERVER_RETENTION__SESSIONS__MODE: 'delete_inactive',
+                HAPPIER_SERVER_RETENTION__SESSIONS__INACTIVITY_DAYS: '60',
+                HAPPIER_SERVER_RETENTION__STARTS_AT: '2026-12-31T00:00:00Z',
+            });
+            expect((await getFeaturesPayload()).capabilities.server.retention).not.toHaveProperty('startsAt');
+            expect((await getFeaturesPayload({ retentionNotice: '1' })).capabilities.server.retention)
+                .toMatchObject({ startsAt: Date.parse('2026-12-31T00:00:00Z') });
+        });
+
+        it.each(['delete_inactive', 'remove_cloud_copy'])('publishes %s to readers that opt in to distinct modes', async (mode) => {
+            resetEnv({
+                HAPPIER_SERVER_RETENTION__ENABLED: 'true',
+                HAPPIER_SERVER_RETENTION__SESSIONS__MODE: mode,
+                HAPPIER_SERVER_RETENTION__SESSIONS__INACTIVITY_DAYS: '60',
+            });
+            const { featuresRoutes } = await import('./featuresRoutes');
+            await withAuthenticatedTestApp(featuresRoutes, async app => {
+                for (const [query, expectedMode] of [
+                    ['', 'delete_inactive'],
+                    ['&retentionModes=1', mode],
+                ]) {
+                    const features = await app.inject({ url: `/v1/features?retentionNotice=1${query}` });
+                    expect(features.statusCode).toBe(200);
+                    expect(features.json().capabilities.server.retention.sessions)
+                        .toMatchObject({ mode: expectedMode, inactivityDays: 60 });
+
+                    const publicPolicy = await app.inject({ url: query ? '/v2/retention-policy?retentionModes=1' : '/v2/retention-policy' });
+                    expect(publicPolicy.statusCode).toBe(200);
+                    expect(publicPolicy.json().domains).toContainEqual({
+                        id: 'sessions', policy: { mode: expectedMode, inactivityDays: 60 },
+                    });
+                }
+            });
+        });
+
         it('reports every active retention domain through an extensible complete payload', async () => {
             resetEnv({
                 HAPPIER_SERVER_RETENTION__ENABLED: '1',
@@ -162,46 +202,12 @@ describe("featuresRoutes", () => {
             expect(payload.capabilities.voice.provider).toBe(null);
         });
 
-        it("returns voice=true when voice is enabled and ElevenLabs is configured", async () => {
+        it("returns voice=true when voice is enabled and ElevenLabs is configured, without any RevenueCat key", async () => {
             resetEnv({
                 NODE_ENV: "production",
                 HAPPIER_FEATURE_VOICE__ENABLED: "1",
                 ELEVENLABS_API_KEY: "el_key",
                 ELEVENLABS_AGENT_ID_PROD: "agent_1",
-                REVENUECAT_SECRET_KEY: "rc_secret",
-            });
-
-            const payload = await getFeaturesPayload();
-            expect(payload.features.voice.enabled).toBe(true);
-            expect(payload.features.voice.happierVoice.enabled).toBe(true);
-            expect(payload.capabilities.voice.configured).toBe(true);
-            expect(payload.capabilities.voice.provider).toBe("elevenlabs");
-        });
-
-        it("returns voice=false when subscription is required and RevenueCat is not configured", async () => {
-            resetEnv({
-                NODE_ENV: "production",
-                HAPPIER_FEATURE_VOICE__ENABLED: "1",
-                ELEVENLABS_API_KEY: "el_key",
-                ELEVENLABS_AGENT_ID_PROD: "agent_1",
-                HAPPIER_FEATURE_VOICE__REQUIRE_SUBSCRIPTION: undefined,
-                REVENUECAT_SECRET_KEY: undefined,
-            });
-
-            const payload = await getFeaturesPayload();
-            expect(payload.features.voice.enabled).toBe(true);
-            expect(payload.features.voice.happierVoice.enabled).toBe(false);
-            expect(payload.capabilities.voice.configured).toBe(false);
-            expect(payload.capabilities.voice.provider).toBe(null);
-        });
-
-        it("returns voice=true when subscription is not required even without RevenueCat", async () => {
-            resetEnv({
-                NODE_ENV: "production",
-                HAPPIER_FEATURE_VOICE__ENABLED: "1",
-                ELEVENLABS_API_KEY: "el_key",
-                ELEVENLABS_AGENT_ID_PROD: "agent_1",
-                HAPPIER_FEATURE_VOICE__REQUIRE_SUBSCRIPTION: "0",
                 REVENUECAT_SECRET_KEY: undefined,
             });
 
@@ -261,6 +267,49 @@ describe("featuresRoutes", () => {
                     configured: true,
                 }),
             );
+        });
+    });
+
+    describe("OIDC environment secrets", () => {
+        it("advertises resolved providers, rejects the whole set on a missing secret, and recovers without leaking secrets", async () => {
+            const provider = {
+                type: "oidc",
+                displayName: "Acme OIDC",
+                issuer: "https://issuer.example.test",
+                clientId: "cid",
+                redirectUrl: "https://api.example.test/v1/oauth/acme/callback",
+            };
+            const env = {
+                AUTH_PROVIDERS_CONFIG_JSON: JSON.stringify([
+                    { ...provider, id: "literal", clientSecret: "literal-private-value" },
+                    { ...provider, id: "acme", clientSecretEnv: "ACME_OIDC_SECRET" },
+                ]),
+                ACME_OIDC_SECRET: "env-private-value",
+            };
+
+            resetEnv(env);
+            const configured = await getFeaturesPayload();
+            expect(configured.capabilities.oauth.providers.acme).toMatchObject({ configured: true, enabled: true });
+            expect(configured.capabilities.oauth.providers.literal).toMatchObject({ configured: true, enabled: true });
+            expect(configured.capabilities.auth.misconfig).toEqual([]);
+
+            resetEnv({ ...env, ACME_OIDC_SECRET: undefined });
+            const invalid = await getFeaturesPayload();
+            expect(invalid.capabilities.oauth.providers).not.toHaveProperty("acme");
+            expect(invalid.capabilities.oauth.providers).not.toHaveProperty("literal");
+            expect(invalid.capabilities.auth.misconfig).toContainEqual(expect.objectContaining({
+                code: "auth_providers_config_invalid",
+                message: expect.stringContaining("ACME_OIDC_SECRET"),
+            }));
+
+            resetEnv(env);
+            const recovered = await getFeaturesPayload();
+            expect(recovered.capabilities.oauth.providers.acme).toMatchObject({ configured: true, enabled: true });
+            expect(recovered.capabilities.auth.misconfig).toEqual([]);
+
+            const serialized = JSON.stringify([configured, invalid, recovered]);
+            expect(serialized).not.toContain("literal-private-value");
+            expect(serialized).not.toContain("env-private-value");
         });
     });
 
@@ -489,6 +538,7 @@ describe("featuresRoutes", () => {
         it("defaults connectedServices.enabled to true", async () => {
             const payload = await getFeaturesPayload();
             expect(payload.features.connectedServices.enabled).toBe(true);
+            expect(payload.capabilities.connectedServices.supportedServiceIds).toEqual(ConnectedServiceIdSchema.options);
         });
 
         it("returns connectedServices.enabled=false when HAPPIER_FEATURE_CONNECTED_SERVICES__ENABLED is off", async () => {

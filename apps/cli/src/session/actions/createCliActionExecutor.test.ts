@@ -112,6 +112,9 @@ const { callSessionRpc } = vi.hoisted(() => ({
   callSessionRpc: vi.fn(),
 }));
 
+const { callMachineRpc } = vi.hoisted(() => ({ callMachineRpc: vi.fn() }));
+vi.mock('@/session/transport/rpc/machineRpc', () => ({ callMachineRpc }));
+
 vi.mock('@/session/transport/rpc/sessionRpc', () => ({
   callSessionRpc,
 }));
@@ -134,6 +137,9 @@ const env = process.env;
 
 function createPlainExecutor(extra: Partial<Parameters<typeof createCliActionExecutor>[0]> = {}) {
   return createCliActionExecutor({
+    // These launch fixtures represent the in-daemon OS boundary. Exact remote
+    // routing is exercised with the real creator and codec in its owner suite.
+    directSpawnTransport: { spawn: spawnDaemonSession, resolveSpawnSessionByNonce: resolveDaemonSpawnSessionByNonce },
     token: 'token',
     credentials: {
       token: 'token',
@@ -156,6 +162,7 @@ function createDataKeyExecutor(extra: Partial<Parameters<typeof createCliActionE
   const machineKey = new Uint8Array(32).fill(7);
   const publicKey = deriveBoxPublicKeyFromSeed(machineKey);
   return createCliActionExecutor({
+    directSpawnTransport: { spawn: spawnDaemonSession, resolveSpawnSessionByNonce: resolveDaemonSpawnSessionByNonce },
     token: 'token',
     credentials: {
       token: 'token',
@@ -207,6 +214,7 @@ function expectSingleSpawnWithPendingFirstInput(text: string): void {
 
 describe('createCliActionExecutor', () => {
   beforeEach(() => {
+    callMachineRpc.mockReset();
     spawnDaemonSession.mockReset();
     resolveDaemonSpawnSessionByNonce.mockReset();
     fetchSessionById.mockReset();
@@ -237,6 +245,30 @@ describe('createCliActionExecutor', () => {
     mockAxiosPost.mockReset();
     process.env = { ...env };
     delete process.env.HAPPIER_ACTIONS_SETTINGS_V1;
+  });
+
+  it('completes public existing-state handoff only after the canonical tracked operation succeeds', async () => {
+    const sessionId = 'session_handoff_cli_1';
+    fetchSessionById.mockResolvedValue({ id: sessionId, encryptionMode: 'plain', metadata: { machineId: 'source-machine', flavor: 'claude', claudeSessionId: 'native-1', path: '/repo' } });
+    const status = { handoffId: 'handoff-1', status: 'completed', phase: 'finalizing', recoveryActions: [] };
+    const operation = { version: 1, operationId: 'operation-1', requestId: 'request-1', revision: 1, actionId: 'session.handoff', state: 'running', scope: { accountId: 'account-1', machineId: 'source-machine', sessionId }, title: 'Hand off session', createdAt: 1, startedAt: 2, cancellation: 'supported' };
+    callMachineRpc
+      .mockResolvedValueOnce({ handoffId: 'handoff-1', status: { ...status, status: 'ready_for_cutover' }, targetPath: '/repo', endpointCandidates: [] })
+      .mockResolvedValueOnce({ items: [{ ...operation, operationId: 'other-operation', requestId: 'other-request' }], nextCursor: 'next-page' })
+      .mockResolvedValueOnce({ items: [operation], nextCursor: null })
+      .mockResolvedValueOnce({ kind: 'found', operation })
+      .mockResolvedValueOnce({ kind: 'found', operation: { ...operation, revision: 2, state: 'succeeded', settledAt: 3, result: { handoffId: 'handoff-1', status } } });
+    const result = await createPlainExecutor().execute('session.handoff', { sessionId, targetMachineId: 'target-machine', stateTransfer: 'existing' }, { surface: 'cli', actionRequestId: 'request-1' });
+    expect(result).toMatchObject({ ok: true, result: { handoffId: 'handoff-1', status: { status: 'completed' } } });
+    expect(callMachineRpc.mock.calls[0]?.[0]).toMatchObject({ machineId: 'source-machine', method: 'daemon.sessionHandoff.start', request: { sessionId, sourceMachineId: 'source-machine', targetMachineId: 'target-machine', stateTransfer: 'existing', requestId: 'request-1' } });
+  });
+
+  it('refuses handoff when canonical source binding is missing without contacting a daemon', async () => {
+    const sessionId = 'session_handoff_cli_missing';
+    fetchSessionById.mockResolvedValue({ id: sessionId, encryptionMode: 'plain', metadata: { flavor: 'claude', claudeSessionId: 'native-1' } });
+    const result = await createPlainExecutor().execute('session.handoff', { sessionId, targetMachineId: 'target-machine', stateTransfer: 'existing' }, { surface: 'cli' });
+    expect(result).toMatchObject({ ok: false, errorCode: 'source_machine_missing' });
+    expect(callMachineRpc).not.toHaveBeenCalled();
   });
 
   it('resolves execution backend options on the MCP surface', async () => {
@@ -1129,6 +1161,7 @@ describe('createCliActionExecutor', () => {
       },
     } as const;
     const executor = createPlainExecutor({
+      getCurrentSessionBackendTarget: () => ({ kind: 'builtInAgent', agentId: 'claude' }),
       rawSession: {
         machineId: 'machine-1',
         path: '/repo/current',
@@ -1877,29 +1910,6 @@ describe('createCliActionExecutor', () => {
     expect(spawnDaemonSession).not.toHaveBeenCalled();
   });
 
-  it('executes session.message.send via the existing sendSessionMessage service', async () => {
-    const executor = createPlainExecutor();
-    sendSessionMessage.mockResolvedValue({ ok: true, sessionId: 'sess-1', localId: 'local-1', waited: false });
-
-    const result = await executor.execute(
-      'session.message.send',
-      { sessionId: 'sess-1', message: 'Hello', wait: false, timeoutSeconds: 10 },
-      { surface: 'cli', defaultSessionId: 'sess-1' },
-    );
-
-    expect(result).toEqual({
-      ok: true,
-      result: { ok: true, sessionId: 'sess-1', localId: 'local-1', waited: false },
-    });
-    expect(sendSessionMessage).toHaveBeenCalledWith(expect.objectContaining({
-      credentials: expect.objectContaining({ token: 'token' }),
-      idOrPrefix: 'sess-1',
-      message: 'Hello',
-      wait: false,
-      timeoutMs: 10_000,
-    }));
-  });
-
   it('prepares without dispatch and preserves one-shot terminal execution through the CLI wrapper', async () => {
     const executor = createPlainExecutor();
     sendSessionMessage.mockResolvedValue({ ok: true, sessionId: 'sess-1', localId: 'local-1', waited: false });
@@ -2267,7 +2277,7 @@ describe('createCliActionExecutor', () => {
     expect(sendSessionMessage).not.toHaveBeenCalled();
   });
 
-  it('rejects delegate run defaults above the caller permission', async () => {
+  it('clamps an omitted delegate permission to the live caller permission', async () => {
     const sessionId = 'sess-current-aaaaaaaaaaaa';
     fetchSessionById.mockResolvedValue({
       id: sessionId,
@@ -2280,9 +2290,9 @@ describe('createCliActionExecutor', () => {
         permissionModeUpdatedAt: 10,
       },
     });
-
     const executor = createPlainExecutor({
       sessionId,
+      getCallerPermissionMode: () => 'default',
       rawSession: {
         metadata: {
           permissionMode: 'default',
@@ -2301,16 +2311,10 @@ describe('createCliActionExecutor', () => {
       { surface: 'session_agent', defaultSessionId: sessionId },
     );
 
-    expect(result).toMatchObject({
-      ok: false,
-      errorCode: 'permission_escalation_denied',
-      details: {
-        surface: 'session_agent',
-        requestedMode: 'workspace_write',
-        callerMode: 'default',
-      },
-    });
-    expect(startExecutionRun).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: true });
+    expect(startExecutionRun).toHaveBeenCalledWith(expect.objectContaining({
+      request: expect.objectContaining({ permissionMode: 'default' }),
+    }));
   });
 
   it('uses a session-specific data key encryption context when starting execution runs in other sessions', async () => {

@@ -9,6 +9,7 @@ import { executeSessionHandoffAction } from './executeSessionHandoffAction';
 import { performSessionHandoffRecoveryAction } from '../../ops/sessionHandoffs';
 import { sync } from '@/sync/sync';
 import { randomUUID } from '@/platform/randomUUID';
+import { isActionOperationInFlight } from '@/sync/domains/actionOperations/actionOperationSelectors';
 import { actionOperationReentry } from '@/sync/domains/actionOperations/actionOperationReentry';
 
 type ExecuteAction = (actionId: 'session.handoff', input: unknown, context?: ActionExecutorContext) => Promise<unknown>;
@@ -19,6 +20,8 @@ export type RunSessionHandoffUiFlowArgs = Readonly<{
     targetMachineId: string;
     targetPath?: string;
     targetSessionStorageMode?: 'direct' | 'persisted';
+    stateTransfer?: 'transfer' | 'existing';
+    onExistingStateUnavailable?: () => void;
     workspaceTransfer?: SessionHandoffWorkspaceTransfer;
     context: ActionExecutorContext;
 }>;
@@ -69,7 +72,7 @@ export async function runSessionHandoffUiFlow(
             requestId: actionRequestId,
             origin: {
                 resolve: (snapshot) => (
-                    snapshot.state === 'accepted' || snapshot.state === 'running'
+                    isActionOperationInFlight(snapshot)
                         ? () => {
                             openObservedSessionHandoffProgressModal({
                                 requestId: actionRequestId,
@@ -97,6 +100,11 @@ export async function runSessionHandoffUiFlow(
             }
             if (result.ok) {
                 return result;
+            }
+            if (args.stateTransfer === 'existing' && result.errorCode === 'existing_session_state_unavailable' && args.onExistingStateUnavailable) {
+                closeProgressModal();
+                args.onExistingStateUnavailable();
+                return { ok: false, handled: true };
             }
             if (!progressPresentation.isAttached()) {
                 return { ok: false, handled: true };

@@ -8,8 +8,15 @@ import {
   SessionUsageLimitWaitResumeCancelRequestV1Schema,
   SessionUsageLimitWaitResumeEnableRequestV1Schema,
 } from '../sessionWorkState/sessionWorkStateRpc.js';
+import { DEFAULT_ACTIONS_SETTINGS_V1 } from '../account/settings/accountSettings.js';
 import { serializeActionSpec } from './actionCatalog.js';
+import { isApprovalRequiredByActionsSettings } from './actionApprovalPolicy.js';
+import { ActionIdSchema, type ActionId } from './actionIds.js';
 import { ActionApprovalSchema, ActionOperationDeclarationV1Schema, ActionSpecSchema, ActionSurfaceSchema, getActionSpec, isActionSpecSurfacedOn, listActionSpecs, listActionSpecsForSurface, listVoicePromptHotPathSpecs, resolveActionApprovalFlow } from './actionSpecs.js';
+
+it('accepts the existing empty mode id to clear a native override', () => {
+  expect(getActionSpec('session.mode.set').inputSchema.safeParse({ modeId: '' }).success).toBe(true);
+});
 
 const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'action.spec.search',
@@ -21,6 +28,7 @@ const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'session.status.get',
   'session.work_state.get',
   'session.goal.get',
+  'session.goal.clear',
   'session.terminalComposer.clear',
   'session.pendingInput.interruptAndRun',
   'session.usageLimit.checkNow',
@@ -43,11 +51,21 @@ const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'sessions.spawn.mcp_servers.preview',
   'paths.list_recent',
   'machines.list',
+  'machines.localHistory.status.get',
+  'machines.localHistory.due.list',
   'servers.list',
   'review.engines.list',
   'memory.search',
   'memory.get_window',
   'memory.ensure_up_to_date',
+  'account.plan.get',
+  'supporter.profile.get',
+  'supporter.credits.list',
+  'github.star.status',
+  'app.icon.list',
+  'session.retention.leaving.list',
+  'session.retention.summary.get',
+  'session.export',
 ] as const;
 
 describe('saved native worker tool contracts', () => {
@@ -82,7 +100,6 @@ const RESULT_NONE_DEFERRED_ACTION_IDS = [
   'session.permission_mode.set',
   'session.model.set',
   'session.goal.set',
-  'session.goal.clear',
   'session.usageLimit.waitResume.enable',
   'session.usageLimit.waitResume.cancel',
   'session.archive',
@@ -92,9 +109,24 @@ const RESULT_NONE_DEFERRED_ACTION_IDS = [
   'ui.pet.choose',
   'approval.request.create',
   'approval.request.decide',
+  'billing.checkout.open',
+  'billing.manage.open',
+  'billing.restore',
+  'billing.refresh',
+  'supporter.code.apply',
+  'supporter.profile.update',
+  'supporter.ring.set',
+  'supporter.discord.link',
+  'supporter.github.link',
+  'supporter.ask.close',
+  'github.star',
+  'app.icon.set',
+  'session.organization.pin.set',
+  'session.retention.leaving.dismiss',
 ] as const;
 
 const RESULT_OPTIONAL_DEFERRED_ACTION_IDS = [
+  'session.config_option.set',
   'review.start',
   'subagents.plan.start',
   'subagents.delegate.start',
@@ -116,9 +148,13 @@ const RESULT_OPTIONAL_DEFERRED_ACTION_IDS = [
   'session.target.primary.set',
   'session.target.tracked.set',
   'ui.voice_agent.teleport',
+  'machines.localHistory.retention.set',
+  'machines.localHistory.keep',
+  'machines.localHistory.letGo',
 ] as const;
 
 const EXTERNALLY_CONTROLLABLE_SESSION_AGENT_UNSUPPORTED_ACTIONS = {
+  'session.handoff': 'moving the current session between machines stays an external orchestration decision.',
   'voice_agent.start': 'voice-agent launches are a separate user-facing runtime surface, not an in-session self-control primitive.',
   'session.spawn_picker': 'the interactive spawn picker remains UI/external-client only; in-session agents use session.spawn_new.',
   'session.terminalComposer.clear': 'clearing a human terminal composer is an explicit human/UI decision.',
@@ -128,11 +164,53 @@ const EXTERNALLY_CONTROLLABLE_SESSION_AGENT_UNSUPPORTED_ACTIONS = {
   'approval.request.decide': 'agents must not approve or reject approval requests on their own behalf.',
 } as const satisfies Record<string, string>;
 
+type PlansAndSupporterActionRow = Readonly<{
+  placement: 'account' | 'client' | 'machine';
+  agent: 'ask' | 'direct' | 'ui_only';
+  reach: readonly ('session_agent' | 'mcp' | 'cli')[];
+}>;
+
+const AGENT_MCP_CLI = ['session_agent', 'mcp', 'cli'] as const;
+
+// Plans & Supporter program, "Actions and approval": agent default is Ask only for money, public
+// exposure and third-party writes. 0.2 has no client-routed Action path, so a `client` row is UI only.
+const PLANS_AND_SUPPORTER_ACTIONS = {
+  'account.plan.get': { placement: 'account', agent: 'direct', reach: AGENT_MCP_CLI },
+  'billing.checkout.open': { placement: 'client', agent: 'ask', reach: AGENT_MCP_CLI },
+  'billing.manage.open': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  'billing.restore': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  'billing.refresh': { placement: 'account', agent: 'direct', reach: AGENT_MCP_CLI },
+  'supporter.code.apply': { placement: 'client', agent: 'direct', reach: [] },
+  'supporter.profile.get': { placement: 'account', agent: 'direct', reach: AGENT_MCP_CLI },
+  'supporter.profile.update': { placement: 'account', agent: 'ask', reach: AGENT_MCP_CLI },
+  'supporter.credits.list': { placement: 'account', agent: 'direct', reach: AGENT_MCP_CLI },
+  'supporter.ring.set': { placement: 'account', agent: 'ask', reach: AGENT_MCP_CLI },
+  'supporter.discord.link': { placement: 'client', agent: 'ui_only', reach: [] },
+  'supporter.github.link': { placement: 'client', agent: 'ui_only', reach: [] },
+  'github.star.status': { placement: 'machine', agent: 'direct', reach: AGENT_MCP_CLI },
+  'github.star': { placement: 'machine', agent: 'ui_only', reach: [] },
+  'supporter.ask.close': { placement: 'account', agent: 'direct', reach: ['session_agent'] },
+  'app.icon.list': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  'app.icon.set': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  // 0.2 pins live in the client-written account settings blob, so the pin write is client-placed here.
+  'session.organization.pin.set': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  'session.retention.leaving.list': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  'session.retention.leaving.dismiss': { placement: 'client', agent: 'direct', reach: AGENT_MCP_CLI },
+  'session.retention.summary.get': { placement: 'account', agent: 'direct', reach: AGENT_MCP_CLI },
+  'session.export': { placement: 'client', agent: 'direct', reach: ['cli'] },
+} as const satisfies Partial<Record<ActionId, PlansAndSupporterActionRow>>;
+
 function sorted(values: readonly string[]): string[] {
   return [...values].sort();
 }
 
 describe('Action Spec Registry', () => {
+  it('does not advertise CLI-only localId on shared session send tools', () => {
+    const spec = getActionSpec('session.message.send');
+    const schema = z.toJSONSchema(spec.inputSchema, { target: 'draft-7' });
+    expect(schema.properties).not.toHaveProperty('localId');
+  });
+
   it('recommends current-session omission in execution-run start examples', () => {
     for (const actionId of [
       'review.start',
@@ -250,6 +328,34 @@ describe('Action Spec Registry', () => {
 
     expect(getActionSpec('session.rollback').operation).toBeUndefined();
     expect(serializeActionSpec(getActionSpec('session.rollback')).operation).toBeNull();
+  });
+
+  it('registers every Plans & Supporter action with its 0.2 reach and user-changeable agent approval default', () => {
+    for (const [id, row] of Object.entries(PLANS_AND_SUPPORTER_ACTIONS) as [ActionId, PlansAndSupporterActionRow][]) {
+      expect(ActionIdSchema.safeParse(id).success, id).toBe(true);
+      const spec = listActionSpecs().find((entry) => entry.id === id);
+      expect(spec, id).toBeDefined();
+      if (!spec) continue;
+
+      const reachableOn02 = row.agent === 'ui_only' || row.placement === 'client' ? [] : row.reach;
+      expect({ id, ui: spec.surfaces.ui_button, voice: spec.surfaces.voice_tool }).toEqual({ id, ui: true, voice: false });
+      for (const surface of AGENT_MCP_CLI) {
+        expect({ id, surface, exposed: spec.surfaces[surface] }).toEqual({
+          id,
+          surface,
+          exposed: (reachableOn02 as readonly string[]).includes(surface),
+        });
+      }
+
+      for (const surface of ['session_agent', 'mcp'] as const) {
+        expect({
+          id,
+          surface,
+          asks: isApprovalRequiredByActionsSettings(id, DEFAULT_ACTIONS_SETTINGS_V1, { surface }),
+        }).toEqual({ id, surface, asks: row.agent === 'ask' });
+      }
+      expect(isApprovalRequiredByActionsSettings(id, DEFAULT_ACTIONS_SETTINGS_V1, { surface: 'ui_button' }), id).toBe(false);
+    }
   });
 
   it('declares approval result metadata for every action spec', () => {
@@ -589,7 +695,7 @@ describe('Action Spec Registry', () => {
     expect(getActionSpec('session.work_state.get' as any).bindings?.mcpToolName).toBe('session_work_state_get');
     expect(getActionSpec('session.goal.get' as any).approval).toEqual({ result: 'required' });
     expect(getActionSpec('session.goal.set' as any).approval).toEqual({ result: 'none' });
-    expect(getActionSpec('session.goal.clear' as any).approval).toEqual({ result: 'none' });
+    expect(getActionSpec('session.goal.clear').approval).toEqual({ result: 'required' });
     expect(getActionSpec('session.vendor_plugin_catalog.list' as any).bindings?.mcpToolName).toBe('session_vendor_plugin_catalog_list');
     expect(getActionSpec('session.skill_catalog.list' as any).bindings?.mcpToolName).toBe('session_skill_catalog_list');
   });
@@ -663,13 +769,57 @@ describe('Action Spec Registry', () => {
     expect(spec.inputSchema.parse({
       intent: 'delegate',
       backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
-      permissionMode: 'default',
+      permissionMode: 'auto',
       retentionPolicy: 'ephemeral',
       runClass: 'bounded',
       ioMode: 'request_response',
       waitForCompletion: true,
-      waitTimeoutSeconds: 5,
-    })).toMatchObject({ waitForCompletion: true, waitTimeoutSeconds: 5 });
+      waitTimeoutSeconds: 3_600,
+    })).toMatchObject({
+      permissionMode: 'workspace_write',
+      waitForCompletion: true,
+      waitTimeoutSeconds: 3_600,
+    });
+
+    for (const legacyAlias of ['workspace_write', 'safe-yolo', 'acceptEdits']) {
+      expect(spec.inputSchema.parse({
+        intent: 'delegate',
+        backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+        permissionMode: legacyAlias,
+        retentionPolicy: 'ephemeral',
+        runClass: 'bounded',
+        ioMode: 'request_response',
+      }).permissionMode).toBe('workspace_write');
+    }
+    expect(spec.inputSchema.parse({
+      intent: 'delegate',
+      backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+      permissionMode: 'bypassPermissions',
+      retentionPolicy: 'ephemeral',
+      runClass: 'bounded',
+      ioMode: 'request_response',
+    }).permissionMode).toBe('yolo');
+    expect(spec.inputSchema.safeParse({
+      intent: 'delegate',
+      backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+      permissionMode: 'surprise-me',
+      retentionPolicy: 'ephemeral',
+      runClass: 'bounded',
+      ioMode: 'request_response',
+    }).success).toBe(false);
+
+    const permissionModeHint = spec.inputHints?.fields.find((field) => field.path === 'permissionMode');
+    expect(permissionModeHint?.description).toContain('read_only | default | auto | yolo');
+    expect(spec.inputSchema.safeParse({
+      intent: 'delegate',
+      backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+      permissionMode: 'auto',
+      retentionPolicy: 'ephemeral',
+      runClass: 'bounded',
+      ioMode: 'request_response',
+      waitForCompletion: true,
+      waitTimeoutSeconds: 3_601,
+    }).success).toBe(false);
   });
 
   it('exposes execution.run.wait for cli and external mcp surfaces', () => {
@@ -681,11 +831,16 @@ describe('Action Spec Registry', () => {
       sessionId: 'session_1',
       runId: 'run_1',
     });
-    expect(spec.inputSchema.parse({ sessionId: 'session_1', runId: 'run_1', timeoutSeconds: 7_200 })).toEqual({
+    expect(spec.inputSchema.parse({ sessionId: 'session_1', runId: 'run_1', timeoutSeconds: 3_600 })).toEqual({
       sessionId: 'session_1',
       runId: 'run_1',
-      timeoutSeconds: 7_200,
+      timeoutSeconds: 3_600,
     });
+    expect(spec.inputSchema.safeParse({
+      sessionId: 'session_1',
+      runId: 'run_1',
+      timeoutSeconds: 3_601,
+    }).success).toBe(false);
   });
 
   it('keeps the execution-run observation/control surface coherent for session agents', () => {
@@ -1246,10 +1401,11 @@ describe('Action Spec Registry', () => {
       instructions: 'Do it.',
     };
 
-    for (const permissionMode of ['read_only', 'default', 'workspace_write', 'yolo']) {
-      const parsed = (spec.inputSchema as z.ZodTypeAny).safeParse({ ...baseInput, permissionMode });
-      expect(parsed.success, permissionMode).toBe(true);
-    }
+    expect((spec.inputSchema as z.ZodTypeAny).parse({ ...baseInput, permissionMode: 'read_only' }).permissionMode).toBe('read_only');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({ ...baseInput, permissionMode: 'default' }).permissionMode).toBe('default');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({ ...baseInput, permissionMode: 'auto' }).permissionMode).toBe('workspace_write');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({ ...baseInput, permissionMode: 'yolo' }).permissionMode).toBe('yolo');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({ ...baseInput, permissionMode: 'workspace_write' }).permissionMode).toBe('workspace_write');
 
     const invalid = (spec.inputSchema as z.ZodTypeAny).safeParse({
       ...baseInput,
@@ -1258,12 +1414,39 @@ describe('Action Spec Registry', () => {
     expect(invalid.success).toBe(false);
     if (!invalid.success) {
       expect(invalid.error.issues[0]?.path).toEqual(['permissionMode']);
-      expect(invalid.error.issues[0]?.message).toContain('read_only');
-      expect(invalid.error.issues[0]?.message).toContain('workspace_write');
     }
 
     const permissionModeHint = spec.inputHints?.fields.find((field) => field.path === 'permissionMode');
-    expect(permissionModeHint?.description).toContain('read_only | default | workspace_write | yolo');
+    expect(permissionModeHint?.description).toContain('read_only | default | auto | yolo');
+  });
+
+  it('advertises current session permission intent names while accepting compatible aliases', () => {
+    const spec = getActionSpec('session.permission_mode.set');
+
+    expect(spec.description).toContain('read_only/default/auto/yolo');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({
+      sessionId: 'session-1',
+      permissionMode: 'auto',
+    })).toEqual({
+      sessionId: 'session-1',
+      permissionMode: 'safe-yolo',
+    });
+    expect((spec.inputSchema as z.ZodTypeAny).parse({
+      sessionId: 'session-1',
+      permissionMode: 'workspace_write',
+    }).permissionMode).toBe('safe-yolo');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({
+      sessionId: 'session-1',
+      permissionMode: 'acceptEdits',
+    }).permissionMode).toBe('acceptEdits');
+    expect((spec.inputSchema as z.ZodTypeAny).parse({
+      sessionId: 'session-1',
+      permissionMode: 'bypassPermissions',
+    }).permissionMode).toBe('bypassPermissions');
+    expect((spec.inputSchema as z.ZodTypeAny).safeParse({
+      sessionId: 'session-1',
+      permissionMode: 'not-a-mode',
+    }).success).toBe(false);
   });
 
   it('defaults voice agent start to long-lived streaming', () => {

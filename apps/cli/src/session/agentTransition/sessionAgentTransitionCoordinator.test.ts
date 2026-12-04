@@ -1,10 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Fastify from 'fastify';
+import { ApiClient } from '@/api/api';
+import { installAxiosFastifyAdapter } from '@/testkit/http/axiosAdapter';
+import { resolveServerHttpBaseUrl } from '@/session/transport/http/serverHttpBaseUrl';
 
 import {
+  buildConnectedServiceCredentialRecord,
+  ConnectedServiceAuthGroupPolicyV1Schema,
+  type ConnectedServiceId,
   FeaturesResponseSchema,
   SessionStopOutcomeSchema,
   isSessionStopConfirmed,
   readSessionAgentTransitionDividerV1,
+  readAcpConfiguredBackendV1FromMetadata,
   type SessionStopOutcome,
 } from '@happier-dev/protocol';
 import type { SessionAgentTransitionRequestV1 } from '@happier-dev/protocol';
@@ -15,7 +23,8 @@ import type { SessionAgentTransitionRequestV1 } from '@happier-dev/protocol';
  * What is mocked is exactly the set of process / HTTP / socket / crypto
  * boundaries the coordinator composes: the stop proof, the idle probe, the
  * cutover and session HTTP calls, the Pending enqueue transport, the machine
- * RPC resume, the encryption context, and the Replay context owner. Everything
+ * RPC resume, the transport. Legacy cases stub Replay; the configured sequence uses real
+ * Replay and crypto with the canonical HTTP adapter. Everything
  * the coordinator itself decides — ordering, stop-outcome classification,
  * result-arm mapping, divider identity, and the projected target view — runs
  * for real, because that is the logic under test.
@@ -96,19 +105,24 @@ vi.mock('@/session/handoff/metadata/localAgentNativeResumeRecordStore', () => ({
     writeAgentNativeResumeRecord: mocks.writeAgentNativeResumeRecord,
   }),
 }));
-vi.mock('@/session/transport/encryption/sessionEncryptionContext', () => ({
-  tryDecryptSessionMetadata: (params: { rawSession: { metadata: string } }) =>
-    JSON.parse(params.rawSession.metadata) as Record<string, unknown>,
-  encryptStoredSessionPayload: (params: { payload: unknown }) => JSON.stringify(params.payload),
-  encryptSessionPayload: (params: { payload: unknown }) => JSON.stringify(params.payload),
-  decryptStoredSessionPayload: (params: { mode: string; value: unknown }) =>
-    params.mode === 'plain' && typeof params.value === 'string'
-      ? (JSON.parse(params.value) as unknown)
-      : params.value,
-}));
+
 
 const { runSessionAgentTransition } = await import('./sessionAgentTransitionCoordinator');
 const { resolveCliFeatureDecision } = await import('@/features/featureDecisionService');
+
+function provideConnectedCredential(serviceId: ConnectedServiceId, profileId: string) {
+  vi.spyOn(ApiClient.prototype, 'getAccountEncryptionMode').mockResolvedValue('plain');
+  vi.spyOn(ApiClient.prototype, 'listConnectedServiceProfiles').mockResolvedValue({
+    serviceId, profiles: [{ profileId, status: 'connected' }],
+  });
+  return vi.spyOn(ApiClient.prototype, 'getConnectedServiceCredentialPlain').mockResolvedValue({
+    revisionSemantics: 'legacy_unfenced', credentialRevision: null,
+    content: { t: 'plain', v: buildConnectedServiceCredentialRecord({
+      now: 0, serviceId, profileId, kind: 'token',
+      token: { token: 'fixture', providerAccountId: null, providerEmail: null },
+    }) },
+  });
+}
 
 const SESSION_ID = 'session-1';
 const LOCAL_ID = 'local-42';
@@ -179,6 +193,7 @@ function rawSession(metadata: Record<string, unknown>, overrides: Record<string,
     id: SESSION_ID,
     seq: 100,
     active: false,
+    encryptionMode: 'plain',
     archivedAt: null,
     metadata: JSON.stringify(metadata),
     metadataVersion: 7,
@@ -201,7 +216,7 @@ function request(overrides: Partial<SessionAgentTransitionRequestV1> = {}): Sess
   } as SessionAgentTransitionRequestV1;
 }
 
-const credentials = { token: 'token-1' } as never;
+const credentials = { token: 'token-1', encryption: { type: 'legacy' as const, secret: new Uint8Array(32) } };
 
 function resolveAgentSwitchingDecision(serverSnapshot?: Parameters<typeof resolveCliFeatureDecision>[0]['serverSnapshot']) {
   return resolveCliFeatureDecision({
@@ -264,6 +279,149 @@ function primeHappyPath(
 }
 
 describe('runSessionAgentTransition', () => {
+  it('refuses a configured-source request without its exact expected target', async () => {
+    primeHappyPath(sourceMetadata({
+      flavor: 'acp:b', claudeSessionId: undefined, claudeTranscriptPath: undefined,
+      acpConfiguredBackendV1: { v: 1, backendId: 'b', title: 'B', updatedAt: 1 },
+    }));
+    mocks.findTranscriptEncryptedMessageByLocalIdV2.mockResolvedValue({ type: 'not_found' });
+    const result = await runSessionAgentTransition({
+      credentials,
+      request: request({ expectedCurrentAgentId: 'customAcp',
+        selection: { v: 1, agentId: 'customAcp', backendTarget: { kind: 'configuredAcpBackend', backendId: 'b' } },
+      }),
+      deps: { readAccountSettings: () => ({}) },
+    });
+    expect(result).toEqual({ type: 'rejected', code: 'stale_selection', sourceEffect: 'none' });
+    expect(mocks.requestSessionStop).not.toHaveBeenCalled();
+  });
+
+  it.each(['customAcp', 'claude'] as const)('reports a committed configured target after its Account definition is removed (source %s)', async (expectedCurrentAgentId) => {
+    primeHappyPath(sourceMetadata({
+      flavor: 'acp:b', claudeSessionId: undefined, claudeTranscriptPath: undefined,
+      acpConfiguredBackendV1: { v: 1, backendId: 'b', title: 'B', updatedAt: 1 },
+    }));
+    mocks.findTranscriptEncryptedMessageByLocalIdV2.mockResolvedValue({ type: 'not_found' });
+    const result = await runSessionAgentTransition({
+      credentials,
+      request: request({
+        expectedCurrentAgentId,
+        ...(expectedCurrentAgentId === 'customAcp'
+          ? { expectedCurrentBackendTarget: { kind: 'configuredAcpBackend' as const, backendId: 'a' } }
+          : {}),
+        selection: { v: 1, agentId: 'customAcp', backendTarget: { kind: 'configuredAcpBackend', backendId: 'b' } },
+      }),
+      deps: { readAccountSettings: () => ({}) },
+    });
+    expect(result).toEqual({
+      type: 'partially_applied', localId: LOCAL_ID, applied: 'current_view_committed', code: 'divider_unavailable',
+    });
+    expect(mocks.requestSessionStop).not.toHaveBeenCalled();
+  });
+
+  it('continues A to exact B to a builtin and back to A without borrowing ACP session ids', async () => {
+    let metadata = sourceMetadata({
+      flavor: 'acp:a', claudeSessionId: undefined, claudeTranscriptPath: undefined,
+      customAcpSessionId: 'opaque-a',
+      acpConfiguredBackendV1: { v: 1, backendId: 'a', title: 'A', updatedAt: 1 },
+    });
+    const settings = { acpCatalogSettingsV1: { v: 2, backends: ['a', 'b'].map((id) => ({
+      id, name: id, title: id.toUpperCase(), command: 'harmless-acp',
+      args: ['--configuration', id], env: {}, createdAt: 1, updatedAt: 1,
+    })) } };
+    const selections = [
+      { v: 1, agentId: 'customAcp', backendTarget: { kind: 'configuredAcpBackend', backendId: 'b' } },
+      { v: 1, agentId: 'claude' },
+      { v: 1, agentId: 'customAcp', backendTarget: { kind: 'configuredAcpBackend', backendId: 'a' } },
+    ] as const;
+    const app = Fastify();
+    app.get('/v1/sessions/:id/messages', async () => ({
+      messages: [{ id: 'history-99', seq: 99, createdAt: 1,
+        content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'Remember the original conversation' } } },
+      }],
+      hasMore: false, nextBeforeSeq: null, nextAfterSeq: null,
+    }));
+    const restoreHttp = installAxiosFastifyAdapter({ app, origin: resolveServerHttpBaseUrl() });
+    const replay = await vi.importActual<typeof import('@/session/replay/resolveReplaySeedDraft')>('@/session/replay/resolveReplaySeedDraft');
+    try {
+      for (const [index, selection] of selections.entries()) {
+        primeHappyPath(metadata);
+        // This configured journey keeps Replay hydration, framing and crypto real;
+        // only its HTTP transcript source is replaced at the package testkit boundary.
+        mocks.resolveReplaySeedDraft.mockImplementation(replay.resolveReplaySeedDraft);
+        const sourceTarget = readAcpConfiguredBackendV1FromMetadata(metadata);
+        const localId = `${LOCAL_ID}-${index}`;
+        const result = await runSessionAgentTransition({
+          credentials,
+          request: request({
+            expectedCurrentAgentId: sourceTarget ? 'customAcp' : 'claude',
+            ...(sourceTarget ? { expectedCurrentBackendTarget: { kind: 'configuredAcpBackend' as const, backendId: sourceTarget.backendId } } : {}),
+            selection,
+            input: { text: 'keep going', localId, meta: {} },
+          }),
+          deps: { readAccountSettings: () => settings },
+        });
+        expect(result).toEqual({ type: 'accepted', localId });
+        metadata = mocks.requestInactiveSessionResume.mock.calls.at(-1)?.[0].metadata;
+        expect(metadata.customAcpSessionId).toBeUndefined();
+        expect(metadata.replaySeedV1).toMatchObject({
+          seedText: expect.stringContaining('Remember the original conversation'), sourceCutoffSeqInclusive: 100,
+        });
+        if ('backendTarget' in selection) {
+          expect(metadata).toMatchObject({
+            flavor: `acp:${selection.backendTarget.backendId}`,
+            acpConfiguredBackendV1: { backendId: selection.backendTarget.backendId, title: selection.backendTarget.backendId.toUpperCase() },
+          });
+        } else {
+          expect(metadata.flavor).toBe('claude');
+          expect(metadata.acpConfiguredBackendV1).toBeUndefined();
+        }
+      }
+    } finally {
+      restoreHttp();
+      await app.close();
+    }
+  });
+
+  it.each(['missing-definition', 'missing-secret', 'stale-configured-source'] as const)(
+    'keeps the configured source untouched for %s', async (failure) => {
+      primeHappyPath(sourceMetadata({
+        flavor: failure === 'stale-configured-source' ? 'acp:c' : 'acp:a',
+        claudeSessionId: undefined,
+        claudeTranscriptPath: undefined,
+        customAcpSessionId: 'opaque-source',
+        acpConfiguredBackendV1: {
+          v: 1, backendId: failure === 'stale-configured-source' ? 'c' : 'a', title: 'Source', updatedAt: 1,
+        },
+      }));
+      const settings = {
+        acpCatalogSettingsV1: {
+          v: 2,
+          backends: failure === 'missing-definition' ? [] : [{
+            id: 'b', name: 'b', title: 'B', command: 'harmless-acp', args: ['b'],
+            env: failure === 'missing-secret' ? { TOKEN: { t: 'savedSecret', secretId: 'unavailable' } } : {},
+            createdAt: 1, updatedAt: 1,
+          }],
+        },
+      };
+      const result = await runSessionAgentTransition({
+        credentials,
+        request: request({
+          expectedCurrentAgentId: 'customAcp',
+          expectedCurrentBackendTarget: { kind: 'configuredAcpBackend', backendId: 'a' },
+          selection: { v: 1, agentId: 'customAcp', backendTarget: { kind: 'configuredAcpBackend', backendId: 'b' } },
+        }),
+        deps: { readAccountSettings: () => settings },
+      });
+      expect(result).toEqual({
+        type: 'rejected',
+        code: failure === 'stale-configured-source' ? 'stale_selection' : 'target_unavailable',
+        sourceEffect: 'none',
+      });
+      expect(mocks.callOrder).toEqual([]);
+    },
+  );
+
   beforeEach(() => {
     for (const value of Object.values(mocks)) {
       if (typeof value === 'function' && 'mockReset' in value) (value as { mockReset: () => void }).mockReset();
@@ -279,7 +437,21 @@ describe('runSessionAgentTransition', () => {
     });
   });
 
+  afterEach(() => vi.restoreAllMocks());
+
   describe('pre-effect rejections leave the source running', () => {
+    it.each(['unrecognized-permission', '', 42])('rejects invalid authored permission %j before stopping the source', async (permissionMode) => {
+      primeHappyPath();
+
+      const result = await runSessionAgentTransition({
+        credentials,
+        request: request({ input: { text: 'keep going', localId: LOCAL_ID, meta: { permissionMode } } }),
+      });
+
+      expect(result).toEqual({ type: 'rejected', code: 'unsupported_operation', sourceEffect: 'none' });
+      expect(mocks.callOrder).toEqual([]);
+    });
+
     it.each([
       [
         'the server explicitly disables it',
@@ -726,6 +898,206 @@ describe('runSessionAgentTransition', () => {
         expect(written.connectedServicesUpdatedAt).not.toBe(11);
       });
 
+      describe('explicit account chosen before the switch', () => {
+        const ACCOUNT_DEFAULT_SETTINGS = {
+          connectedServicesDefaultAuthByAgentIdV1: {
+            v: 1,
+            bindingsByAgentId: {
+              codex: {
+                v: 1,
+                bindingsByServiceId: {
+                  'openai-codex': { source: 'connected', selection: 'group', groupId: 'happier' },
+                },
+              },
+            },
+          },
+        };
+
+        it('continues under the chosen account instead of the account default', async () => {
+          const read = provideConnectedCredential('openai-codex', 'codex2');
+          primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
+          mocks.bootstrapAccountSettingsContext.mockResolvedValue({ settings: ACCOUNT_DEFAULT_SETTINGS });
+
+          await runSessionAgentTransition({
+            credentials,
+            deps: { connectedServiceAdmission: { api: await ApiClient.create(credentials) } },
+            request: request({
+              selection: {
+                v: 1,
+                agentId: 'codex',
+                connectedServices: {
+                  v: 1,
+                  bindingsByServiceId: {
+                    'openai-codex': { source: 'connected', selection: 'profile', profileId: 'codex2' },
+                  },
+                },
+              },
+            }),
+          });
+
+          const cutover = mocks.commitSessionAgentTransitionCutover.mock.calls[0]?.[0];
+          const written = JSON.parse(cutover.currentView.metadataCiphertext) as Record<string, unknown>;
+          const bindings = (written.connectedServices as { bindingsByServiceId: Record<string, unknown> })
+            .bindingsByServiceId;
+          expect(bindings['openai-codex']).toEqual({ source: 'connected', selection: 'profile', profileId: 'codex2' });
+          expect(bindings['claude-subscription']).toBeUndefined();
+          expect(written.connectedServiceMaterializationIdentityV1).toBeDefined();
+          expect(written.connectedServiceMaterializationIdentityV1).not.toMatchObject({ id: 'csm_source' });
+          expect(read).toHaveBeenCalledWith({ serviceId: 'openai-codex', profileId: 'codex2' });
+        });
+
+        it('keeps the source running when the daemon has no connected-account admission port', async () => {
+          const read = provideConnectedCredential('openai-codex', 'codex2');
+          primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
+
+          const result = await runSessionAgentTransition({
+            credentials,
+            request: request({
+              selection: { v: 1, agentId: 'codex', connectedServices: { v: 1, bindingsByServiceId: {
+                'openai-codex': { source: 'connected', selection: 'profile', profileId: 'codex2' },
+              } } },
+            }),
+          });
+
+          expect(result).toMatchObject({
+            type: 'rejected', sourceEffect: 'none', code: 'connected_account_unavailable',
+          });
+          expect(read).not.toHaveBeenCalled();
+          expect(mocks.requestSessionStop).not.toHaveBeenCalled();
+        });
+
+        it('keeps the source running when the selected account is confirmed missing', async () => {
+          primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
+          const selectedService = 'openai-codex';
+          const read = vi.spyOn(ApiClient.prototype, 'getConnectedServiceCredentialSealed').mockResolvedValue(null);
+          const profiles = vi.spyOn(ApiClient.prototype, 'listConnectedServiceProfiles')
+            .mockResolvedValue({ serviceId: selectedService, profiles: [] });
+          const mode = vi.spyOn(ApiClient.prototype, 'getAccountEncryptionMode').mockResolvedValue('e2ee');
+          try {
+            const result = await runSessionAgentTransition({
+              credentials,
+              deps: { connectedServiceAdmission: { api: await ApiClient.create(credentials) } },
+              request: request({
+                selection: {
+                  v: 1,
+                  agentId: 'codex',
+                  connectedServices: {
+                    v: 1,
+                    bindingsByServiceId: {
+                      [selectedService]: { source: 'connected', selection: 'profile', profileId: 'deleted' },
+                    },
+                  },
+                },
+              }),
+            });
+            expect(result).toMatchObject({
+              type: 'rejected', sourceEffect: 'none',
+              connectedServiceDiagnostic: { code: 'connected_service_profile_missing', profileId: 'deleted' },
+            });
+            expect(mocks.requestSessionStop).not.toHaveBeenCalled();
+            expect(mocks.commitSessionAgentTransitionCutover).not.toHaveBeenCalled();
+          } finally {
+            mode.mockRestore();
+            profiles.mockRestore();
+            read.mockRestore();
+          }
+        });
+
+        it('recovers a selected group through launch policy before stopping the source', async () => {
+          primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
+          const serviceId = 'openai-codex' as const;
+          const groupId = 'happier';
+          const api = await ApiClient.create(credentials);
+          let activeProfileId = 'expired';
+          const getGroup = async () => ({
+            v: 1 as const, serviceId, groupId, activeProfileId, displayName: null, runtimeStateRevision: 0,
+            generation: activeProfileId === 'expired' ? 1 : 2,
+            policy: ConnectedServiceAuthGroupPolicyV1Schema.parse({}),
+            state: { v: 1 as const },
+            members: ['expired', 'healthy'].map((profileId) => ({
+              v: 1 as const, serviceId, groupId, profileId, enabled: true, priority: 1,
+              state: { v: 1 as const }, createdAt: 1, updatedAt: 1,
+            })),
+            createdAt: 1, updatedAt: 1,
+          });
+          vi.spyOn(api, 'getConnectedServiceAuthGroup').mockImplementation(getGroup);
+          vi.spyOn(api, 'getAccountEncryptionMode').mockResolvedValue('plain');
+          const readCredential = vi.spyOn(api, 'getConnectedServiceCredentialPlain').mockImplementation(async ({ profileId }) => ({
+            revisionSemantics: 'legacy_unfenced', credentialRevision: null,
+            content: { t: 'plain', v: buildConnectedServiceCredentialRecord({
+              now: 0, serviceId, profileId, kind: 'oauth', expiresAt: profileId === 'expired' ? 1 : null,
+              oauth: { accessToken: 'fixture', refreshToken: 'fixture', idToken: null, scope: null,
+                tokenType: 'Bearer', providerAccountId: null, providerEmail: null },
+            }) },
+          }));
+          const result = await runSessionAgentTransition({
+            credentials,
+            request: request({
+              selection: { v: 1, agentId: 'codex', connectedServices: { v: 1, bindingsByServiceId: {
+                [serviceId]: { source: 'connected', selection: 'group', groupId },
+              } } },
+            }),
+            deps: { connectedServiceAdmission: { api, createAuthGroupSwitchCoordinator: () => ({
+              switchBeforeTurn: async () => ({ status: 'no_eligible_member' }),
+              switchAfterClassifiedFailure: async (input: { sessionId?: string }) => {
+                expect(input.sessionId).toBe(SESSION_ID);
+                expect(mocks.requestSessionStop).not.toHaveBeenCalled();
+                activeProfileId = 'healthy';
+                return { status: 'switched', activeProfileId, generation: 2 };
+              },
+            }) } },
+          });
+          expect(result.type).toBe('accepted');
+          expect(activeProfileId).toBe('healthy');
+          expect(readCredential).toHaveBeenLastCalledWith(expect.objectContaining({ serviceId, profileId: 'healthy' }));
+        });
+
+        it('honors an explicit native choice even when the account has a connected default', async () => {
+          primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
+          mocks.bootstrapAccountSettingsContext.mockResolvedValue({ settings: ACCOUNT_DEFAULT_SETTINGS });
+
+          await runSessionAgentTransition({
+            credentials,
+            request: request({
+              selection: {
+                v: 1,
+                agentId: 'codex',
+                connectedServices: { v: 1, bindingsByServiceId: { 'openai-codex': { source: 'native' } } },
+              },
+            }),
+          });
+
+          const cutover = mocks.commitSessionAgentTransitionCutover.mock.calls[0]?.[0];
+          const written = JSON.parse(cutover.currentView.metadataCiphertext) as Record<string, unknown>;
+          expect(written.connectedServices).toBeUndefined();
+          expect(written.connectedServiceMaterializationIdentityV1).toBeUndefined();
+        });
+
+        it('rejects before any effect when the choice names a service the target Agent does not support', async () => {
+          primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
+
+          const result = await runSessionAgentTransition({
+            credentials,
+            request: request({
+              selection: {
+                v: 1,
+                agentId: 'codex',
+                connectedServices: {
+                  v: 1,
+                  bindingsByServiceId: {
+                    'claude-subscription': { source: 'connected', selection: 'profile', profileId: 'team' },
+                  },
+                },
+              },
+            }),
+          });
+
+          expect(result).toEqual({ type: 'rejected', code: 'connected_account_unsupported', sourceEffect: 'none' });
+          expect(mocks.requestSessionStop).not.toHaveBeenCalled();
+          expect(mocks.commitSessionAgentTransitionCutover).not.toHaveBeenCalled();
+        });
+      });
+
       it('leaves the target on native auth when the account configures no default for it', async () => {
         primeHappyPath(sourceMetadata({ ...SOURCE_BOUND }));
         mocks.bootstrapAccountSettingsContext.mockResolvedValue({ settings: {} });
@@ -1080,6 +1452,22 @@ describe('runSessionAgentTransition', () => {
       expect((enqueue.body.content.v as { meta: Record<string, unknown> }).meta.permissionMode).toBe('yolo');
     });
 
+    it('admits the frozen input permission instead of a different committed Session permission', async () => {
+      primeHappyPath(sourceMetadata({ permissionMode: 'yolo' }));
+
+      const result = await runSessionAgentTransition({
+        credentials,
+        request: request({ input: { text: 'keep going', localId: LOCAL_ID, meta: { permissionMode: 'read-only' } } }),
+      });
+
+      expect(result).toEqual({ type: 'accepted', localId: LOCAL_ID });
+      const enqueue = mocks.enqueuePendingQueueV2MessageViaHttp.mock.calls[0]?.[0];
+      expect((enqueue.body.content.v as { meta: Record<string, unknown> }).meta.permissionMode).toBe('read-only');
+      const cutover = mocks.commitSessionAgentTransitionCutover.mock.calls[0]?.[0];
+      const written = JSON.parse(cutover.currentView.metadataCiphertext) as Record<string, unknown>;
+      expect(written.permissionMode).toBe('yolo');
+    });
+
     // With bytes and version taken from one post-stop observation, the CAS can
     // no longer catch a transition that committed during the stop window — it
     // would adopt that operation's version and overwrite its committed target.
@@ -1151,6 +1539,7 @@ describe('runSessionAgentTransition', () => {
       const enqueue = mocks.enqueuePendingQueueV2MessageViaHttp.mock.calls[0]?.[0];
       expect(enqueue.body.localId).toBe(LOCAL_ID);
       expect(enqueue.body.messageRole).toBe('user');
+      expect(enqueue.body.requestedAction).toEqual({ v: 1, kind: 'send_now' });
       const record = JSON.parse(enqueue.body.content.v ? JSON.stringify(enqueue.body.content.v) : '{}') as {
         content: { text: string };
         meta: Record<string, unknown>;
@@ -1514,6 +1903,7 @@ describe('runSessionAgentTransition', () => {
         agentId: 'claude',
         identity: { v: 1, vendorResumeId: 'claude-native-1' },
         departureSeqInclusive: 100,
+        auth: { profilesByServiceId: {}, materializationIdentity: null },
       });
       // Control: the brief runs to the POST-stop head, so the fixture really
       // does distinguish the two.
@@ -1594,7 +1984,7 @@ describe('runSessionAgentTransition', () => {
       expect(mocks.readAgentNativeResumeRecord).toHaveBeenCalledWith({
         happierSessionId: SESSION_ID,
         agentId: 'codex',
-      });
+      }, { requireConclusiveAbsence: true });
       expect(readSeedSource()).not.toHaveProperty('returningAgentLastSeenSeq');
       // And the boundary records no bound either: this one genuinely had none,
       // so a later rebuild of it IS the full replay.
@@ -1631,6 +2021,76 @@ describe('runSessionAgentTransition', () => {
       // a flat resume key: exactly one Agent's key may be present.
       expect(written.claudeSessionId).toBe('claude-native-9');
       expect(written.codexSessionId).toBeUndefined();
+    });
+
+    it('returns to the same connected login using its recorded materialization and replay boundary', async () => {
+      provideConnectedCredential('claude-subscription', 'work');
+      primeHappyPath(codexSourceMetadata());
+      const materializationIdentity = { v: 1, id: 'csm_recorded' };
+      mocks.readAgentNativeResumeRecord.mockResolvedValue({
+        identity: { v: 1, vendorResumeId: 'claude-native-9' },
+        departureSeqInclusive: 55,
+        auth: { profilesByServiceId: { 'claude-subscription': 'work' }, materializationIdentity },
+      });
+
+      const result = await runSessionAgentTransition({
+        credentials,
+        deps: { connectedServiceAdmission: { api: await ApiClient.create(credentials) } },
+        request: request({
+          expectedCurrentAgentId: 'codex',
+          selection: {
+            v: 1, agentId: 'claude',
+            connectedServices: {
+              v: 1, bindingsByServiceId: {
+                'claude-subscription': { source: 'connected', selection: 'profile', profileId: 'work' },
+              },
+            },
+          },
+        }),
+      });
+
+      expect(result.type).toBe('accepted');
+      expect(readCommittedDivider()?.returningAgentLastSeenSeqInclusive).toBe(55);
+      expect(readCommittedTargetView()).toMatchObject({
+        claudeSessionId: 'claude-native-9',
+        connectedServiceMaterializationIdentityV1: materializationIdentity,
+      });
+    });
+
+    it('starts a fresh conversation with the full replay when the owner chose an explicit account', async () => {
+      provideConnectedCredential('claude-subscription', 'claude1');
+      // The record names a conversation but not the account that produced it, and a connected
+      // account keeps its own provider home. Reusing it under an account the owner picked
+      // deliberately could resume a conversation that account cannot see, or silently start an
+      // empty one while the brief is bounded to the away delta. An unconfirmable record is ignored.
+      primeHappyPath(codexSourceMetadata());
+      mocks.readAgentNativeResumeRecord.mockResolvedValue({
+        identity: { v: 1, vendorResumeId: 'claude-native-9' },
+        departureSeqInclusive: 55,
+      });
+
+      const result = await runSessionAgentTransition({
+        credentials,
+        deps: { connectedServiceAdmission: { api: await ApiClient.create(credentials) } },
+        request: request({
+          expectedCurrentAgentId: 'codex',
+          selection: {
+            v: 1,
+            agentId: 'claude',
+            connectedServices: {
+              v: 1,
+              bindingsByServiceId: {
+                'claude-subscription': { source: 'connected', selection: 'profile', profileId: 'claude1' },
+              },
+            },
+          },
+        }),
+      });
+
+      expect(result).toEqual({ type: 'accepted', localId: LOCAL_ID });
+      expect(readSeedSource()).not.toHaveProperty('returningAgentLastSeenSeq');
+      expect(readCommittedDivider()).not.toHaveProperty('returningAgentLastSeenSeqInclusive');
+      expect(readCommittedTargetView().claudeSessionId).toBeUndefined();
     });
 
     it('refuses a recorded id the shared eligibility owner will not resume', async () => {

@@ -1,4 +1,6 @@
 import { AppState, Platform } from 'react-native';
+import { readHostWindowFocus } from './readHostWindowFocus';
+import { isWebMobileHost } from '@/utils/platform/webMobileHeuristics';
 import { isTauriDesktop } from '@/utils/platform/tauri';
 
 export function isRuntimeActive(): boolean {
@@ -49,7 +51,7 @@ function readDocument(): (Document & {
 /**
  * Notifies when the runtime's active/inactive state may have changed: the app
  * moved between foreground and background, or (on web) the document was hidden
- * or shown.
+ * or shown. Focus publishers can opt into host window focus/blur signals.
  *
  * This is the single owner of "what counts as a lifecycle transition" that
  * `isRuntimeActive` reads. Every gated worker subscribes here instead of
@@ -59,7 +61,10 @@ function readDocument(): (Document & {
  * leave the state unchanged; a caller that needs edge semantics compares
  * `isRuntimeActive()` itself.
  */
-export function subscribeToRuntimeActiveChange(listener: () => void): () => void {
+export function subscribeToRuntimeActiveChange(
+    listener: () => void,
+    options?: Readonly<{ includeWindowFocus?: boolean }>,
+): () => void {
     const detach: Array<() => void> = [];
 
     const doc = readDocument();
@@ -67,6 +72,16 @@ export function subscribeToRuntimeActiveChange(listener: () => void): () => void
         doc.addEventListener('visibilitychange', listener);
         detach.push(() => {
             doc.removeEventListener?.('visibilitychange', listener);
+        });
+    }
+
+    const hostWindow = (globalThis as unknown as { window?: Window }).window;
+    if (options?.includeWindowFocus === true && typeof hostWindow?.addEventListener === 'function') {
+        hostWindow.addEventListener('focus', listener);
+        hostWindow.addEventListener('blur', listener);
+        detach.push(() => {
+            hostWindow.removeEventListener('focus', listener);
+            hostWindow.removeEventListener('blur', listener);
         });
     }
 
@@ -84,6 +99,53 @@ export function subscribeToRuntimeActiveChange(listener: () => void): () => void
             stop();
         }
     };
+}
+
+/** Only an explicitly focused, visible computer window can mute another device's push. */
+export function readComputerUiFocusState(): Readonly<{ computer: boolean; focused: boolean }> {
+    const computer = Platform.OS === 'web' && (isTauriDesktop() || !isWebMobileHost());
+    return {
+        computer,
+        focused: computer && readDocument()?.visibilityState === 'visible' && readHostWindowFocus() === true,
+    };
+}
+
+/**
+ * Whether the host surface is on screen and actually being painted.
+ *
+ * Deliberately a different question from `isRuntimeActive()`. That one answers *may background
+ * WORK continue*, and returns `true` unconditionally on Tauri desktop so sync keeps running in a
+ * hidden window. Motion has the opposite need: an animation in a window nobody can see is pure
+ * cost, and `apps/ui/AGENTS.md` requires every animation loop to declare a stop condition. Same
+ * lifecycle signals and the same subscription (`subscribeToRuntimeActiveChange`) — one extra
+ * question, rather than a second set of listeners hung off `visibilitychange`.
+ *
+ * The document is authoritative wherever there is one, because it is the thing that does or does
+ * not paint. Native has no document, so the app-state answer above is the signal there.
+ */
+export function isHostVisible(): boolean {
+    try {
+        const doc = readDocument();
+        if (doc && typeof doc.visibilityState === 'string') {
+            return doc.visibilityState !== 'hidden';
+        }
+    } catch {
+        // ignore
+    }
+    return isRuntimeActive();
+}
+
+/**
+ * Whether someone is looking at this host window right now: it is visible and holds focus.
+ *
+ * Document hosts (browser tabs and the desktop app) answer from their document. When focus cannot
+ * be established the window counts as viewed, so callers keep their quiet default.
+ */
+export function isHostActivelyViewed(): boolean {
+    if (readDocument()?.visibilityState === 'hidden') {
+        return false;
+    }
+    return readHostWindowFocus() ?? true;
 }
 
 /**

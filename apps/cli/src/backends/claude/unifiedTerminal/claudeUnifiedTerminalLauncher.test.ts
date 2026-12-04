@@ -1,22 +1,28 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { TerminalHostHandle } from '@/integrations/terminalHost/_types';
+import type { TerminalHostAdapter, TerminalHostHandle } from '@/integrations/terminalHost/_types';
 import { TerminalHostStartupError } from '@/integrations/terminalHost/errors';
 import { ZellijActionTimeoutError } from '@/integrations/zellij/actions';
 import type { TerminalAttachmentInfo } from '@/terminal/attachment/terminalAttachmentInfo';
 import type { AccountSettings } from '@happier-dev/protocol';
 import { HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY } from '@/daemon/connectedServices/connectedServiceChildEnvironment';
+import { MessageQueue2 } from '@/agent/runtime/modeMessageQueue';
+import type { SessionClientPort } from '@/api/session/sessionClientPort';
+import type { SessionProviderInputOutcomeObserver } from '@/api/session/sessionClient';
 
-import type { Session } from '../session';
+import { Session } from '../session';
 import type { EnhancedMode } from '../loop';
 
 const mocks = vi.hoisted(() => ({
   runClaudeUnifiedTerminalSession: vi.fn(),
   runTmuxAttach: vi.fn(async () => 0),
   runZellijAttach: vi.fn(async () => 0),
+  runHerdrAttach: vi.fn(async () => 0),
   dispatchActivityNotificationAsync: vi.fn(async () => undefined),
   reportConnectedServiceRuntimeAuthFailureToDaemon: vi.fn(async () => ({
     handled: false,
@@ -48,6 +54,10 @@ vi.mock('@/terminal/attachment/zellijAttach', () => ({
   runZellijAttach: mocks.runZellijAttach,
 }));
 
+vi.mock('@/terminal/attachment/herdrAttach', () => ({
+  runHerdrAttach: mocks.runHerdrAttach,
+}));
+
 vi.mock('@/activity/notifications/dispatchActivityNotification', () => ({
   dispatchActivityNotificationAsync: mocks.dispatchActivityNotificationAsync,
 }));
@@ -57,9 +67,11 @@ vi.mock('@/daemon/connectedServices/runtimeAuth/reportConnectedServiceRuntimeAut
 }));
 
 import { claudeUnifiedTerminalLauncher } from './claudeUnifiedTerminalLauncher';
-import { ClaudeUnifiedTerminalManagedSettingsOptionError } from './buildClaudeUnifiedTerminalSpawn';
+import { buildClaudeUnifiedTerminalSpawn, ClaudeUnifiedTerminalManagedSettingsOptionError } from './buildClaudeUnifiedTerminalSpawn';
+import { getProjectPath } from '../utils/path';
 import { ClaudeUnifiedTerminalReadinessTimeoutError } from './createClaudeUnifiedTerminalReadinessBridge';
 import { createFakeControlPort } from './tuiControls/fakeControlPort';
+import { resolveClaudeUnifiedVisibleDialog } from './tuiControls/dialogRegistry';
 import { parseClaudeScreenState } from './tuiControls/screenState';
 import { PendingQueueMaterializationAuthError } from '@/agent/runtime/sessionInput/SessionProviderInputConsumer';
 
@@ -94,6 +106,13 @@ const EFFORT_CHANGE_DIALOG_HIGH = [
   '',
   '❯ 1. Yes, switch to high',
   '  2. No, go back',
+].join('\n');
+
+const TRUST_FOLDER_DIALOG = [
+  'Do you trust the files in this folder?',
+  '',
+  '  1. Yes, proceed',
+  '❯ 2. No, exit',
 ].join('\n');
 
 const USAGE_LIMIT_DIALOG = readFileSync(
@@ -137,15 +156,22 @@ function abortLauncherOnEmptyQueueWait(session: Session, waitNumber = 1): AbortS
   return controller.signal;
 }
 
+const createdSessions: Session[] = [];
+
 function createSession(overrides: Readonly<{
+  path?: string;
+  sessionId?: string | null;
+  messageQueue?: MessageQueue2<EnhancedMode>;
   terminalRuntime?: Session['terminalRuntime'];
   metadata?: unknown;
+  startedBy?: Session['startedBy'];
 }> = {}): Session {
   let metadata: unknown = overrides.metadata ?? {};
-  return {
-    path: '/workspace/project',
+  const fixture = {
+    path: overrides.path ?? '/workspace/project',
     client: {
       sessionId: 'happy-session-id',
+      keepAlive: vi.fn(),
       sendSessionEvent: vi.fn(),
       sendClaudeSessionMessage: vi.fn(),
       sendClaudeSessionMessageCommittedExact: vi.fn(async () => {}),
@@ -192,16 +218,16 @@ function createSession(overrides: Readonly<{
     },
     pushSender: null,
     accountSettings: null,
-    sessionId: 'claude-session-id',
     lastPermissionMode: 'default',
     lastPermissionModeUpdatedAt: 0,
     adoptLastPermissionModeFromMetadata: vi.fn(() => true),
     transcriptPath: null,
     claudeArgs: [],
+    startedBy: overrides.startedBy ?? 'terminal',
     terminalRuntime: overrides.terminalRuntime ?? null,
     hookSettingsPath: undefined,
     hookPluginDir: null,
-    queue: {
+    queue: overrides.messageQueue ?? {
       size: vi.fn(() => 0),
       waitForMessagesSignal: vi.fn(waitUntilAborted),
       waitForMessagesAndGetAsString: vi.fn(),
@@ -215,13 +241,27 @@ function createSession(overrides: Readonly<{
     registerProviderInputConsumer: vi.fn(),
     registerConnectedServiceExactApplicationHandler: vi.fn(() => vi.fn()),
     isWorkflowOwnedTaskReference: vi.fn(() => false),
-    onSessionFound: vi.fn(),
     publishUnifiedTerminalHostMetadata: vi.fn(async () => {}),
     onThinkingChange: vi.fn(),
     setThinkingWithoutTaskLifecycle: vi.fn(),
     noteUserAbortRequested: vi.fn(),
     abortCurrentTaskTurn: vi.fn(),
-  } as unknown as Session;
+  };
+  const session = new Session({
+    client: fixture.client as unknown as SessionClientPort,
+    path: fixture.path,
+    logPath: '/tmp/claude-unified-launcher.log',
+    sessionId: overrides.sessionId === undefined ? 'claude-session-id' : overrides.sessionId,
+    messageQueue: overrides.messageQueue ?? new MessageQueue2<EnhancedMode>(() => 'mode'),
+    onModeChange: () => {},
+    hookSettingsPath: '/tmp/hooks.json',
+    startedBy: overrides.startedBy,
+    terminalRuntime: overrides.terminalRuntime,
+  });
+  // Keep the existing transport/runtime fixture while identity adoption and resumability stay real.
+  Object.assign(session, fixture);
+  createdSessions.push(session);
+  return session;
 }
 
 function readFirstInvocationOrder(
@@ -245,9 +285,95 @@ function getFailTurnSpy(session: Session) {
 
 describe('claudeUnifiedTerminalLauncher', () => {
   afterEach(() => {
+    for (const session of createdSessions.splice(0)) session.cleanup();
     restoreProcessTty();
     mocks.runClaudeUnifiedTerminalSession.mockReset();
     vi.clearAllMocks();
+  });
+
+  it('discovers and accepts a fresh hookless transcript after an unmaterialized session observation', async () => {
+    setProcessTty(false);
+    const dir = await mkdtemp(join(tmpdir(), 'happier-unified-provisional-discovery-'));
+    const workspaceDir = join(dir, 'workspace');
+    const configDir = join(dir, 'claude-config');
+    const projectDir = getProjectPath(workspaceDir, configDir);
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+    const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    const queue = new MessageQueue2<EnhancedMode>(() => 'mode');
+    const session = createSession({ path: workspaceDir, sessionId: null, messageQueue: queue });
+    const freshSessionId = '22222222-2222-4222-8222-222222222222';
+    const transcriptPath = join(projectDir, `${freshSessionId}.jsonl`);
+    const abortController = new AbortController();
+    const accepted: string[] = [];
+    const injected: string[] = [];
+    const observeProviderInputOutcome: SessionProviderInputOutcomeObserver = outcome => {
+      if (outcome.kind === 'accepted') {
+        accepted.push(outcome.localId);
+        abortController.abort();
+      }
+    };
+    Object.assign(session.client, { bindProviderInputOutcomeProducer: () => observeProviderInputOutcome });
+    session.onSessionFound('11111111-1111-4111-8111-111111111111', {
+      hook_event_name: 'SessionStart', source: 'startup',
+      transcript_path: join(projectDir, '11111111-1111-4111-8111-111111111111.jsonl'),
+    });
+    await session.drainCriticalMetadataWrites({ timeoutMs: 500 });
+    queue.push('Continue in the fresh native conversation', {
+      permissionMode: 'default', claudeUnifiedTerminalEnabled: true, claudeUnifiedTerminalHost: 'tmux',
+    }, { userMessageLocalId: 'fresh-native-input' });
+    const handle: TerminalHostHandle = {
+      kind: 'tmux', sessionName: 'fresh-native-test', paneId: '%1',
+      attachMetadata: { attachStrategy: 'terminal_host', topology: 'shared', locality: 'same_machine', liveProbe: 'required' },
+    };
+    const adapter: TerminalHostAdapter = {
+      kind: 'tmux',
+      createOrAttachHost: async () => handle,
+      evaluateLiveness: async () => ({ paneAlive: true, observedAt: Date.now() }),
+      captureInputState: async () => ({ stable: true, currentInput: IDLE_COMPOSER, observedAt: Date.now() }),
+      injectUserPrompt: async (_handle, input) => {
+        await writeFile(transcriptPath, `${JSON.stringify({
+          type: 'user', uuid: 'fresh-native-echo', sessionId: freshSessionId,
+          timestamp: new Date().toISOString(), message: { role: 'user', content: input.text },
+        })}\n`);
+        injected.push(input.text);
+        return { status: 'injected', at: Date.now(), bytesWritten: input.text.length };
+      },
+      interruptTurn: async () => {},
+      dispose: async () => {},
+    };
+    const actualRuntime = await vi.importActual<typeof import('./runClaudeUnifiedTerminalSession')>('./runClaudeUnifiedTerminalSession');
+    mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (options: Parameters<typeof actualRuntime.runClaudeUnifiedTerminalSession>[0]) => (
+      actualRuntime.runClaudeUnifiedTerminalSession({
+        ...options,
+        resolveHostAdapter: async () => ({ status: 'resolved', adapter, reason: 'test' }),
+        readTerminalHostAttachmentInfo: async () => null,
+        persistTerminalHostAttachmentInfo: async () => {},
+        // Only native executable discovery is replaced; spawn planning and every runtime owner stay real.
+        buildSpawn: input => buildClaudeUnifiedTerminalSpawn({ ...input, deps: {
+          resolveClaudeCliPath: () => '/fixture/claude',
+          ensureClaudeJsRuntimeExecutable: async () => process.execPath,
+        } }),
+        processSignals: null,
+        dialogTurnEndScreenProbeDelaysMs: [],
+        lifecycleCompletionQuiescenceMs: 0,
+      })
+    ));
+    const launch = claudeUnifiedTerminalLauncher(session, { signal: abortController.signal });
+    try {
+      await vi.waitFor(() => expect(injected).toEqual(['Continue in the fresh native conversation']), { timeout: 5_000 });
+      await vi.waitFor(() => expect(accepted).toEqual(['fresh-native-input']), { timeout: 5_000 });
+      expect(session.sessionId).toBe(freshSessionId);
+      expect(session.transcriptPath).toBe(transcriptPath);
+      await expect(launch).resolves.toEqual({ type: 'exit', code: 0 });
+    } finally {
+      abortController.abort();
+      await launch.catch(() => undefined);
+      if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('wires one generalized dialog-choice broker into the unified runtime', async () => {
@@ -375,11 +501,11 @@ describe('claudeUnifiedTerminalLauncher', () => {
       },
     };
     mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (opts: {
-      onTerminalHostReady?: (params: { handle: TerminalHostHandle; terminal: NonNullable<TerminalAttachmentInfo['terminal']> }) => void;
+      onTerminalHostReady?: (params: { handle: TerminalHostHandle; lifecycle: 'owned'; terminal: NonNullable<TerminalAttachmentInfo['terminal']> }) => void;
       publishTerminalHostMetadata?: (terminal: NonNullable<TerminalAttachmentInfo['terminal']>) => void | Promise<void>;
     }) => {
       await opts.publishTerminalHostMetadata?.(terminal);
-      opts.onTerminalHostReady?.({ handle, terminal });
+      opts.onTerminalHostReady?.({ handle, lifecycle: 'owned', terminal });
     });
 
     const session = createSession();
@@ -415,9 +541,9 @@ describe('claudeUnifiedTerminalLauncher', () => {
       },
     };
     mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (opts: {
-      onTerminalHostReady?: (params: { handle: TerminalHostHandle; terminal: NonNullable<TerminalAttachmentInfo['terminal']> }) => void;
+      onTerminalHostReady?: (params: { handle: TerminalHostHandle; lifecycle: 'owned'; terminal: NonNullable<TerminalAttachmentInfo['terminal']> }) => void;
     }) => {
-      opts.onTerminalHostReady?.({ handle, terminal });
+      opts.onTerminalHostReady?.({ handle, lifecycle: 'owned', terminal });
     });
 
     await claudeUnifiedTerminalLauncher(createSession(), {
@@ -431,6 +557,37 @@ describe('claudeUnifiedTerminalLauncher', () => {
       sessionId: 'happy-session-id',
       terminal,
     });
+  });
+
+  it('foreground-attaches tty-started Herdr unified sessions after the host is ready', async () => {
+    setProcessTty(true);
+    const terminal = {
+      mode: 'herdr',
+      herdr: { sessionName: 'default', socketPath: '/tmp/herdr.sock', terminalId: 'terminal_8' },
+    } as NonNullable<TerminalAttachmentInfo['terminal']>;
+    const handle: TerminalHostHandle = {
+      kind: 'herdr',
+      sessionName: 'default',
+      socketPath: '/tmp/herdr.sock',
+      terminalId: 'terminal_8',
+      attachMetadata: {
+        attachStrategy: 'terminal_host',
+        topology: 'shared',
+        locality: 'same_machine',
+        liveProbe: 'required',
+      },
+    };
+    mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (opts: {
+      onTerminalHostReady?: (params: { handle: TerminalHostHandle; lifecycle: 'owned'; terminal: NonNullable<TerminalAttachmentInfo['terminal']> }) => void;
+    }) => {
+      opts.onTerminalHostReady?.({ handle, lifecycle: 'owned', terminal });
+    });
+
+    await claudeUnifiedTerminalLauncher(createSession(), {
+      initialMode: { permissionMode: 'default', claudeUnifiedTerminalHost: 'herdr' },
+    });
+
+    expect(mocks.runHerdrAttach).toHaveBeenCalledWith({ terminal });
   });
 
   it('uses the active tmux runtime as the unified terminal host for tmux-launched sessions', async () => {
@@ -459,6 +616,142 @@ describe('claudeUnifiedTerminalLauncher', () => {
           claudeUnifiedTerminalEnabled: true,
           claudeUnifiedTerminalHost: 'tmux',
         }),
+      }),
+    );
+  });
+
+  it('uses a daemon-requested Herdr provider host even though the controller itself is headless', async () => {
+    setProcessTty(false);
+    const session = createSession({
+      terminalRuntime: { mode: 'plain', requested: 'herdr' },
+    });
+    mocks.runClaudeUnifiedTerminalSession.mockResolvedValueOnce(undefined);
+
+    await claudeUnifiedTerminalLauncher(session, {
+      initialMode: {
+        permissionMode: 'default',
+        claudeUnifiedTerminalEnabled: true,
+        claudeUnifiedTerminalHost: 'zellij',
+      },
+    });
+
+    expect(mocks.runClaudeUnifiedTerminalSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        initialMode: expect.objectContaining({ claudeUnifiedTerminalHost: 'herdr' }),
+      }),
+    );
+  });
+
+  it('borrows the current Herdr terminal for a terminal-started unified Claude process', async () => {
+    setProcessTty(true);
+    const session = createSession({
+      startedBy: 'terminal',
+      terminalRuntime: {
+        mode: 'herdr',
+        requested: 'herdr',
+        herdrSessionName: 'work',
+        herdrSocketPath: '/tmp/herdr-work.sock',
+        herdrTerminalId: 'terminal_wrapper',
+        herdrPaneId: 'workspace_1:pane_8',
+      },
+    });
+    mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (opts: {
+      onTerminalHostReady?: (params: {
+        handle: TerminalHostHandle;
+        lifecycle: 'borrowed';
+        terminal: NonNullable<TerminalAttachmentInfo['terminal']>;
+        stopTerminalHostForExplicitStop: () => Promise<void>;
+      }) => void | Promise<void>;
+    }) => {
+      await opts.onTerminalHostReady?.({
+        handle: {
+          kind: 'herdr',
+          sessionName: 'work',
+          socketPath: '/tmp/herdr-work.sock',
+          terminalId: 'terminal_wrapper',
+          paneId: 'workspace_1:pane_8',
+          attachMetadata: {
+            attachStrategy: 'terminal_host',
+            topology: 'shared',
+            locality: 'same_machine',
+            maxClients: 1,
+            requiresLocalAttachmentInfo: true,
+            liveProbe: 'required',
+          },
+        },
+        lifecycle: 'borrowed',
+        terminal: {
+          mode: 'herdr',
+          herdr: {
+            sessionName: 'work',
+            socketPath: '/tmp/herdr-work.sock',
+            terminalId: 'terminal_wrapper',
+            paneId: 'workspace_1:pane_8',
+          },
+        },
+        stopTerminalHostForExplicitStop: async () => undefined,
+      });
+    });
+
+    await claudeUnifiedTerminalLauncher(session, {
+      initialMode: {
+        permissionMode: 'default',
+        claudeUnifiedTerminalEnabled: true,
+        claudeUnifiedTerminalHost: 'herdr',
+      },
+    });
+
+    expect(mocks.runClaudeUnifiedTerminalSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currentTerminalHost: {
+          lifecycle: 'borrowed',
+          handle: {
+            kind: 'herdr',
+            sessionName: 'work',
+            socketPath: '/tmp/herdr-work.sock',
+            terminalId: 'terminal_wrapper',
+            paneId: 'workspace_1:pane_8',
+            attachMetadata: expect.objectContaining({ attachStrategy: 'terminal_host' }),
+          },
+        },
+      }),
+    );
+    expect(mocks.runHerdrAttach).not.toHaveBeenCalled();
+  });
+
+  it('runs unified Claude as a child in the daemon-owned Herdr pane', async () => {
+    setProcessTty(false);
+    const session = createSession({
+      startedBy: 'daemon',
+      terminalRuntime: {
+        mode: 'herdr',
+        requested: 'herdr',
+        herdrSessionName: 'project terminals',
+        herdrSocketPath: '/tmp/project-terminals.sock',
+        herdrTerminalId: 'terminal_daemon',
+        herdrPaneId: 'workspace_1:pane_9',
+      },
+    });
+    mocks.runClaudeUnifiedTerminalSession.mockResolvedValueOnce(undefined);
+
+    await claudeUnifiedTerminalLauncher(session, {
+      initialMode: {
+        permissionMode: 'default',
+        claudeUnifiedTerminalEnabled: true,
+        claudeUnifiedTerminalHost: 'herdr',
+      },
+    });
+
+    expect(mocks.runClaudeUnifiedTerminalSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currentTerminalHost: {
+          lifecycle: 'owned',
+          handle: expect.objectContaining({
+            kind: 'herdr',
+            sessionName: 'project terminals',
+            terminalId: 'terminal_daemon',
+          }),
+        },
       }),
     );
   });
@@ -1472,6 +1765,72 @@ describe('claudeUnifiedTerminalLauncher', () => {
     });
   });
 
+  it('releases a provisional continuation barrier and blocks its pending row when startup waits for trust', async () => {
+    setProcessTty(false);
+    const session = createSession();
+    session.claudeArgs = ['--continue'];
+    const mode = {
+      permissionMode: 'default',
+      claudeUnifiedTerminalEnabled: true,
+      claudeUnifiedTerminalHost: 'tmux',
+    } as const;
+    vi.mocked(session.queue.size).mockReturnValueOnce(1).mockReturnValue(0);
+    vi.mocked(session.queue.waitForMessagesAndGetAsString).mockResolvedValueOnce({
+      message: 'queued behind startup trust',
+      mode,
+      isolate: false,
+      hash: 'unified-mode',
+      maxUserMessageSeq: 373,
+      userMessageLocalIds: ['issue-373-row'],
+    });
+    vi.mocked(session.client.blockPendingMessageDelivery!).mockResolvedValueOnce(true);
+    mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (opts: {
+      nextMessage: () => Promise<unknown>;
+      onProviderLaunchStarting?: () => void | Promise<void>;
+      dialogChoiceBroker: {
+        noteTerminalAnswerFailed: (dialog: NonNullable<ReturnType<typeof resolveClaudeUnifiedVisibleDialog>>) => void;
+      };
+      createStartupDialogResolver?: (input: {
+        controlPort: ReturnType<typeof createFakeControlPort>;
+        startupMode: EnhancedMode;
+      }) => ((input: {
+        screenState: ReturnType<typeof parseClaudeScreenState>;
+        observedAtMs: number;
+        abortSignal: AbortSignal;
+      }) => Promise<{ status: string }>);
+    }) => {
+      await opts.nextMessage();
+      await opts.onProviderLaunchStarting?.();
+      const screenState = parseClaudeScreenState(TRUST_FOLDER_DIALOG);
+      const dialog = resolveClaudeUnifiedVisibleDialog(screenState);
+      expect(dialog?.dialogId).toBe('trust_folder');
+      if (!dialog) throw new Error('expected trust-folder dialog fixture to be recognized');
+      opts.dialogChoiceBroker.noteTerminalAnswerFailed(dialog);
+      const resolver = opts.createStartupDialogResolver?.({
+        controlPort: createFakeControlPort({ captures: [TRUST_FOLDER_DIALOG] }),
+        startupMode: mode,
+      });
+      await expect(resolver?.({
+        screenState,
+        observedAtMs: 1,
+        abortSignal: new AbortController().signal,
+      })).resolves.toEqual({ status: 'waiting_for_user' });
+    });
+
+    await claudeUnifiedTerminalLauncher(session, {
+      initialMode: {
+        permissionMode: 'default',
+        claudeUnifiedTerminalHost: 'tmux',
+      },
+    });
+
+    expect(session.client.sessionTurnLifecycle?.cancelTurn).toHaveBeenCalledWith({ provider: 'claude' });
+    expect(session.client.blockPendingMessageDelivery).toHaveBeenCalledWith({
+      localIds: ['issue-373-row'],
+      reason: 'runtime_config_blocked',
+    });
+  });
+
   it('does not start a second canonical turn for in-flight steering injections', async () => {
     setProcessTty(false);
     const session = createSession();
@@ -2044,6 +2403,7 @@ describe('claudeUnifiedTerminalLauncher', () => {
     await vi.waitFor(() => {
       expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith({
         provider: 'claude',
+        allocateWhenIdle: true,
         issue: expect.objectContaining({
           code: 'usage_limit',
           source: 'usage_limit',
@@ -2089,6 +2449,7 @@ describe('claudeUnifiedTerminalLauncher', () => {
     await vi.waitFor(() => {
       expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith({
         provider: 'claude',
+        allocateWhenIdle: true,
         issue: expect.objectContaining({
           code: 'provider_status_error',
           source: 'provider_status_error',
@@ -2145,14 +2506,15 @@ describe('claudeUnifiedTerminalLauncher', () => {
     }
 
     await vi.waitFor(() => {
-      expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith({
+      expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith(expect.objectContaining({
         provider: 'claude',
+        allocateWhenIdle: true,
         issue: expect.objectContaining({
           code: 'auth_error',
           source: 'auth_error',
           provider: 'claude',
         }),
-      });
+      }));
     });
   });
 
@@ -2223,14 +2585,15 @@ describe('claudeUnifiedTerminalLauncher', () => {
     }
 
     expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledTimes(1);
-    expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith({
+    expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith(expect.objectContaining({
       provider: 'claude',
+      allocateWhenIdle: true,
       issue: expect.objectContaining({
         code: 'auth_error',
         source: 'auth_error',
         provider: 'claude',
       }),
-    });
+    }));
     expect(session.client.sessionTurnLifecycle?.failTurn).not.toHaveBeenCalledWith({
       provider: 'claude',
       issue: expect.objectContaining({
@@ -3078,7 +3441,7 @@ describe('claudeUnifiedTerminalLauncher', () => {
           maxUserMessageSeq?: number | null;
           userMessageLocalIds?: readonly string[] | null;
         }) => void;
-        onTerminalHostReady?: (input: { handle: TerminalHostHandle; terminal: TerminalAttachmentInfo['terminal'] }) => Promise<void>;
+        onTerminalHostReady?: (input: { handle: TerminalHostHandle; lifecycle: 'owned'; terminal: TerminalAttachmentInfo['terminal'] }) => Promise<void>;
       }) => {
         const batch = await runOpts.nextMessage();
         expect(batch).toEqual(expect.objectContaining({
@@ -3092,6 +3455,7 @@ describe('claudeUnifiedTerminalLauncher', () => {
           userMessageLocalIds: ['pending-readiness-timeout'],
         });
         await runOpts.onTerminalHostReady?.({
+          lifecycle: 'owned',
           handle: {
             kind: 'zellij',
             sessionName: 'happier-claude-session-test',
@@ -3523,6 +3887,7 @@ describe('claudeUnifiedTerminalLauncher', () => {
     await vi.waitFor(() => {
       expect(session.client.sessionTurnLifecycle?.failTurn).toHaveBeenCalledWith({
         provider: 'claude',
+        allocateWhenIdle: true,
         issue: expect.objectContaining({
           code: 'usage_limit',
           source: 'usage_limit',
@@ -4587,22 +4952,24 @@ describe('claudeUnifiedTerminalLauncher', () => {
       mocks.runClaudeUnifiedTerminalSession.mockImplementationOnce(async (opts: {
         onTerminalHostReady?: (params: Readonly<{
           handle: TerminalHostHandle;
+          lifecycle: 'owned';
           terminal: NonNullable<TerminalAttachmentInfo['terminal']>;
-          destroyOwnedHostForExplicitStop: () => Promise<void>;
+          stopTerminalHostForExplicitStop: () => Promise<void>;
         }>) => void | Promise<void>;
       }) => {
         await opts.onTerminalHostReady?.({
           handle,
+          lifecycle: 'owned',
           terminal,
-          destroyOwnedHostForExplicitStop: async () => { lifecycle.push('destroy-host'); },
+          stopTerminalHostForExplicitStop: async () => { lifecycle.push('destroy-host'); },
         });
         if (explicitStop) await forwardedDestroyOwnedHost?.();
       });
 
       await claudeUnifiedTerminalLauncher(createSession(), {
         initialMode: { permissionMode: 'default', claudeUnifiedTerminalHost: 'tmux' },
-        onTerminalHostReady: ({ destroyOwnedHostForExplicitStop }) => {
-          forwardedDestroyOwnedHost = destroyOwnedHostForExplicitStop;
+        onTerminalHostReady: ({ stopTerminalHostForExplicitStop }) => {
+          forwardedDestroyOwnedHost = stopTerminalHostForExplicitStop;
         },
       });
       return lifecycle;

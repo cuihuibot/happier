@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { z } from 'zod';
 import { logger } from '@/ui/logger'
+import { enrichSessionMetadataWithRepository } from '@/agent/runtime/enrichSessionMetadataWithRepository';
 import type {
   AgentState,
   CreateSessionResponse,
@@ -17,9 +18,12 @@ import { ApiMachineClient } from './apiMachine';
 import { decodeBase64, encodeBase64, encrypt, decrypt } from './encryption';
 import { PushNotificationClient } from './pushNotifications';
 import { configuration } from '@/configuration';
+import { assertSessionEncryptionModeAllowedByEffectiveClientRequirement } from '@/settings/accountSettings/resolveEffectiveClientEncryptionRequirement';
 import { Credentials } from '@/persistence';
 
-import { resolveMachineEncryptionContext, resolveSessionEncryptionContext } from './client/encryptionKey';
+import { resolveSessionEncryptionContext } from './client/encryptionKey';
+import { resolveMachineRegistrationContent, resolvePublishedMachineContent } from './machine/resolveMachineRegistrationContent';
+import { decodeMachineStoredContent, encodeMachineStoredContent } from './machine/machineStoredContent';
 import { openSessionDataEncryptionKey } from './client/openSessionDataEncryptionKey';
 import { serializeAxiosErrorForLog } from './client/serializeAxiosErrorForLog';
 import { logServerEndpointFailure } from './client/serverEndpointFailureLog';
@@ -35,6 +39,7 @@ import {
   type ConnectedServiceCredentialSealedResponse,
 } from './connectedServices/connectedServiceCredentialApi';
 import { resolveConnectedServicesServerApiTimeoutMs } from './connectedServices/serverApiTimeout';
+import { fetchServerFeaturesSnapshot } from '@/features/serverFeaturesClient';
 import {
   ConnectedServiceQuotaApiError,
   createConnectedServiceQuotaApiError,
@@ -46,9 +51,14 @@ import {
   shouldTreatGetOrCreateSessionErrorAsOffline,
 } from './client/offlineErrors';
 import {
+  normalizeSessionMetadataForRead,
+  projectSessionMetadataForWire,
+  withConnectedServiceReaderSupport,
   buildProviderAccountUsageRecordId,
   CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER,
+  CONNECTED_SERVICE_AUTH_GROUP_SWITCH_REASON_HEADER,
   CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER_VALUE,
+  appendConnectedServiceAuthGroupReaderCapabilities,
   ConnectedServiceAuthGroupErrorResponseV1Schema,
   ConnectedServiceAuthGroupResponseV1Schema,
   ConnectedServiceCredentialHealthV1Schema,
@@ -64,12 +74,14 @@ import {
   SealedConnectedServiceQuotaSnapshotV1Schema,
   SealedProviderAccountUsageSnapshotV1Schema,
   StoredJsonContentEnvelopeSchema,
-  splitProviderAccountUsageSubscription,
+  splitProviderAccountUsageSupplementalFacets,
+  readServerEnabledBit,
   PROVIDER_ACCOUNT_SUBSCRIPTION_ACCEPT,
 } from '@happier-dev/protocol';
 import type {
   ConnectedServiceCredentialRecordV1,
   ConnectedServiceAuthGroupV1,
+  ConnectedServiceAuthGroupMemberStateV1,
   ConnectedServiceAuthGroupRuntimeStatePatchRequestV1,
   ConnectedServiceCredentialHealthV1,
   ConnectedServiceCredentialHealthStatusV1,
@@ -89,6 +101,7 @@ import { createScmConnectedAccountCredentialResolver } from './connectedServices
 import { resolveMachineRegistrationIdentity } from '@/daemon/machineIdentity/resolveMachineRegistrationIdentity';
 import { consumeMachineReplacementCandidateAfterRegistration } from '@/daemon/machineIdentity/machineReplacementCandidates';
 import { readSessionRuntimeActivityProjectionBoundary } from './session/runtimeActivityProjection';
+import { lazySchema } from '@happier-dev/protocol';
 
 export {
   ConnectedServiceAuthGroupGenerationConflictError,
@@ -98,24 +111,24 @@ export {
 
 const CONNECTED_SERVICE_PROFILE_LIST_CACHE_TTL_MS = 10_000;
 const ACCOUNT_ENCRYPTION_MODE_CACHE_TTL_MS = 10_000;
-const ProviderAccountUsageResponseSourcesSchema = z.array(ConnectedServiceUsageSourceV1Schema).optional();
-const ExactProviderAccountUsageSourceResolutionSchema = z.object({
+const ProviderAccountUsageResponseSourcesSchema = lazySchema(() => z.array(ConnectedServiceUsageSourceV1Schema).optional());
+const ExactProviderAccountUsageSourceResolutionSchema = lazySchema(() => z.object({
   source: ConnectedServiceUsageSourceV1Schema,
   recordId: ProviderAccountUsageRecordIdSchema,
   providerAccountId: z.string().trim().min(1).max(512),
   fetchedAt: z.number().int().nonnegative().nullable(),
   staleAfterMs: z.number().int().nonnegative().nullable(),
-}).strict();
-const ExactProviderAccountUsageSourceNotFoundSchema = z.object({
+}).strict());
+const ExactProviderAccountUsageSourceNotFoundSchema = lazySchema(() => z.object({
   error: z.literal('provider_account_usage_source_not_found'),
-}).strict();
-const ProviderAccountUsageWriteSourceOutcomeSchema = z.union([
+}).strict());
+const ProviderAccountUsageWriteSourceOutcomeSchema = lazySchema(() => z.union([
   z.object({ status: z.literal('linked') }).strict(),
   z.object({
     status: z.literal('skipped'),
     reason: z.literal('binding_unavailable'),
   }).strict(),
-]).optional();
+]).optional());
 
 function parseProviderAccountUsageResponseSources(raw: Readonly<Record<string, unknown>>): ConnectedServiceUsageSourceV1[] | undefined {
   const parsed = ProviderAccountUsageResponseSourcesSchema.safeParse(raw.sources);
@@ -403,16 +416,21 @@ export class ApiClient {
     metadata: Metadata,
     state: AgentState | null
   }): Promise<Session | null> {
-    const { encryptionKey, encryptionVariant, dataEncryptionKey } = resolveSessionEncryptionContext(this.credential);
-    const sessionsUrl = `${resolveServerHttpBaseUrl()}/v1/sessions`;
+    await enrichSessionMetadataWithRepository(opts.metadata);
+    const sessionsUrl = withConnectedServiceReaderSupport(`${resolveServerHttpBaseUrl()}/v1/sessions`);
 
     const serverBaseUrl = resolveServerHttpBaseUrl();
     const { desiredSessionEncryptionMode, serverSupportsFeatureSnapshot } = await resolveSessionCreateEncryptionMode({
       token: this.credential.token,
       serverBaseUrl,
-      featuresTimeoutMs: 800,
-      accountTimeoutMs: 10_000,
+      featuresTimeoutMs: configuration.sessionControlHttpTimeoutMs,
+      accountTimeoutMs: configuration.sessionControlHttpTimeoutMs,
     });
+    const encryptionContext = desiredSessionEncryptionMode === 'e2ee' ? resolveSessionEncryptionContext(this.credential) : null;
+    const encryptSessionPayload = (value: unknown): string => {
+      if (!encryptionContext) throw new Error('Session encryption material is unavailable');
+      return encodeBase64(encrypt(encryptionContext.encryptionKey, encryptionContext.encryptionVariant, value));
+    };
 
     const resolvePositiveIntEnv = (raw: string | undefined, fallback: number, bounds: { min: number; max: number }): number => {
       const value = (raw ?? '').trim();
@@ -445,12 +463,12 @@ export class ApiClient {
       try {
         const metadataPayload =
           desiredSessionEncryptionMode === 'plain'
-            ? JSON.stringify(opts.metadata)
-            : encodeBase64(encrypt(encryptionKey, encryptionVariant, opts.metadata));
+            ? JSON.stringify(projectSessionMetadataForWire(opts.metadata))
+            : encryptSessionPayload(projectSessionMetadataForWire(opts.metadata));
         const agentStatePayload =
           desiredSessionEncryptionMode === 'plain'
             ? (opts.state ? JSON.stringify(opts.state) : null)
-            : (opts.state ? encodeBase64(encrypt(encryptionKey, encryptionVariant, opts.state)) : null);
+            : (opts.state ? encryptSessionPayload(opts.state) : null);
 
         const response = await axios.post<CreateSessionResponse>(
           sessionsUrl,
@@ -461,8 +479,8 @@ export class ApiClient {
             dataEncryptionKey:
               desiredSessionEncryptionMode === 'plain'
                 ? null
-                : dataEncryptionKey
-                  ? encodeBase64(dataEncryptionKey)
+                : encryptionContext?.dataEncryptionKey
+                  ? encodeBase64(encryptionContext.dataEncryptionKey)
                   : null,
             ...(serverSupportsFeatureSnapshot ? { encryptionMode: desiredSessionEncryptionMode } : {}),
           },
@@ -484,11 +502,14 @@ export class ApiClient {
 
       const sessionEncryptionMode: 'e2ee' | 'plain' =
         (raw as any)?.encryptionMode === 'plain' ? 'plain' : 'e2ee';
+      assertSessionEncryptionModeAllowedByEffectiveClientRequirement(sessionEncryptionMode);
 
       // Prefer the session's published data key, but keep backward compatibility with
       // older sessions that have no dataEncryptionKey (machineKey-as-session-key fallback).
-      let sessionEncryptionKey = encryptionKey;
-      if (sessionEncryptionMode === 'e2ee' && this.credential.encryption.type === 'dataKey') {
+      const readEncryptionContext = sessionEncryptionMode === 'e2ee' ? encryptionContext ?? resolveSessionEncryptionContext(this.credential) : null;
+      let sessionEncryptionKey = readEncryptionContext?.encryptionKey;
+      const encryptionVariant = readEncryptionContext?.encryptionVariant;
+      if (sessionEncryptionMode === 'e2ee' && this.credential.encryption?.type === 'dataKey') {
         const serverEncryptedDataKeyRaw = (raw as any).dataEncryptionKey;
         const opened = openSessionDataEncryptionKey({
           credential: this.credential,
@@ -502,17 +523,21 @@ export class ApiClient {
         }
         sessionEncryptionKey = opened ?? this.credential.encryption.machineKey;
       }
+      const decryptSessionPayload = (value: string): unknown => {
+        if (!sessionEncryptionKey || !encryptionVariant) throw new Error('Session encryption material is unavailable');
+        return decrypt(sessionEncryptionKey, encryptionVariant, decodeBase64(value));
+      };
 
-	      const metadata =
+	      const metadata = normalizeSessionMetadataForRead<Metadata>(
 	        sessionEncryptionMode === 'plain'
 	          ? JSON.parse(String(raw.metadata ?? 'null'))
-	          : decrypt(sessionEncryptionKey, encryptionVariant, decodeBase64(raw.metadata));
+	          : decryptSessionPayload(raw.metadata));
 	      const agentState =
 	        !raw.agentState
 	          ? null
 	          : sessionEncryptionMode === 'plain'
 	            ? JSON.parse(String(raw.agentState))
-	            : decrypt(sessionEncryptionKey, encryptionVariant, decodeBase64(raw.agentState));
+	            : decryptSessionPayload(raw.agentState);
 
 	      if (sessionEncryptionMode === 'plain') {
 	        return {
@@ -528,6 +553,7 @@ export class ApiClient {
 	        };
 	      }
 
+	      if (!sessionEncryptionKey || !encryptionVariant) throw new Error('Session encryption material is unavailable');
 	      return {
 	        id: raw.id,
 	        seq: raw.seq,
@@ -584,27 +610,24 @@ export class ApiClient {
     timeoutMs?: number,
     registrationIdentity?: MachineRegistrationIdentity,
   }): Promise<Machine> {
-    const { encryptionKey, encryptionVariant, dataEncryptionKey } = resolveMachineEncryptionContext(this.credential);
+    const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? Math.floor(opts.timeoutMs) : 60_000;
+    const registrationContent = await resolveMachineRegistrationContent({ credentials: this.credential, machineId: opts.machineId, timeoutMs });
     const registrationIdentity = opts.registrationIdentity
       ? MachineRegistrationIdentitySchema.parse(opts.registrationIdentity)
-      : await this.resolveMachineRegistrationIdentity(opts.machineId);
+      : await this.resolveMachineRegistrationIdentity(opts.machineId, registrationContent.context.encryptionVariant !== 'plain');
     const machinesUrl = `${resolveServerHttpBaseUrl()}/v1/machines`;
 
     // Create machine
     try {
-      const timeoutMs =
-        typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-          ? Math.floor(opts.timeoutMs)
-          : 60_000;
       const response = await axios.post(
         machinesUrl,
         {
           id: opts.machineId,
-          metadata: encodeBase64(encrypt(encryptionKey, encryptionVariant, opts.metadata)),
-          daemonState: opts.daemonState ? encodeBase64(encrypt(encryptionKey, encryptionVariant, opts.daemonState)) : undefined,
-          dataEncryptionKey: dataEncryptionKey ? encodeBase64(dataEncryptionKey) : undefined,
+          metadata: encodeMachineStoredContent(registrationContent.context, opts.metadata),
+          daemonState: opts.daemonState ? encodeMachineStoredContent(registrationContent.context, opts.daemonState) : undefined,
+          dataEncryptionKey: registrationContent.dataEncryptionKey ?? undefined,
           contentPublicKey:
-            this.credential.encryption.type === 'dataKey'
+            registrationContent.context.encryptionVariant !== 'plain' && this.credential.encryption?.type === 'dataKey'
               ? encodeBase64(this.credential.encryption.publicKey)
               : undefined,
           ...(registrationIdentity
@@ -655,13 +678,14 @@ export class ApiClient {
       }
 
       // Return decrypted machine like we do for sessions
+      const content = resolvePublishedMachineContent(this.credential, raw.dataEncryptionKey, registrationContent.accountMode);
       const machine: Machine = {
         id: raw.id,
-        encryptionKey: encryptionKey,
-        encryptionVariant: encryptionVariant,
-        metadata: raw.metadata ? decrypt(encryptionKey, encryptionVariant, decodeBase64(raw.metadata)) : null,
+        publishedDataEncryptionKey: content.dataEncryptionKey,
+        ...content.context,
+        metadata: raw.metadata ? decodeMachineStoredContent(content.context, raw.metadata) : null,
         metadataVersion: raw.metadataVersion || 0,
-        daemonState: raw.daemonState ? decrypt(encryptionKey, encryptionVariant, decodeBase64(raw.daemonState)) : null,
+        daemonState: raw.daemonState ? decodeMachineStoredContent(content.context, raw.daemonState) : null,
         daemonStateVersion: raw.daemonStateVersion || 0,
       };
       return machine;
@@ -709,12 +733,12 @@ export class ApiClient {
     }
   }
 
-  private async resolveMachineRegistrationIdentity(machineId: string): Promise<MachineRegistrationIdentity | undefined> {
+  private async resolveMachineRegistrationIdentity(machineId: string, encrypted = true): Promise<MachineRegistrationIdentity | undefined> {
     if (!configuration.installationIdentityFile) return undefined;
     const identity = await resolveMachineRegistrationIdentity({
       machineId,
       token: this.credential.token,
-      contentPublicKey: this.credential.encryption.type === 'dataKey'
+      contentPublicKey: encrypted && this.credential.encryption?.type === 'dataKey'
         ? this.credential.encryption.publicKey
         : undefined,
     });
@@ -755,7 +779,9 @@ export class ApiClient {
     session: Session,
     runtimeActivity?: import('./session/sessionClient').SessionRuntimeActivityClientConfig,
   ): ApiSessionClient {
-    return new ApiSessionClient(this.credential.token, session, runtimeActivity);
+    return new ApiSessionClient(this.credential.token, session, runtimeActivity, {
+      permissionRequestPushSender: this.pushClient,
+    });
   }
 
   machineSyncClient(
@@ -768,9 +794,12 @@ export class ApiClient {
       serviceManaged?: boolean;
       serviceLabel?: string;
     }>,
+    initialKeptDueAtMs?: number | null,
   ): ApiMachineClient {
     return new ApiMachineClient(this.credential.token, machine, ownershipMetadata, {
+      initialKeptDueAtMs,
       connectedAccounts: this.createConnectedAccountCredentialResolver(),
+      connectedServiceImportAccount: { api: this, credentials: this.credential },
     });
   }
 
@@ -835,6 +864,7 @@ export class ApiClient {
       kind: 'oauth' | 'token';
       providerEmail?: string | null;
       providerAccountId?: string | null;
+      providerOrganizationId?: string | null;
       expiresAt?: number | null;
     };
     expectedCredentialRevision?: ConnectedServiceCredentialRevisionV1 | null;
@@ -999,6 +1029,7 @@ export class ApiClient {
     activeProfileId: string;
     expectedGeneration: number;
     overrideRuntimeCooldown?: boolean;
+    switchReason?: string;
   }): Promise<ConnectedServiceAuthGroupV1> {
     const expectedGeneration = assertConnectedServiceExpectedGeneration(
       params.expectedGeneration,
@@ -1010,7 +1041,7 @@ export class ApiClient {
 
     try {
       const response = await axios.post(
-        `${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/active-profile`,
+        appendConnectedServiceAuthGroupReaderCapabilities(`${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/active-profile`),
         {
           profileId: params.activeProfileId,
           expectedGeneration,
@@ -1021,6 +1052,7 @@ export class ApiClient {
             'Authorization': `Bearer ${this.credential.token}`,
             'Content-Type': 'application/json',
             [CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER]: CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER_VALUE,
+            ...(params.switchReason ? { [CONNECTED_SERVICE_AUTH_GROUP_SWITCH_REASON_HEADER]: params.switchReason } : {}),
           },
           timeout: resolveConnectedServicesServerApiTimeoutMs(),
         },
@@ -1074,7 +1106,7 @@ export class ApiClient {
 
     try {
       const response = await axios.patch(
-        `${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/runtime-state`,
+        appendConnectedServiceAuthGroupReaderCapabilities(`${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/runtime-state`),
         {
           ...(expectedGeneration === undefined ? {} : { expectedGeneration }),
           ...(expectedRuntimeStateRevision === undefined ? {} : { expectedRuntimeStateRevision }),
@@ -1139,7 +1171,7 @@ export class ApiClient {
 
     try {
       const response = await axios.post(
-        `${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/members`,
+        appendConnectedServiceAuthGroupReaderCapabilities(`${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/members`),
         {
           profileId: params.profileId,
           ...(params.priority === undefined ? {} : { priority: params.priority }),
@@ -1185,7 +1217,9 @@ export class ApiClient {
     profileId: string;
     priority?: number;
     enabled?: boolean;
+    state?: ConnectedServiceAuthGroupMemberStateV1;
     expectedGeneration: number;
+    expectedRuntimeStateRevision?: number;
   }): Promise<ConnectedServiceAuthGroupV1> {
     const expectedGeneration = assertConnectedServiceExpectedGeneration(
       params.expectedGeneration,
@@ -1198,11 +1232,15 @@ export class ApiClient {
 
     try {
       const response = await axios.patch(
-        `${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/members/${profileId}`,
+        appendConnectedServiceAuthGroupReaderCapabilities(`${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/members/${profileId}`),
         {
           ...(params.priority === undefined ? {} : { priority: params.priority }),
           ...(params.enabled === undefined ? {} : { enabled: params.enabled }),
+          ...(params.state === undefined ? {} : { state: params.state }),
           expectedGeneration,
+          ...(params.expectedRuntimeStateRevision === undefined
+            ? {}
+            : { expectedRuntimeStateRevision: params.expectedRuntimeStateRevision }),
         },
         {
           headers: {
@@ -1226,6 +1264,13 @@ export class ApiClient {
         const parsed = ConnectedServiceAuthGroupErrorResponseV1Schema.safeParse(error.response.data);
         if (parsed.success && parsed.data.error === 'connect_group_generation_conflict' && parsed.data.generation !== undefined) {
           throw new ConnectedServiceAuthGroupGenerationConflictError(parsed.data.generation);
+        }
+        if (
+          parsed.success
+          && parsed.data.error === 'connect_group_runtime_state_revision_conflict'
+          && parsed.data.runtimeStateRevision !== undefined
+        ) {
+          throw new ConnectedServiceAuthGroupRuntimeStateRevisionConflictError(parsed.data.runtimeStateRevision);
         }
       }
       logServerEndpointFailure({
@@ -1254,11 +1299,10 @@ export class ApiClient {
 
     try {
       const response = await axios.delete(
-        `${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/members/${profileId}`,
+        appendConnectedServiceAuthGroupReaderCapabilities(`${serverUrl}/v3/connect/${serviceId}/groups/${groupId}/members/${profileId}`),
         {
           headers: {
             'Authorization': `Bearer ${this.credential.token}`,
-            'Content-Type': 'application/json',
             [CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER]: CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER_VALUE,
           },
           params: { expectedGeneration },
@@ -1463,6 +1507,7 @@ export class ApiClient {
       staleAfterMs: number;
       status: 'ok' | 'unavailable' | 'estimated' | 'error';
       materialFingerprint?: string;
+      refreshErrorAt?: number;
     };
   }): Promise<void> {
     const serverUrl = resolveServerHttpBaseUrl();
@@ -1527,6 +1572,7 @@ export class ApiClient {
       staleAfterMs: number;
       status: 'ok' | 'unavailable' | 'estimated' | 'error';
       refreshRequestedAt?: number;
+      refreshErrorAt?: number;
     };
   } | null> {
     const serverUrl = resolveServerHttpBaseUrl();
@@ -1566,6 +1612,7 @@ export class ApiClient {
         staleAfterMs: z.number(),
         status: z.enum(['ok', 'unavailable', 'estimated', 'error']),
         refreshRequestedAt: z.number().optional(),
+        refreshErrorAt: z.number().optional(),
       }).safeParse(rawRecord.metadata);
       if (!metadataParsed.success) {
         throw createConnectedServiceQuotaProtocolError('Invalid provider account usage snapshot response', metadataParsed.error);
@@ -1611,6 +1658,8 @@ export class ApiClient {
       fetchedAt: number;
       staleAfterMs: number;
       status: 'ok' | 'unavailable' | 'estimated' | 'error';
+      refreshRequestedAt?: number;
+      refreshErrorAt?: number;
     };
   } | null> {
     const serverUrl = resolveServerHttpBaseUrl();
@@ -1650,6 +1699,7 @@ export class ApiClient {
         staleAfterMs: z.number(),
         status: z.enum(['ok', 'unavailable', 'estimated', 'error']),
         refreshRequestedAt: z.number().optional(),
+        refreshErrorAt: z.number().optional(),
       }).safeParse((raw as any).metadata);
 
       if (!metadataParsed.success) {
@@ -1700,17 +1750,24 @@ export class ApiClient {
   }): Promise<void> {
     const serverUrl = resolveServerHttpBaseUrl();
     const recordId = ProviderAccountUsageRecordIdSchema.parse(params.recordId);
-    const { snapshot, subscription } = splitProviderAccountUsageSubscription(
+    const { snapshot, subscription, recoveryCreditDetails } = splitProviderAccountUsageSupplementalFacets(
       ProviderAccountUsageSnapshotV1Schema.parse(params.content.v),
     );
     const source = params.source ? ConnectedServiceUsageSourceV1Schema.parse(params.source) : undefined;
+    const serverFeatures = recoveryCreditDetails ? await fetchServerFeaturesSnapshot({ serverUrl }) : undefined;
+    const includeRecoveryCreditDetails = serverFeatures?.status === 'ready'
+      && readServerEnabledBit(serverFeatures.features, 'connectedServices.quotaRecoveryCreditDetails') === true;
 
     try {
       const response = await axios.post(
         `${serverUrl}/v3/connect/provider-account-usage/${encodeURIComponent(recordId)}`,
         {
           content: { t: 'plain', v: snapshot },
-          metadata: { ...params.metadata, ...(subscription ? { subscription } : {}) },
+          metadata: {
+            ...params.metadata,
+            ...(subscription ? { subscription } : {}),
+            ...(includeRecoveryCreditDetails ? { recoveryCreditDetails } : {}),
+          },
           ...(source ? { source } : {}),
         },
         {
@@ -1821,6 +1878,7 @@ export class ApiClient {
       staleAfterMs: number;
       status: 'ok' | 'unavailable' | 'estimated' | 'error';
       refreshRequestedAt?: number;
+      refreshErrorAt?: number;
     };
   } | null> {
     const serverUrl = resolveServerHttpBaseUrl();
@@ -1859,8 +1917,12 @@ export class ApiClient {
       }
 
       const baseSnapshot = ProviderAccountUsageSnapshotV1Schema.safeParse(contentParsed.data.v);
-      const snapshotParsed = baseSnapshot.success && rawRecord.subscription !== undefined
-        ? ProviderAccountUsageSnapshotV1Schema.safeParse({ ...baseSnapshot.data, subscription: rawRecord.subscription })
+      const snapshotParsed = baseSnapshot.success && (rawRecord.subscription !== undefined || rawRecord.recoveryCreditDetails !== undefined)
+        ? ProviderAccountUsageSnapshotV1Schema.safeParse({
+          ...baseSnapshot.data,
+          ...(rawRecord.subscription !== undefined ? { subscription: rawRecord.subscription } : {}),
+          ...(rawRecord.recoveryCreditDetails !== undefined ? { recoveryCreditDetails: rawRecord.recoveryCreditDetails } : {}),
+        })
         : baseSnapshot;
       if (!snapshotParsed.success || snapshotParsed.data.recordId !== recordId) {
         throw createConnectedServiceQuotaProtocolError(
@@ -1874,6 +1936,7 @@ export class ApiClient {
         staleAfterMs: z.number(),
         status: z.enum(['ok', 'unavailable', 'estimated', 'error']),
         refreshRequestedAt: z.number().optional(),
+        refreshErrorAt: z.number().optional(),
       }).safeParse(rawRecord.metadata);
       if (!metadataParsed.success) {
         throw createConnectedServiceQuotaProtocolError('Invalid provider account usage snapshot response', metadataParsed.error);
@@ -1920,6 +1983,7 @@ export class ApiClient {
       staleAfterMs: number;
       status: 'ok' | 'unavailable' | 'estimated' | 'error';
       refreshRequestedAt?: number;
+      refreshErrorAt?: number;
     };
   } | null> {
     const serverUrl = resolveServerHttpBaseUrl();
@@ -1967,6 +2031,7 @@ export class ApiClient {
         staleAfterMs: z.number(),
         status: z.enum(['ok', 'unavailable', 'estimated', 'error']),
         refreshRequestedAt: z.number().optional(),
+        refreshErrorAt: z.number().optional(),
       }).safeParse((raw as any).metadata);
 
       if (!metadataParsed.success) {

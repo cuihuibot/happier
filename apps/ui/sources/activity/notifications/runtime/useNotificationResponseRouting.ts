@@ -1,43 +1,37 @@
 import { router } from 'expo-router';
 import * as React from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 import { normalizeServerUrl, setActiveServerAndSwitch, upsertActivateAndSwitchServer } from '@/sync/domains/server/activeServerSwitch';
-import { getActiveServerUrl, listServerProfiles } from '@/sync/domains/server/serverProfiles';
-import { createServerUrlComparableKey } from '@/sync/domains/server/url/serverUrlCanonical';
+import { getActiveServerUrl, getServerProfileById, listServerProfiles } from '@/sync/domains/server/serverProfiles';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { clearPendingNotificationNav, getPendingNotificationNav, setPendingNotificationNav } from '@/sync/domains/pending/pendingNotificationNav';
 import {
     clearPendingNotificationAction,
     getPendingNotificationAction,
-    setPendingNotificationAction,
 } from '@/sync/domains/pending/pendingNotificationAction';
-import { loadExpoNotifications, type ExpoNotificationsModule } from '@/utils/platform/loadExpoNotifications';
+import { EXPO_NOTIFICATIONS_LOAD_TIMEOUT_MS, loadExpoNotifications, type ExpoNotificationsModule } from '@/utils/platform/loadExpoNotifications';
+import { withTimeout } from '@/utils/timing/time';
 import { navigateToSessionRoute } from '@/hooks/session/navigateToSessionRoute';
+import { readSessionIdFromPathname } from '@/components/sessions/shell/readSessionIdFromPathname';
+import { executeNotificationPermissionAction } from './notificationPermissionActions';
+import { markNotificationResponseHandled, wasNotificationResponseHandled } from './notificationResponseConsumption';
+import { consumeNotificationPermissionRecoveryNotice, markNotificationPermissionRecoveryNeeded } from './notificationPermissionRecovery';
+import { findSavedNotificationServerProfile as findSavedServerProfileForUrl } from './resolveNotificationPermissionTarget';
 
-import { isUnsafeNotificationServerUrl, parseNotificationTap } from '../notificationRouting';
+import { isNotificationExecutionAction, isUnsafeNotificationServerUrl, parseNotificationTap } from '../notificationRouting';
+import { claimNotificationNavigationIntent, navigateWithNotificationAccount, type NotificationAccountNavigationTarget, type NotificationNavigationIntent } from './navigateWithNotificationAccount';
 
 type ExpoNotificationsWithClear = ExpoNotificationsModule & Readonly<{
     clearLastNotificationResponseAsync?: () => Promise<void>;
 }>;
 
-function findSavedServerProfileForUrl(serverUrl: string): { id: string; serverUrl: string } | null {
-    const targetKey = createServerUrlComparableKey(serverUrl);
-    if (!targetKey) return null;
-    for (const profile of listServerProfiles()) {
-        if (createServerUrlComparableKey(profile.serverUrl) === targetKey) {
-            return { id: profile.id, serverUrl: profile.serverUrl };
-        }
-    }
-    return null;
-}
-
 export function useNotificationResponseRouting(params: Readonly<{
     enabled: boolean;
     refreshAuth: () => Promise<void>;
 }>): void {
-    const handledNotificationResponseKeysRef = React.useRef<Set<string>>(new Set());
     const refreshAuthRef = React.useRef(params.refreshAuth);
+    const handledNavigationResponsesRef = React.useRef(new Set<string>());
 
     React.useEffect(() => {
         refreshAuthRef.current = params.refreshAuth;
@@ -45,158 +39,154 @@ export function useNotificationResponseRouting(params: Readonly<{
 
     React.useEffect(() => {
         if (!params.enabled) {
-            handledNotificationResponseKeysRef.current.clear();
             return;
         }
 
         if (Platform.OS === 'web') return;
 
-        const performPermissionAction = async (actionParams: {
-            sessionId: string;
-            requestId: string;
-            action: 'allow' | 'deny';
-        }): Promise<void> => {
-            const { sessionAllow, sessionDeny } = await import('@/sync/ops');
-            if (actionParams.action === 'allow') {
-                await sessionAllow(actionParams.sessionId, actionParams.requestId, undefined, undefined, 'approved');
-            } else {
-                await sessionDeny(
-                    actionParams.sessionId,
-                    actionParams.requestId,
-                    undefined,
-                    undefined,
-                    'denied',
-                    'Denied from notification',
+        let disposed = false;
+        const showRecoveryIfActive = async () => {
+            if (disposed || AppState.currentState !== 'active') return;
+            try {
+                const [{ Modal }, { t }] = await withTimeout(
+                    () => Promise.all([import('@/modal'), import('@/text')]),
+                    EXPO_NOTIFICATIONS_LOAD_TIMEOUT_MS,
+                    'notification recovery UI module load',
                 );
+                if (disposed || AppState.currentState !== 'active') return;
+                const notice = consumeNotificationPermissionRecoveryNotice();
+                if (!notice) return;
+                Modal.alert(t('common.error'), t('notifications.permissionActionNeedsReview'), [
+                    { text: t('common.cancel'), style: 'cancel' },
+                    {
+                        text: t('notifications.actions.reviewPendingRequests'),
+                        onPress: () => {
+                            const profile = notice.target ? getServerProfileById(notice.target.serverId) : null;
+                            fireAndForget(navigateWithNotificationAccount({
+                                target: {
+                                    serverUrl: profile?.serverUrl ?? null,
+                                    route: '/(app)/inbox',
+                                    expectedScope: notice.target ?? undefined,
+                                },
+                                navigate: () => { router.push('/(app)/inbox'); },
+                                refreshAuth: refreshAuthRef.current,
+                                isDisposed: () => disposed || AppState.currentState !== 'active',
+                            }), { tag: 'notificationPermissionAction.review' });
+                        },
+                    },
+                ]);
+            } catch {
+                console.warn('[notifications] Permission action recovery unavailable');
             }
         };
 
+        const navigateToNotificationAccount = (
+            target: NotificationAccountNavigationTarget,
+            navigate: () => void,
+            intent?: NotificationNavigationIntent,
+        ): void => {
+            fireAndForget(navigateWithNotificationAccount({
+                target,
+                navigate,
+                refreshAuth: refreshAuthRef.current,
+                isDisposed: () => disposed,
+                intent,
+            }), { tag: 'notificationSessionNavigation' });
+        };
+
+        let restoredSavedNavigation = false;
         const pendingAction = getPendingNotificationAction();
-        if (pendingAction) {
+        if (pendingAction && Platform.OS === 'android') {
+            // Old versions queued actions across server switches. Do not replay an
+            // old decision when adopting background actions: require in-app review.
+            clearPendingNotificationAction();
+            try {
+                markNotificationPermissionRecoveryNeeded();
+            } catch {
+                console.warn('[notifications] Permission action recovery storage unavailable');
+            }
+            console.warn('[notifications] Saved permission action requires in-app review');
+        }
+        if (pendingAction && Platform.OS !== 'android') {
             const active = normalizeServerUrl(getActiveServerUrl());
             if (normalizeServerUrl(pendingAction.serverUrl) === active) {
                 clearPendingNotificationAction();
+                restoredSavedNavigation = true;
+                // Legacy pending records have no occurrence identity and are review-only.
+                const saved = findSavedServerProfileForUrl(pendingAction.serverUrl);
                 fireAndForget((async () => {
-                    try {
-                        await performPermissionAction({
-                            sessionId: pendingAction.sessionId,
-                            requestId: pendingAction.requestId,
-                            action: pendingAction.action,
-                        });
-                    } catch {
-                        // best-effort; navigation still proceeds
-                    }
-                    navigateToSessionRoute({ router, sessionId: pendingAction.sessionId, refreshAuth: refreshAuthRef.current });
+                    navigateToSessionRoute({ router, sessionId: pendingAction.sessionId, serverId: saved?.id, refreshAuth: refreshAuthRef.current });
                 })(), { tag: 'RootLayout.pendingNotificationAction' });
-                return;
             }
         }
 
         const pending = getPendingNotificationNav();
-        if (pending) {
+        if (!restoredSavedNavigation && pending) {
             const active = normalizeServerUrl(getActiveServerUrl());
             if (normalizeServerUrl(pending.serverUrl) === active) {
                 clearPendingNotificationNav();
-                router.push(pending.route);
-                return;
+                restoredSavedNavigation = true;
+                navigateToNotificationAccount(pending, () => { router.push(pending.route); });
             }
         }
 
-        const maybeRedirectFromResponse = (response: unknown, defaultActionIdentifier: string) => {
-            const parsed = parseNotificationTap({
+        const maybeRedirectFromResponse = (response: unknown, defaultActionIdentifier: string, allowExecution = true) => {
+            let parsed = parseNotificationTap({
                 response,
                 defaultActionIdentifier,
             });
             if (!parsed) return;
 
-            if (parsed.dedupeKey) {
-                const handled = handledNotificationResponseKeysRef.current;
-                if (handled.size > 512) {
-                    handled.clear();
+            // Native foregrounding does not control callback ownership. Every
+            // live permission response uses the same executor without navigation.
+            if (isNotificationExecutionAction(parsed)) {
+                if (allowExecution) {
+                    fireAndForget(executeNotificationPermissionAction(parsed).then(showRecoveryIfActive), { tag: 'notificationPermissionAction' });
+                    return;
                 }
-                if (handled.has(parsed.dedupeKey)) return;
-                handled.add(parsed.dedupeKey);
+                // A cached response only opens review. Native background delivery
+                // and live listeners own execution through the shared executor.
+                if (wasNotificationResponseHandled(parsed)) return;
+                markNotificationResponseHandled(parsed);
+                parsed = { ...parsed, permissionAction: null, questionAction: null, isOpenAction: true };
             }
 
-            if (!parsed.route) return;
+            if (!isNotificationExecutionAction(parsed) && parsed.dedupeKey) {
+                if (handledNavigationResponsesRef.current.has(parsed.dedupeKey)) return;
+                handledNavigationResponsesRef.current.add(parsed.dedupeKey);
+            }
+
+            if (disposed || !parsed.route) return;
+            const navigationIntent = claimNotificationNavigationIntent();
 
             const route = parsed.route;
+            const routeSessionId = parsed.routeSessionId;
             const serverUrl = parsed.serverUrl;
+            const savedTarget = serverUrl ? findSavedServerProfileForUrl(serverUrl) : null;
+            const targetsSession = routeSessionId !== null
+                || readSessionIdFromPathname(new URL(route, 'https://happier.invalid').pathname) !== null;
+            const navigationTarget = { serverUrl, route, accountId: targetsSession ? parsed.accountId : null };
+            const rememberNavigationForServer = (targetServerUrl: string) => {
+                setPendingNotificationNav({ serverUrl: targetServerUrl, route,
+                    ...(navigationTarget.accountId ? { accountId: navigationTarget.accountId } : {}),
+                });
+            };
+            const navigateToRoute = (serverId?: string) => {
+                navigateToNotificationAccount(navigationTarget, () => {
+                    if (routeSessionId) {
+                        navigateToSessionRoute({ router, sessionId: routeSessionId, serverId, refreshAuth: refreshAuthRef.current });
+                    } else {
+                        router.push(route);
+                    }
+                }, navigationIntent);
+            };
             const routeToServerSettingsForUrl = (url: string) => {
                 router.push(`/settings/server?url=${encodeURIComponent(url)}&source=notification`);
             };
 
-            // Permission action buttons are security-sensitive. Only perform allow/deny when:
-            // - the server is already active, OR
-            // - the server is already saved (we can switch safely), OR
-            // - (otherwise) navigate only and let the user handle it in-app.
-            if (parsed.permissionAction) {
-                const { action, sessionId: actionSessionId, requestId: actionRequestId } = parsed.permissionAction;
-                if (!serverUrl) {
-                    router.push(route);
-                    return;
-                }
-
-                const active = normalizeServerUrl(getActiveServerUrl());
-                if (serverUrl !== active) {
-                    const saved = findSavedServerProfileForUrl(serverUrl);
-                    if (!saved) {
-                        if (isUnsafeNotificationServerUrl(serverUrl)) {
-                            router.push(route);
-                            return;
-                        }
-                        // If the app has no servers, we can auto-add/switch to restore a working deep link,
-                        // but never perform the allow/deny action on an unsaved server.
-                        if (listServerProfiles().length === 0) {
-                            setPendingNotificationNav({ serverUrl, route });
-                            fireAndForget((async () => {
-                                try {
-                                    await upsertActivateAndSwitchServer({
-                                        serverUrl,
-                                        source: 'notification',
-                                        scope: 'device',
-                                        refreshAuth: refreshAuthRef.current,
-                                    });
-                                    clearPendingNotificationNav();
-                                    router.push(route);
-                                } catch {
-                                    // keep pending notification nav as fallback
-                                }
-                            })(), { tag: 'RootLayout.notificationNav.autoAddServer.actionTap' });
-                            return;
-                        }
-                        // Servers exist but the target isn't saved: redirect to server settings with a prefilled url.
-                        setPendingNotificationNav({ serverUrl, route });
-                        routeToServerSettingsForUrl(serverUrl);
-                        return;
-                    }
-
-                    setPendingNotificationAction({
-                        serverUrl: saved.serverUrl,
-                        sessionId: actionSessionId,
-                        requestId: actionRequestId,
-                        action,
-                    });
-                    fireAndForget((async () => {
-                        try {
-                            await setActiveServerAndSwitch({
-                                serverId: saved.id,
-                                scope: 'device',
-                                refreshAuth: refreshAuthRef.current,
-                            });
-                            clearPendingNotificationAction();
-                            try {
-                                await performPermissionAction({ sessionId: actionSessionId, requestId: actionRequestId, action });
-                            } catch {
-                                // best-effort
-                            }
-                            navigateToSessionRoute({ router, sessionId: actionSessionId, refreshAuth: refreshAuthRef.current });
-                        } catch {
-                            // keep pending notification action as fallback
-                        }
-                    })(), { tag: 'RootLayout.notificationAction.savedServer' });
-                    return;
-                }
+            if ((routeSessionId || navigationTarget.accountId) && (!serverUrl || savedTarget)) {
+                navigateToRoute(savedTarget?.id);
+                return;
             }
 
             if (serverUrl) {
@@ -204,7 +194,7 @@ export function useNotificationResponseRouting(params: Readonly<{
                 if (serverUrl !== active) {
                     const saved = findSavedServerProfileForUrl(serverUrl);
                     if (saved) {
-                        setPendingNotificationNav({ serverUrl: saved.serverUrl, route });
+                        rememberNavigationForServer(saved.serverUrl);
                         fireAndForget((async () => {
                             try {
                                 await setActiveServerAndSwitch({
@@ -212,8 +202,9 @@ export function useNotificationResponseRouting(params: Readonly<{
                                     scope: 'device',
                                     refreshAuth: refreshAuthRef.current,
                                 });
+                                if (disposed || !navigationIntent.isCurrent()) return;
                                 clearPendingNotificationNav();
-                                router.push(route);
+                                navigateToRoute(saved.id);
                             } catch {
                                 // keep pending notification nav as fallback
                             }
@@ -223,12 +214,12 @@ export function useNotificationResponseRouting(params: Readonly<{
 
                     if (isUnsafeNotificationServerUrl(serverUrl)) {
                         // Unsafe/mismatched server url: fail closed for actions; navigate only.
-                        router.push(route);
+                        navigateToNotificationAccount(navigationTarget, () => { router.push(route); }, navigationIntent);
                         return;
                     }
 
                     if (listServerProfiles().length === 0) {
-                        setPendingNotificationNav({ serverUrl, route });
+                        rememberNavigationForServer(serverUrl);
                         fireAndForget((async () => {
                             try {
                                 await upsertActivateAndSwitchServer({
@@ -237,8 +228,9 @@ export function useNotificationResponseRouting(params: Readonly<{
                                     scope: 'device',
                                     refreshAuth: refreshAuthRef.current,
                                 });
+                                if (disposed || !navigationIntent.isCurrent()) return;
                                 clearPendingNotificationNav();
-                                router.push(route);
+                                navigateToRoute(findSavedServerProfileForUrl(serverUrl)?.id);
                             } catch {
                                 // keep pending notification nav as fallback
                             }
@@ -246,46 +238,38 @@ export function useNotificationResponseRouting(params: Readonly<{
                         return;
                     }
                     // Servers exist but the target isn't saved: redirect to server settings with a prefilled url.
-                    setPendingNotificationNav({ serverUrl, route });
+                    rememberNavigationForServer(serverUrl);
                     routeToServerSettingsForUrl(serverUrl);
                     return;
                 }
             }
 
-            if (parsed.permissionAction) {
-                const { action, sessionId: actionSessionId, requestId: actionRequestId } = parsed.permissionAction;
-                fireAndForget((async () => {
-                    try {
-                        await performPermissionAction({ sessionId: actionSessionId, requestId: actionRequestId, action });
-                    } catch {
-                        // best-effort
-                    }
-                    navigateToSessionRoute({ router, sessionId: actionSessionId, refreshAuth: refreshAuthRef.current });
-                })(), { tag: 'RootLayout.notificationAction.activeServer' });
-                return;
-            }
-
             if (parsed.isOpenAction) {
-                router.push(route);
+                navigateToNotificationAccount(navigationTarget, () => { router.push(route); }, navigationIntent);
             }
         };
 
-        let disposed = false;
+        const recoverySubscription = AppState.addEventListener('change', (state) => {
+            if (state === 'active') void showRecoveryIfActive();
+        });
+        void showRecoveryIfActive();
         let subscription: { remove: () => void } | null = null;
         void loadExpoNotifications()
             .then((Notifications) => {
                 if (disposed) return;
                 const defaultActionIdentifier = Notifications.DEFAULT_ACTION_IDENTIFIER;
-                void Notifications.getLastNotificationResponseAsync()
-                    .then(async (response) => {
-                        if (!response) return;
-                        maybeRedirectFromResponse(response, defaultActionIdentifier);
-                        const clearLastNotificationResponseAsync = (Notifications as ExpoNotificationsWithClear).clearLastNotificationResponseAsync;
-                        if (typeof clearLastNotificationResponseAsync === 'function') {
-                            await clearLastNotificationResponseAsync();
-                        }
-                    })
-                    .catch(() => {});
+                if (!restoredSavedNavigation) {
+                    void Notifications.getLastNotificationResponseAsync()
+                        .then(async (response) => {
+                            if (disposed || !response) return;
+                            maybeRedirectFromResponse(response, defaultActionIdentifier, false);
+                            const clearLastNotificationResponseAsync = (Notifications as ExpoNotificationsWithClear).clearLastNotificationResponseAsync;
+                            if (typeof clearLastNotificationResponseAsync === 'function') {
+                                await clearLastNotificationResponseAsync();
+                            }
+                        })
+                        .catch(() => {});
+                }
 
                 subscription = Notifications.addNotificationResponseReceivedListener((response) => {
                     maybeRedirectFromResponse(response, defaultActionIdentifier);
@@ -296,6 +280,7 @@ export function useNotificationResponseRouting(params: Readonly<{
         return () => {
             disposed = true;
             subscription?.remove();
+            recoverySubscription?.remove();
         };
     }, [params.enabled]);
 }

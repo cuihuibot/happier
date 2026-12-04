@@ -10,6 +10,8 @@ import { authenticateAndStartDaemon } from '../../src/testkit/uiE2e/authenticate
 import { fakeClaudeFixturePath } from '../../src/testkit/fakeClaude';
 import { gotoDomContentLoadedWithRetries, normalizeLoopbackBaseUrl } from '../../src/testkit/uiE2e/pageNavigation';
 import { spawnSessionFromDaemon } from '../../src/testkit/uiE2e/spawnSessionFromDaemon';
+import { selectRepositoryAllFiles } from '../../src/testkit/uiE2e/repositoryTreeVisibility';
+import { installFakeTauriDesktopBridge } from '../../src/testkit/uiE2e/fakeTauriDesktop';
 
 const run = createRunDirs({ runLabel: 'ui-e2e' });
 
@@ -47,9 +49,6 @@ test.describe('ui e2e: session multi-pane URL sync', () => {
       extraEnv: {
         HAPPIER_BUILD_FEATURES_DENY: 'sharing.contentKeys,providers.claude.unifiedTerminal',
         HAPPIER_FEATURE_AUTH_LOGIN__KEY_CHALLENGE_ENABLED: '1',
-        HAPPIER_PRESENCE_SESSION_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_MACHINE_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_TIMEOUT_TICK_MS: '1000',
       },
     });
 
@@ -74,10 +73,11 @@ test.describe('ui e2e: session multi-pane URL sync', () => {
   });
 
   test('reconciles right/details panes from URL and supports back/forward', async ({ page }) => {
-    test.setTimeout(420_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     await page.setViewportSize({ width: 1440, height: 900 });
+    await installFakeTauriDesktopBridge(page);
     const testDir = resolve(join(suiteDir, 't1-url-sync'));
     await mkdir(testDir, { recursive: true });
     await writeFile(resolve(join(testDir, 'AGENTS.md')), '# UI e2e fixture\n', 'utf8');
@@ -107,6 +107,28 @@ test.describe('ui e2e: session multi-pane URL sync', () => {
 
     const sessionId = await spawnSessionFromDaemon({ daemon, directory: testDir });
     const sessionUrl = `${uiBaseUrl}/session/${sessionId}`;
+
+    const otherSessionId = await spawnSessionFromDaemon({ daemon, directory: testDir });
+    await page.getByTestId('nav-settings').click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe('/settings');
+    const expectSession = async (id: string) => {
+      await expect.poll(() => new URL(page.url()).pathname).toBe(`/session/${id}`);
+    };
+    await page.getByTestId(`session-list-item-${sessionId}`).click();
+    await expectSession(sessionId);
+    await page.getByTestId(`session-list-item-${otherSessionId}`).click();
+    await expectSession(otherSessionId);
+    await page.getByTestId('sidebar-back-button').click();
+    await expectSession(sessionId);
+    await page.getByTestId('sidebar-forward-button').click();
+    await expectSession(otherSessionId);
+    // A revisit is a new chronological visit, rather than an unwind to the first A.
+    await page.getByTestId(`session-list-item-${sessionId}`).click();
+    await expectSession(sessionId);
+    await page.goBack();
+    await expectSession(otherSessionId);
+    await page.goForward();
+    await expectSession(sessionId);
 
     await page.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
     await expect(rightPaneLocator(page)).toHaveCount(0, { timeout: 60_000 });
@@ -141,6 +163,7 @@ test.describe('ui e2e: session multi-pane URL sync', () => {
     await page.goto(`${sessionUrl}?right=files`, { waitUntil: 'domcontentloaded' });
     await expect(rightPaneLocator(page)).toHaveCount(1, { timeout: 60_000 });
     await expect(detailsPaneLocator(page)).toHaveCount(0, { timeout: 60_000 });
+    await selectRepositoryAllFiles({ rightPane: rightPaneLocator(page), timeoutMs: 120_000 });
 
     // State -> URL: opening the existing file row updates search params (details + path).
     // This URL contract must not depend on an unrelated agent reply rendering a file mention.

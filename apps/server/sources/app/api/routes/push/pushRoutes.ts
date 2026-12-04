@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type Fastify } from "../../types";
+import { eventRouter } from "@/app/events/eventRouter";
 import { db } from "@/storage/db";
 import { redactSentryLogAttributes } from "@/app/monitoring/sentryLogRedaction";
 
@@ -25,6 +26,7 @@ export function pushRoutes(app: Fastify) {
             body: z.object({
                 token: z.string(),
                 clientServerUrl: z.string().optional(),
+                androidActionPresentationV1: z.boolean().optional(),
             }),
             response: {
                 200: z.object({
@@ -38,18 +40,17 @@ export function pushRoutes(app: Fastify) {
         preHandler: app.authenticate
     }, async (request, reply) => {
         const userId = request.userId;
-        const { token } = request.body;
-        const rawClientServerUrl = (request.body as any)?.clientServerUrl;
+        const { token, clientServerUrl: rawClientServerUrl } = request.body;
+        const androidActionPresentationV1 = request.body.androidActionPresentationV1 === true;
         const clientServerUrl =
             rawClientServerUrl === undefined ? undefined : normalizeClientServerUrl(rawClientServerUrl);
 
         try {
-            const update: Record<string, unknown> = {
+            const update = {
                 updatedAt: new Date(),
+                androidActionPresentationV1,
+                ...(clientServerUrl === undefined ? {} : { clientServerUrl }),
             };
-            if (clientServerUrl !== undefined) {
-                update.clientServerUrl = clientServerUrl;
-            }
 
             await db.accountPushToken.upsert({
                 where: {
@@ -63,6 +64,7 @@ export function pushRoutes(app: Fastify) {
                     accountId: userId,
                     token: token,
                     clientServerUrl: clientServerUrl ?? null,
+                    androidActionPresentationV1,
                 }
             });
 
@@ -110,9 +112,14 @@ export function pushRoutes(app: Fastify) {
 
     // Get Push Tokens API
     app.get('/v1/push-tokens', {
+        schema: { querystring: z.object({ suppressIfComputerFocused: z.enum(['0', '1']).optional() }) },
         preHandler: app.authenticate
     }, async (request, reply) => {
         const userId = request.userId;
+
+        if (request.query.suppressIfComputerFocused === '1' && await eventRouter.hasFocusedComputerUi(userId)) {
+            return reply.send({ tokens: [], suppressedByFocusedComputer: true });
+        }
 
         try {
             const tokens = await db.accountPushToken.findMany({
@@ -131,6 +138,7 @@ export function pushRoutes(app: Fastify) {
                     createdAt: t.createdAt.getTime(),
                     updatedAt: t.updatedAt.getTime(),
                     clientServerUrl: t.clientServerUrl ?? null,
+                    ...(t.androidActionPresentationV1 ? { androidActionPresentationV1: true } : {}),
                 }))
             });
         } catch (error) {

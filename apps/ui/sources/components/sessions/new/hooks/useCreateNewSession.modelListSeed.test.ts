@@ -1,9 +1,9 @@
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PermissionMode, ModelMode } from '@/sync/domains/permissions/permissionTypes';
-import type { Settings } from '@/sync/domains/settings/settings';
+import { settingsDefaults, type Settings } from '@/sync/domains/settings/settings';
 import type { UseMachineEnvPresenceResult } from '@/hooks/machine/useMachineEnvPresence';
-import { renderScreen } from '@/dev/testkit';
+import { createSessionFixture, renderScreen } from '@/dev/testkit';
 import { createTextModuleMock } from '@/dev/testkit/mocks/text';
 
 import { installNewSessionScreenModelCommonModuleMocks } from './newSessionScreenModelTestHelpers';
@@ -11,8 +11,14 @@ import { createNewSessionPromptStore } from '@/components/sessions/new/hooks/scr
 import type { PreflightModelList } from '@/sync/domains/models/modelOptions';
 import type { AgentId } from '@/agents/catalog/catalog';
 import type { BackendTargetRefV1 } from '@happier-dev/protocol';
+import type { NewSessionTargetFolderV1 } from '@/sync/domains/session/folders/newSessionTargetFolder';
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+const TARGET_SERVER_ID = 'srv_folder_assignment_test';
+const TARGET_SERVER_URL = 'https://server-b.example.test';
+// The common storage mock can retain its factory across module resets.
+const sessions: Record<string, ReturnType<typeof createSessionFixture>> = {};
 
 const PI_PREFLIGHT_MODELS: PreflightModelList = {
     availableModels: [
@@ -25,13 +31,16 @@ const PI_PREFLIGHT_MODELS: PreflightModelList = {
 
 async function setupUseCreateNewSessionHarness(params: Readonly<{
     publishModelsSeedError?: Error;
+    confirm?: boolean;
 }> = {}) {
+    const updateSessionPermissionModeSpy = vi.fn();
+    const updateSessionModelModeSpy = vi.fn();
     const publishModelsSeedSpy = vi.fn(async (..._args: unknown[]) => {
         if (params.publishModelsSeedError) throw params.publishModelsSeedError;
     });
     const captureExceptionSpy = vi.fn();
     const modalAlertSpy = vi.fn((..._args: unknown[]) => {});
-    const modalConfirmSpy = vi.fn(async () => false);
+    const modalConfirmSpy = vi.fn(async () => params.confirm ?? false);
     const applySettingsSpy = vi.fn((..._args: unknown[]) => {});
     const refreshSessionsSpy = vi.fn(async () => {});
     const refreshAutomationsSpy = vi.fn(async () => {});
@@ -49,6 +58,10 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
         repositoryRootPath: '/tmp',
     }));
     const followUpSpawnedSessionWithServerScopeSpy = vi.fn(async (..._args: unknown[]) => {});
+    const getCredentialsForServerUrlSpy = vi.fn(async (..._args: unknown[]) => ({ token: 't' }));
+    const folderAssignmentHttp = vi.fn<typeof import('@/sync/runtime/connectivity/serverReachabilityRuntimeFetch').runtimeFetchWithServerReachability>(
+        async () => Response.json({ sessionId: 'sess_pi_1', folderId: 'folder_a' }),
+    );
 
     installNewSessionScreenModelCommonModuleMocks({
         text: () =>
@@ -56,8 +69,15 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
                 translate: (key: string) => key,
             }),
         storage: async (importOriginal) => {
-            const { createPartialStorageModuleMock } = await import('@/dev/testkit/mocks/storage');
-            return createPartialStorageModuleMock(importOriginal, {});
+            const { createPartialStorageModuleMock, createStorageStoreStub } = await import('@/dev/testkit/mocks/storage');
+            return createPartialStorageModuleMock(importOriginal, {
+                storage: createStorageStoreStub(() => ({
+                    sessions,
+                    settings: settingsDefaults,
+                    updateSessionPermissionMode: updateSessionPermissionModeSpy,
+                    updateSessionModelMode: updateSessionModelModeSpy,
+                })),
+            });
         },
     });
     vi.doMock('@/modal', () => ({
@@ -79,7 +99,9 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
             decryptSecretValue: vi.fn(),
             refreshAutomations: refreshAutomationsSpy,
             refreshSessions: refreshSessionsSpy,
-            ensureSessionVisibleForMessageRoute: vi.fn(async () => {}),
+            ensureSessionVisibleForMessageRoute: vi.fn(async (sessionId: string) => {
+                sessions[sessionId] = createSessionFixture({ id: sessionId });
+            }),
             refreshMachines: vi.fn(async () => {}),
             sendMessage: syncSendMessageSpy,
             acquireUserRequestLease: () => () => {},
@@ -90,11 +112,10 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
         useApplySettings: () => applySettingsSpy,
     }));
     vi.doMock('@/sync/http/client', () => ({
-        serverFetch: vi.fn(async () => ({
-            ok: true,
-            status: 200,
-            json: async () => ({ mode: 'e2ee', updatedAt: 1 }),
-        })),
+        serverFetch: vi.fn(async () => Response.json({ mode: 'e2ee', updatedAt: 1 })),
+    }));
+    vi.doMock('@/sync/runtime/connectivity/serverReachabilityRuntimeFetch', () => ({
+        runtimeFetchWithServerReachability: folderAssignmentHttp,
     }));
     vi.doMock('@/sync/domains/server/serverRuntime', () => ({
         getActiveServerSnapshot: vi.fn(() => ({
@@ -159,7 +180,8 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
     vi.doMock('@/sync/ops/workspaces', () => ({
         deleteWorkspaceCheckout: vi.fn(async () => ({ success: true, workspace: { id: 'ws_generated', locationIds: ['loc_generated'], checkoutIds: [], defaultLocationId: 'loc_generated', defaultCheckoutId: null, displayName: 'workspace' } })),
     }));
-    vi.doMock('@/sync/runtime/orchestration/serverScopedRpc/followUpSpawnedSession', () => ({
+    vi.doMock('@/sync/runtime/orchestration/serverScopedRpc/followUpSpawnedSession', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('@/sync/runtime/orchestration/serverScopedRpc/followUpSpawnedSession')>()),
         followUpSpawnedSessionWithServerScope: followUpSpawnedSessionWithServerScopeSpy,
     }));
     vi.doMock('@/sync/ops/sessionGoals', () => ({
@@ -174,6 +196,18 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
     vi.doMock('@/sync/runtime/orchestration/serverScopedRpc/resolveServerIdForSessionIdFromLocalCache', () => ({
         resolveServerIdForSessionIdFromLocalCache: vi.fn(() => 'server-a'),
     }));
+    vi.doMock('@/auth/storage/tokenStorage', async (importOriginal) => {
+        const actual = await importOriginal<typeof import('@/auth/storage/tokenStorage')>();
+        return {
+            ...actual,
+            TokenStorage: {
+                ...actual.TokenStorage,
+                getCredentialsForServerUrl: (...args: unknown[]) => getCredentialsForServerUrlSpy(...args),
+            },
+        };
+    });
+    const { setServerProfileIdentityForUrl } = await import('@/sync/domains/server/serverProfiles');
+    setServerProfileIdentityForUrl(TARGET_SERVER_URL, TARGET_SERVER_ID);
 
     const { useCreateNewSession } = await import('./useCreateNewSession');
     return {
@@ -182,6 +216,9 @@ async function setupUseCreateNewSessionHarness(params: Readonly<{
         captureExceptionSpy,
         machineSpawnNewSessionSpy,
         modalAlertSpy,
+        modalConfirmSpy,
+        folderAssignmentHttp,
+        materializeNewSessionCheckoutSpy,
     };
 }
 
@@ -193,10 +230,15 @@ async function runCreateSession(
         agentType: AgentId;
         modelMode?: ModelMode;
         preflightModels?: PreflightModelList | null;
+        readMissingConfiguredModel?: (target: Readonly<{ cwd: string; machineId: string; serverId: string }>) => string | null;
+        checkoutCreationDraft?: { kind: 'git_worktree'; displayName: string; baseRef: string };
+        requestedPath?: string;
         targetServerId?: string;
         backendTarget?: BackendTargetRefV1;
+        targetFolder?: NewSessionTargetFolderV1 | null;
     }>,
 ): Promise<void> {
+    const { requestedPath } = params;
     let handleCreateSession: null | (() => Promise<void>) = null;
     const settings = { experiments: false } as unknown as Settings;
     const machineEnvPresence: UseMachineEnvPresenceResult = {
@@ -214,6 +256,8 @@ async function runCreateSession(
             router: { push: vi.fn(), replace: vi.fn() },
             selectedMachineId: 'm1',
             selectedPath: '/tmp',
+            checkoutCreationDraft: params.checkoutCreationDraft,
+            getRequestedPath: requestedPath !== undefined ? () => requestedPath : undefined,
             selectedMachine: { metadata: {} },
             setIsCreating: vi.fn(),
             setIsResumeSupportChecking: vi.fn(),
@@ -235,9 +279,11 @@ async function runCreateSession(
             selectedSecretIdByProfileIdByEnvVarName: {},
             sessionOnlySecretValueByProfileIdByEnvVarName: {},
             selectedMachineCapabilities: null,
-            targetServerId: params.targetServerId ?? 'server-b',
-            allowedTargetServerIds: [params.targetServerId ?? 'server-b'],
+            targetServerId: params.targetServerId ?? TARGET_SERVER_ID,
+            allowedTargetServerIds: [params.targetServerId ?? TARGET_SERVER_ID],
+            targetFolder: params.targetFolder ?? null,
             preflightModels: params.preflightModels,
+            readMissingConfiguredModel: params.readMissingConfiguredModel,
         });
 
         handleCreateSession = hook.handleCreateSession as () => Promise<void>;
@@ -250,13 +296,80 @@ async function runCreateSession(
     });
 }
 
+// Every harness re-registers its mocks, so each test must import a fresh copy of the hook.
+beforeEach(() => {
+    for (const id of Object.keys(sessions)) delete sessions[id];
+    vi.resetModules();
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
 describe('useCreateNewSession model list seeding', () => {
-    beforeEach(() => {
-        vi.resetModules();
+    const codexCatalog = {
+        availableModels: [{ id: 'older-model', name: 'Older model' }],
+        supportsFreeform: false,
+        configuredModelId: 'newer-model',
+    };
+
+    it('starts a new worktree without warning about the source checkout model', async () => {
+        const harness = await setupUseCreateNewSessionHarness();
+        harness.materializeNewSessionCheckoutSpy.mockResolvedValueOnce({
+            success: true as const,
+            path: '/tmp-worktree',
+            sessionPath: '/tmp-worktree',
+            repositoryRootPath: '/tmp',
+        });
+        await runCreateSession(harness, {
+            agentType: 'codex',
+            checkoutCreationDraft: { kind: 'git_worktree', displayName: 'new-branch', baseRef: 'main' },
+            readMissingConfiguredModel: () => codexCatalog.configuredModelId,
+        });
+
+        expect(harness.modalConfirmSpy).not.toHaveBeenCalled();
+        expect(harness.machineSpawnNewSessionSpy).toHaveBeenCalledWith(expect.objectContaining({ directory: '/tmp-worktree' }));
     });
 
-    afterEach(() => {
-        vi.restoreAllMocks();
+    it('warns before launching a configured model missing from the Codex catalog', async () => {
+        const harness = await setupUseCreateNewSessionHarness();
+
+        const readMissingConfiguredModel = vi.fn(() => codexCatalog.configuredModelId);
+        await runCreateSession(harness, {
+            agentType: 'codex',
+            requestedPath: '/tmp/edited-path',
+            preflightModels: codexCatalog,
+            readMissingConfiguredModel,
+        });
+
+        expect(readMissingConfiguredModel).toHaveBeenCalledWith({ cwd: '/tmp/edited-path', machineId: 'm1', serverId: TARGET_SERVER_ID });
+        expect(harness.modalConfirmSpy).toHaveBeenCalledWith(
+            'newSession.modelMissingFromCatalogTitle',
+            'newSession.modelMissingFromCatalogMessage',
+            expect.any(Object),
+        );
+        expect(harness.machineSpawnNewSessionSpy).not.toHaveBeenCalled();
+        expect(harness.materializeNewSessionCheckoutSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        { modelMode: 'older-model', ready: true, confirm: false },
+        { modelMode: 'default', ready: false, confirm: false },
+        { modelMode: 'default', ready: true, confirm: true },
+    ])('allows launch with model $modelMode, catalog ready $ready, confirmation $confirm', async ({ modelMode, ready, confirm }) => {
+        const harness = await setupUseCreateNewSessionHarness({ confirm });
+
+        const readMissingConfiguredModel = vi.fn(() => ready ? codexCatalog.configuredModelId : null);
+        await runCreateSession(harness, {
+            agentType: 'codex',
+            modelMode,
+            preflightModels: codexCatalog,
+            readMissingConfiguredModel,
+        });
+
+        if (modelMode !== 'default') expect(readMissingConfiguredModel).not.toHaveBeenCalled();
+        expect(harness.modalConfirmSpy).toHaveBeenCalledTimes(confirm ? 1 : 0);
+        expect(harness.machineSpawnNewSessionSpy).toHaveBeenCalledTimes(1);
     });
 
     it('seeds sessionModelsV1 from the wizard preflight probe for a dynamic agent without static models', async () => {
@@ -271,7 +384,7 @@ describe('useCreateNewSession model list seeding', () => {
         expect(harness.publishModelsSeedSpy).toHaveBeenCalledTimes(1);
         expect(harness.publishModelsSeedSpy).toHaveBeenCalledWith(expect.objectContaining({
             sessionId: 'sess_pi_1',
-            serverId: 'server-b',
+            serverId: TARGET_SERVER_ID,
             agentId: 'pi',
             currentModelId: 'lmstudio/hadees/lfm2.5-2.6b@q8_0',
             availableModels: PI_PREFLIGHT_MODELS.availableModels,
@@ -335,7 +448,7 @@ describe('useCreateNewSession model list seeding', () => {
         const harness = await setupUseCreateNewSessionHarness();
 
         await runCreateSession(harness, {
-            agentType: 'qwen',
+            agentType: 'kiro',
             preflightModels: PI_PREFLIGHT_MODELS,
         });
 
@@ -353,5 +466,82 @@ describe('useCreateNewSession model list seeding', () => {
 
         expect(harness.machineSpawnNewSessionSpy).toHaveBeenCalledTimes(1);
         expect(harness.publishModelsSeedSpy).not.toHaveBeenCalled();
+    });
+});
+
+describe('useCreateNewSession folder assignment', () => {
+    const TARGET_FOLDER: NewSessionTargetFolderV1 = {
+        folderId: 'folder_a',
+        workspace: { serverId: TARGET_SERVER_ID, machineId: 'm1', rootPath: '/tmp' },
+    };
+
+    it('files the created session into the folder the launch started from', async () => {
+        const harness = await setupUseCreateNewSessionHarness();
+
+        await runCreateSession(harness, {
+            agentType: 'claude',
+            targetFolder: TARGET_FOLDER,
+        });
+
+        await vi.waitFor(() => expect(harness.folderAssignmentHttp).toHaveBeenCalledWith(
+            expect.objectContaining({
+                serverUrl: TARGET_SERVER_URL,
+                url: `${TARGET_SERVER_URL}/v2/session-organization/folder-assignments/sess_pi_1`,
+                init: expect.objectContaining({
+                    method: 'PUT',
+                    body: JSON.stringify({ folderId: 'folder_a' }),
+                }),
+            }),
+        ));
+    });
+
+    it('does not file a launch that moved outside the folder workspace', async () => {
+        const harness = await setupUseCreateNewSessionHarness();
+
+        await runCreateSession(harness, {
+            agentType: 'claude',
+            targetFolder: {
+                folderId: 'folder_a',
+                workspace: { serverId: TARGET_SERVER_ID, machineId: 'm1', rootPath: '/somewhere-else' },
+            },
+        });
+
+        expect(harness.machineSpawnNewSessionSpy).toHaveBeenCalledTimes(1);
+        expect(harness.folderAssignmentHttp).not.toHaveBeenCalled();
+    });
+
+    it('does not file a worktree launch whose checkout moved the directory', async () => {
+        const harness = await setupUseCreateNewSessionHarness();
+        harness.materializeNewSessionCheckoutSpy.mockResolvedValueOnce({
+            success: true as const,
+            path: '/tmp-worktree',
+            sessionPath: '/tmp-worktree',
+            repositoryRootPath: '/tmp',
+        });
+
+        await runCreateSession(harness, {
+            agentType: 'claude',
+            targetFolder: TARGET_FOLDER,
+        });
+
+        expect(harness.machineSpawnNewSessionSpy).toHaveBeenCalledTimes(1);
+        expect(harness.folderAssignmentHttp).not.toHaveBeenCalled();
+    });
+
+    it('reports a failed assignment without failing session creation', async () => {
+        const harness = await setupUseCreateNewSessionHarness();
+        harness.folderAssignmentHttp.mockResolvedValueOnce(
+            Response.json({ error: 'invalid-session-folder-assignment' }, { status: 500 }),
+        );
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        await runCreateSession(harness, {
+            agentType: 'claude',
+            targetFolder: TARGET_FOLDER,
+        });
+
+        await vi.waitFor(() => expect(harness.captureExceptionSpy).toHaveBeenCalled());
+        expect(harness.folderAssignmentHttp).toHaveBeenCalledTimes(1);
+        expect(harness.modalAlertSpy).not.toHaveBeenCalled();
     });
 });

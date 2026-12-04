@@ -1,4 +1,5 @@
 import React from 'react';
+import { JSDOM } from 'jsdom';
 import { act } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -44,6 +45,7 @@ const upsertSessionFolderSpy = vi.hoisted(() => vi.fn(async () => undefined));
 const deleteSessionFolderSpy = vi.hoisted(() => vi.fn(async () => undefined));
 const routerPushSpy = vi.hoisted(() => vi.fn());
 
+let foldersFeatureEnabled = true;
 let sessionFolderViewModeV1: 'off' | 'tree' = 'tree';
 let sessionListFolderSortModeV1: 'foldersFirst' | 'mixed' = 'foldersFirst';
 let sessionListOrderingModeV1: 'custom' | 'created' | 'updated' = 'custom';
@@ -138,6 +140,12 @@ installSessionShellCommonModuleMocks({
     }),
 });
 
+// The virtualizer measures native layout; render its items with the canonical boundary harness.
+vi.mock('@/components/ui/lists/flashListCompat/SessionListVirtualizedList', async () => {
+    const { createCapturingFlashListMock } = await import('@/dev/testkit/mocks/flashList');
+    return { SessionListVirtualizedList: createCapturingFlashListMock({ renderItems: true }).module.FlashList };
+});
+
 vi.mock('react-native-reanimated', async () => {
     const { createReanimatedModuleMock } = await import('@/dev/testkit/mocks/reanimated');
     return createReanimatedModuleMock();
@@ -167,7 +175,7 @@ vi.mock('@/hooks/server/useEffectiveServerSelection', () => ({
 }));
 
 vi.mock('@/hooks/server/useFeatureDecision', () => ({
-    useFeatureDecision: () => ({ state: 'enabled' }),
+    useFeatureDecision: (featureId: string) => ({ state: featureId === 'sessions.folders' && !foldersFeatureEnabled ? 'disabled' : 'enabled' }),
 }));
 
 vi.mock('@/hooks/session/useVisibleSessionListViewData', () => ({
@@ -213,9 +221,6 @@ vi.mock('@/components/account/RecoveryKeyReminderBanner', () => ({
     RecoveryKeyReminderBanner: 'RecoveryKeyReminderBanner',
 }));
 
-vi.mock('@/components/ui/feedback/UpdateBanner', () => ({
-    UpdateBanner: 'UpdateBanner',
-}));
 
 vi.mock('@/components/ui/forms/dropdown/DropdownMenu', () => ({
     DropdownMenu: (props: any) => React.createElement(
@@ -277,6 +282,9 @@ function buildOrganizationProjectionFromFolders(folders: typeof sessionFoldersV1
         folderAssignmentsBySessionId: foldersById.folder_a ? { sess_a: 'folder_a' } : {},
         tagsById: {},
         tagAssignmentsBySessionId: {},
+        appearancesBySessionId: {},
+        sessionAppearancesBySessionId: {},
+        sessionAppearancesSupported: false,
         attentionStandingsBySessionId: {},
         orderEntriesByScopeKey: {},
         labelsByLabelKey: {},
@@ -397,6 +405,7 @@ function findFolderGesture(screen: Awaited<ReturnType<typeof renderSessionsList>
 
 describe('SessionsList session folders shell', () => {
     beforeEach(() => {
+        foldersFeatureEnabled = true;
         sessionFolderViewModeV1 = 'tree';
         sessionListFolderSortModeV1 = 'foldersFirst';
         sessionListOrderingModeV1 = 'custom';
@@ -455,6 +464,23 @@ describe('SessionsList session folders shell', () => {
         expect(screen.getTextContent()).not.toContain('47');
     });
 
+    it('retains header menu projections across equivalent session-list refreshes', async () => {
+        const screen = await renderSessionsList();
+        const menuItemsFor = (actionId: string) => screen.findAllByType('DropdownMenu' as React.ElementType)
+            .find((node) => node.props.items.some((item: { id: string }) => item.id === actionId))?.props.items;
+        const workspaceItems = menuItemsFor('add-folder');
+        const folderItems = menuItemsFor('add-subfolder');
+        expect(workspaceItems).toBeTruthy();
+        expect(folderItems).toBeTruthy();
+
+        mockVisibleSessionListViewData = mockVisibleSessionListViewData.map((item) => ({ ...item }));
+        const { SessionsList } = await import('./SessionsList');
+        await act(async () => { await screen.update(<SessionsList />); });
+
+        expect(menuItemsFor('add-folder')).toBe(workspaceItems);
+        expect(menuItemsFor('add-subfolder')).toBe(folderItems);
+    });
+
     it('starts a folder-scoped session with a fresh explicit draft identity', async () => {
         const screen = await renderSessionsList();
         const folderMenu = screen.findAllByType('DropdownMenu' as React.ElementType)
@@ -472,32 +498,97 @@ describe('SessionsList session folders shell', () => {
                 machineId: 'machine_a',
                 directory: '/repo',
                 spawnServerId: 'server_a',
+                targetFolderId: 'folder_a',
+                targetFolderMachineId: 'machine_a',
+                targetFolderRootPath: '/repo',
+                targetFolderServerId: 'server_a',
             },
         });
     });
 
-    it('shows a workspace reorder handle with the project header hover actions', async () => {
+    it('keeps drag grips and accessible reorder menus available without hover', async () => {
         const screen = await renderSessionsList();
+        for (const [handleId, triggerId] of [
+            [`session-workspace-reorder-handle:${projectGroupKey}`, `session-workspace-menu-trigger:${projectGroupKey}`],
+            ['session-folder-reorder-handle-folder_a', 'session-folder-menu-trigger-folder_a'],
+        ]) {
+            const handle = screen.findByTestId(handleId);
+            expect(handle).toBeTruthy();
+            expect(handle?.props.onPress).toBeUndefined();
+            expect(handle?.props.accessible).toBe(false);
+            const trigger = screen.findByTestId(triggerId);
+            expect(trigger?.props.accessibilityRole).toBe('button');
+            expect(trigger?.props.accessibilityLabel).toBe('common.moreActions');
+        }
+        for (const menu of screen.findAllByType('DropdownMenu' as React.ElementType)
+            .filter((node) => node.props.items.some((item: { id: string }) => item.id === 'rename'))) {
+            expect(menu.props.items).toEqual(expect.arrayContaining([
+                expect.objectContaining({ id: 'move-up' }),
+                expect.objectContaining({ id: 'move-down' }),
+            ]));
+        }
+    });
 
-        const header = screen.findByTestId(`session-list-project-header:${projectGroupKey}`);
-        expect(header).toBeTruthy();
-        expect(screen.findByTestId(`session-workspace-reorder-handle:${projectGroupKey}`)).toBeNull();
-
-        await act(async () => {
-            invokeTestInstanceHandler(header, 'onHoverIn', undefined, 'expected project header');
+    it('persists workspace order from the accessible menu while folders are disabled', async () => {
+        foldersFeatureEnabled = false;
+        resetProjectDataWithoutFolders();
+        mockVisibleSessionListViewData.push({
+            ...mockVisibleSessionListViewData[1],
+            title: '~/other',
+            groupKey: 'server:server_a:active:project:project_b',
+            workspaceKey: 'project_b',
+            workspaceScopeHint: { serverId: 'server_a', machineId: 'machine_a', rootPath: '/other' },
         });
-
-        const handle = screen.findByTestId(`session-workspace-reorder-handle:${projectGroupKey}`);
-        expect(handle).toBeTruthy();
-        expect(typeof handle?.props.onHoverIn).toBe('function');
-        expect(typeof handle?.props.onHoverOut).toBe('function');
-
-        await act(async () => {
-            invokeTestInstanceHandler(handle, 'onHoverIn', undefined, 'expected workspace reorder handle');
-            invokeTestInstanceHandler(header, 'onHoverOut', undefined, 'expected project header');
+        const screen = await renderSessionsList();
+        const menu = screen.findAllByType('DropdownMenu' as React.ElementType)
+            .find((node) => node.props.items.some((item: { id: string }) => item.id === 'add-folder'));
+        expect(menu?.props.items).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'move-down' })]));
+        await act(async () => { await menu?.props.onSelect('move-down'); });
+        await vi.waitFor(() => {
+            expect(reorderSessionOrganizationSpy).toHaveBeenCalledWith(expect.objectContaining({
+                request: {
+                    scopeKind: 'workspace', scopeKey: 'server_a',
+                    entries: [
+                        { itemKind: 'workspace', itemKey: 'project_b', sortKey: '00000001' },
+                        { itemKind: 'workspace', itemKey: 'project_a', sortKey: '00000002' },
+                    ],
+                },
+            }));
         });
+    });
 
-        expect(screen.findByTestId(`session-workspace-reorder-handle:${projectGroupKey}`)).toBeTruthy();
+    it('keeps session keyboard reordering disabled when folder operations are disabled', async () => {
+        foldersFeatureEnabled = false;
+        resetProjectDataWithoutFolders();
+        const screen = await renderSessionsList();
+        const row = screen.findByTestId('session-list-session:sess_a');
+        expect(row).toBeTruthy();
+        expect(row?.props.onMoveDown).toBeUndefined();
+        expect(reorderSessionOrganizationSpy).not.toHaveBeenCalled();
+    });
+
+    it('reorders folders from the accessible menu through the canonical organization commit', async () => {
+        sessionFoldersV1.folders.push({ ...sessionFoldersV1.folders[0], id: 'folder_b', name: 'Research' });
+        mockVisibleSessionListViewData.splice(4, 0, {
+            ...mockVisibleSessionListViewData[2], folderId: 'folder_b', title: 'Research',
+            groupKey: `${projectGroupKey}:folder:folder_b`,
+        });
+        const screen = await renderSessionsList();
+        const menu = screen.findAllByType('DropdownMenu' as React.ElementType)
+            .find((node) => node.props.items.some((item: { id: string }) => item.id === 'add-subfolder'));
+        await act(async () => { await menu?.props.onSelect('move-down'); });
+        await vi.waitFor(() => {
+            expect(reorderSessionOrganizationSpy).toHaveBeenCalledWith(expect.objectContaining({
+                request: expect.objectContaining({
+                    scopeKind: 'group', scopeKey: projectGroupKey,
+                    entries: [
+                        { itemKind: 'folder', itemKey: 'folder_b', sortKey: '00000001' },
+                        { itemKind: 'folder', itemKey: 'folder_a', sortKey: '00000002' },
+                        { itemKind: 'session', itemKey: 'sess_b', sortKey: '00000003' },
+                    ],
+                }),
+            }));
+        });
     });
 
     it('attaches the folder drag gesture on web', async () => {
@@ -630,7 +721,7 @@ describe('SessionsList session folders shell', () => {
         expect(setSessionListFolderSortModeV1).not.toHaveBeenCalled();
     });
 
-    it('passes folder indentation and move menu options to session rows', async () => {
+    it('passes folder indentation and resolves nested destinations on demand', async () => {
         mockVisibleSessionListViewData.splice(3, 0, {
             type: 'header',
             title: 'Execution',
@@ -664,24 +755,18 @@ describe('SessionsList session folders shell', () => {
 
         const folderRow = screen.findByTestId('session-list-session:sess_a');
         expect(folderRow?.props.folderDepth).toBe(1);
-        expect(folderRow?.props.folderMoveMenuItems).toEqual(
-            expect.arrayContaining([
-                expect.objectContaining({ id: 'move-to-folder:folder_a' }),
-                expect.objectContaining({ id: 'move-to-folder:null' }),
-            ]),
-        );
+        await act(async () => { folderRow?.props.onMoveToFolder(); });
+        const modalConfig = modalShowSpy.mock.calls[0]?.[0] as { props?: { targets?: readonly { id: string; kind: string; disabled: boolean }[] } };
+        const targets = modalConfig.props?.targets ?? [];
+        expect(targets).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: 'folder:folder_a', disabled: true }),
+            expect.objectContaining({ id: 'folder:folder_b', disabled: false }),
+            expect.objectContaining({ kind: 'root', disabled: false }),
+        ]));
 
-        const moveMenuItems = folderRow?.props.folderMoveMenuItems ?? [];
-        const rootTarget = moveMenuItems.find((item: any) => item.id === 'move-to-folder:null');
-        const parentFolderTarget = moveMenuItems.find((item: any) => item.id === 'move-to-folder:folder_a');
-        const childFolderTarget = moveMenuItems.find((item: any) => item.id === 'move-to-folder:folder_b');
-        expect(rootTarget?.rowContainerStyle).toBeUndefined();
-        expect(parentFolderTarget?.rowContainerStyle).toMatchObject({ paddingLeft: expect.any(Number) });
-        expect(childFolderTarget?.rowContainerStyle).toMatchObject({ paddingLeft: expect.any(Number) });
-        expect(childFolderTarget.rowContainerStyle.paddingLeft).toBeGreaterThan(parentFolderTarget.rowContainerStyle.paddingLeft);
     });
 
-    it('keeps collapsed child folders available in the row move menu', async () => {
+    it('keeps collapsed child folders available in the row move picker', async () => {
         mockVisibleSessionListViewData.splice(3, 0, {
             type: 'header',
             title: 'Execution',
@@ -717,10 +802,13 @@ describe('SessionsList session folders shell', () => {
         expect(screen.findByTestId('session-folder-header-folder_b')).toBeNull();
 
         const rootRow = screen.findByTestId('session-list-session:sess_b');
-        const moveMenuItems = rootRow?.props.folderMoveMenuItems ?? [];
-        expect(moveMenuItems).toEqual(expect.arrayContaining([
-            expect.objectContaining({ id: 'move-to-folder:folder_b' }),
+        await act(async () => { rootRow?.props.onMoveToFolder(); });
+        const modalConfig = modalShowSpy.mock.calls[0]?.[0] as { props?: { targets?: readonly { id: string; kind: string; disabled: boolean }[] } };
+        const targets = modalConfig.props?.targets ?? [];
+        expect(targets).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: 'folder:folder_b', disabled: false }),
         ]));
+
     });
 
     it('passes a real drag gesture into session rows', async () => {
@@ -780,6 +868,27 @@ describe('SessionsList session folders shell', () => {
         const screen = await renderSessionsList();
 
         expect(findGestureByKind(findSessionGesture(screen, 'sess_a'), 'pan')).toBeTruthy();
+    });
+
+    it('does not announce a successful assignment when the folder gate closes while the picker is open', async () => {
+        const screen = await renderSessionsList();
+        await act(async () => { screen.findByTestId('session-list-session:sess_b')?.props.onMoveToFolder(); });
+        const config = modalShowSpy.mock.calls[0]?.[0] as { props?: { targets?: readonly { id: string }[]; onSelectTarget?: (target: unknown) => void } };
+        const target = config.props?.targets?.find((candidate) => candidate.id === 'folder:folder_a');
+        expect(target).toBeTruthy();
+        foldersFeatureEnabled = false;
+        const { SessionsList } = await import('./SessionsList');
+        await screen.update(<SessionsList storageKind="all" />);
+        const dom = new JSDOM('<body></body>', { url: 'http://localhost' });
+        vi.stubGlobal('document', dom.window.document);
+        try {
+            await act(async () => { config.props?.onSelectTarget?.(target); });
+            expect(setSessionFolderAssignmentSpy).not.toHaveBeenCalled();
+            expect(dom.window.document.querySelector('[data-happier-live-region]') === null).toBe(true);
+        } finally {
+            vi.unstubAllGlobals();
+            dom.window.close();
+        }
     });
 
     it('persists a row menu move through the row server assignment op', async () => {

@@ -3,13 +3,13 @@ import { View } from 'react-native';
 import type { ReactTestInstance } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderScreen } from '@/dev/testkit';
+import { DeferredAnchoredTooltip } from '@/components/ui/overlays/DeferredAnchoredTooltip';
+import { withPopoverWebGlobals } from '@/dev/testkit/harness/popoverHarness';
 import { installNavigationShellCommonModuleMocks } from '../navigationShellTestHelpers';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const desktopWindowBridgeState = vi.hoisted(() => ({
-    startDesktopWindowDragging: vi.fn(),
-}));
+const native = vi.hoisted(() => ({ invoke: vi.fn() }));
 
 const itemRowActionsState = vi.hoisted(() => ({
     lastActionIds: [] as string[],
@@ -33,6 +33,10 @@ vi.mock('expo-image', () => ({
     Image: 'Image',
 }));
 
+vi.mock('@/components/updates/UpdatesPopoverButton', () => ({
+    UpdatesEntry: (props: Record<string, unknown>) => React.createElement('UpdatesEntry', props),
+}));
+
 vi.mock('@/components/navigation/ConnectionStatusControl', () => ({
     ConnectionStatusControl: 'ConnectionStatusControl',
 }));
@@ -40,6 +44,7 @@ vi.mock('@/components/navigation/ConnectionStatusControl', () => ({
 vi.mock('@/components/ui/lists/ItemRowActions', () => ({
     ItemRowActions: (props: {
         actions: Array<{ id: string }>;
+        leadingPinnedContent?: React.ReactNode;
         renderOverflowTrigger?: (params: {
             open: boolean;
             toggle: () => void;
@@ -52,6 +57,7 @@ vi.mock('@/components/ui/lists/ItemRowActions', () => ({
         return React.createElement(
             View,
             { testID: 'desktop-sidebar-item-actions' },
+            props.leadingPinnedContent,
             props.renderOverflowTrigger?.({
                 open: false,
                 toggle: vi.fn(),
@@ -63,8 +69,11 @@ vi.mock('@/components/ui/lists/ItemRowActions', () => ({
     },
 }));
 
-vi.mock('@/utils/platform/desktopWindowBridge', () => ({
-    startDesktopWindowDragging: () => desktopWindowBridgeState.startDesktopWindowDragging(),
+// Keep app drag eligibility and bridge behavior real; replace only native IPC.
+vi.mock('@/utils/platform/tauri', () => ({
+    isTauriDesktop: () => true,
+    invokeTauri: (command: string) => native.invoke(command),
+    listenTauriEvent: async () => () => {},
 }));
 
 function requireTestInstance(node: ReactTestInstance | null, label: string): ReactTestInstance {
@@ -81,8 +90,47 @@ function directChildTestIDs(instance: ReactTestInstance): string[] {
 
 describe('DesktopSidebarChrome', () => {
     beforeEach(() => {
-        desktopWindowBridgeState.startDesktopWindowDragging.mockReset();
+        native.invoke.mockReset();
+        native.invoke.mockImplementation(async (command: string) => {
+            if (command === 'desktop_get_window_chrome_policy') return { strategy: 'custom-controls' };
+            if (command === 'desktop_get_window_state') return { isMaximized: false };
+            return true;
+        });
         itemRowActionsState.lastActionIds = [];
+    });
+
+    it('shows each rail and overflow tooltip from its accessible name on hover', async () => {
+        const { DesktopSidebarChrome } = await import('./DesktopSidebarChrome');
+        await withPopoverWebGlobals(async () => {
+            const screen = await renderScreen(
+                <DesktopSidebarChrome
+                    headerHeightPx={56}
+                    onPressHome={vi.fn()}
+                    onPressBack={vi.fn()}
+                    onPressForward={vi.fn()}
+                    onPressCollapse={vi.fn()}
+                    canNavigateBack
+                    canNavigateForward
+                    environmentBadge={null}
+                    headerActions={[]}
+                    topUtilityActions={[{ id: 'settings', title: 'Filter sessions', inlineTestID: 'nav-settings', icon: 'sliders-horizontal', onPress: vi.fn() }]}
+                    renderHeaderOverflowVisual={() => <View />}
+                    popoverBoundaryRef={{ current: null }}
+                    desktopWindowControls={<View />}
+                />,
+            );
+
+            for (const id of ['sidebar-back-button', 'sidebar-forward-button', 'sidebar-collapse-button', 'nav-settings', 'sidebar-header-actions-overflow']) {
+                const button = screen.findHostByTestId(id)!;
+                await React.act(async () => { button.props.onHoverIn?.(); });
+                const tooltips = screen.findAllByType(DeferredAnchoredTooltip);
+                expect(tooltips, id).toHaveLength(1);
+                expect(tooltips[0]!.props.label).toBe(button.props.accessibilityLabel);
+                await React.act(async () => { button.props.onHoverOut?.(); });
+                expect(screen.findAllByType(DeferredAnchoredTooltip)).toHaveLength(0);
+            }
+            await screen.unmount();
+        });
     });
 
     it('places utility controls above the branded sidebar row', async () => {
@@ -107,7 +155,6 @@ describe('DesktopSidebarChrome', () => {
                 renderHeaderOverflowVisual={() => <View testID="desktop-sidebar-overflow-visual" />}
                 popoverBoundaryRef={{ current: null }}
                 desktopWindowControls={<View testID="injected-desktop-window-controls" />}
-                desktopUpdateIndicator={<View testID="injected-desktop-update-indicator" />}
             />,
         );
 
@@ -119,17 +166,51 @@ describe('DesktopSidebarChrome', () => {
 
         expect(chrome.children[0]).toBe(controlsRow);
         expect(chrome.children[1]).toBe(contentRow);
+        // The desktop top rail carries window-level utilities: back/forward lead, Updates follows them
+        // ahead of the other utilities; inbox and activity live only in the sidebar's own icon row below.
         expect(directChildTestIDs(screen.findByTestId('desktop-sidebar-chrome-utility-row')!)).toEqual([
             'sidebar-back-button',
             'sidebar-forward-button',
-            'desktop-sidebar-action-operations',
+            'desktop-sidebar-updates-button',
             'nav-settings',
             'sidebar-collapse-button',
         ]);
         expect(contentRow.children).toEqual([brandGroup, actionsRow]);
         expect(brandGroup.findByProps({ accessibilityLabel: 'common.home' })).toBeTruthy();
-        expect(actionsRow.findAll((child) => child.props?.testID === 'desktop-update-indicator-host')).toHaveLength(0);
-        expect(screen.findByTestId('desktop-sidebar-title-container')!.findByProps({ testID: 'injected-desktop-update-indicator' })).toBeTruthy();
+        // Activity renders nothing while idle, so match the mounted entry rather than painted hosts.
+        const mountedIn = (root: ReactTestInstance, testID: string) =>
+            root.findAll((node) => node.props?.testID === testID).length > 0;
+        expect(mountedIn(actionsRow, 'desktop-sidebar-action-operations')).toBe(true);
+        expect(mountedIn(controlsRow, 'desktop-sidebar-action-operations')).toBe(false);
+        expect(mountedIn(actionsRow, 'desktop-sidebar-updates-button')).toBe(false);
+        // The title stays whole: no entry trails it any more.
+        const titleContainer = screen.findByTestId('desktop-sidebar-title-container')!;
+        expect(titleContainer.findByProps({ testID: 'desktop-sidebar-title-text' })).toBeTruthy();
+        expect(titleContainer.findAll((node) => node.type === ('UpdatesEntry' as never))).toHaveLength(0);
+    });
+
+    it('puts the Updates icon in the sidebar icon row when there is no desktop top rail', async () => {
+        const { DesktopSidebarChrome } = await import('./DesktopSidebarChrome');
+        const { DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX } = await import('./desktopChromeMetrics');
+        const screen = await renderScreen(
+            <DesktopSidebarChrome
+                sidebarWidthPx={600}
+                headerHeightPx={56}
+                onPressHome={vi.fn()}
+                environmentBadge={null}
+                headerActions={[]}
+                renderHeaderOverflowVisual={() => <View testID="desktop-sidebar-overflow-visual" />}
+                popoverBoundaryRef={{ current: null }}
+            />,
+        );
+
+        const actionsRow = requireTestInstance(screen.findByTestId('desktop-sidebar-chrome-actions-row'), 'actions row');
+        const paintedIn = (testID: string) =>
+            actionsRow.findAll((node) => typeof node.type === 'string' && node.props?.testID === testID);
+        const updates = paintedIn('desktop-sidebar-updates-button');
+        expect(updates).toHaveLength(1);
+        expect(updates[0]!.props).toMatchObject({ variant: 'icon', iconSize: DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX });
+        expect(actionsRow.findAll((node) => node.props?.testID === 'desktop-sidebar-action-operations').length).toBeGreaterThan(0);
     });
 
     it('starts window dragging from non-interactive sidebar top strip clicks', async () => {
@@ -152,15 +233,14 @@ describe('DesktopSidebarChrome', () => {
 
         const controlsRow = requireTestInstance(screen.findByTestId('desktop-sidebar-chrome-controls-row'), 'controls row');
         const preventDefault = vi.fn();
-        controlsRow.props.onMouseDown?.({
+        await controlsRow.props.onMouseDown?.({
             buttons: 1,
             preventDefault,
             target: { closest: vi.fn(() => null) },
         });
 
-        expect(controlsRow.props['data-tauri-drag-region']).toBe(true);
         expect(preventDefault).toHaveBeenCalledTimes(1);
-        expect(desktopWindowBridgeState.startDesktopWindowDragging).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith('desktop_start_window_dragging'));
     });
 
     it('marks unavailable browser history controls disabled without removing them', async () => {

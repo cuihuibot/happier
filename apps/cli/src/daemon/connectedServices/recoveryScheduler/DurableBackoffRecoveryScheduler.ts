@@ -57,6 +57,7 @@ type DurableConditionalUpsertResult<TIntent> =
 
 type DurableWakePreparation<TIntent> =
   | Readonly<{ status: 'inactive' }>
+  | Readonly<{ status: 'stale' }>
   | Readonly<{ status: 'cancelled' }>
   | Readonly<{ status: 'already_exhausted' }>
   | Readonly<{ status: 'checking' }>
@@ -166,12 +167,17 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
     intent: TIntent;
     expectedCurrent: (current: TIntent) => boolean;
     merge?: (current: TIntent, next: TIntent) => TIntent;
+    requireUnclaimed?: boolean;
   }>): Promise<DurableConditionalUpsertResult<TIntent>> {
+    if (input.requireUnclaimed && this.wakePromisesByRecoveryKey.has(input.recoveryKey)) {
+      return { status: 'stale', intent: this.readByKeyPassive(input.recoveryKey) };
+    }
     this.sessionIdByRecoveryKey.set(input.recoveryKey, input.sessionId);
     if (this.deps.store?.transact) {
       const settlement = await this.deps.store.transact<DurableConditionalUpsertResult<TIntent>>(input.recoveryKey, (current) => {
         const currentIntent = current.intent === null ? null : this.deps.normalizeIntent(current.intent);
-        if (!currentIntent || !input.expectedCurrent(currentIntent)) {
+        if (!currentIntent || !input.expectedCurrent(currentIntent)
+          || (input.requireUnclaimed && current.effectClaimToken !== null)) {
           return {
             intent: currentIntent,
             effectClaimToken: current.effectClaimToken,
@@ -496,6 +502,28 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
     return cancelled;
   }
 
+  /** Wake matching local intents through the same claim and settlement path as a targeted wake. */
+  async wakeMatching(input: Readonly<{
+    reason: string;
+    matches: (intent: TIntent, sessionId: string) => boolean;
+    isSameAttempt: (observed: TIntent, current: TIntent) => boolean;
+  }>): Promise<void> {
+    if (this.disposed) return;
+    const wakes = [];
+    for (const [recoveryKey, value] of this.readAllEntries()) {
+      const observed = this.deps.normalizeIntent(value);
+      if (!observed) continue;
+      const sessionId = this.resolveSessionIdForEntry(recoveryKey, observed);
+      if (!input.matches(observed, sessionId)) continue;
+      wakes.push(this.wakeByKey({
+        recoveryKey,
+        reason: input.reason,
+        expectedCurrent: (current) => input.isSameAttempt(observed, current) && input.matches(current, sessionId),
+      }));
+    }
+    await Promise.all(wakes);
+  }
+
   async wake(input: Readonly<{ sessionId: string; reason: string }>): Promise<Readonly<{ status: string }>> {
     return await this.wakeByKey({
       recoveryKey: input.sessionId,
@@ -508,7 +536,12 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
     recoveryKey: string;
     reason: string;
     sessionId?: string;
+    expectedCurrent?: (intent: TIntent) => boolean;
   }>): Promise<Readonly<{ status: string }>> {
+    if (input.expectedCurrent) {
+      const current = this.readByKeyPassive(input.recoveryKey);
+      if (!current || !input.expectedCurrent(current)) return { status: 'inactive' };
+    }
     const existing = this.wakePromisesByRecoveryKey.get(input.recoveryKey);
     if (existing) return await existing;
     const wakePromise = this.performWake(input);
@@ -526,6 +559,7 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
     recoveryKey: string;
     reason: string;
     sessionId?: string;
+    expectedCurrent?: (intent: TIntent) => boolean;
   }>): Promise<Readonly<{ status: string }>> {
     // Disposed (daemon shutting down): never run recovery work. Any optional store is
     // left untouched; caller wiring decides whether those records outlive the process.
@@ -555,6 +589,13 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
             intent: null,
             effectClaimToken: null,
             result: { status: 'inactive' as const },
+          };
+        }
+        if (input.expectedCurrent && !input.expectedCurrent(currentIntent)) {
+          return {
+            intent: currentIntent,
+            effectClaimToken: current.effectClaimToken,
+            result: { status: 'stale' as const },
           };
         }
         const currentStatus = this.deps.getStatus(currentIntent);
@@ -620,6 +661,7 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
       })
       : null;
     if (durablePreparation) {
+      if (durablePreparation.status === 'stale') return { status: 'inactive' };
       if (durablePreparation.status === 'inactive' || durablePreparation.status === 'cancelled') {
         this.clearTimer(input.recoveryKey);
         return { status: 'inactive' };
@@ -836,7 +878,7 @@ export class DurableBackoffRecoveryScheduler<TIntent> {
       ? Math.max(0, Math.trunc(outcome.nextRetryAtMs))
       : null;
     const waiting = this.deps.markWaiting(outcome.intent ?? checking, {
-      nextRetryAtMs: explicitNextRetryAtMs ?? nowMs + this.computeBackoffMs(attemptCount),
+      nextRetryAtMs: explicitNextRetryAtMs ?? nowMs + this.computeBackoffMs(settledAttemptCount),
       lastError: this.sanitizeLastError(outcome.lastError),
     });
     const settlement = await this.settleEffectClaim({

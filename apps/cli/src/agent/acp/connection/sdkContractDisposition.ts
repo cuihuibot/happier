@@ -1,7 +1,7 @@
-import {
+import type {
   AGENT_METHODS,
   CLIENT_METHODS,
-  type SessionUpdate,
+  SessionUpdate,
 } from '@agentclientprotocol/sdk';
 
 export type AcpSdkContractDisposition =
@@ -74,11 +74,11 @@ export const ACP_SDK_AGENT_METHOD_DISPOSITION = {
   'session/prompt': 'integrated',
   'session/cancel': 'integrated',
   'mcp/message': 'supported_not_advertised',
-  'session/list': 'supported_not_advertised',
-  'session/delete': 'supported_not_advertised',
+  'session/list': 'integrated',
+  'session/delete': 'integrated',
   'session/fork': 'integrated',
   'session/resume': 'supported_not_advertised',
-  'session/close': 'supported_not_advertised',
+  'session/close': 'integrated',
   logout: 'supported_not_advertised',
   'nes/start': 'supported_not_advertised',
   'nes/suggest': 'supported_not_advertised',
@@ -105,6 +105,6 @@ export const ACP_SDK_CLIENT_METHOD_DISPOSITION = {
   'mcp/connect': 'supported_not_advertised',
   'mcp/message': 'supported_not_advertised',
   'mcp/disconnect': 'supported_not_advertised',
-  'elicitation/create': 'supported_not_advertised',
+  'elicitation/create': 'integrated',
   'elicitation/complete': 'supported_not_advertised',
 } as const satisfies Record<(typeof CLIENT_METHODS)[keyof typeof CLIENT_METHODS], AcpSdkContractDisposition>;

@@ -8,6 +8,7 @@
  */
 
 import os from 'node:os';
+import { readProcessInstanceFingerprintSync } from '@happier-dev/cli-common/processInstance';
 import { resolve } from 'node:path';
 
 import {
@@ -30,9 +31,12 @@ import packageJson from '../../../package.json';
 import type { TerminalRuntimeFlags } from '@/terminal/runtime/terminalRuntimeFlags';
 import { buildTerminalMetadataFromRuntimeFlags } from '@/terminal/runtime/terminalMetadata';
 import { resolveRequestedSessionDirectory } from './resolveRequestedSessionDirectory';
+import { readSessionNativeEnvironment, type SessionNativeEnvironment } from './sessionNativeEnvironment';
 import {
     HAPPIER_SESSION_CONNECTED_SERVICES_BINDINGS_ENV_KEY,
+    HAPPIER_SESSION_CONNECTED_SERVICES_UPDATED_AT_ENV_KEY,
     parseSessionConnectedServicesBindingsJson,
+    parseSessionConnectedServicesUpdatedAt,
 } from './sessionConnectedServicesBindingsEnv';
 import {
     HAPPIER_SESSION_CONNECTED_SERVICE_MATERIALIZATION_IDENTITY_ENV_KEY,
@@ -56,6 +60,8 @@ export type BackendFlavor = string;
 export interface CreateSessionMetadataOptions {
     /** Backend flavor (claude, codex, gemini) */
     flavor: BackendFlavor;
+    /** Provider-selected non-secret native directory overrides for later resume. */
+    nativeAgentEnvironment?: SessionNativeEnvironment;
     /** Machine ID for server identification */
     machineId: string;
     /** Working directory for the session (defaults to process.cwd()). */
@@ -78,6 +84,8 @@ export interface CreateSessionMetadataOptions {
     modelUpdatedAt?: number;
     /** Generic ACP transport marker for sessions that run through an ACP backend. */
     acpProviderId?: string;
+    /** Storage selected for a fresh session whose provider link is still pending. */
+    transcriptStorage?: 'direct' | 'persisted';
 }
 
 function consumeSessionEnv(
@@ -86,7 +94,8 @@ function consumeSessionEnv(
         | 'HAPPIER_SESSION_MCP_SELECTION_JSON'
         | typeof HAPPIER_SESSION_CONNECTED_SERVICE_BROKER_SELECTION_IDENTITY_ENV_KEY
         | typeof HAPPIER_SESSION_CONNECTED_SERVICE_MATERIALIZATION_IDENTITY_ENV_KEY
-        | typeof HAPPIER_SESSION_CONNECTED_SERVICES_BINDINGS_ENV_KEY,
+        | typeof HAPPIER_SESSION_CONNECTED_SERVICES_BINDINGS_ENV_KEY
+        | typeof HAPPIER_SESSION_CONNECTED_SERVICES_UPDATED_AT_ENV_KEY,
 ): string | null {
     const raw = process.env[name];
     delete process.env[name];
@@ -168,6 +177,9 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
     const connectedServices = parseSessionConnectedServicesBindingsJson(
         consumeSessionEnv(HAPPIER_SESSION_CONNECTED_SERVICES_BINDINGS_ENV_KEY),
     );
+    const connectedServicesUpdatedAt = parseSessionConnectedServicesUpdatedAt(
+        consumeSessionEnv(HAPPIER_SESSION_CONNECTED_SERVICES_UPDATED_AT_ENV_KEY),
+    );
     const connectedServiceMaterializationIdentityV1 = parseSessionConnectedServiceMaterializationIdentityJson(
         consumeSessionEnv(HAPPIER_SESSION_CONNECTED_SERVICE_MATERIALIZATION_IDENTITY_ENV_KEY),
     );
@@ -180,7 +192,10 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         machineId: opts.machineId,
         agentPath: sessionPath,
     });
+    const nativeAgentEnvironmentV1 = readSessionNativeEnvironment(opts.nativeAgentEnvironment);
     const metadataBase: Metadata = {
+        ...(opts.transcriptStorage === 'direct' ? { directTranscriptPendingV1: true } : {}),
+        ...(nativeAgentEnvironmentV1 ? { nativeAgentEnvironmentV1 } : {}),
         path: sessionPath,
         host: os.hostname(),
         version: packageJson.version,
@@ -195,6 +210,7 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
         happyToolsDir: resolve(projectPath(), 'tools', 'unpacked'),
         startedFromDaemon: opts.startedBy === 'daemon',
         hostPid: process.pid,
+        hostProcessInstanceFingerprint: readProcessInstanceFingerprintSync(process.pid) ?? undefined,
         sessionLogPath: logger.getLogPath(),
         startedBy: opts.startedBy || 'terminal',
         lifecycleState: 'running',
@@ -232,6 +248,7 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
             : {}),
         ...(mcpSelection ? { mcpSelectionV1: mcpSelection } : {}),
         ...(connectedServices ? { connectedServices } : {}),
+        ...(connectedServices && connectedServicesUpdatedAt !== null ? { connectedServicesUpdatedAt } : {}),
         ...(connectedServiceMaterializationIdentityV1
             ? { connectedServiceMaterializationIdentityV1 }
             : {}),

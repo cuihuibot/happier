@@ -1,8 +1,10 @@
 import {
+  isSessionEncryptionModeAllowedByClientRequirement,
   listCompletedSessionTurns,
   SessionTurnsProjectionV1Schema,
   type SessionTurnsProjectionV1,
   type V2SessionByIdResponse,
+  type ClientEncryptionRequirement,
 } from '@happier-dev/protocol';
 
 import type { Metadata, Session } from '@/sync/domains/state/storageTypes';
@@ -121,9 +123,7 @@ async function readSessionByIdHttp(params: Readonly<{
   }
 }
 
-function listRollbackEligibleTurnStarts(projection: SessionTurnsProjectionV1 | null): readonly number[] | null {
-  if (!projection) return null;
-
+function listRollbackEligibleTurnStarts(projection: SessionTurnsProjectionV1): number[] {
   const starts: number[] = [];
   for (const turn of listCompletedSessionTurns(projection.turns)) {
     if (turn.rollback?.state !== 'eligible') continue;
@@ -186,6 +186,7 @@ export async function fetchAndApplySessionById(params: Readonly<{
   log: { log: (message: string) => void };
   timeoutMs?: number;
   includeTurnsProjection?: boolean;
+  clientEncryptionRequirement: ClientEncryptionRequirement;
 }>): Promise<{
   ok: boolean;
   session: (V2SessionByIdResponse['session'] & { metadata: Metadata | null }) | null;
@@ -226,27 +227,28 @@ export async function fetchAndApplySessionById(params: Readonly<{
       if (looksLikeCurrentV2SessionNotFound404(body)) {
         return { ok: false, session: null, errorCode: 'not_found', httpStatus: 404 };
       }
-      if (looksLikeMissingV2SessionRoute404(body, sessionId)) {
-        const fallbackRow = await scanSessionByIdFromCompatList({
-          request: params.request,
-          token: params.credentials.token,
-          sessionId,
-        });
-        if (!fallbackRow) {
-          return { ok: false, session: null, errorCode: 'not_found', httpStatus: 404 };
-        }
-        body = { session: fallbackRow };
-      }
     }
-
-    if (body === null) {
-      const status = responseStatus;
-      const errorCode =
-        status === 404 ? 'not_found'
-          : status === 401 ? 'unauthorized'
-              : status === 403 ? 'forbidden'
-                  : 'http_error';
-      return { ok: false, session: null, errorCode, httpStatus: status };
+    if (responseStatus === 404 && looksLikeMissingV2SessionRoute404(body, sessionId)) {
+      const fallbackRow = await scanSessionByIdFromCompatList({
+        request: params.request,
+        token: params.credentials.token,
+        sessionId,
+      });
+      if (!fallbackRow) {
+        // Ordinary compatibility lists can omit archived/shared rows. A missing
+        // detail route plus a list miss cannot prove authoritative Session absence.
+        return { ok: false, session: null, errorCode: 'http_error', httpStatus: 404 };
+      }
+      body = { session: fallbackRow };
+    } else {
+      // Only a recognized missing legacy route can borrow list transport. An explicit failed exact
+      // read remains a failure even if its JSON resembles a row or a subsequent list could find it.
+      return {
+        ok: false,
+        session: null,
+        errorCode: 'http_error',
+        httpStatus: responseStatus,
+      };
     }
   }
 
@@ -275,6 +277,9 @@ export async function fetchAndApplySessionById(params: Readonly<{
   }
 
   const encryptionMode: 'e2ee' | 'plain' = row.encryptionMode === 'plain' ? 'plain' : 'e2ee';
+  if (!isSessionEncryptionModeAllowedByClientRequirement(params.clientEncryptionRequirement, encryptionMode)) {
+    return { ok: false, session: null, errorCode: 'client_e2ee_required' };
+  }
 
   if (encryptionMode === 'plain') {
     params.sessionDataKeys.delete(sessionId);
@@ -330,7 +335,9 @@ export async function fetchAndApplySessionById(params: Readonly<{
       request: params.request,
       log: params.log,
     });
-  const rollbackEligibleTurnStarts = listRollbackEligibleTurnStarts(sessionTurns);
+  const rollbackEligibleTurnStarts = sessionTurns
+    ? listRollbackEligibleTurnStarts(sessionTurns)
+    : undefined;
 
   const runtimeActivityProjection = resolveSessionRuntimeActivityProjectionFields({}, row);
   const nextSession = {
@@ -344,12 +351,8 @@ export async function fetchAndApplySessionById(params: Readonly<{
     agentState,
     accessLevel: normalizedAccessLevel,
     canApprovePermissions: row.share?.canApprovePermissions ?? undefined,
-    ...(sessionTurns
-      ? {
-        sessionTurns,
-        rollbackEligibleTurnStarts,
-      }
-      : {}),
+    ...(sessionTurns ? { sessionTurns } : {}),
+    rollbackEligibleTurnStarts: rollbackEligibleTurnStarts ? [...rollbackEligibleTurnStarts] : undefined,
   };
 
   const previousSession = params.getExistingSession?.(sessionId);
@@ -362,12 +365,8 @@ export async function fetchAndApplySessionById(params: Readonly<{
       ...row,
       serverId: typeof params.serverId === 'string' && params.serverId.trim().length > 0 ? params.serverId.trim() : undefined,
       metadata,
-      ...(sessionTurns
-        ? {
-          sessionTurns,
-          rollbackEligibleTurnStarts,
-        }
-        : {}),
+      ...(sessionTurns ? { sessionTurns } : {}),
+      rollbackEligibleTurnStarts: rollbackEligibleTurnStarts ? [...rollbackEligibleTurnStarts] : undefined,
     },
   };
 }

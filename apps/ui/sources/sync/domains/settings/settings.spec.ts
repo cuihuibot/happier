@@ -134,7 +134,9 @@ describe('settings', () => {
             const settings = settingsParse({});
             expect((settings as any).codingPromptBehaviorV1).toEqual({
                 v: 1,
-                sessionTitleUpdates: 'ongoing',
+                sessionTitleUpdates: 'initial',
+                planStepsGuidance: true,
+                visualSuggestions: true,
                 responseOptions: 'agent',
             });
         });
@@ -218,6 +220,15 @@ describe('settings', () => {
                 viewInline: 'not a boolean'
             };
             expect(settingsParse(invalidSettings)).toEqual(parsedSettingsDefaults);
+        });
+
+        it('keeps legacy gauge preferences and defaults an absent or invalid multi-selection', () => {
+            expect(settingsParse({ sessionProviderUsageGaugeWindowMode: 'weekly' })).toMatchObject({
+                sessionProviderUsageGaugeWindowMode: 'weekly', sessionProviderUsageGaugeWindowModes: null,
+            });
+            expect(settingsParse({ sessionProviderUsageGaugeWindowModes: [] }).sessionProviderUsageGaugeWindowModes).toBeNull();
+            expect(settingsParse({ sessionProviderUsageGaugeWindowModes: ['daily', 'weekly'] }).sessionProviderUsageGaugeWindowModes)
+                .toEqual(['daily', 'weekly']);
         });
 
         it('should preserve unknown fields (loose schema)', () => {
@@ -1068,7 +1079,8 @@ describe('settings', () => {
             expect((parsed as any).transcriptGroupToolCalls).toBe(true);
             expect((parsed as any).transcriptTurnToolCallsGroupStrategy).toBe('consecutive_tools');
             expect((parsed as any).transcriptToolCallsCollapsedPreviewCount).toBe(3);
-            expect((parsed as any).transcriptToolCallsGroupShowBackground).toBe(true);
+            expect((parsed as any).transcriptToolCallsGroupShowBackground).toBe(false);
+            expect((settingsParse({ transcriptToolCallsGroupShowBackground: true }) as any).transcriptToolCallsGroupShowBackground).toBe(true);
             expect((parsed as any).transcriptMessageTimestampDisplayMode).toBe('hover_web_hidden_mobile');
             expect((parsed as any).transcriptMessageTimestampsEnabled).toBeUndefined();
             expect((parsed as any).transcriptTurnGroupToolCalls).toBeUndefined();

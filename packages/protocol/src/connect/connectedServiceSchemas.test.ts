@@ -20,6 +20,13 @@ function expectSchema(name: string): any {
 }
 
 describe('connectedServiceSchemas', () => {
+    it('keeps the Claude pool continuation opt-out optional and accepts it in policy patches', () => {
+        expect(schemas.ConnectedServiceAuthGroupPolicyV1Schema.parse({})).not.toHaveProperty('claudeCodeAutoContinueAtUsageLimit');
+        expect(schemas.ConnectedServiceAuthGroupPolicyV1Schema.parse({ claudeCodeAutoContinueAtUsageLimit: true }))
+            .toMatchObject({ claudeCodeAutoContinueAtUsageLimit: true });
+        expect(schemas.ConnectedServiceAuthGroupPolicyPatchV1Schema.parse({ claudeCodeAutoContinueAtUsageLimit: false }))
+            .toEqual({ claudeCodeAutoContinueAtUsageLimit: false });
+    });
     it('exports the canonical credential mutation contract from the package barrel', () => {
         for (const name of [
             'ConnectedServiceCredentialRevisionV1Schema',
@@ -91,6 +98,7 @@ describe('connectedServiceSchemas', () => {
         expect(ConnectedServiceIdSchema.parse('anthropic')).toBe('anthropic');
         expect(ConnectedServiceIdSchema.parse('claude-subscription')).toBe('claude-subscription');
         expect(ConnectedServiceIdSchema.parse('gemini')).toBe('gemini');
+        expect(ConnectedServiceIdSchema.parse('antigravity')).toBe('antigravity');
         expect(ConnectedServiceIdSchema.parse('github')).toBe('github');
     });
 
@@ -140,6 +148,23 @@ describe('connectedServiceSchemas', () => {
         });
         expect(rec.kind).toBe('token');
         expect(rec.serviceId).toBe('github');
+    });
+
+    it.each(['oauth', 'token'] as const)('preserves omitted raw metadata in %s credential records', (kind) => {
+        const payload = kind === 'oauth'
+            ? { accessToken: 'at', refreshToken: 'rt', idToken: null, scope: null, tokenType: null, providerAccountId: null, providerEmail: null }
+            : { token: 'setup-token', providerAccountId: null, providerEmail: null };
+        const record = {
+            v: 1, serviceId: 'github', profileId: 'default', kind,
+            createdAt: 1, updatedAt: 1, expiresAt: null,
+            oauth: kind === 'oauth' ? payload : null,
+            token: kind === 'token' ? payload : null,
+        };
+        expect(ConnectedServiceCredentialRecordV1Schema.parse(record)).toEqual(record);
+        for (const raw of [null, { providerMetadata: 'retained' }]) {
+            const withRaw = { ...record, [kind]: { ...payload, raw } };
+            expect(ConnectedServiceCredentialRecordV1Schema.parse(withRaw)).toEqual(withRaw);
+        }
     });
 
     it('parses sealed credential payloads', () => {
@@ -298,6 +323,7 @@ describe('connectedServiceSchemas', () => {
                     details: {
                         code: 'near_limit',
                         rawScope: 'account:weekly',
+                        modelDisplayName: 'GPT 5',
                     },
                 },
             ],
@@ -332,6 +358,7 @@ describe('connectedServiceSchemas', () => {
             details: expect.objectContaining({
                 code: 'near_limit',
                 rawScope: 'account:weekly',
+                modelDisplayName: 'GPT 5',
             }),
         }));
     });
@@ -605,17 +632,50 @@ describe('connectedServiceSchemas', () => {
         for (const name of ['ConnectedServiceAuthGroupPolicyV1Schema', 'ConnectedServiceAuthGroupPolicyPatchV1Schema']) {
             const schema = expectSchema(name);
             expect(schema.parse({})).not.toHaveProperty('autoUseQuotaResetsWhenExhausted');
+            expect(schema.parse({})).not.toHaveProperty('autoDisablePlanInvalidAccounts');
             expect(schema.parse({ autoUseQuotaResetsWhenExhausted: true })).toMatchObject({ autoUseQuotaResetsWhenExhausted: true });
             expect(schema.parse({ autoUseQuotaResetsWhenExhausted: false })).toMatchObject({ autoUseQuotaResetsWhenExhausted: false });
             expect(schema.safeParse({ autoUseQuotaResetsWhenExhausted: 'true' }).success).toBe(false);
+            expect(schema.parse({ autoDisablePlanInvalidAccounts: true })).toMatchObject({ autoDisablePlanInvalidAccounts: true });
+            expect(schema.safeParse({ autoDisablePlanInvalidAccounts: 'true' }).success).toBe(false);
         }
+    });
+
+    it('accepts only canonical optional quota-limit selections', () => {
+        for (const name of ['ConnectedServiceAuthGroupPolicyV1Schema', 'ConnectedServiceAuthGroupPolicyPatchV1Schema']) {
+            const schema = expectSchema(name);
+            expect(schema.parse({})).not.toHaveProperty('quotaLimitSelection');
+            expect(schema.parse({ quotaLimitSelection: { mode: 'all', providerLimitIds: [] } })).toMatchObject({
+                quotaLimitSelection: { mode: 'all', providerLimitIds: [] },
+            });
+            expect(schema.parse({ quotaLimitSelection: { mode: 'selected', providerLimitIds: ['spark', 'standard'] } })).toMatchObject({
+                quotaLimitSelection: { mode: 'selected', providerLimitIds: ['spark', 'standard'] },
+            });
+            expect(schema.safeParse({ quotaLimitSelection: { mode: 'all', providerLimitIds: ['spark'] } }).success).toBe(false);
+            expect(schema.safeParse({ quotaLimitSelection: { mode: 'selected', providerLimitIds: [] } }).success).toBe(false);
+            expect(schema.safeParse({ quotaLimitSelection: { mode: 'selected', providerLimitIds: [' spark ', 'spark'] } }).success).toBe(false);
+        }
+    });
+
+    it('appends CORS-safe auth-group reader capabilities without replacing existing query parameters', () => {
+        const appendReaderCapabilities = (schemas as Record<string, unknown>)
+            .appendConnectedServiceAuthGroupReaderCapabilities;
+        expect(typeof appendReaderCapabilities).toBe('function');
+        expect((appendReaderCapabilities as (path: string) => string)('/v3/connect/openai-codex/groups')).toBe(
+            '/v3/connect/openai-codex/groups?happierAutoDisablePlanInvalidAccounts=1&happierPoolQuotaLimitSelection=1&happierPoolExpiryFirst=1&happierClaudeCodeAutoContinueAtUsageLimit=1',
+        );
+        expect((appendReaderCapabilities as (path: string) => string)(
+            '/v3/connect/openai-codex/groups/main/members/work?expectedGeneration=4',
+        )).toBe(
+            '/v3/connect/openai-codex/groups/main/members/work?expectedGeneration=4&happierAutoDisablePlanInvalidAccounts=1&happierPoolQuotaLimitSelection=1&happierPoolExpiryFirst=1&happierClaudeCodeAutoContinueAtUsageLimit=1',
+        );
     });
 
     it('parses the default connected-service account group policy', () => {
         const ConnectedServiceAuthGroupPolicyV1Schema = expectSchema('ConnectedServiceAuthGroupPolicyV1Schema');
         expect(ConnectedServiceAuthGroupPolicyV1Schema.parse({ v: 1 })).toEqual({
             v: 1,
-            strategy: 'least_limited',
+            strategy: 'expiry_first',
             autoSwitch: false,
             switchOn: {
                 usageLimit: true,
@@ -645,6 +705,7 @@ describe('connectedServiceSchemas', () => {
         expect(ConnectedServiceAuthGroupPolicyV1Schema.safeParse({ v: 1, strategy: 'round_robin' }).success).toBe(false);
         // Existing pools that persisted an explicit `priority` strategy must NOT be silently migrated.
         expect(ConnectedServiceAuthGroupPolicyV1Schema.parse({ v: 1, strategy: 'priority' }).strategy).toBe('priority');
+        expect(ConnectedServiceAuthGroupPolicyV1Schema.parse({ v: 1, strategy: 'least_limited' }).strategy).toBe('least_limited');
         // Removed no-op fields are dropped, not carried, on the parsed policy.
         const parsedPolicy = ConnectedServiceAuthGroupPolicyV1Schema.parse({ v: 1 });
         expect(parsedPolicy).not.toHaveProperty('recoveryPromptMode');
@@ -681,6 +742,7 @@ describe('connectedServiceSchemas', () => {
             validationBlockedUntilMs: 46,
             lastFailureKind: 'usage_limit',
             lastFailureCode: 'usage_limit_reached',
+            lastFailureProviderLimitId: ' five_hour ',
             lastObservedPlanType: 'team',
             lastObservedAtMs: 50,
             providerResetsAtMs: 60,
@@ -696,6 +758,7 @@ describe('connectedServiceSchemas', () => {
             validationBlockedUntilMs: 46,
             lastFailureKind: 'usage_limit',
             lastFailureCode: 'usage_limit_reached',
+            lastFailureProviderLimitId: 'five_hour',
             lastObservedPlanType: 'team',
             lastObservedAtMs: 50,
             providerResetsAtMs: 60,
@@ -850,6 +913,9 @@ describe('connectedServiceSchemas', () => {
         });
 
         expect(parsed.bindingsByServiceId['openai-codex']?.selection).toBe('group');
+        expect(ConnectedServiceBindingSelectionV1Schema.safeParse({
+            source: 'connected', selection: 'group', groupId: 'codex-main', appliedProfileId: 42,
+        }).success).toBe(false);
         expect(parsed.bindingsByServiceId['openai-codex']).toEqual({
             source: 'connected',
             selection: 'group',
@@ -961,6 +1027,21 @@ describe('connectedServiceSchemas', () => {
             enabled: false,
             expectedGeneration: 4,
         });
+        expect(ConnectedServiceAuthGroupMemberPatchRequestV1Schema.parse({
+            enabled: false,
+            state: { autoDisabledReason: 'model_not_entitled' },
+            expectedGeneration: 4,
+            expectedRuntimeStateRevision: 2,
+        })).toEqual({
+            enabled: false,
+            state: { autoDisabledReason: 'model_not_entitled' },
+            expectedGeneration: 4,
+            expectedRuntimeStateRevision: 2,
+        });
+        expect(ConnectedServiceAuthGroupMemberPatchRequestV1Schema.safeParse({
+            state: { autoDisabledReason: 'model_not_entitled' },
+            expectedGeneration: 4,
+        }).success).toBe(false);
         expect(ConnectedServiceAuthGroupMemberPatchRequestV1Schema.safeParse({
             enabled: false,
         }).success).toBe(false);

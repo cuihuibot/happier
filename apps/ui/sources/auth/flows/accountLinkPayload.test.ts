@@ -12,28 +12,14 @@ import {
     deriveAccountMachineKeyFromRecoverySecret,
     sealAccountScopedBlobCiphertext,
 } from '@happier-dev/protocol';
-import { decodeBase64, encodeBase64 } from '@/encryption/base64';
-import type { AuthCredentials } from '@/auth/storage/tokenStorage';
-import { isLegacyAuthCredentials } from '@/auth/storage/tokenStorage';
+import { encodeBase64 } from '@/encryption/base64';
 import {
     buildCredentialsForAccountLinkKeyFamily,
     classifyAccountLinkKeyFamily,
-    encodeAccountLinkPayload,
 } from '@/auth/flows/accountLinkPayload';
 
 const dataKeyBytes = new Uint8Array(32).fill(9);
 const legacySecretBytes = new Uint8Array(32).fill(3);
-
-/**
- * Byte-for-byte reimplementation of the encoder that shipped before this repair. Emission must stay
- * identical so every already-deployed receiver keeps seeing exactly the payload it supports.
- */
-function releasedAccountLinkSecretBytes(credentials: AuthCredentials): Uint8Array {
-    if (isLegacyAuthCredentials(credentials)) {
-        return decodeBase64(credentials.secret, 'base64url');
-    }
-    return decodeBase64(credentials.encryption.machineKey, 'base64');
-}
 
 function sealSettings(machineKey: Uint8Array): string {
     let counter = 0;
@@ -47,32 +33,6 @@ function sealSettings(machineKey: Uint8Array): string {
 
 const dataKeyAccountSettings = sealSettings(dataKeyBytes);
 const legacyAccountSettings = sealSettings(deriveAccountMachineKeyFromRecoverySecret(legacySecretBytes));
-
-const legacyCredentials: AuthCredentials = {
-    token: 'token',
-    secret: encodeBase64(legacySecretBytes, 'base64url'),
-};
-const dataKeyCredentials: AuthCredentials = {
-    token: 'token',
-    encryption: {
-        publicKey: encodeBase64(tweetnacl.box.keyPair.fromSecretKey(dataKeyBytes).publicKey),
-        machineKey: encodeBase64(dataKeyBytes),
-    },
-};
-
-describe('encodeAccountLinkPayload (new producer -> old receiver)', () => {
-    it('emits the released legacy bytes unchanged', () => {
-        const payload = encodeAccountLinkPayload(legacyCredentials);
-        expect(Array.from(payload)).toEqual(Array.from(releasedAccountLinkSecretBytes(legacyCredentials)));
-        expect(Array.from(payload)).toEqual(Array.from(legacySecretBytes));
-    });
-
-    it('emits the released dataKey bytes unchanged, with no added tag an old receiver cannot parse', () => {
-        const payload = encodeAccountLinkPayload(dataKeyCredentials);
-        expect(Array.from(payload)).toEqual(Array.from(releasedAccountLinkSecretBytes(dataKeyCredentials)));
-        expect(payload.length).toBe(32);
-    });
-});
 
 describe('classifyAccountLinkKeyFamily (old producer -> new receiver)', () => {
     it('proves the dataKey family for the untagged key an existing CLI approver sends', () => {
@@ -133,7 +93,7 @@ describe('buildCredentialsForAccountLinkKeyFamily', () => {
             payload: dataKeyBytes,
             family: 'dataKey',
         });
-        if (!('encryption' in credentials)) throw new Error('expected dataKey credentials');
+        if (!credentials.encryption) throw new Error('expected dataKey credentials');
         expect(credentials.token).toBe('receiver');
         expect(credentials.encryption.machineKey).toBe(encodeBase64(dataKeyBytes));
         expect(credentials.encryption.publicKey)

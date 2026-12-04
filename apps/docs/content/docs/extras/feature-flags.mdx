@@ -18,21 +18,21 @@ clear answer about whether a feature is available, it treats it as unavailable.
 That is why a feature can seem to vanish when a server is unreachable, and why
 a misconfigured self-hosted server hides features rather than half-enabling them.
 
-There are 74 features in the catalog. 22 of them have a switch you can
-reach; the other 52 are decided before you get there.
+There are 81 features in the catalog. 22 of them have a switch you can
+reach; the other 59 are decided before you get there.
 
 ## Features you can turn on yourself
 
-These appear in **Settings → Features**. 15 of the 22 are marked experimental.
+These appear in **Settings → Features**. 9 of the 22 are marked experimental.
 
 | Feature | Id | Kind | Default |
 | --- | --- | --- | --- |
-| **Attachment uploads** | `attachments.uploads` | Experimental | Off |
-| **Automations** | `automations` | Experimental | On |
+| **Attachment uploads** | `attachments.uploads` | Standard | On |
+| **Automations** | `automations` | Standard | On |
 | **Channel bridges** | `channelBridges` | Experimental | Off |
-| **Connected services** | `connectedServices` | Experimental | Off |
-| **Connected services quotas** | `connectedServices.quotas` | Experimental | Off |
-| **Subagents** | `execution.runs` | Experimental | Off |
+| **Connected services** | `connectedServices` | Standard | On |
+| **Connected services quotas** | `connectedServices.quotas` | Standard | On |
+| **Subagents** | `execution.runs` | Standard | On |
 | **Diff syntax highlighting** | `files.diffSyntaxHighlighting` | Standard | On |
 | **Embedded file editor** | `files.editor` | Standard | On |
 | **Rich markdown editor** | `files.markdownRichEditor` | Experimental | Off |
@@ -44,7 +44,7 @@ These appear in **Settings → Features**. 15 of the 22 are marked experimental.
 | **Direct sessions** | `sessions.direct` | Standard | On |
 | **Session folders** | `sessions.folders` | Standard | On |
 | **Friends** | `social.friends` | Experimental | Off |
-| **Embedded terminal** | `terminal.embeddedPty` | Experimental | Off |
+| **Embedded terminal** | `terminal.embeddedPty` | Standard | On |
 | **Usage reporting** | `usage.reporting` | Experimental | On |
 | **Voice** | `voice` | Experimental | Off |
 | **Voice agent** | `voice.agent` | Experimental | Off |
@@ -84,10 +84,15 @@ behaviour but still needs the server to advertise the capability.
 | `channelBridges.telegram` | Telegram channel bridge provider. | server | `channelBridges` |
 | `connectedServices.accountFallback` | Connected service account group fallback and automatic active account switching APIs. | server | `connectedServices.accountGroups`, `sessions.usageLimitRecovery` |
 | `connectedServices.accountGroups` | Connected service account groups and member management APIs. | server | `connectedServices` |
+| `connectedServices.autoDisablePlanInvalid` | Opt-in automatic pool-member disable after a model-entitlement failure. | server | `connectedServices.accountFallback` |
 | `connectedServices.autoQuotaReset` | Opt-in banked quota reset spending after account pool exhaustion. | server | `connectedServices.accountFallback`, `connectedServices.quotas` |
+| `connectedServices.poolExpiryFirst` | Expiry-first selection strategy for connected service account pools. | server | `connectedServices.accountGroups` |
+| `connectedServices.poolQuotaLimitSelection` | Provider-limit-aware quota selection for connected service account pools. | server | `connectedServices.accountFallback`, `connectedServices.quotas` |
+| `connectedServices.quotaRecoveryCreditDetails` | Typed reset display facts in provider account usage plain-write metadata. | server | `connectedServices.quotas` |
 | `connectedServices.subscription` | Provider-optional subscription observations with independently fresh account-usage transport. | server | `connectedServices` |
 | `e2ee.keylessAccounts` | Keyless account support (accounts may omit E2EE signing keys). | server | — |
 | `encryption.accountOptOut` | Per-account encryption opt-out toggle support. | server | `encryption.plaintextStorage` |
+| `encryption.plaintextMachine` | Typed plain Machine metadata, daemon state, and RPC support. | server | `encryption.plaintextStorage` |
 | `encryption.plaintextStorage` | Plaintext session storage support (no E2EE at rest). | server | — |
 | `inbox.global` | Global inbox aggregation surfaces (approvals, permissions, social, updates). | client | — |
 | `machines` | Machine control-plane transport capabilities. | client | — |
@@ -96,6 +101,7 @@ behaviour but still needs the server to advertise the capability.
 | `machines.transfer.serverRouted` | Server-routed machine transfer fallback capability. | server | `machines.transfer` |
 | `mcp.servers` | MCP servers management and injection support. | client | — |
 | `pets.sync` | Synced account pet library and cross-device pet package references. | server | — |
+| `plans` | Plan limits, usage and offers for this server (Plans & Supporter page). | server | — |
 | `prompts.assets.external` | External prompt assets import/export surfaces and daemon adapters. | client | `prompts.library` |
 | `prompts.library` | Prompt library (docs + skills bundles) stored as artifacts. | client | — |
 | `prompts.skills.registries` | Prompt/skills registries and marketplace integrations (registry-of-registries). | client | `prompts.library`, `prompts.assets.external` |
@@ -116,6 +122,7 @@ behaviour but still needs the server to advertise the capability.
 | `sharing.pendingQueueV2` | Pending queue v2 sharing/bridging surfaces and runtime. | server | — |
 | `sharing.public` | Public sharing link support for session content. | server | — |
 | `sharing.session` | Session sharing capability (share session with other users/devices). | server | — |
+| `supporter` | Supporter offer, avatar ring, credits, the GitHub star ask and the supporter prompt. | server | — |
 | `updates.ota` | Expo over-the-air update checks and apply flows. | server | — |
 | `voice.happierVoice` | Happier-hosted voice backend availability (server-configured voice). | server | `voice` |
 

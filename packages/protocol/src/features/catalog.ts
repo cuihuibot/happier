@@ -69,6 +69,12 @@ const FEATURE_CATALOG_DEFINITION = {
     dependencies: ['connectedServices'],
     representation: 'server',
   },
+  'connectedServices.quotaRecoveryCreditDetails': {
+    description: 'Typed reset display facts in provider account usage plain-write metadata.',
+    defaultFailMode: 'fail_closed',
+    dependencies: ['connectedServices.quotas'],
+    representation: 'server',
+  },
   'connectedServices.accountGroups': {
     description: 'Connected service account groups and member management APIs.',
     defaultFailMode: 'fail_closed',
@@ -85,6 +91,24 @@ const FEATURE_CATALOG_DEFINITION = {
     description: 'Opt-in banked quota reset spending after account pool exhaustion.',
     defaultFailMode: 'fail_closed',
     dependencies: ['connectedServices.accountFallback', 'connectedServices.quotas'],
+    representation: 'server',
+  },
+  'connectedServices.autoDisablePlanInvalid': {
+    description: 'Opt-in automatic pool-member disable after a model-entitlement failure.',
+    defaultFailMode: 'fail_closed',
+    dependencies: ['connectedServices.accountFallback'],
+    representation: 'server',
+  },
+  'connectedServices.poolQuotaLimitSelection': {
+    description: 'Provider-limit-aware quota selection for connected service account pools.',
+    defaultFailMode: 'fail_closed',
+    dependencies: ['connectedServices.accountFallback', 'connectedServices.quotas'],
+    representation: 'server',
+  },
+  'connectedServices.poolExpiryFirst': {
+    description: 'Expiry-first selection strategy for connected service account pools.',
+    defaultFailMode: 'fail_closed',
+    dependencies: ['connectedServices.accountGroups'],
     representation: 'server',
   },
   channelBridges: {
@@ -285,6 +309,12 @@ const FEATURE_CATALOG_DEFINITION = {
     dependencies: ['encryption.plaintextStorage'],
     representation: 'server',
   },
+  'encryption.plaintextMachine': {
+    description: 'Typed plain Machine metadata, daemon state, and RPC support.',
+    defaultFailMode: 'fail_closed',
+    dependencies: ['encryption.plaintextStorage'],
+    representation: 'server',
+  },
   'e2ee.keylessAccounts': {
     description: 'Keyless account support (accounts may omit E2EE signing keys).',
     defaultFailMode: 'fail_closed',
@@ -332,6 +362,18 @@ const FEATURE_CATALOG_DEFINITION = {
     defaultFailMode: 'fail_closed',
     dependencies: [],
     representation: 'client',
+  },
+  plans: {
+    description: 'Plan limits, usage and offers for this server (Plans & Supporter page).',
+    defaultFailMode: 'fail_closed',
+    dependencies: [],
+    representation: 'server',
+  },
+  supporter: {
+    description: 'Supporter offer, avatar ring, credits, the GitHub star ask and the supporter prompt.',
+    defaultFailMode: 'fail_closed',
+    dependencies: [],
+    representation: 'server',
   },
   bugReports: {
     description: 'Bug report submission and diagnostics capability.',

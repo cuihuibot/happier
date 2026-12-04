@@ -1,9 +1,10 @@
 import { logger } from '@/ui/logger';
+import { daemonProcessMatchesCurrentScope } from '../ownership/daemonProcessScopeIdentity';
 import type { Credentials } from '@/persistence';
 import { parseOptionalBooleanEnv } from '@happier-dev/protocol';
 import { readProcessInstanceFingerprintSync } from '@happier-dev/cli-common/processInstance';
 import {
-  hasTerminalAttachmentControlDescriptorThroughCatalog,
+  resolveTerminalAttachmentControlDescriptorStatusThroughCatalog,
   resolveCatalogAgentIdForCliSubcommand,
 } from '@/backends/catalog';
 import type { AgentId } from '@/agent/core';
@@ -18,7 +19,8 @@ import type { SpawnSessionOptions } from '@/rpc/handlers/registerSessionHandlers
 import { resolveSessionRuntimeSnapshot } from './runtimeSnapshot/resolveSessionRuntimeSnapshot';
 
 import type { TrackedSession } from '../types';
-import { findAllHappyProcesses, findHappyProcessByPid, type HappyProcessInfo } from '../doctor';
+import { findAllHappyProcesses, findHappyProcessByPid, indicatesDaemonStartedSessionCommand, type HappyProcessInfo } from '../doctor';
+import { isPidAliveBySignal } from '../processRunState';
 import { adoptSessionsFromMarkers, isOwnedLiveDaemonSessionProcessCommand } from '../reattach';
 import {
   clearSessionMarkerConnectedServiceRestartIntent,
@@ -57,11 +59,6 @@ function readRuntimeSnapshotMetadata(value: unknown): Record<string, unknown> | 
 
 function shouldRecoverMarkerlessDaemonSpawnedSessions(env: NodeJS.ProcessEnv = process.env): boolean {
   return parseOptionalBooleanEnv(env.HAPPIER_DAEMON_MARKERLESS_REATTACH_ENABLED) !== false;
-}
-
-function indicatesDaemonStartedSessionCommand(command: string): boolean {
-  const normalized = command.replace(/\s+/g, ' ').trim();
-  return /(?:^|[\s"])--started-by"?(?:=|\s+)\s*"?daemon"?(?=$|[\s"])/i.test(normalized);
 }
 
 function extractBackendTargetFromCommand(command: string): SpawnSessionOptions['backendTarget'] | undefined {
@@ -144,7 +141,7 @@ function buildRecoveredRespawnDescriptor(params: Readonly<{
   const { spawnOptions, parsedRespawnDescriptor, credentials } = params;
   const rebuiltRespawn = spawnOptions
     ? buildSessionRunnerRespawnDescriptorV1FromSpawnOptions(spawnOptions, {
-      encryptionMaterial: credentials?.encryption,
+      encryptionMaterial: credentials?.encryption ?? undefined,
     })
     : null;
   if (!parsedRespawnDescriptor) {
@@ -174,7 +171,7 @@ function restoreSpawnOptionsFromRespawnDescriptor(params: Readonly<{
   }
   try {
     return buildSpawnSessionOptionsFromRespawnDescriptorV1(parsedRespawnDescriptor, {
-      encryptionMaterial: credentials?.encryption,
+      encryptionMaterial: credentials?.encryption ?? undefined,
     });
   } catch {
     return undefined;
@@ -192,13 +189,7 @@ function readConnectedServiceRestartIntent(marker: DaemonSessionMarker): Readonl
 }
 
 async function recoverMarkerlessDaemonSpawnedSessions(params: Readonly<{
-  happyProcesses: ReadonlyArray<{
-    pid: number;
-    command: string;
-    type: string;
-    cwd?: string;
-    environmentVariables?: Record<string, string>;
-  }>;
+  happyProcesses: ReadonlyArray<HappyProcessInfo>;
   incompleteMarkerByPid: ReadonlyMap<number, Readonly<{
     happySessionId: string;
     startedBy?: string;
@@ -219,6 +210,7 @@ async function recoverMarkerlessDaemonSpawnedSessions(params: Readonly<{
       continue;
     }
     const incompleteMarker = incompleteMarkerByPid.get(processInfo.pid);
+    if (!daemonProcessMatchesCurrentScope(processInfo, { requireScopeIdentity: !incompleteMarker })) continue;
     const isGenericHappySession = processInfo.type === 'user-session' || processInfo.type === 'dev-session';
     const liveExistingSessionId = extractExistingSessionIdFromCommand(processInfo.command);
     const incompleteMarkerSessionId =
@@ -375,6 +367,7 @@ function buildReattachResult(params: Readonly<{
   recoveredLiveSessionIds: ReadonlySet<string>;
   disconnectedTerminalHostCandidates?: ReadonlyArray<DisconnectedTerminalHostCandidate>;
   unresolvedTerminalHostSessionIds?: ReadonlyArray<string>;
+  unverifiedTerminalHostSessionIds: ReadonlyArray<string>;
 }>): ReattachTrackedSessionsFromMarkersResult {
   const orphanedDeadDaemonSessions = Array.from(
     new Map(
@@ -383,6 +376,10 @@ function buildReattachResult(params: Readonly<{
         .map((session) => [`${session.sessionId}\u0000${session.activeTurnId ?? ''}`, session] as const),
     ).values(),
   );
+  const unresolvedTerminalHostSessionIds = new Set([
+    ...(params.unresolvedTerminalHostSessionIds ?? []),
+    ...params.unverifiedTerminalHostSessionIds.filter((sessionId) => !params.recoveredLiveSessionIds.has(sessionId)),
+  ]);
   return {
     orphanedDeadDaemonSessions,
     ...(params.recoveredLiveSessionIds.size > 0
@@ -391,8 +388,8 @@ function buildReattachResult(params: Readonly<{
     ...(params.disconnectedTerminalHostCandidates?.length
       ? { disconnectedTerminalHostCandidates: params.disconnectedTerminalHostCandidates }
       : {}),
-    ...(params.unresolvedTerminalHostSessionIds?.length
-      ? { unresolvedTerminalHostSessionIds: Array.from(new Set(params.unresolvedTerminalHostSessionIds)) }
+    ...(unresolvedTerminalHostSessionIds.size > 0
+      ? { unresolvedTerminalHostSessionIds: Array.from(unresolvedTerminalHostSessionIds) }
       : {}),
     connectedServiceRestartIntents: [],
   };
@@ -404,15 +401,16 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
   // Retained as an ignored compatibility input for existing callers/tests. Cold
   // startup never probes or mutates terminal hosts for dead runner markers.
   terminalHostAdapters?: unknown;
-  hasTerminalAttachmentControlDescriptor?: (
+  resolveTerminalAttachmentControlDescriptorStatus?: (
     agentId: AgentId | null | undefined,
     input: Readonly<{ happyHomeDir: string; sessionId: string }>,
-  ) => Promise<boolean>;
+  ) => Promise<import('@/backends/types').TerminalAttachmentControlDescriptorStatus>;
 }>): Promise<ReattachTrackedSessionsFromMarkersResult> {
   const { pidToTrackedSession, credentials } = params;
   const orphanedDeadDaemonSessions: OrphanedDeadDaemonSession[] = [];
   const disconnectedTerminalHostCandidates: DisconnectedTerminalHostCandidate[] = [];
   const unresolvedTerminalHostSessionIds: string[] = [];
+  const unverifiedTerminalHostSessionIds: string[] = [];
   // On daemon restart, reattach to still-running sessions via disk markers (stack-scoped by HAPPIER_HOME_DIR).
   try {
     const markers = await listSessionMarkers();
@@ -421,10 +419,10 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
     });
     const aliveMarkers = [];
     for (const marker of markers) {
-      try {
-        process.kill(marker.pid, 0);
-        aliveMarkers.push(marker);
-      } catch {
+      let probeFailed = false;
+      const mayBeAlive = isPidAliveBySignal(marker.pid, () => { probeFailed = true; });
+      if (mayBeAlive) aliveMarkers.push(marker);
+      if (!mayBeAlive || probeFailed) {
         const sessionId = normalizeSessionId(marker.happySessionId);
         const markerAgentId = normalizeMarkerAgentId(marker.respawn?.backendTarget?.kind === 'builtInAgent'
           ? marker.respawn.backendTarget.agentId
@@ -435,6 +433,11 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
         const attachmentState = marker.startedBy === 'daemon' && sessionId
           ? await readTerminalAttachmentState({ happyHomeDir: marker.happyHomeDir, sessionId })
           : { status: 'absent' as const };
+        if (probeFailed) {
+          // Resume stays fenced unless the normal adoption path recovers a live runner.
+          if (attachmentState.status !== 'absent') unverifiedTerminalHostSessionIds.push(sessionId);
+          continue;
+        }
         if (
           attachmentState.status === 'unreadable'
           || (attachmentState.status === 'present' && attachmentState.info.version !== 2)
@@ -443,15 +446,21 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
           continue;
         }
         const attachment = attachmentState.status === 'present' ? attachmentState.info : null;
-        const hasExactControlDescriptor = attachment?.version === 2
-          ? await (params.hasTerminalAttachmentControlDescriptor
-              ?? hasTerminalAttachmentControlDescriptorThroughCatalog)(markerAgentId, {
+        const controlDescriptorStatus = attachment?.version === 2
+          ? await (params.resolveTerminalAttachmentControlDescriptorStatus
+              ?? resolveTerminalAttachmentControlDescriptorStatusThroughCatalog)(markerAgentId, {
                 happyHomeDir: marker.happyHomeDir,
                 sessionId,
                 attachmentId: attachment.attachmentId,
               })
-          : false;
+          : 'not_applicable';
         if (attachment?.version === 2) {
+          const spawnOptions = applyRecoveredRuntimeSnapshot({
+            spawnOptions: restoreSpawnOptionsFromRespawnDescriptor({
+              parsedRespawnDescriptor: parseRecoveredRespawnDescriptor(marker.respawn), credentials: params.credentials,
+            }),
+            metadata: marker.metadata,
+          });
           disconnectedTerminalHostCandidates.push({
             sessionId,
             pid: marker.pid,
@@ -459,7 +468,8 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
             happyHomeDir: marker.happyHomeDir,
             attachmentId: attachment.attachmentId,
             handle: attachment.handle,
-            controlDescriptorAvailable: hasExactControlDescriptor,
+            controlDescriptorStatus,
+            ...(spawnOptions ? { spawnOptions } : {}),
           });
           continue;
         }
@@ -573,6 +583,7 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
       recoveredLiveSessionIds,
       disconnectedTerminalHostCandidates,
       unresolvedTerminalHostSessionIds,
+      unverifiedTerminalHostSessionIds,
     });
   } catch (e) {
     logger.debug('[DAEMON RUN] Failed to reattach sessions from disk markers', e);
@@ -590,5 +601,6 @@ export async function reattachTrackedSessionsFromMarkers(params: Readonly<{
     recoveredLiveSessionIds,
     disconnectedTerminalHostCandidates,
     unresolvedTerminalHostSessionIds,
+    unverifiedTerminalHostSessionIds,
   });
 }

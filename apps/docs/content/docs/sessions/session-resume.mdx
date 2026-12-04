@@ -18,7 +18,7 @@ This is different from:
 
 ## What “resume” means in Happier
 
-In Happier, resume is a strict workflow:
+For a stopped session, provider resume is a strict workflow:
 
 1. Happier finds the existing Happier session
 2. Happier checks whether that session is actually **vendor-resumable**
@@ -92,13 +92,17 @@ Use:
 
 ### Resume interactively
 
+<Callout type="info">
+  The combined attach/resume selector and attaching to running sessions through `happier resume` are available in current development builds.
+</Callout>
+
 ```bash
 happier resume
 ```
 
-In a real TTY, Happier opens an interactive selector and shows resumable inactive sessions sorted by recent activity.
+In a real TTY, Happier opens one selector for running sessions you can attach to and inactive sessions you can resume. Unavailable actions are shown with a reason.
 
-If your terminal does not support the interactive selector, Happier tells you to use `happier session list --resumable` and then resume by id.
+If your terminal does not support the interactive selector, list sessions with `happier session list` and continue by id.
 
 ### Resume by id
 
@@ -108,15 +112,25 @@ happier resume <session-id>
 
 You can pass a full session id or an unambiguous prefix.
 
-Happier then:
+If the session is running and attachable, Happier uses the same attachment as `happier attach <session-id>`. Otherwise, for a stopped session, Happier:
 
 1. resolves the session
-2. validates that it is inactive, not archived, and resumable
+2. validates that it is inactive, not archived, and vendor-resumable
 3. restores the session’s working directory
 4. resumes the provider session
 5. reconnects that provider session to the same Happier session
 
-If the session is active already, archived, missing its working directory, or not vendor-resumable, the command fails with a clear error.
+An active session that cannot be attached fails with a clear error; Happier does not start another agent as a fallback. Archived sessions and stopped sessions without the required resume information also fail.
+
+### Resume in the background
+
+In development builds, use `--background` when the session should stay online after the calling terminal or script exits.
+
+```bash
+happier resume <session-id> --background
+```
+
+Pass a full session ID or an unambiguous prefix. The session’s machine must have a reachable Happier daemon. Happier waits for the daemon to confirm the session is ready, then returns to your shell. If the daemon cannot resume the session, the command exits with an error.
 
 ## Resume status in the CLI table
 
@@ -168,6 +182,9 @@ Attach can mean different things depending on how the session was started:
 
 Direct sessions are provider-native sessions that Happier can inspect or follow, but that Happier does not fully own yet.
 
+Development daemons can also open compressed Codex rollouts (`.jsonl.zst`) from
+the machine's native session history, including archived sessions.
+
 For those sessions:
 
 - browsing/opening happens through the **Direct** sessions flow
@@ -175,6 +192,8 @@ For those sessions:
 - normal Happier resume applies after the session is a synced Happier session and has valid vendor-resume metadata
 
 ## Things to check if resume is unavailable
+
+Development builds preserve the explicit Claude account directory (`CLAUDE_CONFIG_DIR`) saved by the session's CLI when the daemon resumes it. An explicit environment override on the new launch takes precedence. This saves directory selections only, not API keys or other shell environment variables. Sessions created by older CLIs may lack the saved selection; start those from a terminal with the original account environment when needed.
 
 If a session does not resume, check:
 

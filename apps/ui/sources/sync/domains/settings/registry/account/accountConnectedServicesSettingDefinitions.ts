@@ -1,6 +1,11 @@
 import {
     ConnectedServicesDefaultAuthByAgentIdV1Schema,
+    ConnectedServicesAdditionalDefaultAuthByAgentIdV1Schema,
     ConnectedServicesProviderStateSharingSettingsV1Schema,
+    ConnectedServicesAccountStatusByAgentIdV1Schema,
+    DEFAULT_CONNECTED_SERVICES_ACCOUNT_STATUS_BY_AGENT_ID_V1,
+    ConnectedServicesAccountUsageReadsByServiceIdV1Schema,
+    DEFAULT_CONNECTED_SERVICES_ACCOUNT_USAGE_READS_BY_SERVICE_ID_V1,
     DEFAULT_CONNECTED_SERVICES_DEFAULT_AUTH_BY_AGENT_ID_V1,
     DEFAULT_CONNECTED_SERVICES_PROVIDER_STATE_SHARING_SETTINGS_V1,
     buildSettingArtifacts,
@@ -83,7 +88,7 @@ export const ACCOUNT_CONNECTED_SERVICES_SETTING_DEFINITIONS = defineSettingDefin
     connectedServicesQuotaPinnedMeterIdsByKey: {
         schema: z.record(z.string(), z.array(z.string())).default({}),
         default: {},
-        description: 'Pinned connected service quota meter ids per profile, keyed by "serviceId/profileId"',
+        description: 'Pinned connected service quota meter ids per profile, keyed by "serviceId/profileId". Pinned meters lead account summaries; composer gauges combine global windows with reliable favorites.',
         storageScope: 'account',
         analytics: {
             trackCurrentState: true,
@@ -100,14 +105,6 @@ export const ACCOUNT_CONNECTED_SERVICES_SETTING_DEFINITIONS = defineSettingDefin
         description:
             'Connected-service account/pool-member collapse state, keyed by serviceId:account:profileId / serviceId:pool:groupId:profileId. Sparse: only stores deviations from the per-variant default.',
         storageScope: 'account',
-        analytics: {
-            trackCurrentState: true,
-            trackChanges: true,
-            valueKind: 'count',
-            privacy: 'count_only',
-            identityScope: 'person',
-            serializeCurrent: objectKeyCount,
-        },
     },
     connectedServicesQuotaSummaryStrategyByKey: {
         schema: z.record(z.string(), z.enum(['primary', 'min_remaining'])).default({}),
@@ -140,20 +137,30 @@ export const ACCOUNT_CONNECTED_SERVICES_SETTING_DEFINITIONS = defineSettingDefin
             },
         },
     },
+    connectedServicesAdditionalDefaultAuthByAgentIdV1: {
+        schema: ConnectedServicesAdditionalDefaultAuthByAgentIdV1Schema,
+        default: DEFAULT_CONNECTED_SERVICES_DEFAULT_AUTH_BY_AGENT_ID_V1,
+        description: 'Default auth bindings for services newer than the released V1 reader',
+        storageScope: 'account',
+    },
     connectedServicesDefaultAuthPoolAdoptionDismissedByKey: {
         schema: z.record(z.string(), z.boolean()).default({}),
         default: {},
         description:
             'Dismissed one-time "adopt this autoSwitch pool" default-auth suggestions, keyed by "agentId:serviceId:groupId". Suppresses the nudge so it does not re-appear once the user keeps the literal profile default.',
         storageScope: 'account',
-        analytics: {
-            trackCurrentState: true,
-            trackChanges: true,
-            valueKind: 'count',
-            privacy: 'count_only',
-            identityScope: 'person',
-            serializeCurrent: objectKeyCount,
-        },
+    },
+    connectedServicesAccountStatusByAgentIdV1: {
+        schema: ConnectedServicesAccountStatusByAgentIdV1Schema,
+        default: DEFAULT_CONNECTED_SERVICES_ACCOUNT_STATUS_BY_AGENT_ID_V1,
+        description: 'Released per-agent account-status consent (Google services); read as the fallback for the per-service switch, no longer written',
+        storageScope: 'account',
+    },
+    connectedServicesAccountUsageReadsByServiceIdV1: {
+        schema: ConnectedServicesAccountUsageReadsByServiceIdV1Schema,
+        default: DEFAULT_CONNECTED_SERVICES_ACCOUNT_USAGE_READS_BY_SERVICE_ID_V1,
+        description: 'Per connected service: the "Read account usage" switch (Happier quota/usage polling and probes); absent means the service default',
+        storageScope: 'account',
     },
     connectedServicesProviderStateSharingSettingsV1: {
         schema: ConnectedServicesProviderStateSharingSettingsV1Schema,

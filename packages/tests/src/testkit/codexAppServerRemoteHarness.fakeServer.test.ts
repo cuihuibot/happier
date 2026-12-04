@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -26,6 +26,7 @@ async function withFakeServer<T>(
     goalSetBehavior?: NonNullable<Parameters<typeof writeFakeCodexAppServerScript>[0]['goalSetBehavior']>;
     vendorPlugins?: NonNullable<Parameters<typeof writeFakeCodexAppServerScript>[0]['vendorPlugins']>;
     skills?: NonNullable<Parameters<typeof writeFakeCodexAppServerScript>[0]['skills']>;
+    modelListStatePath?: string;
   }>,
   fn: (server: Readonly<{
     requestLogPath: string;
@@ -43,6 +44,7 @@ async function withFakeServer<T>(
     goalSetBehavior: params.goalSetBehavior,
     vendorPlugins: params.vendorPlugins,
     skills: params.skills,
+    modelListStatePath: params.modelListStatePath,
   });
 
   const child = spawn(process.execPath, [scriptPath], {
@@ -145,6 +147,25 @@ async function withPersistentFakeServer<T>(
 }
 
 describe('fake Codex app-server harness', () => {
+  it('rereads a changed provider catalog and exposes discovery failure without creating a thread', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'happier-fake-models-'));
+    const modelListStatePath = join(dir, 'models.json');
+    try {
+      await writeFile(modelListStatePath, JSON.stringify({ models: [{ id: 'first' }] }));
+      await withFakeServer({ modelListStatePath }, async ({ request, requestLogPath }) => {
+        await expect(request('model/list')).resolves.toMatchObject({ result: [{ id: 'first' }] });
+        await writeFile(modelListStatePath, JSON.stringify({ models: [{ id: 'second' }] }));
+        await expect(request('model/list')).resolves.toMatchObject({ result: [{ id: 'second' }] });
+        await writeFile(modelListStatePath, JSON.stringify({ error: true }));
+        await expect(request('model/list')).resolves.toMatchObject({ error: { code: -32000 } });
+        expect((await readFakeCodexAppServerRequestLog(requestLogPath)).map((entry) => entry.method))
+          .toEqual(['model/list', 'model/list', 'model/list']);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('models native thread forks used by shared UI and runtime scenarios', async () => {
     await withFakeServer({}, async ({ request, requestLogPath }) => {
       await expect(request('thread/fork', { threadId: 'thread-started' })).resolves.toMatchObject({
@@ -341,7 +362,7 @@ describe('fake Codex app-server harness', () => {
           }),
         });
 
-        expect(notifications).toEqual(expect.arrayContaining([
+        await expect.poll(() => notifications, { timeout: 5_000 }).toEqual(expect.arrayContaining([
           expect.objectContaining({
             method: 'thread/goal/updated',
             params: expect.objectContaining({
@@ -448,7 +469,7 @@ describe('fake Codex app-server harness', () => {
             tokenBudget: 2000,
           }),
         });
-        expect(notifications).toEqual(expect.arrayContaining([
+        await expect.poll(() => notifications, { timeout: 5_000 }).toEqual(expect.arrayContaining([
           expect.objectContaining({
             method: 'thread/goal/updated',
             params: expect.objectContaining({
@@ -507,7 +528,7 @@ describe('fake Codex app-server harness', () => {
         await expect(request('thread/goal/clear', { threadId: 'thread-started' })).resolves.toMatchObject({
           result: { threadId: 'thread-started' },
         });
-        expect(notifications).toEqual(expect.arrayContaining([
+        await expect.poll(() => notifications, { timeout: 5_000 }).toEqual(expect.arrayContaining([
           expect.objectContaining({
             method: 'thread/goal/cleared',
             params: { threadId: 'thread-started' },
@@ -605,7 +626,7 @@ describe('fake Codex app-server harness', () => {
             params: expect.objectContaining({
               item: expect.objectContaining({
                 type: 'exitedReviewMode',
-                review: expect.stringContaining('Full review comments:'),
+                review: expect.any(String),
               }),
             }),
           }),
@@ -614,7 +635,7 @@ describe('fake Codex app-server harness', () => {
             params: expect.objectContaining({
               item: expect.objectContaining({
                 type: 'agentMessage',
-                text: expect.stringContaining('Full review comments:'),
+                text: expect.any(String),
               }),
             }),
           }),
@@ -628,6 +649,23 @@ describe('fake Codex app-server harness', () => {
             }),
           }),
         ]);
+
+        const exitedReviewItem = notifications[3]?.params as { item: { review: string } };
+        const assistantItem = notifications[4]?.params as { item: { text: string } };
+        const expectedReview = {
+          overall_explanation: 'Native Codex review completed.',
+          findings: [{
+            title: 'Duplicate assistant text is persisted once',
+            body: 'The review bridge should not store both exitedReviewMode text and the matching final assistant message as duplicate output.',
+            priority: 2,
+            code_location: {
+              absolute_file_path: '/fake/workspace/src/nativeReview.ts',
+              line_range: { start: 12, end: 14 },
+            },
+          }],
+        };
+        expect(JSON.parse(exitedReviewItem.item.review)).toEqual(expectedReview);
+        expect(JSON.parse(assistantItem.item.text)).toEqual(expectedReview);
 
         const requests = await readFakeCodexAppServerRequestLog(requestLogPath);
         expect(requests).toEqual(expect.arrayContaining([

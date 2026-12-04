@@ -98,9 +98,6 @@ export function createCopilotRuntime(
       // process; otherwise it inherits ambient env and runs native file hooks
       // against the wrong Happier session.
       ...(params.processEnv ? { processEnv: params.processEnv } : {}),
-      ...(params.pendingQueueDrainMaxPopPerWake !== undefined
-        ? { pendingQueueDrainMaxPopPerWake: params.pendingQueueDrainMaxPopPerWake }
-        : {}),
     });
     assertNoSilentRuntimeFallback({ selected, actual: 'sdk' });
     return Object.assign(runtime, { runtimeKind: 'sdk' as const });

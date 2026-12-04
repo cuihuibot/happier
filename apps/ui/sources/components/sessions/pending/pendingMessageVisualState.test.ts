@@ -4,6 +4,7 @@ import type { PendingMessage } from '@/sync/domains/state/storageTypes';
 
 import {
     getPendingMessageVisualState,
+    canUseDirectPendingDeliveryActions,
     paintsPendingMessageActionRow,
     resolvePendingMessageHeightBearingChrome,
     type PendingMessageVisualStateKind,
@@ -196,6 +197,23 @@ describe('getPendingMessageVisualState', () => {
             showSpinner: false,
             iconName: 'clock',
         });
+    });
+
+    it('says when a message that asked to join the turn falls back to waiting', () => {
+        const steerRow = pendingMessage({
+            source: 'server_pending',
+            deliveryStatus: 'accepted',
+            requestedAction: { v: 1, kind: 'steer_if_active' },
+        });
+        expect(getPendingMessageVisualState(steerRow, {
+            sessionRuntime: { isWorking: true, foregroundState: 'active_unsteerable' },
+        }).queuedBehindTurn?.reason).toBe('steer_unavailable_waiting_for_turn');
+
+        // A message the user chose to hold keeps the plain wait.
+        const enqueueRow = pendingMessage({ source: 'server_pending', deliveryStatus: 'accepted' });
+        expect(getPendingMessageVisualState(enqueueRow, {
+            sessionRuntime: { isWorking: true, foregroundState: 'active_unsteerable' },
+        }).queuedBehindTurn?.reason).toBe('waiting_for_foreground_turn');
     });
 
     it('does not turn an absent epoch timestamp into a multi-year running duration', () => {
@@ -511,5 +529,16 @@ describe('pending message in-flow action row', () => {
     it('is painted on native only when the queue can be reordered', () => {
         expect(paintsPendingMessageActionRow({ platformIsWeb: false, canReorderPendingMessages: true })).toBe(true);
         expect(paintsPendingMessageActionRow({ platformIsWeb: false, canReorderPendingMessages: false })).toBe(false);
+    });
+});
+
+describe('pending direct-delivery eligibility shared by composer and rows', () => {
+    it('allows the queued row and retains custody restrictions', () => {
+        expect(canUseDirectPendingDeliveryActions(pendingMessage())).toBe(true);
+        expect(canUseDirectPendingDeliveryActions(pendingMessage({ source: 'local_outbound', deliveryStatus: 'queued' }))).toBe(false);
+        expect(canUseDirectPendingDeliveryActions(pendingMessage({ pendingOutboxOperation: 'cancel' }))).toBe(false);
+        expect(canUseDirectPendingDeliveryActions(pendingMessage({ pendingOutboxOperation: 'enqueue' }))).toBe(false);
+        expect(canUseDirectPendingDeliveryActions(pendingMessage({ pendingDecryptFailure: { kind: 'decrypt_failed' } }))).toBe(false);
+        expect(canUseDirectPendingDeliveryActions(pendingMessage({ pendingDeliveryStatus: 'server_delivering' }))).toBe(false);
     });
 });

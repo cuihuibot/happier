@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { mapCodexRateLimitSnapshotToQuotaSnapshot } from './mapCodexRateLimitSnapshot';
+import { mapCodexRateLimitPayloadToQuotaMeters, mapCodexRateLimitSnapshotToQuotaSnapshot } from './mapCodexRateLimitSnapshot';
 
 describe('mapCodexRateLimitSnapshotToQuotaSnapshot', () => {
   it('maps Codex app-server rate-limit snapshots into connected-service quota meters', () => {
@@ -13,10 +13,12 @@ describe('mapCodexRateLimitSnapshotToQuotaSnapshot', () => {
         account: { email: 'alice@example.com' },
         primary: {
           used_percent: 87.5,
+          window_duration_mins: 300,
           resets_at: '2026-05-17T16:00:00.000Z',
         },
         secondary: {
           used_percent: 42,
+          window_duration_mins: 10_080,
           resets_at: 1_768_010_000_000,
         },
       },
@@ -32,13 +34,13 @@ describe('mapCodexRateLimitSnapshotToQuotaSnapshot', () => {
       meters: [
         {
           meterId: 'primary',
-          label: 'Primary',
+          label: '5 hour',
           utilizationPct: 87.5,
           resetsAt: Date.parse('2026-05-17T16:00:00.000Z'),
         },
         {
           meterId: 'secondary',
-          label: 'Secondary',
+          label: 'Weekly',
           utilizationPct: 42,
           resetsAt: 1_768_010_000_000,
         },
@@ -121,6 +123,61 @@ describe('mapCodexRateLimitSnapshotToQuotaSnapshot', () => {
     }
   });
 
+  it('preserves every app-server allowance identity from rateLimitsByLimitId', () => {
+    const snapshot = mapCodexRateLimitSnapshotToQuotaSnapshot({
+      serviceId: 'openai-codex',
+      profileId: 'work',
+      fetchedAt: 1_768_000_000_000,
+      rawSnapshot: {
+        rateLimits: { limitId: 'standard', primary: { usedPercent: 20 } },
+        rateLimitsByLimitId: {
+          standard: { limitId: 'standard', primary: { usedPercent: 20 } },
+          spark: { limitId: 'spark', limitName: 'Spark', modelId: 'gpt-5-spark', primary: { usedPercent: 75 } },
+        },
+      },
+    });
+
+    expect(snapshot.meters).toEqual(expect.arrayContaining([
+      expect.objectContaining({ meterId: 'standard:primary', providerLimitId: 'standard', utilizationPct: 20 }),
+      expect.objectContaining({ meterId: 'spark:primary', providerLimitId: 'spark', modelId: 'gpt-5-spark', utilizationPct: 75 }),
+    ]));
+    expect(snapshot.meters.filter((meter) => meter.providerLimitId === 'standard')).toHaveLength(1);
+  });
+
+  it('preserves allowance metadata nested inside an additional rate_limit entry', () => {
+    const snapshot = mapCodexRateLimitSnapshotToQuotaSnapshot({
+      serviceId: 'openai-codex',
+      profileId: 'work',
+      fetchedAt: 1_768_000_000_000,
+      rawSnapshot: {
+        additional_rate_limits: [{
+          rate_limit: {
+            limit_id: 'codex_bengalfox',
+            limit_name: 'GPT-5.3-Codex-Spark',
+            model_id: 'gpt-5.3-codex-spark',
+            primary_window: { used_percent: 25 },
+            secondary_window: { used_percent: 40 },
+          },
+        }],
+      },
+    });
+
+    expect(snapshot.meters).toEqual([
+      expect.objectContaining({
+        meterId: 'codex_bengalfox:primary',
+        providerLimitId: 'codex_bengalfox',
+        label: 'GPT-5.3-Codex-Spark · Primary',
+        modelId: 'gpt-5.3-codex-spark',
+      }),
+      expect.objectContaining({
+        meterId: 'codex_bengalfox:secondary',
+        providerLimitId: 'codex_bengalfox',
+        label: 'GPT-5.3-Codex-Spark · Secondary',
+        modelId: 'gpt-5.3-codex-spark',
+      }),
+    ]);
+  });
+
   it('converts relative resets_in_seconds to absolute reset timestamps at mapping time (RD-QUO-1)', () => {
     const fetchedAt = 1_768_000_000_000;
     const snapshot = mapCodexRateLimitSnapshotToQuotaSnapshot({
@@ -145,6 +202,7 @@ describe('mapCodexRateLimitSnapshotToQuotaSnapshot', () => {
       {
         meterId: 'primary',
         utilizationPct: 100,
+        windowDurationMs: 300 * 60_000,
         resetAtMs: fetchedAt + 1_800_000,
         resetsAt: fetchedAt + 1_800_000,
       },
@@ -325,5 +383,54 @@ describe('mapCodexRateLimitSnapshotToQuotaSnapshot', () => {
     });
     expect(JSON.stringify(snapshot.recoveryCredits)).not.toContain('profile_user_id');
     expect(JSON.stringify(snapshot.recoveryCredits)).not.toContain('profile_image_url');
+  });
+});
+
+describe('Codex provider credits', () => {
+  const spentWindow = { used_percent: 100, limit_window_seconds: 604_800, reset_at: 1_768_600_000 };
+  const creditMeter = (meters: ReturnType<typeof mapCodexRateLimitPayloadToQuotaMeters>) =>
+    meters.find((meter) => meter.unit === 'credits') ?? null;
+
+  it('maps the wham/usage credit balance into a credit meter beside the spent allowance', () => {
+    const meters = mapCodexRateLimitPayloadToQuotaMeters({
+      rate_limit: { allowed: true, limit_reached: false, primary_window: spentWindow },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false, balance: '16845' },
+    }, 1_768_000_000_000);
+    expect(creditMeter(meters)).toMatchObject({
+      meterId: 'credits', unit: 'credits', remaining: 16_845, isExhausted: false, status: 'ok', details: {},
+    });
+  });
+
+  it('maps app-server camelCase credits and unlimited credits', () => {
+    expect(creditMeter(mapCodexRateLimitPayloadToQuotaMeters({
+      rateLimits: { primary: { usedPercent: 100 }, credits: { hasCredits: true, unlimited: true, balance: null } },
+    }, 1_000))).toMatchObject({ remaining: null, isExhausted: false });
+  });
+
+  it('marks credits spent when the balance, overage limit, or spend control says so', () => {
+    for (const payload of [
+      { credits: { has_credits: true, unlimited: false, overage_limit_reached: false, balance: '0' } },
+      { credits: { has_credits: true, unlimited: false, overage_limit_reached: true, balance: '120' } },
+      { credits: { has_credits: true, unlimited: false, balance: '120' }, spend_control: { reached: true } },
+    ]) {
+      expect(creditMeter(mapCodexRateLimitPayloadToQuotaMeters(payload, 1_000))).toMatchObject({ isExhausted: true });
+    }
+  });
+
+  it('marks credits spent when the app-server snapshot reports its spend control reached', () => {
+    // codex app-server-protocol v2 `RateLimitSnapshot.spendControlReached` (account.rs, sol S2 Codex #1).
+    expect(creditMeter(mapCodexRateLimitPayloadToQuotaMeters({
+      rateLimits: { credits: { hasCredits: true, unlimited: false, balance: '120' }, spendControlReached: true },
+    }, 1_000))).toMatchObject({ isExhausted: true });
+    expect(creditMeter(mapCodexRateLimitPayloadToQuotaMeters({
+      rateLimits: { credits: { hasCredits: true, unlimited: false, balance: '120' }, spendControlReached: null },
+    }, 1_000))).toMatchObject({ isExhausted: false });
+  });
+
+  it('adds no credit meter for accounts without credits', () => {
+    expect(creditMeter(mapCodexRateLimitPayloadToQuotaMeters({
+      rate_limit: { primary_window: spentWindow },
+      credits: { has_credits: false, unlimited: false, overage_limit_reached: false, balance: '0' },
+    }, 1_000))).toBeNull();
   });
 });

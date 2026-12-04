@@ -1,13 +1,16 @@
 import React from 'react';
-import { Platform, View } from 'react-native';
+import { Platform } from 'react-native';
 import Animated from 'react-native-reanimated';
 import { GestureDetector } from 'react-native-gesture-handler';
+
+import { type UseSessionInlineDragResult } from './useSessionInlineDrag';
+import { useSessionListTreeRowRegistration } from './useSessionListTreeRowRegistration';
 
 import type { TreeDropOverlaySharedValues } from '@/components/ui/treeDragDrop';
 import {
     useSessionInlineDrag,
     type UseSessionInlineDragCancelEvent,
-    type UseSessionInlineDragDropResultEvent,
+    type UseSessionInlineDragParams,
     type UseSessionInlineDragResolveDropResultEvent,
     type UseSessionInlineDragResolvedDrop,
 } from './useSessionInlineDrag';
@@ -26,7 +29,7 @@ import {
  * the live geometry registry.
  */
 export const DraggableSessionFolderHeaderFrame = React.memo(function DraggableSessionFolderHeaderFrame(props: Readonly<{
-    children: React.ReactNode;
+    children: (dragHandleGesture: UseSessionInlineDragResult['gesture']) => React.ReactNode;
     folderId?: string;
     dragKey?: string;
     groupKey: string;
@@ -36,18 +39,15 @@ export const DraggableSessionFolderHeaderFrame = React.memo(function DraggableSe
     overlayShared: TreeDropOverlaySharedValues;
     onDragStart: (sessionKey: string) => void;
     resolveDropResult: (event: UseSessionInlineDragResolveDropResultEvent) => UseSessionInlineDragResolvedDrop;
-    onDropResult: (event: UseSessionInlineDragDropResultEvent) => void;
+    onDropResult: UseSessionInlineDragParams['onDropResult'];
     onDragCancel: (event: UseSessionInlineDragCancelEvent) => void;
     onRegisterTreeRowBounds: RegisterSessionListTreeRowBounds;
     onUnregisterTreeRowBounds: UnregisterSessionListTreeRowBounds;
 }>) {
     const dragKey = props.dragKey ?? `folder:${props.folderId ?? ''}`;
-    const wrapperRef = React.useRef<View>(null);
-    React.useEffect(() => {
-        return () => {
-            props.onUnregisterTreeRowBounds(props.treeRowId);
-        };
-    }, [props.onUnregisterTreeRowBounds, props.treeRowId]);
+    const { setWrapperRef, handleLayout } = useSessionListTreeRowRegistration(
+        props.treeRowId, props.onRegisterTreeRowBounds, props.onUnregisterTreeRowBounds,
+    );
     const { gesture, animatedStyle } = useSessionInlineDrag({
         sessionKey: dragKey,
         groupKey: props.groupKey,
@@ -57,22 +57,24 @@ export const DraggableSessionFolderHeaderFrame = React.memo(function DraggableSe
         resolveDropResult: props.resolveDropResult,
         dataIndex: props.dataIndex,
         overlayShared: props.overlayShared,
+        // Native retains whole-header hold-to-drag. Web attaches only to the
+        // grip so pointer capture cannot swallow clicks on header buttons.
         activateAfterLongPressMs: Platform.OS === 'web' ? undefined : 350,
     });
 
     const content = (
         <Animated.View
-            ref={wrapperRef}
+            ref={setWrapperRef}
             collapsable={false}
             testID={props.folderId ? `session-folder-drag-row-${props.folderId}` : undefined}
             style={animatedStyle}
-            onLayout={() => props.onRegisterTreeRowBounds(props.treeRowId, wrapperRef.current)}
+            onLayout={handleLayout}
         >
-            {props.children}
+            {props.children(Platform.OS === 'web' ? gesture : undefined)}
         </Animated.View>
     );
 
-    return gesture ? (
-        <GestureDetector gesture={gesture}>{content}</GestureDetector>
-    ) : content;
+    return Platform.OS !== 'web' && gesture
+        ? <GestureDetector gesture={gesture}>{content}</GestureDetector>
+        : content;
 });

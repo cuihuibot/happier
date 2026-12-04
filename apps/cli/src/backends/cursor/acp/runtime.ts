@@ -5,7 +5,6 @@ import type { ApiSessionClient } from '@/api/session/sessionClient';
 import type { PermissionMode } from '@/api/types';
 import type { CursorBackendOptions } from '@/backends/cursor/acp/backend';
 import {
-  buildCursorSessionModelsFromConfigOptions,
   resolveCursorSessionConfigOptionUpdate,
   resolveCursorSessionModelConfigUpdate,
 } from '@/backends/cursor/acp/cursorModelConfig';
@@ -26,7 +25,6 @@ export function createCursorAcpRuntime(params: {
   getPermissionMode?: () => PermissionMode | null | undefined;
   env?: NodeJS.ProcessEnv;
   startupOverrides?: Parameters<typeof createCatalogProviderAcpRuntime>[0]['startupOverrides'];
-  pendingQueueDrainMaxPopPerWake?: number;
   providerInputConsumer: SessionProviderInputConsumer<unknown, unknown>;
 }) {
   return createCatalogProviderAcpRuntime<CursorBackendOptions>({
@@ -46,10 +44,10 @@ export function createCursorAcpRuntime(params: {
     },
     startupOverrides: params.startupOverrides,
     getPermissionMode: params.getPermissionMode,
-    pendingQueueDrainMaxPopPerWake: params.pendingQueueDrainMaxPopPerWake,
     providerInputConsumer: params.providerInputConsumer,
     resolveSessionModelConfigUpdate: resolveCursorSessionModelConfigUpdate,
-    deriveSessionModelsFromConfigOptions: buildCursorSessionModelsFromConfigOptions,
+    // CursorAcpBackend alone publishes the merged standard/proprietary catalog.
+    deriveSessionModelsFromConfigOptions: () => null,
     resolveSessionConfigOptionUpdate: resolveCursorSessionConfigOptionUpdate,
     sessionMediaProviderRoots: [resolveCursorGeneratedMediaRoot({
       directory: params.directory,

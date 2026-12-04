@@ -11,7 +11,7 @@ on:
           - preview
           - production
       force_deploy:
-        description: "Deploy — Force deploy webhook trigger even if deploy branch is already up to date"
+        description: "Deploy — Force the exact image deployment even if deploy branch is already up to date"
         required: true
         default: false
         type: boolean
@@ -41,7 +41,7 @@ on:
           - minor
           - major
       deploy_web:
-        description: "Deploy — Promote deploy/<env>/ui (web deploy on push)"
+        description: "Deploy — Promote deploy/<env>/ui and deploy its exact web image"
         required: true
         default: true
         type: boolean
@@ -71,12 +71,22 @@ on:
           - build_and_publish
   workflow_call:
     inputs:
+      preparation_only:
+        description: "Prepare exact-source OTA and unsigned desktop artifacts without promotion"
+        required: false
+        default: false
+        type: boolean
+      use_prepared:
+        description: "Consume artifacts prepared for this exact source in the current run"
+        required: false
+        default: false
+        type: boolean
       environment:
         description: "Target — Environment (deploy branch)"
         required: true
         type: string
       force_deploy:
-        description: "Deploy — Force deploy webhook trigger even if deploy branch is already up to date"
+        description: "Deploy — Force the exact image deployment even if deploy branch is already up to date"
         required: false
         default: false
         type: boolean
@@ -101,7 +111,7 @@ on:
         default: none
         type: string
       deploy_web:
-        description: "Deploy — Promote deploy/<env>/ui (web deploy on push)"
+        description: "Deploy — Promote deploy/<env>/ui and deploy its exact web image"
         required: false
         default: true
         type: boolean
@@ -119,6 +129,51 @@ on:
         required: false
         default: none
         type: string
+      candidate_cli_version:
+        description: "Published CLI candidate for the desktop setup gate"
+        required: false
+        default: ""
+        type: string
+      ui_ota_complete:
+        description: "Admitted current-origin OTA publication completion"
+        required: false
+        default: false
+        type: boolean
+      ui_native_ios_complete:
+        description: "Admitted current-origin iOS native flow completion"
+        required: false
+        default: false
+        type: boolean
+      ui_native_android_complete:
+        description: "Admitted current-origin Android native flow completion"
+        required: false
+        default: false
+        type: boolean
+      ui_apk_complete:
+        description: "Admitted current-origin APK publication completion"
+        required: false
+        default: false
+        type: boolean
+      resume_desktop_artifacts:
+        description: "Admitted unsigned desktop artifacts from the release resolver"
+        required: false
+        default: "{}"
+        type: string
+      resume_desktop_finalized_artifacts:
+        description: "Admitted finalized desktop artifacts from the release resolver"
+        required: false
+        default: "{}"
+        type: string
+      resume_desktop_run_number:
+        description: "Admitted desktop origin run number"
+        required: false
+        default: ""
+        type: string
+      resume_source_sha:
+        description: "Exact source bound by the release resume resolver"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -135,7 +190,7 @@ jobs:
     name: Trusted workflow ref guard
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Admit trusted workflow control ref
@@ -159,7 +214,7 @@ jobs:
     name: Release actor guard
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout trusted workflow control
@@ -177,7 +232,7 @@ jobs:
 
   resolve_source:
     needs: [release_actor_guard]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -195,7 +250,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22.x
+          node-version-file: .node-version
       - name: Enforce trusted workflow control ref
         env:
           CALLER_REPOSITORY: ${{ github.repository }}
@@ -217,9 +272,17 @@ jobs:
           SOURCE_REF: ${{ inputs.source_ref }}
           ALLOW_CROSS_PROMOTE: ${{ inputs.allow_cross_promote }}
           BUMP: ${{ inputs.bump }}
+          PREPARATION_ONLY: ${{ inputs.preparation_only }}
+          USE_PREPARED: ${{ inputs.use_prepared }}
         run: |
           set -euo pipefail
           src="$SOURCE_REF"
+          if [ "${PREPARATION_ONLY:-false}" = true ] || [ "${USE_PREPARED:-false}" = true ]; then
+            if [[ ! "$src" =~ ^[a-f0-9]{40}$ ]] || [ "$BUMP" != none ] || { [ "${PREPARATION_ONLY:-false}" = true ] && [ "${USE_PREPARED:-false}" = true ]; }; then
+              echo "Same-run UI preparation requires an exact SHA, no version bump, and one phase." >&2
+              exit 1
+            fi
+          fi
           if [ "$src" = auto ]; then
             if [ "$DEPLOY_ENVIRONMENT" = preview ]; then src=preview; else src=main; fi
           fi
@@ -256,7 +319,7 @@ jobs:
 
   apply_bump:
     needs: [release_actor_guard, resolve_source]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release-shared
     permissions:
@@ -282,7 +345,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22.x
+          node-version-file: .node-version
       - name: Create GitHub App token
         id: app_token
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547
@@ -332,7 +395,7 @@ jobs:
 
   validate_candidate:
     needs: [apply_bump]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -342,6 +405,12 @@ jobs:
     env:
       EAS_CLI_VERSION: 18.0.1
     steps:
+      # Same cleanup as build-tauri: run 41640860025 hit ENOSPC installing dependencies here.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Checkout exact candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -352,12 +421,12 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22.x
-          cache: yarn
-          cache-dependency-path: yarn.lock
+          node-version-file: .node-version
       - name: Enable Corepack
+        if: ${{ !inputs.use_prepared }}
         uses: ./.github/actions/enable-corepack-yarn
       - name: Install candidate dependencies
+        if: ${{ !inputs.use_prepared }}
         env:
           YARN_PRODUCTION: "false"
           npm_config_production: "false"
@@ -368,15 +437,18 @@ jobs:
         with:
           args: --frozen-lockfile --ignore-engines
       - name: Verify generated Mermaid WebView bundle
+        if: ${{ !inputs.use_prepared }}
         run: yarn --cwd apps/ui verify:mermaid-webview-bundle
       - name: Run app tests
-        if: inputs.run_tests
+        if: ${{ inputs.run_tests && !inputs.use_prepared }}
         run: |
           yarn --cwd apps/ui test:unit
           yarn --cwd apps/ui test:integration
       - name: Generate release notes manifest
+        if: ${{ !inputs.use_prepared }}
         run: yarn --cwd apps/ui tsx sources/scripts/parseReleaseNotes.ts
       - name: Build release notes assets
+        if: ${{ !inputs.use_prepared }}
         run: node scripts/pipeline/release/release-notes/build-release-notes-assets.mjs --out-dir "$RUNNER_TEMP/release-notes-assets"
       - name: Project approved release notes from exact candidate
         id: release_notes
@@ -412,14 +484,15 @@ jobs:
               }
             '
       - name: Upload release notes assets
+        if: ${{ !inputs.use_prepared }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ui-release-notes-${{ needs.apply_bump.outputs.release_sha }}
+          name: ui-release-notes-${{ inputs.environment }}-${{ needs.apply_bump.outputs.release_sha }}
           path: ${{ runner.temp }}/release-notes-assets
           if-no-files-found: error
           retention-days: 1
       - name: Prepare Android OTA artifact without credentials
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.use_prepared && !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         env:
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
           RELEASE_SHA: ${{ needs.apply_bump.outputs.release_sha }}
@@ -429,7 +502,7 @@ jobs:
             --input-dir "$RUNNER_TEMP/prepared-ota/android" --source-sha "$RELEASE_SHA" \
             --eas-cli-version "$EAS_CLI_VERSION"
       - name: Prepare iOS OTA artifact without credentials
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.use_prepared && !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         env:
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
           RELEASE_SHA: ${{ needs.apply_bump.outputs.release_sha }}
@@ -439,18 +512,36 @@ jobs:
             --input-dir "$RUNNER_TEMP/prepared-ota/ios" --source-sha "$RELEASE_SHA" \
             --eas-cli-version "$EAS_CLI_VERSION"
       - name: Upload prepared OTA artifacts
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.use_prepared && !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ui-ota-${{ needs.apply_bump.outputs.release_sha }}
+          name: ui-ota-${{ inputs.environment }}-${{ needs.apply_bump.outputs.release_sha }}
           path: ${{ runner.temp }}/prepared-ota
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
 
+  publish_hosted:
+    if: inputs.deploy_web && !inputs.preparation_only
+    needs: [apply_bump, validate_candidate]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-docker.yml
+    secrets: inherit
+    with:
+      channel: ${{ inputs.environment == 'production' && 'stable' || 'preview' }}
+      source_ref: ${{ needs.apply_bump.outputs.release_sha }}
+      authorized_sha: ${{ needs.apply_bump.outputs.release_sha }}
+      registries: dockerhub,ghcr
+      build_relay: false
+      build_dev_box: false
+      hosted_services: ui
+
   promote:
-    needs: [release_actor_guard, resolve_source, apply_bump, validate_candidate]
-    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && !inputs.preparation_only && needs.validate_candidate.result == 'success' && (needs.publish_hosted.result == 'success' || needs.publish_hosted.result == 'skipped') }}
+    needs: [release_actor_guard, resolve_source, apply_bump, validate_candidate, publish_hosted]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release-shared
     permissions:
@@ -474,14 +565,12 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22.x
-          cache: yarn
-          cache-dependency-path: yarn.lock
+          node-version-file: .node-version
       - name: Enable Corepack
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         uses: ./.github/actions/enable-corepack-yarn
       - name: Install trusted OTA publisher dependencies
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         env:
           YARN_PRODUCTION: "false"
           npm_config_production: "false"
@@ -493,13 +582,13 @@ jobs:
       - name: Download release notes assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ui-release-notes-${{ needs.apply_bump.outputs.release_sha }}
+          name: ui-release-notes-${{ inputs.environment }}-${{ needs.apply_bump.outputs.release_sha }}
           path: ${{ runner.temp }}/release-notes-assets
       - name: Download prepared OTA artifacts
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ui-ota-${{ needs.apply_bump.outputs.release_sha }}
+          name: ui-ota-${{ inputs.environment }}-${{ needs.apply_bump.outputs.release_sha }}
           path: ${{ runner.temp }}/prepared-ota
       - name: Create GitHub App token
         id: app_token
@@ -510,6 +599,8 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
+          permission-workflows: write
+          permission-actions: write
       - name: Create release notes asset token
         id: release_notes_assets_token
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547
@@ -527,7 +618,7 @@ jobs:
           node scripts/pipeline/release/release-notes/publish-release-notes-assets.mjs \
             --in-dir "$RUNNER_TEMP/release-notes-assets" --repo happier-dev/happier-assets --tag release-notes
       - name: Publish Android OTA from validated bytes
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
@@ -539,7 +630,7 @@ jobs:
             --input-dir "$RUNNER_TEMP/prepared-ota/android" --expected-source-sha "$RELEASE_SHA" \
             --message "$UPDATE_MESSAGE" --eas-cli-version "$EAS_CLI_VERSION"
       - name: Publish iOS OTA from validated bytes
-        if: inputs.expo_action == 'ota' || inputs.expo_action == 'full'
+        if: ${{ !inputs.ui_ota_complete && (inputs.expo_action == 'ota' || inputs.expo_action == 'full') }}
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
@@ -562,43 +653,29 @@ jobs:
           node scripts/pipeline/github/promote-deploy-branch.mjs \
             --deploy-environment "$DEPLOY_ENVIRONMENT" --component ui --sha "$RELEASE_SHA" \
             --summary-file "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT"
-      - name: Trigger deploy webhooks when forced without branch change
-        if: inputs.deploy_web && inputs.force_deploy && steps.promote_ref.outputs.changed == 'false'
-        env:
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          CF_WEBHOOK_DEPLOY_CLIENT_ID: ${{ secrets.CF_WEBHOOK_DEPLOY_CLIENT_ID }}
-          CF_WEBHOOK_DEPLOY_CLIENT_SECRET: ${{ secrets.CF_WEBHOOK_DEPLOY_CLIENT_SECRET }}
-          DEPLOY_WEBHOOK_URL: ${{ vars.DEPLOY_WEBHOOK_URL != '' && vars.DEPLOY_WEBHOOK_URL || secrets.DEPLOY_WEBHOOK_URL }}
-          HAPPIER_UI_DEPLOY_WEBHOOKS: ${{ vars.HAPPIER_UI_DEPLOY_WEBHOOKS != '' && vars.HAPPIER_UI_DEPLOY_WEBHOOKS || secrets.HAPPIER_UI_DEPLOY_WEBHOOKS }}
-          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
-          DEPLOY_SHA: ${{ steps.promote_ref.outputs.new_sha }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          node scripts/pipeline/deploy/trigger-webhooks.mjs \
-            --environment "$DEPLOY_ENVIRONMENT" --component ui --repository "$REPOSITORY" \
-            --ref-name "deploy/$DEPLOY_ENVIRONMENT/ui" --sha "$DEPLOY_SHA"
-      - name: Deploy note
+      - name: Deploy exact hosted images
         if: inputs.deploy_web
         env:
+          HOSTED_IMAGES: ${{ needs.publish_hosted.outputs.hosted_images }}
           DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
-          DEPLOY_SHA: ${{ steps.promote_ref.outputs.new_sha }}
-        run: |
-          echo "Web deployment is triggered automatically by pushes to deploy/$DEPLOY_ENVIRONMENT/ui." >> "$GITHUB_STEP_SUMMARY"
-          echo "- deploy_branch_sha: $DEPLOY_SHA" >> "$GITHUB_STEP_SUMMARY"
+          DEPLOY_COMPONENT: ui
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: node scripts/pipeline/deploy/dispatch-hosted-deploy.mjs --images "$HOSTED_IMAGES"
 
   mobile_native:
     name: Mobile native (local runner)
-    if: ${{ needs.promote.result == 'success' && (inputs.expo_action == 'native' || inputs.expo_action == 'native_submit' || inputs.expo_action == 'full') }}
+    if: ${{ needs.promote.result == 'success' && !(inputs.ui_native_ios_complete && inputs.ui_native_android_complete) && (inputs.expo_action == 'native' || inputs.expo_action == 'native_submit' || inputs.expo_action == 'full') }}
     needs: [promote]
     permissions:
-      actions: read
+      actions: write
       contents: write
     uses: ./.github/workflows/build-ui-mobile-local.yml
     secrets: inherit
     with:
       source_ref: ${{ needs.promote.outputs.release_sha }}
       environment: ${{ inputs.environment }}
-      platform: all
+      platform: ${{ inputs.ui_native_ios_complete && 'android' || inputs.ui_native_android_complete && 'ios' || 'all' }}
       profile: auto
       action: ${{ (inputs.expo_action == 'native_submit' || inputs.expo_action == 'full') && 'build_and_submit' || 'build_only' }}
       publish_apk_release: ${{ 'false' }}
@@ -607,10 +684,10 @@ jobs:
 
   mobile_apk_release:
     name: Mobile APK release (local runner)
-    if: ${{ needs.promote.result == 'success' && (inputs.expo_action == 'native' || inputs.expo_action == 'native_submit' || inputs.expo_action == 'full') }}
+    if: ${{ needs.promote.result == 'success' && !inputs.ui_apk_complete && (inputs.expo_action == 'native' || inputs.expo_action == 'native_submit' || inputs.expo_action == 'full') }}
     needs: [promote]
     permissions:
-      actions: read
+      actions: write
       contents: write
     uses: ./.github/workflows/build-ui-mobile-local.yml
     secrets: inherit
@@ -626,15 +703,23 @@ jobs:
 
   desktop:
     name: Desktop bundles (Tauri)
-    if: ${{ inputs.desktop_mode != 'none' }}
-    needs: [promote]
+    if: ${{ !cancelled() && inputs.desktop_mode != 'none' && needs.validate_candidate.result == 'success' && (inputs.preparation_only || needs.promote.result == 'success') }}
+    needs: [apply_bump, validate_candidate, promote]
     permissions:
       contents: write
+      actions: read
     uses: ./.github/workflows/build-tauri.yml
     secrets: inherit
     with:
       environment: ${{ inputs.environment }}
-      source_ref: ${{ needs.promote.outputs.release_sha }}
+      source_ref: ${{ needs.apply_bump.outputs.release_sha }}
+      preparation_only: ${{ inputs.preparation_only }}
+      use_prepared: ${{ inputs.use_prepared }}
       publish_release: ${{ inputs.desktop_mode == 'build_and_publish' }}
-      release_message: ${{ needs.promote.outputs.release_notes_github_markdown }}
+      candidate_cli_version: ${{ inputs.candidate_cli_version }}
+      release_message: ${{ needs.validate_candidate.outputs.release_notes_github_markdown }}
       release_notes_id: ${{ inputs.release_notes_id }}
+      resume_desktop_artifacts: ${{ inputs.resume_desktop_artifacts }}
+      resume_desktop_finalized_artifacts: ${{ inputs.resume_desktop_finalized_artifacts }}
+      resume_desktop_run_number: ${{ inputs.resume_desktop_run_number }}
+      resume_source_sha: ${{ inputs.resume_source_sha }}

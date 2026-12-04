@@ -1,7 +1,9 @@
 import { logger } from "@/ui/logger";
+import { delayUnrefAbortable } from '@/utils/time';
 import { claudeLocal, ExitCodeError } from "./claudeLocal";
 import { Session, type SessionFoundInfo } from "./session";
 import type { EnhancedMode } from './loop';
+import { withClaudeSessionModelArgs } from './cli/terminalOptions';
 import { Future } from "@/utils/future";
 import { createSessionScanner } from "./utils/sessionScanner";
 import { formatErrorForUi } from '@/ui/formatErrorForUi';
@@ -11,11 +13,15 @@ import { inferPermissionIntentFromClaudeArgs } from './utils/inferPermissionInte
 import { discardQueuedAndPendingForLocalSwitch } from '@/agent/localControl/discardQueuedAndPendingForLocalSwitch';
 import { discardPendingBeforeSwitchToLocal } from '@/agent/localControl/discardPendingBeforeSwitchToLocal';
 import { resolveSwitchRequestTarget } from '@/agent/localControl/switchRequestTarget';
-import { resolvePermissionIntentFromMetadataSnapshot, resolveSessionModeOverrideFromMetadataSnapshot } from '@/agent/runtime/permission/permissionModeFromMetadata';
+import {
+    resolveModelOverrideFromMetadataSnapshot,
+    resolvePermissionIntentFromMetadataSnapshot,
+    resolveSessionModeOverrideFromMetadataSnapshot,
+} from '@/agent/runtime/permission/permissionModeFromMetadata';
 import { ensureSessionInfoBeforeSwitch } from '@/backends/claude/utils/ensureSessionInfoBeforeSwitch';
 import { configuration } from '@/configuration';
 import { resolveClaudeConfigDirOverride } from './utils/resolveClaudeConfigDirOverride';
-import { resolveClaudeCodeExperimentalEnvOverlay } from './spawn/resolveClaudeCodeExperimentalEnvOverlay';
+import { resolveClaudeSessionEnvOverlay } from './spawn/resolveClaudeSessionEnvOverlay';
 import {
     createDeferredRemoteSwitchController,
     createLocalTurnLifecycleController,
@@ -40,6 +46,7 @@ import { createClaudeWorkflowActivitySourceForSession } from './workflows/create
 import { createWorkflowAgentTranscriptRegistrar } from './remote/sidechains/createWorkflowAgentTranscriptRegistrar';
 import type { ClaudeRemoteSubagentFileCollector } from './remote/sidechains/claudeRemoteSubagentFileCollector';
 import { loadClaudeJsonlReplayBaseline } from './utils/loadClaudeJsonlReplayBaseline';
+import { ClaudeNativeProviderExitUnverifiedError, hasUnverifiedProviderTermination } from './sdk/types';
 
 function upsertClaudePermissionModeArgs(
     args: string[] | undefined,
@@ -93,11 +100,19 @@ export async function claudeLocalLauncher(
          * - `switch`: switching from remote → local (must enforce discard/pending safety before switching)
          */
         entry?: 'initial' | 'switch';
+        /** Session model selected at startup, available before the session metadata snapshot. */
+        startupModelId?: string;
         /**
          * Enables the legacy local→remote takeover path. Claude unified terminal owns
          * UI input through terminal-host injection and must not enter legacy remote mode.
          */
         remoteSwitchingEnabled?: boolean;
+        /**
+         * Runner termination. Aborting stops the local Claude child through the launcher's own
+         * process abort and returns `exit` (never a remote switch), so the launcher teardown runs
+         * before the caller closes the session transport.
+         */
+        signal?: AbortSignal;
     },
 ): Promise<LauncherResult> {
 
@@ -176,12 +191,15 @@ export async function claudeLocalLauncher(
         };
         const lifecycleTracker = createClaudeLocalLifecycleTracker({
             lifecycle: turnLifecycle,
+            onProviderEvent: () => session.client.sessionTurnLifecycle?.observeProviderTurnEvent(),
+            readProviderSessionId: () => session.sessionId,
             runtimeActivityAdapter: session.getProviderTaskRuntimeActivityAdapter(),
             providerActivityLedger: session.getProviderTaskActivityLedger() ?? undefined,
         });
         const unifiedTelemetry = createClaudeUnifiedTelemetrySink();
 
-        const resumesKnownClaudeSession = Boolean(session.sessionId || session.transcriptPath);
+        const initialResumeIdentity = session.getResumableSessionIdentity();
+        const resumesKnownClaudeSession = initialResumeIdentity !== null;
         const replayBaseline = resumesKnownClaudeSession
             ? await loadClaudeJsonlReplayBaseline({
                 loadCommittedBaseline: session.client.fetchCommittedClaudeJsonlMessageBaseline?.bind(session.client),
@@ -192,8 +210,8 @@ export async function claudeLocalLauncher(
 
         // Create scanner
             const scanner = await createSessionScanner({
-        sessionId: session.sessionId,
-        transcriptPath: session.transcriptPath,
+        sessionId: initialResumeIdentity?.sessionId ?? null,
+        transcriptPath: initialResumeIdentity?.transcriptPath ?? null,
         claudeConfigDir: resolveClaudeConfigDirOverride(process.env),
         workingDirectory: session.path,
         initialProcessedMessageKeys: replayBaseline?.initialProcessedMessageKeys,
@@ -213,6 +231,11 @@ export async function claudeLocalLauncher(
         // them out of the visible transcript.
         onRawJsonlValue: (value, observation) => {
             transcriptProjector.observeRaw(value, observation);
+        },
+        onMainTranscriptMaterialized: ({ sessionId, transcriptPath }) => {
+            if (sessionId === session.sessionId) {
+                session.onSessionFound(sessionId, { transcript_path: transcriptPath });
+            }
         },
         onLiveJsonlValue: ({ sessionId, value }) => {
             lifecycleTracker.observeLiveProviderActivityRow(value, sessionId);
@@ -239,6 +262,7 @@ export async function claudeLocalLauncher(
     };
     session.addSessionFoundCallback(scannerSessionCallback);
     const lifecycleHookCallback = (data: SessionHookData) => {
+        transcriptProjector.observeRaw(data, { historicalReplay: false, authenticatedHook: true });
         lifecycleTracker.observeHook(data);
     };
     session.addClaudeSessionHookCallback(lifecycleHookCallback);
@@ -246,16 +270,29 @@ export async function claudeLocalLauncher(
     // Handle abort
     let exitReason: LauncherResult | null = null;
     let abortingForModeSwitch = false;
+    let terminationRequested = false;
     const processAbortController = new AbortController();
+    const terminationSignal = opts?.signal;
+    const onTermination = () => {
+        logger.debug('[local]: runner termination requested');
+        terminationRequested = true;
+        abortingForModeSwitch = false;
+        exitReason = { type: 'exit', code: 0 };
+        if (!processAbortController.signal.aborted) {
+            processAbortController.abort(terminationSignal?.reason ?? 'claude-runner-termination');
+        }
+    };
+    if (terminationSignal?.aborted) {
+        onTermination();
+    } else {
+        terminationSignal?.addEventListener('abort', onTermination, { once: true });
+    }
     let exitFuture = new Future<void>();
     let syncLastPermissionModeFromMetadata: (() => void) | null = null;
     let deferredRemoteSwitch: { dispose: () => void } | null = null;
     let pendingQueueWatcher: { stop: () => void } | null = null;
     try {
         workflowActivitySource?.armStartupReconciliation();
-        await session.getProviderTaskRuntimeActivityAdapter()?.activateObservation(
-            'claude-local-provider-observer-installed',
-        );
         const clientEmitter = session.client as unknown as {
             getMetadataSnapshot?: () => Metadata | null | undefined;
             on?: (event: string, listener: () => void) => void;
@@ -366,6 +403,7 @@ export async function claudeLocalLauncher(
                 process.env.HAPPIER_E2E_PROVIDERS === '1' || process.env.HAPPY_E2E_PROVIDERS === '1';
             const pendingGateStartMs = configuration.startupTimingEnabled ? Date.now() : null;
             const discardResult = await discardQueuedAndPendingForLocalSwitch({
+                signal: processAbortController.signal,
                 queue: session.queue,
                 getServerPendingCount: () => session.client.peekPendingMessageQueueV2Count({ reconcileWhenEmpty: 'force', reason: 'manual-check' }),
                 discardServerPending: () =>
@@ -391,7 +429,7 @@ export async function claudeLocalLauncher(
             }
 
             if (discardResult !== 'proceed') {
-                return { type: 'switch' };
+                return exitReason ?? { type: 'switch' };
             }
         }
 
@@ -422,19 +460,31 @@ export async function claudeLocalLauncher(
                 return exitReason;
             }
 
-            const resumeFromSessionId = session.sessionId;
-            const resumeFromTranscriptPath = session.transcriptPath;
+            const resumeIdentity = session.getResumableSessionIdentity();
+            const resumeFromSessionId = resumeIdentity?.sessionId ?? null;
+            const resumeFromTranscriptPath = resumeIdentity?.transcriptPath ?? null;
             const expectsFork = resumeFromSessionId !== null;
+            let clearedIdentity: ReturnType<typeof session.clearSessionId> = null;
+            const restoreUnconfirmedFork = () => {
+                if (expectsFork && session.sessionId === null && clearedIdentity) {
+                    // Restore through the Session API so the cleared identity's
+                    // requested-resume semantics survive the rollback instead of
+                    // silently turning provisional.
+                    session.restoreClearedSessionIdentity(clearedIdentity);
+                }
+            };
             if (expectsFork) {
                 // Starting local mode from an existing session uses `--resume`, which forks
                 // to a new Claude session ID and transcript file. Clear the current
                 // session info so a fast local→remote switch waits for the new hook data,
                 // instead of resuming the stale pre-fork sessionId/transcriptPath.
-                session.clearSessionId();
+                clearedIdentity = session.clearSessionId();
             }
 
             // Launch
             logger.debug('[local]: launch');
+            // No callback means creation failed; an observed wrapper exit can still be unqualified.
+            let providerStopped: boolean | undefined;
             try {
                 syncLastPermissionModeFromMetadata?.();
 
@@ -451,22 +501,38 @@ export async function claudeLocalLauncher(
                     permissionMode: session.lastPermissionMode,
                     agentModeId: resolvedAgentMode ? resolvedAgentMode.modeId : null,
                 });
+                // The session model (seeded at startup, then changed from the app) lives in metadata.
+                // Add it to this spawn only: session.claudeArgs is reused by remote launches, where a
+                // `--model` would pin the model and ignore later changes from the app.
+                const localClaudeArgs = withClaudeSessionModelArgs(
+                    session.claudeArgs,
+                    metadataSnapshot
+                        ? resolveModelOverrideFromMetadataSnapshot({ metadata: metadataSnapshot })?.modelId
+                        : opts?.startupModelId,
+                );
 
                 const { mcpConfigJson: baseMcpConfigJson } = await session.getOrCreateHappierMcpBridge();
                 try {
+                    // Every local attempt owns a fresh process. Reconcile its prelaunch inventory
+                    // through the same owner as Remote before reactivating the installed scanner.
+                    const runtimeActivity = session.getProviderTaskRuntimeActivityAdapter();
+                    await runtimeActivity?.publishBeforeRuntimeStart('claude-local-provider-not-started');
+                    await runtimeActivity?.activateObservation('claude-local-provider-observer-installed');
                     await claudeLocal({
                         path: session.path,
                         sessionId: resumeFromSessionId,
                         onSessionFound: handleSessionStart,
+                        onProcessExit: result => { providerStopped = result.providerStopped; },
                         onThinkingChange: applyFd3ThinkingFallback,
                         onLifecycleGapDetected: (event) => emitClaudeUnifiedLifecycleGapDetected(unifiedTelemetry, event),
                         abort: processAbortController.signal,
-                        claudeArgs: session.claudeArgs,
+                        claudeArgs: localClaudeArgs,
                         happierSessionId: session.client.sessionId,
                         systemPromptText: session.defaultSystemPromptText,
                         envOverlay: {
-                            ...resolveClaudeCodeExperimentalEnvOverlay({
+                            ...resolveClaudeSessionEnvOverlay({
                                 claudeCodeExperimentalAgentTeamsEnabled: session.claudeCodeExperimentalAgentTeamsEnabled,
+                                claudeCodeIncludeInNativeHistory: session.claudeCodeIncludeInNativeHistory,
                             }),
                         },
                         happierMcpConfigJson: baseMcpConfigJson,
@@ -474,8 +540,17 @@ export async function claudeLocalLauncher(
                         hookPluginDir: session.hookPluginDir,
                     });
                 } finally {
-                    lifecycleTracker.observeProcessExit();
+                    lifecycleTracker.observeProcessExit({ providerStopped: providerStopped === true });
                     await Promise.resolve();
+                }
+                // A cancelled pre-spawn attempt has no child exit and cannot have forked the
+                // native session. Keep the prior resume identity and unconsumed launch flags.
+                if (processAbortController.signal.aborted && providerStopped === undefined) {
+                    restoreUnconfirmedFork();
+                    break;
+                }
+                if (providerStopped === false && abortingForModeSwitch) {
+                    throw new ClaudeNativeProviderExitUnverifiedError();
                 }
 
                 // Consume one-time Claude flags after spawn
@@ -490,6 +565,17 @@ export async function claudeLocalLauncher(
                 }
             } catch (e) {
                 logger.debug('[local]: launch error', e);
+                const replacingInvocation = abortingForModeSwitch || (!exitReason && !(e instanceof ExitCodeError));
+                const launchError = providerStopped === false && replacingInvocation && !hasUnverifiedProviderTermination(e)
+                    ? new AggregateError([e, new ClaudeNativeProviderExitUnverifiedError()],
+                        'Claude local replacement refused with unverified provider termination', { cause: e })
+                    : e;
+                if (hasUnverifiedProviderTermination(launchError)) {
+                    restoreUnconfirmedFork();
+                    session.client.sendSessionEvent({ type: 'message', message: formatErrorForUi(launchError) });
+                    exitReason = { type: 'exit', code: 1 };
+                    break;
+                }
                 // If Claude exited with non-zero exit code, propagate it
                 if (e instanceof ExitCodeError) {
                     // When switching modes, we abort the local Claude process (SIGTERM → exit code 143).
@@ -498,15 +584,15 @@ export async function claudeLocalLauncher(
                         logger.debug('[local]: Claude exited due to mode switch abort', { exitCode: e.exitCode });
                         break;
                     }
+                    if (terminationRequested) {
+                        logger.debug('[local]: Claude exited due to runner termination', { exitCode: e.exitCode });
+                        break;
+                    }
                     exitReason = { type: 'exit', code: e.exitCode };
                     break;
                 }
-                if (expectsFork && session.sessionId === null) {
-                    // If the local spawn failed before Claude reported the forked session,
-                    // restore the previous session info so remote mode can still resume it.
-                    session.sessionId = resumeFromSessionId;
-                    session.transcriptPath = resumeFromTranscriptPath;
-                }
+                // A launch that never proved its fork must preserve the previous resume identity.
+                restoreUnconfirmedFork();
                 if (!exitReason) {
                     transcriptProjector.reset();
                     errorCount += 1;
@@ -526,8 +612,9 @@ export async function claudeLocalLauncher(
                         break;
                     }
 
-                    // Backoff to avoid tight retry loops and log spam.
-                    await new Promise((resolve) => setTimeout(resolve, Math.min(1000 * errorCount, 5000)));
+                    // Backoff to avoid tight retry loops and log spam. Ends early when the process
+                    // abort fires (runner termination or mode switch); the loop head then returns.
+                    await delayUnrefAbortable(Math.min(1000 * errorCount, 5000), processAbortController.signal);
                     continue;
                 } else {
                     break;
@@ -536,6 +623,7 @@ export async function claudeLocalLauncher(
             logger.debug('[local]: launch done');
 	        }
 	    } finally {
+        terminationSignal?.removeEventListener('abort', onTermination);
 	        const clientEmitter = session.client as unknown as {
 	            off?: (event: string, listener: () => void) => void;
 	        };

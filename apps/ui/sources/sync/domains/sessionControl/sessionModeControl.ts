@@ -1,11 +1,11 @@
 import type { AgentId } from '@/agents/catalog/catalog';
 import { getAgentCore } from '@/agents/catalog/catalog';
 import type { Metadata } from '@/sync/domains/state/storageTypes';
-import { parsePermissionIntentAlias } from '@happier-dev/agents';
+import { getBuiltInAcpConfig, parsePermissionIntentAlias, resolveAcpAgentModeId } from '@happier-dev/agents';
 import { resolveRequestedSessionModeId } from '@happier-dev/protocol';
 import { tLoose } from '@/text';
 
-import { readSessionModeOverrideState, readSessionModesState } from './readSessionControlMetadata';
+import { matchesSessionControlProvider, readSessionModeOverrideState, readSessionModesState } from './readSessionControlMetadata';
 
 export function supportsSessionModeOverrides(agentId: AgentId): boolean {
     const kind = getAgentCore(agentId).sessionModes.kind;
@@ -18,11 +18,40 @@ export type SessionModeOption = Readonly<{
     description?: string;
 }>;
 
+/** Agents whose native approval levels belong to the permission selector expose only agent modes in Mode. */
+function splitsAgentModesFromPermissions(agentId: AgentId): boolean {
+    return getBuiltInAcpConfig(agentId)?.agentModeIds !== undefined;
+}
+
+function filterAgentModeOptions(options: readonly SessionModeOption[], agentId: AgentId): readonly SessionModeOption[] {
+    return options.filter((option) => resolveAcpAgentModeId(agentId, option.id) !== null);
+}
+
+/** A selected mode id as Mode shows it: for a splitting agent, a stored approval level is Build (''). */
+export function resolveSessionModeSelectionId(agentId: AgentId, modeId: string): string {
+    return splitsAgentModesFromPermissions(agentId) ? resolveAcpAgentModeId(agentId, modeId) ?? '' : modeId;
+}
+
+// Build clears the mode override, so the permission mapping chooses the native approval mode.
+function buildModeOption(): SessionModeOption {
+    return { id: '', name: tLoose('agentInput.mode.build'), description: tLoose('agentInput.mode.buildDescription') };
+}
+
+// Without a native Default, the 'default' sentinel clears the override (see resolveRequestedSessionModeId).
+export function getSessionModePickerOptions(options: readonly SessionModeOption[], agentId: AgentId): readonly SessionModeOption[] {
+    const nativeOptions = Array.from(new Map(options.map((option) => [option.id, option])).values());
+    if (splitsAgentModesFromPermissions(agentId)) return [buildModeOption(), ...filterAgentModeOptions(nativeOptions, agentId)];
+    if (nativeOptions.some((option) => option.id === 'default')) return nativeOptions;
+    return [{ id: 'default', name: tLoose('common.default') }, ...nativeOptions];
+}
+
 export type SessionModePickerControl = Readonly<{
+    agentId: AgentId;
     options: readonly SessionModeOption[];
     currentModeId: string;
     currentModeName: string;
     requestedModeId: string | null;
+    isExplicitOverride: boolean;
     requestedModeName: string | null;
     effectiveModeId: string;
     effectiveModeName: string;
@@ -36,10 +65,13 @@ export function resolveRequestedSessionModeIdForMetadata(
     return resolveRequestedSessionModeId(requestedModeId, control?.options ?? []);
 }
 
-function computeLegacyRequestedModeIdFromPermissionMode(metadata: Metadata | null | undefined): string | null {
-    const raw = typeof (metadata as any)?.permissionMode === 'string' ? String((metadata as any).permissionMode) : '';
+function computeLegacyRequestedModeIdFromPermissionMode(
+    metadata: Metadata | null | undefined,
+    options: readonly SessionModeOption[],
+): string | null {
+    const raw = typeof metadata?.permissionMode === 'string' ? metadata.permissionMode : '';
     const intent = raw ? parsePermissionIntentAlias(raw) : null;
-    return intent === 'plan' ? 'plan' : null;
+    return intent === 'plan' && options.some((option) => option.id === 'plan') ? 'plan' : null;
 }
 
 function computeStaticSessionModePickerControl(params: {
@@ -64,7 +96,7 @@ function computeStaticSessionModePickerControl(params: {
     if (!defaultOption) return null;
 
     const modeOverride = readSessionModeOverrideState(params.metadata);
-    const legacy = computeLegacyRequestedModeIdFromPermissionMode(params.metadata);
+    const legacy = computeLegacyRequestedModeIdFromPermissionMode(params.metadata, options);
     const requestedModeId = modeOverride
         ? (modeOverride.state === 'set' ? modeOverride.value : null)
         : legacy ?? null;
@@ -79,10 +111,12 @@ function computeStaticSessionModePickerControl(params: {
     const isPending = false;
 
     return {
+        agentId: params.agentId,
         options,
         currentModeId,
         currentModeName,
         requestedModeId,
+        isExplicitOverride: modeOverride?.state === 'set',
         requestedModeName: requestedMode?.name ?? requestedModeId,
         effectiveModeId,
         effectiveModeName: effectiveMode?.name ?? effectiveModeId,
@@ -99,30 +133,38 @@ function computeDynamicSessionModePickerControlInternal(params: {
 
     const state = readSessionModesState(params.metadata);
     if (!state) return null;
-    if (state.provider !== params.agentId) return null;
+    if (!matchesSessionControlProvider({ ...params, provider: state.provider })) return null;
     if (state.availableModes.length === 0) return null;
 
-    const options = state.availableModes;
-    const currentModeId = state.currentModeId;
-    if (!currentModeId) return null;
+    if (!state.currentModeId) return null;
+    // A splitting agent projects its native approval levels onto Build (the empty id).
+    const splits = splitsAgentModesFromPermissions(params.agentId);
+    const options = splits ? filterAgentModeOptions(state.availableModes, params.agentId) : state.availableModes;
+    // Build alone is no choice: an agent whose advertised modes are all approval levels has no Mode control.
+    if (options.length === 0) return null;
+    const namedOptions = splits ? [buildModeOption(), ...options] : options;
+    const currentModeId = resolveSessionModeSelectionId(params.agentId, state.currentModeId);
 
     const modeOverride = readSessionModeOverrideState(params.metadata);
-    const legacy = computeLegacyRequestedModeIdFromPermissionMode(params.metadata);
-    const requestedModeId = modeOverride
-        ? (modeOverride.state === 'set' ? modeOverride.value : null)
-        : legacy ?? null;
+    const overrideModeId = modeOverride?.state === 'set'
+        ? (splits ? resolveAcpAgentModeId(params.agentId, modeOverride.value) : modeOverride.value)
+        : null;
+    const legacy = computeLegacyRequestedModeIdFromPermissionMode(params.metadata, options);
+    const requestedModeId = modeOverride ? overrideModeId : legacy ?? null;
     const effectiveModeId = requestedModeId ?? currentModeId;
 
-    const currentMode = options.find((mode) => mode.id === currentModeId) ?? null;
+    const currentMode = namedOptions.find((mode) => mode.id === currentModeId) ?? null;
     const requestedMode = requestedModeId ? options.find((mode) => mode.id === requestedModeId) ?? null : null;
-    const effectiveMode = options.find((mode) => mode.id === effectiveModeId) ?? null;
-    const isPending = Boolean(requestedModeId && currentModeId && requestedModeId !== currentModeId);
+    const effectiveMode = namedOptions.find((mode) => mode.id === effectiveModeId) ?? null;
+    const isPending = Boolean(requestedModeId && requestedModeId !== currentModeId);
 
     return {
+        agentId: params.agentId,
         options,
         currentModeId,
         currentModeName: currentMode?.name ?? currentModeId,
         requestedModeId,
+        isExplicitOverride: overrideModeId !== null,
         requestedModeName: requestedMode?.name ?? requestedModeId,
         effectiveModeId,
         effectiveModeName: effectiveMode?.name ?? effectiveModeId,

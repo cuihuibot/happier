@@ -1,7 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
 
 import { createRunDirs } from '../../src/testkit/runDir';
 import { startServerLight, type StartedServer } from '../../src/testkit/process/serverLight';
@@ -16,6 +15,7 @@ import { fakeClaudeFixturePath } from '../../src/testkit/fakeClaude';
 import { gotoDomContentLoadedWithRetries, normalizeLoopbackBaseUrl } from '../../src/testkit/uiE2e/pageNavigation';
 import { runCliJson } from '../../src/testkit/uiE2e/cliJson';
 import { ensureAccountReadyForConnect } from '../../src/testkit/uiE2e/ensureAccountReadyForConnect';
+import { waitForDaemonMachineIdFromCliSettings } from '../../src/testkit/uiE2e/daemonMachineId';
 
 const run = createRunDirs({ runLabel: 'ui-e2e' });
 const VIEWPORT_MEASUREMENT_ROUNDING_PX = 1;
@@ -157,38 +157,6 @@ function assertTailRowVisible(probe: LogicalTailRowProbe | null, label: string):
   ).toBeLessThan(probe.scrollerClientHeight);
 }
 
-function resolveServerLightSqliteDbPath(params: { suiteDir: string }): string {
-  return resolve(join(params.suiteDir, 'server-light-data', 'happier-server-light.sqlite'));
-}
-
-function readLatestMachineIdFromServerLightDb(params: { suiteDir: string }): string {
-  const dbPath = resolveServerLightSqliteDbPath({ suiteDir: params.suiteDir });
-  try {
-    const raw = execFileSync('sqlite3', ['-json', dbPath, 'select id from Machine order by createdAt desc limit 1;'], {
-      encoding: 'utf8',
-    });
-    const parsed = JSON.parse(raw) as Array<{ id?: unknown }>;
-    const id = parsed?.[0]?.id;
-    if (typeof id === 'string' && id.trim()) return id.trim();
-  } catch {
-    // ignore - pollers can retry
-  }
-  throw new Error(`Failed to read machine id from server light sqlite db: ${dbPath}`);
-}
-
-async function waitForLatestMachineId(params: { suiteDir: string; timeoutMs?: number }): Promise<string> {
-  const timeoutMs = params.timeoutMs ?? 60_000;
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
-    try {
-      return readLatestMachineIdFromServerLightDb({ suiteDir: params.suiteDir });
-    } catch {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  return readLatestMachineIdFromServerLightDb({ suiteDir: params.suiteDir });
-}
-
 test.describe('ui e2e: transcript background/foreground catch-up (visibility)', () => {
   test.describe.configure({ mode: 'serial' });
 
@@ -211,9 +179,6 @@ test.describe('ui e2e: transcript background/foreground catch-up (visibility)', 
       extraEnv: {
         HAPPIER_BUILD_FEATURES_DENY: 'sharing.contentKeys,providers.claude.unifiedTerminal',
         HAPPIER_FEATURE_AUTH_LOGIN__KEY_CHALLENGE_ENABLED: '1',
-        HAPPIER_PRESENCE_SESSION_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_MACHINE_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_TIMEOUT_TICK_MS: '1000',
       },
     });
 
@@ -252,7 +217,7 @@ test.describe('ui e2e: transcript background/foreground catch-up (visibility)', 
   });
 
   test('catches up transcript after simulated tab hidden/visible', async ({ page }) => {
-    test.setTimeout(540_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     await installViewportTelemetryOverride(page);
@@ -324,7 +289,7 @@ test.describe('ui e2e: transcript background/foreground catch-up (visibility)', 
       },
     });
 
-    const machineId = await waitForLatestMachineId({ suiteDir, timeoutMs: 120_000 });
+    const machineId = await waitForDaemonMachineIdFromCliSettings({ cliHomeDir, timeoutMs: 120_000 });
     const session = await createSessionFromNewSessionComposer({
       page,
       uiBaseUrl,
@@ -393,22 +358,22 @@ test.describe('ui e2e: transcript background/foreground catch-up (visibility)', 
     const transcript = page.getByTestId('transcript-chat-list');
     await transcript.hover();
 
-    // Seed enough messages to make the list scrollable.
-    for (let i = 0; i < 24; i += 1) {
-      const message = `seed scroll ${i} ${run.runId}`;
-      const sendEnvelope = await runCliJson({
-        testDir,
-        cliHomeDir,
-        serverUrl: server.baseUrl,
-        webappUrl: uiBaseUrl,
-        env: { ...process.env, HOME: cliHomeDir },
-        label: `session-send-seed-scroll-${i}`,
-        args: ['session', 'send', sessionId, message, '--json'],
-        timeoutMs: 120_000,
-      });
-      expect(sendEnvelope.ok).toBe(true);
-      expect(sendEnvelope.kind).toBe('session_send');
-    }
+    // This seed only supplies scrollable content; the separate prompts above and below prove
+    // catch-up. Preserve the seed text in one multiline CLI prompt so process startup does not
+    // consume the viewport journey's budget once per filler paragraph.
+    const scrollSeed = Array.from({ length: 12 }, (_, i) => `seed scroll ${i} ${run.runId}`).join('\n\n');
+    const seedEnvelope = await runCliJson({
+      testDir,
+      cliHomeDir,
+      serverUrl: server.baseUrl,
+      webappUrl: uiBaseUrl,
+      env: { ...process.env, HOME: cliHomeDir },
+      label: 'session-send-seed-scroll',
+      args: ['session', 'send', sessionId, scrollSeed, '--json'],
+      timeoutMs: 120_000,
+    });
+    expect(seedEnvelope.ok).toBe(true);
+    expect(seedEnvelope.kind).toBe('session_send');
 
     // Scroll upward to become unpinned.
     for (let i = 0; i < 12; i += 1) {

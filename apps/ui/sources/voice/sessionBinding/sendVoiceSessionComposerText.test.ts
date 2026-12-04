@@ -14,6 +14,7 @@ function createAcceptedPendingPort() {
       accepted: true,
       externalHandoffClaimed: true,
     } as const)),
+    markPendingDeliveryHandled: vi.fn(async () => undefined),
     blockPendingDelivery: vi.fn(async () => undefined),
   };
 }
@@ -37,6 +38,7 @@ describe('sendVoiceSessionComposerText', () => {
       localId: ' opaque-local-id ',
       pendingPort: {
         enqueuePendingMessage,
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       dispatch,
@@ -66,7 +68,7 @@ describe('sendVoiceSessionComposerText', () => {
       events.push(`enqueue:${params.localId}`);
       return { localId: params.localId, accepted: true, externalHandoffClaimed: true } as const;
     });
-    const sendTextTurn = vi.fn(async (params: Readonly<{ localId: string }>) => {
+    const dispatchTextTurn = vi.fn(async (params: Readonly<{ localId: string }>) => {
       events.push(`dispatch:${params.localId}`);
     });
     const { sendVoiceSessionComposerText } = await import('./sendVoiceSessionComposerText');
@@ -77,6 +79,7 @@ describe('sendVoiceSessionComposerText', () => {
       store,
       pendingPort: {
         enqueuePendingMessage,
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       getAdapter: () => ({
@@ -87,7 +90,7 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn,
+        prepareTextTurn: () => dispatchTextTurn,
       }),
     };
 
@@ -99,10 +102,7 @@ describe('sendVoiceSessionComposerText', () => {
       text: 'hello',
       localId: 'voice-local-1',
     });
-    expect(sendTextTurn).toHaveBeenCalledWith({
-      controlSessionId: 'voice-global',
-      conversationSessionId: 'carrier-s1',
-      text: 'hello',
+    expect(dispatchTextTurn).toHaveBeenCalledWith({
       localId: 'voice-local-1',
       handoffMode: 'interrupt_and_send',
     });
@@ -137,6 +137,7 @@ describe('sendVoiceSessionComposerText', () => {
       store,
       pendingPort: {
         enqueuePendingMessage,
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       getAdapter: () => ({
@@ -147,11 +148,11 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn: async (params) => {
+        prepareTextTurn: (params) => async (dispatch) => {
           appendVoiceConversationUserText({
             conversationSessionId: params.conversationSessionId,
             text: params.text,
-            localId: params.localId,
+            localId: dispatch.localId,
           });
         },
       }),
@@ -183,7 +184,7 @@ describe('sendVoiceSessionComposerText', () => {
       updatedAt: 123,
     });
 
-    const sendTextTurn = vi.fn(async () => {});
+    const dispatchTextTurn = vi.fn(async () => {});
     const { sendVoiceSessionComposerText } = await import('./sendVoiceSessionComposerText');
 
     const result = await sendVoiceSessionComposerText({
@@ -199,15 +200,12 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn,
+        prepareTextTurn: () => dispatchTextTurn,
       }) as any,
     });
 
     expect(result).toMatchObject({ ok: true, disposition: 'handoff_acknowledged' });
-    expect(sendTextTurn).toHaveBeenCalledWith({
-      controlSessionId: 'voice-global',
-      conversationSessionId: 'carrier-s1',
-      text: 'hello',
+    expect(dispatchTextTurn).toHaveBeenCalledWith({
       localId: expect.any(String),
       handoffMode: 'interrupt_and_send',
     });
@@ -224,7 +222,7 @@ describe('sendVoiceSessionComposerText', () => {
       updatedAt: 123,
     });
 
-    const sendTextTurn = vi.fn(async () => {});
+    const dispatchTextTurn = vi.fn(async () => {});
     const { sendVoiceSessionComposerText } = await import('./sendVoiceSessionComposerText');
     const result = await sendVoiceSessionComposerText({
       conversationSessionId: 'carrier-s1',
@@ -239,15 +237,12 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn,
+        prepareTextTurn: () => dispatchTextTurn,
       }) as any,
     });
 
     expect(result).toMatchObject({ ok: true, disposition: 'handoff_acknowledged' });
-    expect(sendTextTurn).toHaveBeenCalledWith({
-      controlSessionId: 'voice-global',
-      conversationSessionId: 'carrier-s1',
-      text: 'hello',
+    expect(dispatchTextTurn).toHaveBeenCalledWith({
       localId: expect.any(String),
       handoffMode: 'interrupt_and_send',
     });
@@ -263,7 +258,7 @@ describe('sendVoiceSessionComposerText', () => {
       targetSessionId: 's1',
       updatedAt: 123,
     });
-    const sendTextTurn = vi.fn(async () => {});
+    const dispatchTextTurn = vi.fn(async () => {});
     const { sendVoiceSessionComposerText } = await import('./sendVoiceSessionComposerText');
     const params = {
       conversationSessionId: 'carrier-s1',
@@ -272,6 +267,7 @@ describe('sendVoiceSessionComposerText', () => {
       store,
       pendingPort: {
         enqueuePendingMessage: vi.fn(async () => ({ localId: 'voice-local-1', accepted: false } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       getAdapter: () => ({
@@ -282,7 +278,7 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn,
+        prepareTextTurn: () => dispatchTextTurn,
       }),
     };
 
@@ -291,7 +287,7 @@ describe('sendVoiceSessionComposerText', () => {
       localId: 'voice-local-1',
       disposition: 'pending',
     });
-    expect(sendTextTurn).not.toHaveBeenCalled();
+    expect(dispatchTextTurn).not.toHaveBeenCalled();
   });
 
   it('fails visibly without dispatch when durable enqueue quarantines the user turn', async () => {
@@ -307,6 +303,7 @@ describe('sendVoiceSessionComposerText', () => {
           accepted: false,
           terminal: true,
         } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       dispatch,
@@ -331,6 +328,7 @@ describe('sendVoiceSessionComposerText', () => {
           accepted: false,
           waitingForWireMode: true,
         } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       dispatch,
@@ -355,6 +353,7 @@ describe('sendVoiceSessionComposerText', () => {
           accepted: true,
           settled: true,
         } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       dispatch,
@@ -376,7 +375,7 @@ describe('sendVoiceSessionComposerText', () => {
       targetSessionId: null,
       updatedAt: 123,
     });
-    const sendTextTurn = vi.fn(async () => {});
+    const dispatchTextTurn = vi.fn(async () => {});
     const { sendVoiceSessionComposerText } = await import('./sendVoiceSessionComposerText');
     const params = {
       conversationSessionId: 'carrier-s1',
@@ -385,6 +384,7 @@ describe('sendVoiceSessionComposerText', () => {
       store,
       pendingPort: {
         enqueuePendingMessage: vi.fn(async () => ({ localId: 'voice-local-1', accepted: true, cancelled: true } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       getAdapter: () => ({
@@ -395,7 +395,7 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn,
+        prepareTextTurn: () => dispatchTextTurn,
       }),
     };
 
@@ -404,7 +404,7 @@ describe('sendVoiceSessionComposerText', () => {
       reason: 'cancelled',
       localId: 'voice-local-1',
     });
-    expect(sendTextTurn).not.toHaveBeenCalled();
+    expect(dispatchTextTurn).not.toHaveBeenCalled();
   });
 
   it('blocks a typed missing V2 RPC before provider acceptance and rejects the submit', async () => {
@@ -423,6 +423,7 @@ describe('sendVoiceSessionComposerText', () => {
           accepted: true,
           externalHandoffClaimed: true,
         } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery,
       },
       dispatch,
@@ -455,6 +456,7 @@ describe('sendVoiceSessionComposerText', () => {
           accepted: true,
           externalHandoffClaimed: true,
         } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => {
           throw new Error('pending_delivery_block_failed');
         }),
@@ -479,7 +481,7 @@ describe('sendVoiceSessionComposerText', () => {
       updatedAt: 123,
     });
 
-    const sendTextTurn = vi.fn(async () => {
+    const dispatchTextTurn = vi.fn(async () => {
       throw new Error('send_failed');
     });
     const { sendVoiceSessionComposerText } = await import('./sendVoiceSessionComposerText');
@@ -491,7 +493,7 @@ describe('sendVoiceSessionComposerText', () => {
       text: 'hello',
       localId: 'voice-local-1',
       store,
-      pendingPort: { enqueuePendingMessage, blockPendingDelivery },
+      pendingPort: { enqueuePendingMessage, blockPendingDelivery, markPendingDeliveryHandled: vi.fn(async () => undefined) },
       getAdapter: () => ({
         id: 'local_conversation',
         start: vi.fn(),
@@ -500,7 +502,7 @@ describe('sendVoiceSessionComposerText', () => {
         interrupt: vi.fn(),
         sendContextUpdate: vi.fn(),
         getSnapshot: vi.fn(),
-        sendTextTurn,
+        prepareTextTurn: () => dispatchTextTurn,
       }),
     };
     const result = await sendVoiceSessionComposerText(params);
@@ -516,7 +518,7 @@ describe('sendVoiceSessionComposerText', () => {
       localId: 'voice-local-1',
       reason: 'delivery_outcome_uncertain',
     });
-    expect(sendTextTurn).toHaveBeenCalledTimes(1);
+    expect(dispatchTextTurn).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed when the durable row was not atomically fenced for external handoff', async () => {
@@ -529,6 +531,7 @@ describe('sendVoiceSessionComposerText', () => {
       localId: 'voice-local-1',
       pendingPort: {
         enqueuePendingMessage: vi.fn(async () => ({ localId: 'voice-local-1', accepted: true } as const)),
+        markPendingDeliveryHandled: vi.fn(async () => undefined),
         blockPendingDelivery: vi.fn(async () => undefined),
       },
       dispatch,

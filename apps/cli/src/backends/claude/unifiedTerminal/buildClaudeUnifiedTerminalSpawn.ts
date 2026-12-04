@@ -1,23 +1,23 @@
 import { chmodSync, existsSync, writeFileSync } from 'node:fs';
-import { chmod, mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { createUnreadTerminalArtifactsCleanup, writeTerminalLaunchSpec, type TerminalSpawn } from '@/terminal/runtime/terminalLaunchSpec';
 
 import type { CommandInvocation } from '@happier-dev/cli-common/process';
 import { resolveWindowsCommandInvocation } from '@happier-dev/cli-common/process';
 import { HAPPIER_BASE_SYSTEM_PROMPT_V1 } from '@happier-dev/protocol';
 
-import { resolveClaudeSdkPermissionModeFromEnhancedMode } from '../utils/permissionMode';
+import { resolveClaudeSdkPermissionModeFromEnhancedMode, shouldAllowClaudePermissionBypass } from '../utils/permissionMode';
 import { getClaudeSystemPrompt } from '../utils/systemPrompt';
 import { isClaudeCliJavaScriptFile, resolveClaudeCliPath } from '../utils/resolveClaudeCliPath';
 import { ensureClaudeJsRuntimeExecutable } from '../utils/ensureClaudeJsRuntimeExecutable';
 import { buildClaudeSubprocessEnv } from '../spawn/buildClaudeSubprocessEnv';
+import { isWindowsSystemEnvKey } from '@/utils/env/windowsSystemEnv';
 import {
   buildClaudeStatuslineOverlaySettings,
   resolveClaudeStatuslineOriginalCommand,
   type ClaudeStatuslineOverlaySettings,
 } from '../statusline/buildClaudeStatuslineOverlay';
-import { stripNestedSessionDetectionEnv } from '@/utils/processEnv/stripNestedSessionDetectionEnv';
+import { resolveClaudeSessionEnvOverlay } from '../spawn/resolveClaudeSessionEnvOverlay';
 import { buildMissingJavaScriptRuntimeMessage } from '@/runtime/js/buildMissingJavaScriptRuntimeMessage';
 import { resolveJavaScriptRuntimeExecutable } from '@/runtime/js/resolveJavaScriptRuntimeExecutable';
 import { isBun } from '@/utils/runtime';
@@ -44,11 +44,9 @@ import {
   withCurrentHappierSessionId,
 } from '@/agent/runtime/session/currentSessionIdEnv';
 
-export type ClaudeUnifiedTerminalSpawn = Readonly<{
-  spawnArgv: readonly string[];
-  spawnEnv: Readonly<Record<string, string>>;
-  launchSpecPath?: string | undefined;
-  cleanupUnreadArtifacts?: (() => Promise<void>) | undefined;
+export type ClaudeUnifiedTerminalSpawn = TerminalSpawn & Readonly<{
+  /** The actual provider process, excluding shell shims and the launch-spec runner. */
+  providerInvocation?: Readonly<{ command: string; args: readonly string[] }>;
 }>;
 
 export class ClaudeUnifiedTerminalUnsupportedOptionError extends Error {
@@ -253,6 +251,7 @@ function resolveStatuslineOverlaySettings<Mode extends EnhancedMode>(params: Rea
 function buildClaudeArgs<Mode extends EnhancedMode>(
   input: ClaudeUnifiedTerminalSpawnInput<Mode>,
   statuslineSettings: ClaudeStatuslineOverlaySettings | undefined,
+  env: Readonly<NodeJS.ProcessEnv>,
 ): string[] {
   const args: string[] = [];
   const terminalOptions = resolveClaudeTerminalCliOptions({
@@ -279,7 +278,11 @@ function buildClaudeArgs<Mode extends EnhancedMode>(
   }
   const permissionMode = resolveClaudeSdkPermissionModeFromEnhancedMode(input.first.mode);
   const settingsOverlay = resolveClaudeLaunchSettingsOverlayArg({
+    args,
+    // Connected-service markers belong to the runner and are stripped from Claude's env.
+    env: { ...process.env, ...input.envOverlay, ...env },
     settingsPath: input.hookSettingsPath,
+    cwd: input.path,
     launchSettings: {
       ...(terminalOptions.ultracodeEnabled ? { ultracode: true } : {}),
       ...(statuslineSettings ? { statusLine: statuslineSettings } : {}),
@@ -294,7 +297,9 @@ function buildClaudeArgs<Mode extends EnhancedMode>(
     args.push('--mcp-config', input.happierMcpConfigJson.trim());
   }
 
-  args.push('--allow-dangerously-skip-permissions');
+  if (shouldAllowClaudePermissionBypass(env)) {
+    args.push('--allow-dangerously-skip-permissions');
+  }
 
   if (permissionMode !== 'default') {
     args.push('--permission-mode', permissionMode);
@@ -307,7 +312,7 @@ function readMaterializedEnvKeySet(env: Pick<NodeJS.ProcessEnv, string>): Set<st
 }
 
 function buildClaudeEnv(envOverlay: Readonly<Record<string, string>> | undefined): Record<string, string> {
-  const env = stripNestedSessionDetectionEnv(buildClaudeSubprocessEnv({
+  const env = buildClaudeSubprocessEnv({
     envOverlay: {
       DISABLE_AUTOUPDATER: '1',
       // Do not force IS_DEMO: Claude then hides workspace trust while still suppressing plugin hooks.
@@ -317,7 +322,7 @@ function buildClaudeEnv(envOverlay: Readonly<Record<string, string>> | undefined
       // placeholder at the process boundary instead of weakening draft detection.
       CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false',
     },
-  }));
+  });
   return Object.fromEntries(
     Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
   );
@@ -342,37 +347,16 @@ function buildTerminalLauncherProcessEnv(baseEnv: NodeJS.ProcessEnv = process.en
     'COLORTERM',
     '__CF_USER_TEXT_ENCODING',
   ]);
-  if (process.platform === 'win32') {
-    for (const key of ['USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'ComSpec', 'PATHEXT', 'WINDIR']) {
-      allowExact.add(key);
-    }
-  }
-
   const allowPrefixes = ['LC_', 'TERM_', 'XDG_', 'HAPPIER_E2E_', 'HAPPY_E2E_'];
   const out: Record<string, string> = Object.create(null);
   for (const [key, value] of Object.entries(baseEnv)) {
     if (typeof value !== 'string') continue;
-    if (isAllowedExactEnvKey(key, allowExact) || allowPrefixes.some((prefix) => key.startsWith(prefix))) {
+    if (isWindowsSystemEnvKey(key) || isAllowedExactEnvKey(key, allowExact) || allowPrefixes.some((prefix) => key.startsWith(prefix))) {
       out[key] = value;
     }
   }
   return out;
 }
-
-type TerminalLaunchSpec = Readonly<{
-  command: string;
-  args: readonly string[];
-  windowsVerbatimArguments?: boolean | undefined;
-  cwd: string;
-  env: Readonly<Record<string, string>>;
-  envPassthroughKeys?: readonly string[] | undefined;
-  cleanupPaths?: readonly string[] | undefined;
-  diagnostics?: Readonly<{
-    sessionId: string;
-    logsDir: string;
-    sessionExitDir: string;
-  }> | undefined;
-}>;
 
 type SplitTerminalLaunchEnv = Readonly<{
   persistedEnv: Record<string, string>;
@@ -398,40 +382,6 @@ function splitTerminalLaunchSpecEnv(env: Readonly<Record<string, string>>): Spli
   }
 
   return { persistedEnv, passthroughEnv, passthroughKeys };
-}
-
-async function writeTerminalLaunchSpec(spec: TerminalLaunchSpec): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'happier-terminal-launch-'));
-  const path = join(dir, 'launch.json');
-  try {
-    await writeFile(path, JSON.stringify(spec), { mode: 0o600 });
-    if (process.platform !== 'win32') {
-      await chmod(path, 0o600);
-    }
-    return path;
-  } catch (error) {
-    await unlink(path).catch(() => undefined);
-    await rmdir(dir).catch(() => undefined);
-    throw error;
-  }
-}
-
-function createUnreadSpawnArtifactsCleanup(params: Readonly<{
-  launchSpecPath: string;
-  cleanupMcpConfig: () => Promise<void>;
-}>): () => Promise<void> {
-  let cleanupPromise: Promise<void> | null = null;
-  return () => {
-    cleanupPromise ??= (async () => {
-      await unlink(params.launchSpecPath).catch(() => undefined);
-      const specDir = dirname(params.launchSpecPath);
-      if (basename(specDir).startsWith('happier-terminal-launch-')) {
-        await rmdir(specDir).catch(() => undefined);
-      }
-      await params.cleanupMcpConfig();
-    })();
-    return cleanupPromise;
-  };
 }
 
 function defaultDeps(inputDeps: Partial<ClaudeUnifiedTerminalSpawnDeps> | undefined): ClaudeUnifiedTerminalSpawnDeps {
@@ -469,10 +419,13 @@ export async function buildClaudeUnifiedTerminalSpawn<Mode extends EnhancedMode 
   // Env first: the statusline overlay resolves the user's original statusline command from the
   // EFFECTIVE config root of the spawned process (CLAUDE_CONFIG_DIR / HOME in the child env).
   const happierSessionId = normalizeCurrentHappierSessionId(input.happySessionId);
-  const env = withCurrentHappierSessionId(buildClaudeEnv(input.envOverlay), happierSessionId ?? '');
+  const env = withCurrentHappierSessionId(buildClaudeEnv({
+    ...input.envOverlay,
+    ...resolveClaudeSessionEnvOverlay({ claudeCodeIncludeInNativeHistory: input.first.mode.claudeCodeIncludeInNativeHistory }),
+  }), happierSessionId ?? '');
   const statuslineSettings = resolveStatuslineOverlaySettings({ input, deps, env });
   const materializedMcpConfig = await materializeClaudeMcpConfigArgsForSpawn(
-    buildClaudeArgs(input, statuslineSettings),
+    buildClaudeArgs(input, statuslineSettings, env),
   );
   const args = materializedMcpConfig.args;
 
@@ -489,8 +442,9 @@ export async function buildClaudeUnifiedTerminalSpawn<Mode extends EnhancedMode 
       throw new Error('Claude unified terminal launch-spec runner not found. Please ensure CLI runtime assets are present next to the running bundle.');
     }
 
+    const isJavaScriptCli = deps.isClaudeCliJavaScriptFile(resolvedClaudeCliPath);
     let childInvocation: CommandInvocation;
-    if (deps.isClaudeCliJavaScriptFile(resolvedClaudeCliPath)) {
+    if (isJavaScriptCli) {
       if (
         !existsSync(deps.claudeLocalLauncherPath)
         && !isEmbeddedBunBundlePath(deps.claudeLocalLauncherPath)
@@ -538,18 +492,25 @@ export async function buildClaudeUnifiedTerminalSpawn<Mode extends EnhancedMode 
 
     return {
       spawnArgv: [nodeExecutable, deps.terminalLaunchSpecRunnerPath, specPath],
+      ...(!childInvocation.windowsVerbatimArguments
+        && (!isJavaScriptCli
+          || (env.HAPPIER_CLAUDE_PATH ?? env.HAPPY_CLAUDE_PATH) === resolvedClaudeCliPath)
+        ? { providerInvocation: { command: childInvocation.command, args: childInvocation.args } }
+        : {}),
       spawnEnv: {
         ...buildTerminalLauncherProcessEnv(),
         ...splitEnv.passthroughEnv,
       },
       launchSpecPath: specPath,
-      cleanupUnreadArtifacts: createUnreadSpawnArtifactsCleanup({
+      cleanupUnreadArtifacts: createUnreadTerminalArtifactsCleanup({
         launchSpecPath: specPath,
-        cleanupMcpConfig: materializedMcpConfig.cleanup,
+        cleanup: materializedMcpConfig.cleanup,
       }),
     };
   } catch (error) {
-    await materializedMcpConfig.cleanup();
+    try { await materializedMcpConfig.cleanup(); } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Claude terminal launch preparation failed with incomplete cleanup', { cause: error });
+    }
     throw error;
   }
 }

@@ -23,7 +23,6 @@ installSettingsViewCommonModuleMocks({
     storage: async () => {
         const { createStorageModuleStub } = await import('@/dev/testkit/mocks/storage');
         return createStorageModuleStub({
-            useEntitlement: () => false,
             useLocalSettingMutable: () => [shared.devModeEnabled, vi.fn()],
             useSetting: (key: string) => {
                 if (key === 'serverSelectionGroups') return [];
@@ -65,12 +64,10 @@ vi.mock('@/auth/context/AuthContext', () => ({
 vi.mock('@/sync/sync', () => ({
     sync: {
         refreshMachinesThrottled: vi.fn(async () => {}),
-        presentPaywall: vi.fn(async () => ({ success: false, error: 'paywall unavailable' })),
         refreshProfile: vi.fn(async () => {}),
     },
 }));
 vi.mock('@/track', () => ({
-    trackPaywallButtonClicked: vi.fn(),
     trackWhatsNewClicked: vi.fn(),
 }));
 vi.mock('@/hooks/ui/useMultiClick', () => ({ useMultiClick: (callback: () => void) => callback }));
@@ -88,12 +85,12 @@ vi.mock('@/sync/domains/profiles/profile', async (importOriginal) => {
 });
 vi.mock('@/components/ui/avatar/Avatar', () => ({ Avatar: 'Avatar' }));
 vi.mock('@/components/sessions/new/components/MachineCliGlyphs', () => ({ MachineCliGlyphs: 'MachineCliGlyphs' }));
-vi.mock('@/agents/catalog/catalog', () => ({
+vi.mock('@/agents/catalog/catalog', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/agents/catalog/catalog')>()),
     DEFAULT_AGENT_ID: 'agent_default',
     getAgentCore: () => ({ uiConnectedService: { serviceId: 'anthropic', label: 'Anthropic', connectRoute: null } }),
     resolveAgentIdFromConnectedServiceId: () => null,
 }));
-vi.mock('@/components/settings/supportUsBehavior', () => ({ resolveSupportUsAction: () => 'github' }));
 vi.mock('@/utils/system/bugReportActionTrail', () => ({ recordBugReportUserAction: vi.fn() }));
 vi.mock('@/hooks/server/useAutomationsSupport', () => ({
     useAutomationsSupport: () => ({ enabled: false, discoverable: false, blockedBy: 'server' }),

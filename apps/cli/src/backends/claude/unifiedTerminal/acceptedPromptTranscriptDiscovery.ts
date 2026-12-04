@@ -6,6 +6,8 @@ import {
   type ClaudeControlCommandCompletionOwner,
 } from '../utils/controlCommandRows';
 import { parseRawJsonLinesObject } from '../utils/parseRawJsonLines';
+import { isClaudeGeneratedUserMessage } from '../utils/readClaudeUserMessageText';
+import { readClaudeTaskLifecycleEnvelope } from '../taskNotifications/claudeTaskLifecycleEnvelope';
 import { normalizeClaudeUnifiedPromptIdentityText } from './promptIdentity';
 import { readPendingLocalId } from '@happier-dev/protocol';
 
@@ -56,6 +58,7 @@ type ControlCommandBinding = {
   commandUuid: string | null;
   promptId: string | null;
   commandText: string;
+  commandKind: 'command' | 'shell_command';
   transcriptTimestampMs: number | null;
   observedAtMs: number;
   expiresAtMs: number;
@@ -68,7 +71,10 @@ type ControlCommandBinding = {
 };
 
 type NativeQueuedCommandOperation = Readonly<{
-  content: string;
+  content: string | null;
+  commandUuid: string | null;
+  deliveryId: string | null;
+  reason: string | null;
   operation: 'enqueue' | 'remove';
   sessionId: string;
   timestamp: string;
@@ -77,6 +83,8 @@ type NativeQueuedCommandOperation = Readonly<{
 
 type NativeQueuedCommandConsumption = Readonly<{
   prompt: string;
+  commandUuid: string | null;
+  deliveryId: string | null;
   sessionId: string;
   transcriptKey: string;
   transcriptTimestampMs: number;
@@ -89,6 +97,10 @@ type NativeQueuedCommandCustody = {
   enqueuedAtMs: number;
   episodeOrder: number;
   removedAtMs: number | null;
+  removalReason: string | null;
+  commandUuid: string | null;
+  deliveryId: string | null;
+  consumption: NativeQueuedCommandConsumption | null;
   sessionId: string;
 };
 
@@ -137,6 +149,7 @@ export type ClaudeUnifiedAcceptedPromptTranscriptDiscovery = Readonly<{
     maxUserMessageSeq?: number | null | undefined;
     userMessageLocalIds?: readonly string[] | null | undefined;
   }>): boolean;
+  forgetRetiredPromptByBatch(input: Parameters<ClaudeUnifiedAcceptedPromptTranscriptDiscovery['consumeAcceptedPromptByBatch']>[0]): boolean;
   findMatchingTranscript(messages: readonly unknown[]): ClaudeUnifiedAcceptedPromptTranscriptMatch | null;
   consumeAcceptedPromptMatch(match: ClaudeUnifiedAcceptedPromptTranscriptMatch): boolean;
   claimMatchingTranscript(messages: readonly unknown[]): ClaudeUnifiedAcceptedPromptTranscriptMatch | null;
@@ -189,7 +202,9 @@ function expandPromptText(contentText: string): readonly string[] {
 
 function readUserPromptTexts(message: RawJSONLines): readonly string[] {
   if (message.type !== 'user') return [];
-  if ((message as Record<string, unknown>).isMeta === true) return [];
+  if (readObject((message as Record<string, unknown>).origin)?.kind === 'peer') return [];
+  if (readClaudeTaskLifecycleEnvelope(message)?.subtype === 'task_notification') return [];
+  if (isClaudeGeneratedUserMessage(message)) return [];
   const content = message.message?.content;
   const textParts = readContentTextParts(content);
   if (textParts.length === 0) return [];
@@ -216,10 +231,14 @@ function readNativeQueuedCommandOperation(value: unknown): NativeQueuedCommandOp
   const content = readNonEmptyString(record.content);
   const sessionId = readNonEmptyString(record.sessionId);
   const timestamp = readNonEmptyString(record.timestamp);
-  if (!content || !sessionId || sessionId.trim().length === 0 || !timestamp) return null;
+  const commandUuid = readNonEmptyString(record.commandUuid);
+  const deliveryId = readNonEmptyString(record.deliveryId);
+  if ((!content && (operation === 'enqueue' || (!commandUuid && !deliveryId)))
+    || !sessionId || sessionId.trim().length === 0 || !timestamp) return null;
   const timestampMs = Date.parse(timestamp);
   if (!Number.isFinite(timestampMs)) return null;
-  return { content, operation, sessionId, timestamp, timestampMs };
+  return { content, operation, sessionId, timestamp, timestampMs, commandUuid, deliveryId,
+    reason: readNonEmptyString(record.reason) };
 }
 
 function readNativeQueuedCommandConsumption(value: unknown): NativeQueuedCommandConsumption | null {
@@ -246,6 +265,8 @@ function readNativeQueuedCommandConsumption(value: unknown): NativeQueuedCommand
   if (!Number.isFinite(transcriptTimestampMs)) return null;
   return {
     prompt: command.prompt,
+    commandUuid: readNonEmptyString(attachment.source_uuid),
+    deliveryId: readNonEmptyString(attachment.delivery_id),
     sessionId,
     transcriptKey: `uuid:${transcriptUuid}`,
     transcriptTimestampMs,
@@ -353,13 +374,16 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
   const acceptedPrompts: AcceptedPrompt[] = [];
   const independentControlCommands: IndependentControlCommand[] = [];
   const controlCommandBindings = new Map<string, ControlCommandBinding>();
+  // Native no-query shell episodes explicitly precede the input with a meta caveat.
+  // Its UUID is the input's parentUuid (Claude Code 2.1.302); output alone cannot
+  // establish completion because ordinary shell commands may continue into inference.
+  const localCommandCaveats = new Map<string, number>();
   const nowMs = opts.nowMs ?? Date.now;
   const acceptedPromptWindowMs = Math.max(100, Math.trunc(opts.acceptedPromptWindowMs));
-  // A row may match an attempt accepted one window later, and that attempt remains live for one
-  // further window. One canonical two-window horizon keeps all closed transcript evidence from
-  // reopening while it can still be eligible for any durable attempt.
-  const closedTranscriptEvidenceRetentionMs = acceptedPromptWindowMs * 2;
-  const closedTranscriptEvidence = new Map<string, number>();
+  const controlCommandBindingRetentionMs = acceptedPromptWindowMs * 2;
+  // Durable Pending attempts do not expire. Keep closed evidence for this discovery's lifetime
+  // so an old row cannot settle another attempt after a clock window or manual retirement.
+  const closedTranscriptEvidence = new Set<string>();
   const acceptedPromptHookEchoes = new Map<string, AcceptedPromptHookEcho>();
   const reservedTranscriptEchoKeys = new Set<string>();
   const nativeQueuedCommandCustody: NativeQueuedCommandCustody[] = [];
@@ -387,13 +411,20 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
         independentControlCommands.splice(index, 1);
       }
     }
-    for (const [key, binding] of controlCommandBindings) {
-      if (binding.expiresAtMs < referenceMs) controlCommandBindings.delete(key);
-    }
-    for (const [key, expiresAtMs] of closedTranscriptEvidence) {
-      if (expiresAtMs < referenceMs) closedTranscriptEvidence.delete(key);
-    }
     const liveAcceptedPromptIds = new Set(acceptedPrompts.map((prompt) => prompt.id));
+    for (const [key, binding] of controlCommandBindings) {
+      // Echo retention cannot retire the completion evidence for an ongoing local
+      // command. Provider acceptance removes its prompt registration before stdout
+      // necessarily arrives; its binding remains authoritative until completion.
+      const awaitingAttemptLocalCompletion = binding.origin.kind === 'attempt'
+        && binding.completionOwner === 'local_stdout'
+        && !binding.completionEmitted
+        && (binding.acceptedConfirmed || liveAcceptedPromptIds.has(binding.origin.acceptedPromptId));
+      if (binding.expiresAtMs < referenceMs && !awaitingAttemptLocalCompletion) controlCommandBindings.delete(key);
+    }
+    for (const [uuid, expiresAtMs] of localCommandCaveats) {
+      if (expiresAtMs < referenceMs) localCommandCaveats.delete(uuid);
+    }
     for (let index = nativeQueuedCommandCustody.length - 1; index >= 0; index -= 1) {
       const custody = nativeQueuedCommandCustody[index];
       if (!custody) continue;
@@ -432,7 +463,9 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
     if (reservedTranscriptEchoKeys.delete(identity.transcriptKey)) return true;
     const sessionId = readNonEmptyString(record.sessionId);
     if (!sessionId || sessionId.trim().length === 0 || !identity.promptId) return false;
-    return acceptedPromptHookEchoes.delete(buildHookEchoKey(sessionId, identity.promptId));
+    const consumed = acceptedPromptHookEchoes.delete(buildHookEchoKey(sessionId, identity.promptId));
+    if (consumed) closeTranscriptEvidence(identity.transcriptKey);
+    return consumed;
   }
 
   function maybeEmitAttemptLocalCommandCompletion(binding: ControlCommandBinding): void {
@@ -579,10 +612,12 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
       return existing;
     }
     const shape = readClaudeControlCommandRowShape(message);
-    if (!shape || shape.kind !== 'command') {
+    if (!shape || (shape.kind !== 'command' && shape.kind !== 'shell_command')) {
       throw new Error('bindControlCommandRow requires a command row');
     }
-    const commandText = `${shape.name}${shape.args.length > 0 ? ` ${shape.args}` : ''}`;
+    const commandText = shape.kind === 'shell_command'
+      ? shape.command
+      : `${shape.name}${shape.args.length > 0 ? ` ${shape.args}` : ''}`;
     const transcriptTimestampMs = readMessageTimestampMs(message);
     const observedAtMs = transcriptTimestampMs ?? nowMs();
     const binding: ControlCommandBinding = {
@@ -590,10 +625,15 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
       commandUuid: identity.uuid,
       promptId: identity.promptId,
       commandText,
+      commandKind: shape.kind,
       transcriptTimestampMs,
       observedAtMs,
-      expiresAtMs: observedAtMs + closedTranscriptEvidenceRetentionMs,
-      completionOwner: resolveClaudeControlCommandCompletionOwner(shape.name),
+      expiresAtMs: observedAtMs + controlCommandBindingRetentionMs,
+      completionOwner: shape.kind === 'shell_command'
+        ? localCommandCaveats.has(readNonEmptyString((message as Record<string, unknown>).parentUuid) ?? '')
+          ? 'local_stdout'
+          : 'external_lifecycle'
+        : resolveClaudeControlCommandCompletionOwner(shape.name),
       origin: { kind: 'unknown' },
       attemptDeliveryIdentity: null,
       acceptedConfirmed: false,
@@ -611,19 +651,31 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
   function observeControlCommandTranscript(value: unknown): boolean {
     const message = parseRawJsonLinesObject(value);
     if (!message) return false;
+    if (message.isSidechain === true || readObject((message as Record<string, unknown>).origin)?.kind === 'peer') return false;
     const shape = readClaudeControlCommandRowShape(message);
     if (!shape) return false;
+    pruneExpired(nowMs());
     const identity = readTranscriptIdentity(message);
-    opts.onControlCommandConsumed?.(message);
-    if (shape.kind === 'command') {
+    if (shape.kind === 'local_caveat') {
+      if (identity.uuid) {
+        localCommandCaveats.set(identity.uuid, (readMessageTimestampMs(message) ?? nowMs()) + controlCommandBindingRetentionMs);
+      }
+      return true;
+    }
+    // Shell input/output remain visible; only slash-control bookkeeping is consumed.
+    if (shape.kind === 'command' || shape.kind === 'stdout') opts.onControlCommandConsumed?.(message);
+    if (shape.kind === 'command' || shape.kind === 'shell_command') {
       bindControlCommandRow(message);
       return true;
     }
     const record = message as Record<string, unknown>;
     const parentUuid = readNonEmptyString(record.parentUuid);
     const matchingBindings = [...controlCommandBindings.values()].filter((binding) => (
-      (parentUuid !== null && binding.commandUuid === parentUuid)
-      || (identity.promptId !== null && binding.promptId === identity.promptId)
+      binding.commandKind === (shape.kind === 'shell_output' ? 'shell_command' : 'command')
+      && (shape.kind === 'shell_output'
+        ? parentUuid !== null && binding.commandUuid === parentUuid
+        : (parentUuid !== null && binding.commandUuid === parentUuid)
+          || (identity.promptId !== null && binding.promptId === identity.promptId))
     ));
     if (matchingBindings.length === 1) {
       const binding = matchingBindings[0];
@@ -647,6 +699,7 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
   function findAcceptedPromptForNativeQueueEnqueue(
     operation: NativeQueuedCommandOperation,
   ): AcceptedPrompt | null {
+    if (operation.content === null) return null;
     const normalizedContent = normalizeClaudeUnifiedPromptIdentityText(operation.content);
     const assignedAcceptedPromptIds = new Set(
       nativeQueuedCommandCustody.map((custody) => custody.acceptedPromptId),
@@ -655,20 +708,41 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
       acceptedPrompt.normalizedText === normalizedContent
       && !assignedAcceptedPromptIds.has(acceptedPrompt.id)
     ));
-    if (matchingPrompts.length === 0) return null;
-    return [...matchingPrompts].sort((left, right) => left.registrationOrder - right.registrationOrder)[0] ?? null;
+    // Native queue evidence carries prompt text, not a Pending identity. Bind only a unique
+    // unassigned attempt; an ambiguous predecessor must not steal a replacement's evidence.
+    return matchingPrompts.length === 1 ? matchingPrompts[0] ?? null : null;
+  }
+
+  function nativeQueueIdentityCompatible(
+    left: Pick<NativeQueuedCommandCustody, 'commandUuid' | 'deliveryId'>,
+    right: Pick<NativeQueuedCommandOperation, 'commandUuid' | 'deliveryId'>,
+  ): boolean {
+    return !(left.commandUuid && right.commandUuid && left.commandUuid !== right.commandUuid)
+      && !(left.deliveryId && right.deliveryId && left.deliveryId !== right.deliveryId);
+  }
+
+  function nativeQueueIdentityRank(
+    left: Pick<NativeQueuedCommandCustody, 'commandUuid' | 'deliveryId'>,
+    right: Pick<NativeQueuedCommandOperation, 'commandUuid' | 'deliveryId'>,
+  ): number {
+    return Number(Boolean(left.commandUuid && left.commandUuid === right.commandUuid))
+      + Number(Boolean(left.deliveryId && left.deliveryId === right.deliveryId));
   }
 
   function observeNativeQueuedCommandOperation(operation: NativeQueuedCommandOperation): void {
     if (operation.operation === 'enqueue') {
       const acceptedPrompt = findAcceptedPromptForNativeQueueEnqueue(operation);
-      if (!acceptedPrompt) return;
+      if (!acceptedPrompt || operation.content === null) return;
       nativeQueuedCommandCustody.push({
         acceptedPromptId: acceptedPrompt.id,
         content: operation.content,
         enqueuedAtMs: operation.timestampMs,
         episodeOrder: nextNativeQueuedCommandEpisodeOrder++,
         removedAtMs: null,
+        removalReason: null,
+        commandUuid: operation.commandUuid,
+        deliveryId: operation.deliveryId,
+        consumption: null,
         sessionId: operation.sessionId,
       });
       return;
@@ -676,28 +750,67 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
 
     const candidate = nativeQueuedCommandCustody
       .filter((custody) => (
-        custody.removedAtMs === null
+        (custody.removedAtMs === null || nativeQueueIdentityRank(custody, operation) > 0)
         && custody.sessionId === operation.sessionId
-        && custody.content === operation.content
+        && (operation.content === null || custody.content === operation.content)
+        && nativeQueueIdentityCompatible(custody, operation)
       ))
-      .sort((left, right) => left.episodeOrder - right.episodeOrder)[0];
-    if (!candidate) return;
+      .sort((left, right) => nativeQueueIdentityRank(right, operation) - nativeQueueIdentityRank(left, operation)
+        || left.episodeOrder - right.episodeOrder)[0];
+    if (!candidate || candidate.removedAtMs !== null) return;
     candidate.removedAtMs = operation.timestampMs;
+    candidate.removalReason = operation.reason;
+    candidate.commandUuid ??= operation.commandUuid;
+    candidate.deliveryId ??= operation.deliveryId;
+  }
+
+  function closeTranscriptEvidence(transcriptKey: string | null): void {
+    if (transcriptKey) closedTranscriptEvidence.add(transcriptKey);
   }
 
   function findNativeQueuedCommandConsumptionMatch(
     message: unknown,
   ): ClaudeUnifiedAcceptedPromptTranscriptMatch | null {
-    const consumption = readNativeQueuedCommandConsumption(message);
-    if (!consumption || closedTranscriptEvidence.has(consumption.transcriptKey)) return null;
+    const incoming = readNativeQueuedCommandConsumption(message);
+    if (incoming && closedTranscriptEvidence.has(incoming.transcriptKey)) return null;
+    const operation = incoming ? null : readNativeQueuedCommandOperation(message);
+    if (!incoming && operation?.operation !== 'remove') return null;
+    const identity = incoming ?? operation;
+    if (!identity) return null;
+    const prompt = incoming?.prompt ?? operation?.content;
     const custody = nativeQueuedCommandCustody
       .filter((candidate) => (
-        candidate.removedAtMs !== null
-        && candidate.sessionId === consumption.sessionId
-        && candidate.content === consumption.prompt
+        candidate.sessionId === identity.sessionId
+        && (prompt == null || candidate.content === prompt)
+        && nativeQueueIdentityCompatible(candidate, identity)
+        && (incoming !== null || candidate.consumption !== null)
       ))
-      .sort((left, right) => left.episodeOrder - right.episodeOrder)[0];
-    if (!custody) return null;
+      .sort((left, right) => nativeQueueIdentityRank(right, identity) - nativeQueueIdentityRank(left, identity)
+        || left.episodeOrder - right.episodeOrder)[0];
+    if (!custody) {
+      if (incoming) {
+        const candidates = acceptedPrompts.filter((candidate) => (
+          candidate.normalizedText === normalizeClaudeUnifiedPromptIdentityText(incoming.prompt)
+        ));
+        if (candidates.length > 1) closeTranscriptEvidence(incoming.transcriptKey);
+      }
+      return null;
+    }
+    if (incoming) {
+      custody.consumption = incoming;
+      custody.commandUuid ??= incoming.commandUuid;
+      custody.deliveryId ??= incoming.deliveryId;
+    }
+    const consumption = custody.consumption;
+    if (!consumption || custody.removedAtMs === null) return null;
+    // Claude Code 2.1.310 uses these removals for cancellation/plugin discard,
+    // rather than consumption. Other reasons and historical reasonless rows
+    // retain their existing interpretation.
+    if (custody.removalReason === 'cleared_on_cancel' || custody.removalReason === 'dropped_by_hook') {
+      closeTranscriptEvidence(consumption.transcriptKey);
+      // Retain the assigned episode until its existing retirement owner releases it.
+      return null;
+    }
     const acceptedPrompt = acceptedPrompts.find((candidate) => candidate.id === custody.acceptedPromptId);
     if (
       !acceptedPrompt
@@ -725,12 +838,20 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
     for (const message of messages) {
       const record = readObject(message);
       const parsedMessage = parseRawJsonLinesObject(message);
+      if (record?.isSidechain === true || readObject(record?.origin)?.kind === 'peer') continue;
+      const providerPromptId = readNonEmptyString(record?.promptId);
+      const providerSessionId = readNonEmptyString(record?.sessionId);
+      if (parsedMessage && providerPromptId && providerSessionId
+        && acceptedPromptHookEchoes.has(buildHookEchoKey(providerSessionId, providerPromptId))) {
+        closeTranscriptEvidence(readTranscriptIdentity(parsedMessage).transcriptKey);
+        continue;
+      }
       const controlShape = parsedMessage ? readClaudeControlCommandRowShape(parsedMessage) : null;
-      if (parsedMessage && controlShape?.kind === 'stdout') {
+      if (parsedMessage && (controlShape?.kind === 'stdout' || controlShape?.kind === 'shell_output' || controlShape?.kind === 'local_caveat')) {
         observeControlCommandTranscript(parsedMessage);
         continue;
       }
-      if (parsedMessage && controlShape?.kind === 'command') {
+      if (parsedMessage && (controlShape?.kind === 'command' || controlShape?.kind === 'shell_command')) {
         const identity = readTranscriptIdentity(parsedMessage);
         if (closedTranscriptEvidence.has(identity.transcriptKey)) continue;
         observeControlCommandTranscript(parsedMessage);
@@ -767,7 +888,14 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
           ));
         if (matchingIndices.length === 0) continue;
         const normalizedText = normalizeClaudeUnifiedPromptIdentityText(text);
-        const exactMatch = matchingIndices.find(({ acceptedPrompt }) => acceptedPrompt.normalizedText === normalizedText);
+        const exactMatches = matchingIndices.filter(({ acceptedPrompt }) => acceptedPrompt.normalizedText === normalizedText);
+        // A provider UUID deduplicates the row; it does not identify which Pending attempt
+        // produced identical text. Preserve ambiguity until independently bound evidence settles it.
+        if (exactMatches.length > 1) {
+          closeTranscriptEvidence(transcriptKey);
+          continue;
+        }
+        const exactMatch = exactMatches[0];
         if (exactMatch) {
           matchIndex = exactMatch.index;
           matchKind = 'exact';
@@ -807,12 +935,7 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
     const acceptedPrompt = acceptedPrompts[matchIndex];
     if (!acceptedPrompt) return false;
     confirmAcceptedPromptControlBindings(acceptedPrompt.id);
-    if (match.transcriptKey) {
-      closedTranscriptEvidence.set(
-        match.transcriptKey,
-        nowMs() + closedTranscriptEvidenceRetentionMs,
-      );
-    }
+    closeTranscriptEvidence(match.transcriptKey);
     for (let index = nativeQueuedCommandCustody.length - 1; index >= 0; index -= 1) {
       if (nativeQueuedCommandCustody[index]?.acceptedPromptId === acceptedPrompt.id) {
         nativeQueuedCommandCustody.splice(index, 1);
@@ -834,6 +957,30 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
     const match = findMatchingTranscript(messages);
     if (!match) return null;
     return consumeAcceptedPromptMatch(match) ? match : null;
+  }
+
+  function removePromptByBatch(
+    input: Parameters<ClaudeUnifiedAcceptedPromptTranscriptDiscovery['consumeAcceptedPromptByBatch']>[0],
+    accepted: boolean,
+  ): boolean {
+    const normalizedText = normalizeClaudeUnifiedPromptIdentityText(input.message);
+    if (normalizedText.length === 0) return false;
+    pruneExpired(nowMs());
+    const matchIndex = acceptedPrompts.findIndex((acceptedPrompt) => (
+      acceptedPrompt.normalizedText === normalizedText
+      && doesBatchMatchDeliveryIdentity(acceptedPrompt, input)
+    ));
+    if (matchIndex < 0) return false;
+    const acceptedPrompt = acceptedPrompts[matchIndex];
+    if (!acceptedPrompt) return false;
+    if (accepted) confirmAcceptedPromptControlBindings(acceptedPrompt.id);
+    for (let index = nativeQueuedCommandCustody.length - 1; index >= 0; index -= 1) {
+      if (nativeQueuedCommandCustody[index]?.acceptedPromptId === acceptedPrompt.id) {
+        nativeQueuedCommandCustody.splice(index, 1);
+      }
+    }
+    acceptedPrompts.splice(matchIndex, 1);
+    return true;
   }
 
   return {
@@ -939,26 +1086,8 @@ export function createClaudeUnifiedAcceptedPromptTranscriptDiscovery(opts: Reado
 
     observeControlCommandTranscript,
 
-    consumeAcceptedPromptByBatch(input) {
-      const normalizedText = normalizeClaudeUnifiedPromptIdentityText(input.message);
-      if (normalizedText.length === 0) return false;
-      pruneExpired(nowMs());
-      const matchIndex = acceptedPrompts.findIndex((acceptedPrompt) => (
-        acceptedPrompt.normalizedText === normalizedText
-        && doesBatchMatchDeliveryIdentity(acceptedPrompt, input)
-      ));
-      if (matchIndex < 0) return false;
-      const acceptedPrompt = acceptedPrompts[matchIndex];
-      if (!acceptedPrompt) return false;
-      confirmAcceptedPromptControlBindings(acceptedPrompt.id);
-      for (let index = nativeQueuedCommandCustody.length - 1; index >= 0; index -= 1) {
-        if (nativeQueuedCommandCustody[index]?.acceptedPromptId === acceptedPrompt.id) {
-          nativeQueuedCommandCustody.splice(index, 1);
-        }
-      }
-      acceptedPrompts.splice(matchIndex, 1);
-      return true;
-    },
+    consumeAcceptedPromptByBatch: (input) => removePromptByBatch(input, true),
+    forgetRetiredPromptByBatch: (input) => removePromptByBatch(input, false),
 
     findMatchingTranscript,
 

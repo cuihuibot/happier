@@ -1,7 +1,6 @@
 import { deriveBoxPublicKeyFromSecretKey, openAccountScopedBlobCiphertext } from '@happier-dev/protocol';
-import { decodeBase64, encodeBase64 } from '@/encryption/base64';
+import { encodeBase64 } from '@/encryption/base64';
 import type { AuthCredentials } from '@/auth/storage/tokenStorage';
-import { isLegacyAuthCredentials } from '@/auth/storage/tokenStorage';
 
 export const ACCOUNT_LINK_KEY_BYTES = 32;
 
@@ -24,6 +23,21 @@ export type AccountLinkKeyFamilyResolution =
     | Readonly<{ resolved: true; family: AccountLinkKeyFamily }>
     | Readonly<{ resolved: false; reason: AccountLinkKeyFamilyFailureReason }>;
 
+function canOpenAccountSettings(ciphertext: string, key: Uint8Array, family: AccountLinkKeyFamily): boolean {
+    try {
+        const opened = openAccountScopedBlobCiphertext({
+            kind: 'account_settings',
+            material: family === 'dataKey'
+                ? { type: 'dataKey', machineKey: key }
+                : { type: 'legacy', secret: key },
+            ciphertext,
+        });
+        return opened !== null && opened.value !== null && typeof opened.value === 'object';
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Account-link transfers carry 32 raw key bytes and always have. Those bytes mean different things
  * per credential family: a legacy account transfers its master recovery secret, while a dataKey
@@ -31,7 +45,9 @@ export type AccountLinkKeyFamilyResolution =
  * dataKey transfer derives a *different* content key from the same bytes, leaving every
  * account-scoped blob unreadable on the linked client.
  *
- * The wire format is deliberately NOT changed. The account-link flow has no client-only capability
+ * Updated approvers now use the tagged credential-variant format when the receiver advertises
+ * support (see `buildAccountLinkResponse`); this receiver-side proof covers the untagged released
+ * format that older approvers still send. Historically the wire format was deliberately NOT changed. The account-link flow has no client-only capability
  * channel: `/v1/auth/account/request` carries only the requester's box public key, and
  * `parseAccountConnectDeepLink` consumes the whole deep-link query as that key, so an added tag or
  * suffix would corrupt already-shipped approvers. Tagging emissions would break existing receivers
@@ -50,27 +66,6 @@ export type AccountLinkKeyFamilyResolution =
  * predict the family of later writes, so storing a guessed credential there would reintroduce the
  * exact silent wrong-key divergence this discriminator exists to prevent.
  */
-export function encodeAccountLinkPayload(credentials: AuthCredentials): Uint8Array {
-    if (isLegacyAuthCredentials(credentials)) {
-        return decodeBase64(credentials.secret, 'base64url');
-    }
-    return decodeBase64(credentials.encryption.machineKey, 'base64');
-}
-
-function canOpenAccountSettings(ciphertext: string, key: Uint8Array, family: AccountLinkKeyFamily): boolean {
-    try {
-        const opened = openAccountScopedBlobCiphertext({
-            kind: 'account_settings',
-            material: family === 'dataKey'
-                ? { type: 'dataKey', machineKey: key }
-                : { type: 'legacy', secret: key },
-            ciphertext,
-        });
-        return opened !== null && opened.value !== null && typeof opened.value === 'object';
-    } catch {
-        return false;
-    }
-}
 
 /**
  * Classify a transferred 32-byte account-link key against authenticated account evidence.

@@ -19,6 +19,7 @@ const envKeys = [
     'HAPPIER_CODEX_APP_SERVER_RPC_TIMEOUT_MS',
     'HAPPIER_FAKE_CODEX_APP_SERVER_DELAY_MS',
     'HAPPIER_FAKE_CODEX_APP_SERVER_ENV_CAPTURE_FILE',
+    'HAPPIER_FAKE_PROFILE_MARKER',
     'HAPPIER_HOME_DIR',
     'OPENAI_API_KEY',
     'CODEX_API_KEY',
@@ -66,9 +67,8 @@ describe('codexPreflightSessionControlsProbeAdapter', () => {
                 accountSettings: null,
             });
 
-            expect(Array.isArray(raw)).toBe(true);
-            expect(raw).toEqual([
-                {
+            expect(raw).toEqual({
+                availableModels: [{
                     id: 'gpt-5.4',
                     name: 'GPT 5.4',
                     description: 'Latest frontier agentic coding model.',
@@ -85,8 +85,8 @@ describe('codexPreflightSessionControlsProbeAdapter', () => {
                             ],
                         },
                     ],
-                },
-            ]);
+                }],
+            });
         });
     }
 
@@ -123,11 +123,13 @@ describe('codexPreflightSessionControlsProbeAdapter', () => {
             },
         });
 
-        expect(raw).toEqual(expect.any(Array));
+        expect(raw).toMatchObject({ availableModels: [expect.objectContaining({ id: 'gpt-5.4' })] });
         expect(existsSync(captureFile)).toBe(true);
         expect(JSON.parse(readFileSync(captureFile, 'utf8'))).toEqual({
             CODEX_HOME: codexHome,
             CODEX_SQLITE_HOME: codexHome,
+            HAPPIER_FAKE_PROFILE_MARKER: null,
+            OPENAI_API_KEY: null,
             CODEX_AUTH_FILE_PRESENT: false,
         });
     });

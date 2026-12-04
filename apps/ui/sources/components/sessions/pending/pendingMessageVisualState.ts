@@ -27,6 +27,8 @@ export type PendingMessageQueuedBehindTurnPresentation = Readonly<{
     reason:
         | 'waiting_for_predecessor'
         | 'waiting_for_foreground_turn'
+        /** Asked to join the running turn, but the agent cannot take it mid-turn right now. */
+        | 'steer_unavailable_waiting_for_turn'
         | 'waiting_for_runtime_activity'
         | 'runtime_activity_unknown'
         | 'waiting_for_runtime';
@@ -307,7 +309,9 @@ export function getPendingMessageVisualState(
         || (requestedAction === 'steer_if_active' && foregroundState !== 'active_steerable');
     const waitsForForeground = ordinaryActionWaitsForForeground && foregroundState !== 'ready';
     if (waitsForForeground) {
-        return queuedWait('waiting_for_foreground_turn');
+        return queuedWait(requestedAction === 'steer_if_active' && foregroundState === 'active_unsteerable'
+            ? 'steer_unavailable_waiting_for_turn'
+            : 'waiting_for_foreground_turn');
     }
     if (ordinaryActionWaitsForForeground && sessionRuntime?.deliveryTiming === 'after_runtime_idle') {
         const runtimeActivityState = sessionRuntime.runtimeActivityState ?? 'unknown';
@@ -324,4 +328,20 @@ export function getPendingMessageVisualState(
         showSpinner: false,
         iconName: 'clock',
     };
+}
+
+export function isAcceptedLocalPendingProjection(message: PendingMessage): boolean {
+    return message.deliveryStatus === 'accepted' && message.source !== 'server_pending';
+}
+
+/** Shared by row actions and the empty-composer shortcut; in-flight custody stays with its sender. */
+export function canUseDirectPendingDeliveryActions(message: PendingMessage, visualState = getPendingMessageVisualState(message)): boolean {
+    return message.source !== 'local_outbound'
+        && !isAcceptedLocalPendingProjection(message)
+        && message.pendingDecryptFailure?.kind !== 'decrypt_failed'
+        && !message.pendingOutboxOperation
+        && visualState.kind !== 'cancelling'
+        && visualState.kind !== 'cancel_failed'
+        && visualState.kind !== 'materializing'
+        && !isPendingMessageProviderEffectPossible(message);
 }

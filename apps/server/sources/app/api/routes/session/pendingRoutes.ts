@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { FastifyReply } from "fastify";
 import { type Fastify } from "../../types";
 import { eventRouter } from "@/app/events/eventRouter";
 import { refreshSessionParticipantBadgePushes } from "@/app/activity/refreshAccountActivityBadgePushes";
@@ -64,6 +65,18 @@ function getOptionalErrorCode(value: unknown): string | undefined {
     return typeof code === "string" && code.length > 0 ? code : undefined;
 }
 
+function sendTransactionUnavailable(
+    reply: FastifyReply,
+    result: Readonly<{ error: "transaction-unavailable"; retryAfterMs: number; correlationId?: string }>,
+) {
+    reply.header("Retry-After", String(Math.max(1, Math.ceil(result.retryAfterMs / 1_000))));
+    return reply.code(503).send({
+        error: result.error,
+        retryAfterMs: result.retryAfterMs,
+        ...(result.correlationId ? { correlationId: result.correlationId } : {}),
+    });
+}
+
 export function sessionPendingRoutes(app: Fastify) {
     app.get(
         "/v2/sessions/:sessionId/pending",
@@ -126,6 +139,7 @@ export function sessionPendingRoutes(app: Fastify) {
                             z.literal("continuation_if_no_queued_user_input"),
                         ]).optional(),
                         requestedAction: PendingRequestedActionV1Schema.optional(),
+                        resumeWhenAvailable: z.literal(true).optional(),
                     }),
                     z.object({
                         content: SessionStoredMessageContentSchema,
@@ -136,6 +150,7 @@ export function sessionPendingRoutes(app: Fastify) {
                             z.literal("continuation_if_no_queued_user_input"),
                         ]).optional(),
                         requestedAction: PendingRequestedActionV1Schema.optional(),
+                        resumeWhenAvailable: z.literal(true).optional(),
                     }),
                 ]),
             },
@@ -178,6 +193,9 @@ export function sessionPendingRoutes(app: Fastify) {
             const requestedAction = body && typeof body === "object" && "requestedAction" in body
                 ? PendingRequestedActionV1Schema.parse((body as { requestedAction?: unknown }).requestedAction)
                 : ({ v: 1, kind: "enqueue" } as const);
+            const resumeWhenAvailable = body && typeof body === "object" && "resumeWhenAvailable" in body
+                ? (body as { resumeWhenAvailable?: true }).resumeWhenAvailable
+                : undefined;
 
             const res = await (content
                 ? enqueuePendingMessage({
@@ -189,6 +207,8 @@ export function sessionPendingRoutes(app: Fastify) {
                       ...(deliveryMode ? { deliveryMode } : {}),
                       ...(admissionMode ? { admissionMode } : {}),
                       requestedAction,
+                      ...(resumeWhenAvailable === true ? { resumeWhenAvailable: true as const } : {}),
+                      ...(typeof request.id === "string" ? { diagnosticCorrelationId: request.id } : {}),
                   })
                 : enqueuePendingMessage({
                       actorUserId: request.userId,
@@ -199,6 +219,8 @@ export function sessionPendingRoutes(app: Fastify) {
                       ...(deliveryMode ? { deliveryMode } : {}),
                       ...(admissionMode ? { admissionMode } : {}),
                       requestedAction,
+                      ...(resumeWhenAvailable === true ? { resumeWhenAvailable: true as const } : {}),
+                      ...(typeof request.id === "string" ? { diagnosticCorrelationId: request.id } : {}),
                   }));
 
             if (!res.ok) {
@@ -211,6 +233,7 @@ export function sessionPendingRoutes(app: Fastify) {
                 if (res.error === "forbidden") return reply.code(403).send({ error: res.error });
                 if (res.error === "session-not-found") return reply.code(404).send({ error: res.error });
                 if (res.error === "requested-action-conflict") return reply.code(409).send({ error: res.error });
+                if (res.error === "transaction-unavailable") return sendTransactionUnavailable(reply, res);
                 return reply.code(500).send({ error: res.error });
             }
 
@@ -352,14 +375,7 @@ export function sessionPendingRoutes(app: Fastify) {
                 if (res.error === "forbidden") return reply.code(403).send({ error: res.error });
                 if (res.error === "session-not-found") return reply.code(404).send({ error: res.error });
                 if (res.error === "delivery-settlement-conflict") return reply.code(409).send({ error: res.error });
-                if (res.error === "transaction-unavailable") {
-                    reply.header("Retry-After", String(Math.max(1, Math.ceil(res.retryAfterMs / 1_000))));
-                    return reply.code(503).send({
-                        error: res.error,
-                        retryAfterMs: res.retryAfterMs,
-                        ...(res.correlationId ? { correlationId: res.correlationId } : {}),
-                    });
-                }
+                if (res.error === "transaction-unavailable") return sendTransactionUnavailable(reply, res);
                 return reply.code(500).send({ error: res.error });
             }
 
@@ -385,7 +401,10 @@ export function sessionPendingRoutes(app: Fastify) {
             preHandler: app.authenticate,
             schema: {
                 params: z.object({ sessionId: z.string(), localId: PendingLocalIdSchema }),
-                body: z.object({ requestedAction: PendingRequestedActionV1Schema }).strict(),
+                body: z.object({
+                    requestedAction: PendingRequestedActionV1Schema,
+                    resumeWhenAvailable: z.boolean().optional(),
+                }).strict(),
             },
             config: {
                 rateLimit: resolveApiHotEndpointRateLimit(process.env, "session.pending"),
@@ -398,6 +417,9 @@ export function sessionPendingRoutes(app: Fastify) {
                 sessionId,
                 localId,
                 requestedAction: request.body.requestedAction,
+                ...(request.body.resumeWhenAvailable !== undefined
+                    ? { resumeWhenAvailable: request.body.resumeWhenAvailable }
+                    : {}),
             });
             if (!res.ok) {
                 if (res.error === "invalid-params") return reply.code(400).send({ error: res.error });

@@ -87,12 +87,19 @@ vi.mock('@/auth/flows/qrStart', () => ({
 }));
 
 // A real transferred account-link payload: 32 untagged raw key bytes.
-vi.mock('@/auth/flows/qrWait', () => ({
-    authQRWait: vi.fn(async () => ({
-        token: 'transferred-token',
-        secret: new Uint8Array(32).fill(9),
-    })),
-}));
+vi.mock('@/auth/flows/qrWait', async () => {
+    const { rememberUntaggedAccountLinkPayload } = await import('@/auth/flows/buildAccountLinkResponse');
+    const { encodeBase64 } = await import('@/encryption/base64');
+    const payload = new Uint8Array(32).fill(9);
+    return {
+        authQRWait: vi.fn(async () => {
+            // What `openAccountLinkResponse` yields for released-format untagged bytes.
+            const credentials = { token: 'transferred-token', secret: encodeBase64(payload, 'base64url') };
+            rememberUntaggedAccountLinkPayload(credentials, payload);
+            return credentials;
+        }),
+    };
+});
 
 // A well-formed settings response whose content is plain, so no encrypted envelope exists to
 // prove a family against and the transfer must be refused rather than resolved to a default.

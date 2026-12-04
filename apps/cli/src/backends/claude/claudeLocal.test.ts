@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { logger } from '@/ui/logger';
 import { claudeLocal } from './claudeLocal';
+import { createEnvKeyScope } from '@/testkit/env/envScope';
 
 async function withPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>): Promise<T> {
     const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -18,6 +19,22 @@ async function withPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>)
         Object.defineProperty(process, 'platform', descriptor);
     }
 }
+
+it.each([
+    { title: 'JavaScript launcher without native import evidence', platform: 'linux', executable: '/tmp/claude.js', javascript: true },
+] as const)('keeps a $title exit unqualified as provider stop', async ({ platform, executable, javascript }) => {
+    mockResolveClaudeCliPath.mockReturnValue(executable);
+    mockIsClaudeCliJavaScriptFile.mockReturnValue(javascript);
+    mockSpawn.mockReturnValue({ pid: 4242, stdio: [null, null, null, null],
+        on: vi.fn((event, callback) => { if (event === 'exit') process.nextTick(() => callback(0, null)); }),
+        kill: vi.fn() });
+    const exits: Array<Readonly<{ providerStopped: boolean }>> = [];
+    await withPlatform(platform, async () => {
+        await claudeLocal({ abort: new AbortController().signal, sessionId: null, path: '/tmp',
+            onSessionFound: () => {}, onProcessExit: result => { exits.push(result); } });
+    });
+    expect(exits).toEqual([{ providerStopped: false }]);
+});
 
 // Use vi.hoisted to ensure mock functions are available when vi.mock factory runs
 const { mockSpawn, mockClaudeFindLastSession, mockResolveClaudeCliPath, mockIsClaudeCliJavaScriptFile } = vi.hoisted(() => ({
@@ -37,7 +54,8 @@ vi.mock('node:child_process', async () => {
 
 vi.mock('@/ui/logger', () => ({
     logger: {
-        debug: vi.fn()
+        debug: vi.fn(),
+        infoFile: vi.fn(),
     }
 }));
 
@@ -84,6 +102,7 @@ describe('claudeLocal --continue handling', () => {
             stdio: [null, null, null, null],
             on: vi.fn((event, callback) => {
                 // Immediately call the 'exit' callback
+                if (event === 'message') process.nextTick(() => callback({ type: 'terminal-provider-in-launcher' }));
                 if (event === 'exit') {
                     process.nextTick(() => callback(0));
                 }
@@ -148,7 +167,8 @@ describe('claudeLocal --continue handling', () => {
             pid: 4242,
             killed: false,
             stdio: [null, null, null, fd3],
-            on: vi.fn((event: string, callback: (code: number | null, signal: NodeJS.Signals | null) => void) => {
+            on: vi.fn((event: string, callback: (value: unknown, signal?: NodeJS.Signals | null) => void) => {
+                if (event === 'message') process.nextTick(() => callback({ type: 'terminal-provider-in-launcher' }));
                 if (event === 'exit') {
                     exitHandlers.push(callback);
                 }
@@ -220,7 +240,8 @@ describe('claudeLocal --continue handling', () => {
             pid: 4242,
             killed: false,
             stdio: [null, null, null, fd3],
-            on: vi.fn((event: string, callback: (code: number | null, signal: NodeJS.Signals | null) => void) => {
+            on: vi.fn((event: string, callback: (value: unknown, signal?: NodeJS.Signals | null) => void) => {
+                if (event === 'message') process.nextTick(() => callback({ type: 'terminal-provider-in-launcher' }));
                 if (event === 'exit') {
                     exitHandlers.push(callback);
                 }
@@ -321,6 +342,30 @@ describe('claudeLocal --continue handling', () => {
         expect(configPath).not.toBe(mcpJson);
         expect(JSON.stringify(spawnArgs)).not.toContain('http://127.0.0.1:1234');
         await expect(stat(configPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('keeps the provider outcome when private MCP retirement fails observably', async () => {
+        const underlyingSpawn = mockSpawn.getMockImplementation();
+        if (!underlyingSpawn) throw new Error('Missing native process fixture');
+        let configPath: string | undefined;
+        // Only the native process boundary introduces an actual filesystem obstacle.
+        mockSpawn.mockImplementation((command: string, args: readonly string[]) => {
+            configPath = args[args.indexOf('--mcp-config') + 1];
+            if (!configPath) throw new Error('Missing private native MCP argument');
+            writeFileSync(join(dirname(configPath), 'unexpected-entry'), 'retained');
+            return underlyingSpawn(command, args);
+        });
+        const sessionId = '123e4567-e89b-12d3-a456-426614174000';
+        try {
+            await expect(claudeLocal({
+                abort: new AbortController().signal, sessionId, path: '/tmp', onSessionFound,
+                happierMcpConfigJson: '{"mcpServers":{}}',
+            })).resolves.toBe(sessionId);
+            expect(logger.infoFile).toHaveBeenCalledWith('[claude] Private MCP configuration cleanup incomplete (claude_mcp_config_cleanup_incomplete)');
+            await expect(stat(configPath!)).rejects.toMatchObject({ code: 'ENOENT' });
+        } finally {
+            if (configPath) rmSync(dirname(configPath), { recursive: true, force: true });
+        }
     });
 
     it('redacts MCP config payloads from Claude argument debug logs', async () => {
@@ -744,7 +789,15 @@ describe('claudeLocal --continue handling', () => {
         expect(spawnArgs).not.toContain('--session-id');
     });
 
-    it('normalizes equals-form permission mode so resumed launches keep --resume before the permission flag', async () => {
+    it.each([false, true])('preserves resumed permission flags and pool launch settings (pool %s)', async (pool) => {
+        const envScope = createEnvKeyScope(['HAPPIER_CONNECTED_SERVICE_SELECTIONS_JSON', 'HAPPIER_CLAUDE_AUTO_CONTINUE_AT_USAGE_LIMIT']);
+        envScope.patch({
+            HAPPIER_CLAUDE_AUTO_CONTINUE_AT_USAGE_LIMIT: undefined,
+            HAPPIER_CONNECTED_SERVICE_SELECTIONS_JSON: pool ? JSON.stringify([{
+                kind: 'group', serviceId: 'claude-subscription', groupId: 'pool',
+                activeProfileId: 'work', fallbackProfileId: 'work', generation: 1,
+            }]) : undefined,
+        });
         const root = mkdtempSync(join(tmpdir(), 'happier-claude-local-yolo-'));
         const hookSettingsPath = join(root, 'hooks.json');
         writeFileSync(hookSettingsPath, JSON.stringify({ permissions: { allow: ['mcp__happier__change_title'] } }));
@@ -774,9 +827,11 @@ describe('claudeLocal --continue handling', () => {
             expect(JSON.parse(readFileSync(spawnArgs[settingsIndex + 1]!, 'utf8'))).toEqual({
                 permissions: { allow: ['mcp__happier__change_title'] },
                 skipDangerousModePermissionPrompt: true,
+                ...(pool ? { autoContinueAtUsageLimit: false } : {}),
             });
             expect(JSON.parse(readFileSync(hookSettingsPath, 'utf8'))).not.toHaveProperty('skipDangerousModePermissionPrompt');
         } finally {
+            envScope.restore();
             rmSync(root, { recursive: true, force: true });
         }
     });
@@ -903,79 +958,20 @@ describe('claudeLocal --continue handling', () => {
         expect(onSessionFound).not.toHaveBeenCalled();
     });
 
-    it('treats exit code 143 as expected termination when abort is requested', async () => {
-        const controller = new AbortController();
-        controller.abort();
-
-        mockSpawn.mockReturnValueOnce({
-            stdio: [null, null, null, null],
-            on: vi.fn((event, callback) => {
-                if (event === 'exit') {
-                    process.nextTick(() => callback(143, null));
-                }
-            }),
-            addListener: vi.fn(),
-            removeListener: vi.fn(),
-            kill: vi.fn(),
-            stdout: { on: vi.fn() },
-            stderr: { on: vi.fn() },
-            stdin: {
-                on: vi.fn(),
-                end: vi.fn()
-            }
-        });
-
-        await expect(claudeLocal({
-            abort: controller.signal,
-            sessionId: null,
-            path: '/tmp',
-            onSessionFound,
-            claudeArgs: [],
-        })).resolves.toBeTruthy();
-    });
-
-    it('treats non-zero exit codes as expected termination when abort teardown is requested', async () => {
-        const controller = new AbortController();
-        controller.abort();
-
-        mockSpawn.mockReturnValueOnce({
-            pid: 4242,
-            killed: false,
-            stdio: [null, null, null, null],
-            on: vi.fn((event, callback) => {
-                if (event === 'exit') {
-                    process.nextTick(() => callback(1, null));
-                }
-            }),
-            addListener: vi.fn(),
-            removeListener: vi.fn(),
-            kill: vi.fn(),
-            stdout: { on: vi.fn() },
-            stderr: { on: vi.fn() },
-            stdin: {
-                on: vi.fn(),
-                end: vi.fn()
-            }
-        });
-
-        await expect(claudeLocal({
-            abort: controller.signal,
-            sessionId: null,
-            path: '/tmp',
-            onSessionFound,
-            claudeArgs: [],
-        })).resolves.toBeTruthy();
-    });
-
-    it(
-        'sends SIGINT to the Claude process when abort is requested after spawn (best-effort graceful shutdown)',
-        async () => {
+    it.each([
+        { code: 143, signal: null },
+        { code: null, signal: 'SIGINT' as NodeJS.Signals },
+    ])(
+        'accepts the local child exit $code/$signal after graceful abort',
+        async (termination) => {
         const controller = new AbortController();
 
         let exitCallback: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
+        let markSpawnReady = () => {};
+        const spawnReady = new Promise<void>(resolve => { markSpawnReady = resolve; });
         const kill = vi.fn((signal?: NodeJS.Signals) => {
             if (signal === 'SIGINT') {
-                process.nextTick(() => exitCallback?.(0, 'SIGINT'));
+                process.nextTick(() => exitCallback?.(termination.code, termination.signal));
             }
             return true;
         });
@@ -985,8 +981,10 @@ describe('claudeLocal --continue handling', () => {
             killed: false,
             stdio: [null, null, null, null],
             on: vi.fn((event, callback) => {
+                if (event === 'message') process.nextTick(() => callback({ type: 'terminal-provider-in-launcher' }));
                 if (event === 'exit') {
                     exitCallback = callback;
+                    markSpawnReady();
                 }
             }),
             addListener: vi.fn(),
@@ -1008,6 +1006,7 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs: [],
         });
 
+        await spawnReady;
         controller.abort();
 
         await expect(promise).resolves.toBeTruthy();
@@ -1103,6 +1102,7 @@ describe('claudeLocal launcher selection', () => {
         mockSpawn.mockReturnValue({
             stdio: [null, null, null, null],
             on: vi.fn((event, callback) => {
+                if (event === 'message') process.nextTick(() => callback({ type: 'terminal-provider-in-launcher' }));
                 if (event === 'exit') {
                     process.nextTick(() => callback(0));
                 }
@@ -1181,7 +1181,7 @@ describe('claudeLocal launcher selection', () => {
         expect(spawnOpts?.env?.DISABLE_AUTOUPDATER).toBe('1');
     });
 
-    it('strips nested Claude Code env vars from the spawned process environment', async () => {
+    it.each([undefined, 'happier'] as const)('strips parent session markers and honors child entrypoint %s', async (entrypoint) => {
         const prevClaudeCode = process.env.CLAUDECODE;
         const prevEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT;
         process.env.CLAUDECODE = '1';
@@ -1194,12 +1194,13 @@ describe('claudeLocal launcher selection', () => {
                 path: '/tmp',
                 onSessionFound,
                 claudeArgs: [],
+                envOverlay: entrypoint ? { CLAUDE_CODE_ENTRYPOINT: entrypoint } : undefined,
             });
 
             expect(mockSpawn).toHaveBeenCalled();
             const spawnOpts = mockSpawn.mock.calls[0][2];
             expect(spawnOpts?.env?.CLAUDECODE).toBeUndefined();
-            expect(spawnOpts?.env?.CLAUDE_CODE_ENTRYPOINT).toBeUndefined();
+            expect(spawnOpts?.env?.CLAUDE_CODE_ENTRYPOINT).toBe(entrypoint);
         } finally {
             if (typeof prevClaudeCode === 'string') process.env.CLAUDECODE = prevClaudeCode;
             else delete process.env.CLAUDECODE;

@@ -29,12 +29,13 @@ data, not exclusive access.
 ## Product
 
 - [Happier home](https://happier.dev/): what it is, who it is for, and the install command.
-- [Web app](https://app.happier.dev/): the browser client; pairs with a machine running the CLI.
-- [Install script (macOS/Linux)](https://happier.dev/install.sh): `curl -fsSL https://happier.dev/install.sh | sh`. Verifies every artifact with minisign before installing.
+- [Web app](https://cloud.happier.dev/): the browser client; pairs with a machine running the CLI.
+- [Install script (macOS/Linux)](https://happier.dev/install.sh): `curl -fsSL https://happier.dev/install.sh | bash`. Verifies every artifact with minisign before installing.
 - [Install script (Windows)](https://happier.dev/install.ps1): PowerShell equivalent.
 - [iOS app](https://apps.apple.com/us/app/happier-claude-codex-opencode/id6758554297): free, iOS 15.1+.
 - [Desktop builds](https://github.com/happier-dev/happier/releases/tag/ui-desktop-stable): macOS (Apple Silicon / Intel), Windows, Linux AppImage.
-- [Android APK](https://github.com/happier-dev/happier/releases/download/ui-mobile-stable/happier-android.apk): current stable direct download. There is no public Google Play listing.
+- [Google Play](https://play.google.com/store/apps/details?id=dev.happier.app): public Android listing.
+- [Android APK](https://github.com/happier-dev/happier/releases/download/ui-mobile-stable/happier-android.apk): current stable direct download for manual installation.
 
 ## Documentation
 
@@ -42,6 +43,8 @@ data, not exclusive access.
 - [Guides](https://guides.happier.dev/): task-shaped walkthroughs.
 - [Self-hosting the runtime](https://docs.happier.dev/deployment/self-host-runtime): run the whole stack on your own infrastructure.
 - [Encryption design](https://docs.happier.dev/security/encryption): what is encrypted, with which keys, and what the relay can and cannot see.
+- [Plans & Supporter](https://happier.dev/plans): Happier Cloud history limits and the Supporter Pack.
+- [How Happier stays free](https://happier.dev/open): project funding and notices about Cloud limits.
 
 ## Source and community
 

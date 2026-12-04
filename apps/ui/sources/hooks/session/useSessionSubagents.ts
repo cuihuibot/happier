@@ -1,3 +1,5 @@
+import { readSessionRuntimeLostSinceMs, resolveNextSessionRuntimePresentationFreshnessAtMs } from '@/sync/domains/session/attention/deriveSessionRuntimePresentationState';
+import { useSessionListRuntimeNowMs, useSessionListRuntimeWake } from './sessionListRuntimeClock';
 import * as React from 'react';
 import { resolveExecutionRunDisplayTitle } from '@happier-dev/protocol';
 
@@ -22,105 +24,9 @@ import { useSessionRunningExecutionRuns } from './useSessionRunningExecutionRuns
 
 import { useStableValueBySignature } from '@/hooks/ui/useStableValueBySignature';
 
-const sessionSubagentToolMessageSignatureCache = new WeakMap<Message, string>();
-
-function buildSessionSubagentToolMessageSignature(message: Message): string {
-    const cached = sessionSubagentToolMessageSignatureCache.get(message);
-    if (cached) return cached;
-
-    const tool = message.kind === 'tool-call' ? message.tool : null;
-    const signature = JSON.stringify({
-        id: message.id,
-        createdAt: message.createdAt ?? null,
-        toolId: tool?.id ?? null,
-        toolName: tool?.name ?? null,
-        toolState: tool?.state ?? null,
-        toolCreatedAt: tool?.createdAt ?? null,
-        toolStartedAt: tool?.startedAt ?? null,
-        toolCompletedAt: tool?.completedAt ?? null,
-        input: tool?.input ?? null,
-        result: tool?.result ?? null,
-    }) ?? 'null';
-    sessionSubagentToolMessageSignatureCache.set(message, signature);
-    return signature;
-}
-
-type SessionSubagentMessageSignatureEntry = Readonly<{
-    index: number;
-    signature: string;
-}>;
-
-type SessionSubagentMessagesSignatureState = Readonly<{
-    messages: readonly Message[];
-    entries: readonly SessionSubagentMessageSignatureEntry[];
-    signature: string;
-}>;
-
-function findSharedMessagePrefixLength(left: readonly Message[], right: readonly Message[]): number {
-    const max = Math.min(left.length, right.length);
-    let index = 0;
-    while (index < max && left[index] === right[index]) index += 1;
-    return index;
-}
-
-function areSignatureEntriesEqual(
-    left: readonly SessionSubagentMessageSignatureEntry[],
-    right: readonly SessionSubagentMessageSignatureEntry[],
-): boolean {
-    if (left.length !== right.length) return false;
-    for (let index = 0; index < left.length; index += 1) {
-        if (left[index]?.index !== right[index]?.index) return false;
-        if (left[index]?.signature !== right[index]?.signature) return false;
-    }
-    return true;
-}
-
-function buildSessionSubagentMessagesSignatureState(
-    messages: readonly Message[],
-    previous: SessionSubagentMessagesSignatureState | null,
-): SessionSubagentMessagesSignatureState {
-    if (previous?.messages === messages) return previous;
-
-    const sharedPrefixLength = previous
-        ? findSharedMessagePrefixLength(previous.messages, messages)
-        : 0;
-    const entries: SessionSubagentMessageSignatureEntry[] = previous
-        ? previous.entries.filter((entry) => entry.index < sharedPrefixLength)
-        : [];
-
-    for (let index = sharedPrefixLength; index < messages.length; index += 1) {
-        const message = messages[index];
-        if (!message || message.kind !== 'tool-call') continue;
-        entries.push({
-            index,
-            signature: buildSessionSubagentToolMessageSignature(message),
-        });
-    }
-
-    const signature = previous && areSignatureEntriesEqual(entries, previous.entries)
-        ? previous.signature
-        : entries.map((entry) => entry.signature).join('|');
-
-    return { messages, entries, signature };
-}
-
-function useStableMessagesBySignature(
-    messages: readonly Message[],
-    signature: string,
-): readonly Message[] {
-    const ref = React.useRef<{ signature: string; messages: readonly Message[] }>({
-        signature,
-        messages,
-    });
-    if (ref.current.signature !== signature) {
-        ref.current = { signature, messages };
-    }
-    return ref.current.messages;
-}
-
 function buildExecutionRunStateSignature(runs: readonly SessionSubagentActiveExecutionRunState[]): string {
     if (runs.length === 0) return '';
-    return JSON.stringify(runs.map((run) => [run.runId, run.status ?? '', resolveExecutionRunDisplayTitle(run)]));
+    return JSON.stringify(runs.map((run) => [run.runId, run.status ?? '', run.runClass ?? '', run.turnInFlight ?? '', resolveExecutionRunDisplayTitle(run)]));
 }
 
 function readSubagentKey(subagent: SessionSubagent): string {
@@ -138,23 +44,19 @@ export function useSessionSubagents(params: Readonly<{
     directSessionRuntime?: UseDirectSessionRuntimeResult;
 }>): Readonly<{
     subagents: readonly SessionSubagent[];
+    runtimeLostSinceMs: number | null;
     participantTargets: ReturnType<typeof deriveSessionSubagentRecipients>;
     sidechainIds: readonly string[];
 }> {
+    const runtimeNowMs = useSessionListRuntimeNowMs();
+    const runtimeLostSinceMs = params.session ? readSessionRuntimeLostSinceMs(params.session, Math.max(runtimeNowMs, Date.now())) : null;
+    useSessionListRuntimeWake(params.session ? resolveNextSessionRuntimePresentationFreshnessAtMs(params.session, Math.max(runtimeNowMs, Date.now())) : null);
     const executionRunsEnabled = useFeatureEnabled('execution.runs');
     const sessionFlavor = typeof (params.session as any)?.metadata?.flavor === 'string'
         ? String((params.session as any).metadata.flavor)
         : null;
-    const subagentMessagesSignatureStateRef = React.useRef<SessionSubagentMessagesSignatureState | null>(null);
-    const subagentMessagesSignature = React.useMemo(() => {
-        const signatureState = buildSessionSubagentMessagesSignatureState(
-            params.messages,
-            subagentMessagesSignatureStateRef.current,
-        );
-        subagentMessagesSignatureStateRef.current = signatureState;
-        return signatureState.signature;
-    }, [params.messages]);
-    const subagentMessages = useStableMessagesBySignature(params.messages, subagentMessagesSignature);
+    // All callers consume the stable projection owned by useSessionSubagentSourceMessages.
+    const subagentMessages = params.messages;
 
     const executionRunPollingEnabled = React.useMemo(() => {
         return shouldEnableExecutionRunPolling({
@@ -191,6 +93,7 @@ export function useSessionSubagents(params: Readonly<{
                 metadata: sessionFlavor ? { flavor: sessionFlavor } : {},
             },
             messages: subagentMessages,
+            runtimeLostSinceMs,
             activeExecutionRuns: stableRunningExecutionRuns,
         });
         return applyExecutionRunControlCapabilities(derivedSubagents, {
@@ -205,6 +108,7 @@ export function useSessionSubagents(params: Readonly<{
         stableRunningExecutionRuns,
         subagentMessages,
         sessionFlavor,
+        runtimeLostSinceMs,
     ]);
     const subagents = useReconciledStableRows(derivedSubagents, readSubagentKey);
 
@@ -219,5 +123,5 @@ export function useSessionSubagents(params: Readonly<{
     const sidechainIdsSignature = derivedSidechainIds.join('\0');
     const sidechainIds = useStableValueBySignature(derivedSidechainIds, sidechainIdsSignature);
 
-    return { subagents, participantTargets, sidechainIds };
+    return { subagents, runtimeLostSinceMs, participantTargets, sidechainIds };
 }

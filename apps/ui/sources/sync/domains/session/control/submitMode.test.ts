@@ -1,3 +1,4 @@
+import { resolveSessionComposerSendActions } from './submitMode';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -38,6 +39,31 @@ describe('selectSessionPendingRequestedAction', () => {
             },
         },
     } as any;
+
+    it('derives the alternate send from the saved busy-turn policy and queue availability', () => {
+        const session = { ...activeSteerable, pendingVersion: 2, metadata: { version: '999.0.0' } };
+        expect(resolveSessionComposerSendActions({ session, configuredMode: 'server_pending', busySteerSendPolicy: 'server_pending', nowMs: now }))
+            .toMatchObject({ alternateMode: 'agent_queue', modes: ['agent_queue', 'server_pending', 'interrupt'] });
+        expect(resolveSessionComposerSendActions({ session, configuredMode: 'server_pending', busySteerSendPolicy: 'steer_immediately', nowMs: now }))
+            .toMatchObject({ alternateMode: 'server_pending' });
+        expect(resolveSessionComposerSendActions({ session: { ...session, metadata: { version: '0.0.1' } }, configuredMode: 'agent_queue', busySteerSendPolicy: 'steer_immediately', nowMs: now }))
+            .toMatchObject({ alternateMode: 'agent_queue', modes: ['agent_queue'] });
+    });
+
+    it('preserves an explicit steer choice across the foreground ready boundary without interrupting', () => {
+        const session = { ...activeSteerable, pendingVersion: 2, metadata: { version: '999.0.0' } };
+        const options = { configuredMode: 'interrupt' as const, explicitMode: 'agent_queue' as const,
+            busySteerSendPolicy: 'server_pending' as const, session, nowMs: now };
+        expect(decideSessionMessageDelivery(options)).toMatchObject({
+            mode: 'server_pending', requestedAction: { v: 1, kind: 'steer_now' },
+        });
+        expect(decideSessionMessageDelivery({ ...options, session: { ...session, thinking: false } })).toMatchObject({
+            mode: 'server_pending', requestedAction: { v: 1, kind: 'steer_now' },
+        });
+        expect(decideSessionMessageDelivery({ ...options, text: '/clear' })).toMatchObject({
+            mode: 'server_pending', requestedAction: { v: 1, kind: 'enqueue' },
+        });
+    });
 
     it('keeps Always enqueue distinct from Always steer and resolves immediate actions exactly', () => {
         expect(selectSessionPendingRequestedAction({ session: activeSteerable, nowMs: now, preferSteer: false })).toEqual({
@@ -96,33 +122,22 @@ describe('selectSessionPendingRequestedAction', () => {
         });
     });
 
-    it('uses the inactive-session resume policy for inactive and stale-active offline sessions', () => {
+    it('keeps inactive and stale-active offline input FIFO unless timing is explicitly overridden', () => {
         const inactive = { ...activeIdle, active: false, presence: 'offline' };
         const staleActiveOffline = { ...activeIdle, presence: 'offline' };
 
         expect(selectSessionPendingRequestedAction({ session: inactive, nowMs: now })).toEqual({
             v: 1, kind: 'enqueue',
         });
+        expect(selectSessionPendingRequestedAction({ session: staleActiveOffline, nowMs: now })).toEqual({
+            v: 1,
+            kind: 'enqueue',
+        });
         expect(selectSessionPendingRequestedAction({
             session: inactive,
             nowMs: now,
-            sessionInactiveResumePolicy: 'when_available',
+            timingOverride: 'send_now',
         })).toEqual({ v: 1, kind: 'send_now' });
-        expect(selectSessionPendingRequestedAction({
-            session: inactive,
-            nowMs: now,
-            sessionInactiveResumePolicy: 'online_only',
-        })).toEqual({ v: 1, kind: 'enqueue' });
-        expect(selectSessionPendingRequestedAction({
-            session: staleActiveOffline,
-            nowMs: now,
-            sessionInactiveResumePolicy: 'when_available',
-        })).toEqual({ v: 1, kind: 'send_now' });
-        expect(selectSessionPendingRequestedAction({
-            session: staleActiveOffline,
-            nowMs: now,
-            sessionInactiveResumePolicy: 'manual',
-        })).toEqual({ v: 1, kind: 'enqueue' });
     });
 });
 
@@ -268,6 +283,7 @@ describe('chooseSubmitMode', () => {
         expect(chooseSubmitMode({
             configuredMode: 'agent_queue',
             session: {
+                active: true,
                 presence: 'online',
                 agentStateVersion: 1,
                 agentState: {
@@ -289,6 +305,7 @@ describe('chooseSubmitMode', () => {
         expect(chooseSubmitMode({
             configuredMode: 'agent_queue',
             session: {
+                active: true,
                 presence: 'online',
                 agentStateVersion: 1,
                 agentState: {
@@ -682,9 +699,9 @@ describe('decideSessionMessageDelivery — non-steerable payload honesty (lane P
         expect(decision.reason).toBe('busy_steer_immediate');
     });
 
-    it('keeps an occupied Claude Unified steer slot on the durable steer-if-active action', () => {
+    it.each(['agent_queue', 'server_pending'] as const)('honors busy steering with %s delivery while the steer slot is occupied', (configuredMode) => {
         const decision = decideSessionMessageDelivery({
-            configuredMode: 'agent_queue',
+            configuredMode,
             busySteerSendPolicy: 'steer_immediately',
             session: steerableBusySession({
                 agentState: {
@@ -702,6 +719,19 @@ describe('decideSessionMessageDelivery — non-steerable payload honesty (lane P
 
         expect(decision.mode).toBe('server_pending');
         expect(decision.requestedAction).toEqual({ v: 1, kind: 'steer_if_active' });
+        expect(decideSessionMessageDelivery({
+            configuredMode,
+            explicitMode: 'server_pending',
+            busySteerSendPolicy: 'steer_immediately',
+            session: steerableBusySession(),
+            nowMs: now,
+        }).requestedAction).toEqual({ v: 1, kind: 'enqueue' });
+        expect(decideSessionMessageDelivery({
+            configuredMode,
+            busySteerSendPolicy: 'server_pending',
+            session: steerableBusySession(),
+            nowMs: now,
+        }).requestedAction).toEqual({ v: 1, kind: 'enqueue' });
     });
 
     it('keeps a temporarily unavailable supported steer on the durable steer-if-active action', () => {

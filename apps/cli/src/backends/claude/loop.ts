@@ -73,11 +73,14 @@ export interface EnhancedMode {
 
     // Claude remote-mode (provider-scoped) settings forwarded via message meta.
     claudeRemoteAgentSdkEnabled?: boolean;
+    claudeRemoteIdleReclaimEnabled?: boolean;
+    claudeRemoteIdleReclaimTimeoutMinutes?: number;
     claudeUnifiedTerminalEnabled?: boolean;
     claudeUnifiedTerminalHost?: ClaudeUnifiedTerminalHost;
     claudeUnifiedTerminalResumeChoice?: ClaudeUnifiedTerminalResumeChoice;
     claudeRemoteSettingSourcesV2?: ReadonlyArray<'user' | 'project' | 'local'>;
     claudeRemoteSettingSources?: 'project' | 'user_project' | 'none';
+    claudeCodeIncludeInNativeHistory?: boolean;
     claudeCodeExperimentalAgentTeamsEnabled?: boolean;
     claudeRemoteEnableFileCheckpointing?: boolean;
     claudeRemoteMaxThinkingTokens?: number | null;
@@ -97,6 +100,7 @@ interface LoopOptions {
     claudeUnifiedTerminalEnabled?: boolean
         /** Force-enable Claude Code experimental Agent Teams across local + remote starts (off = inherit). */
         claudeCodeExperimentalAgentTeamsEnabled?: boolean
+    claudeCodeIncludeInNativeHistory?: boolean
     onModeChange: (mode: 'local' | 'remote') => void
     session: SessionClientPort
     pushSender?: PushNotificationClient | null
@@ -125,6 +129,7 @@ interface LoopOptions {
     startedBy?: 'daemon' | 'terminal'
     terminalRuntime?: TerminalRuntimeFlags | null
     defaultSystemPromptText?: string
+    observeClaudePermissionTranscript?: (value: unknown) => void
     precomputedMcpBridge?: { mcpServers: Record<string, McpServerConfig>; stop: () => void } | null
     reportSessionMetadataToDaemon?: (input: Readonly<{
         sessionId: string;
@@ -140,8 +145,9 @@ interface LoopOptions {
     expectedExistingTerminalHostAttachmentId?: string
     onTerminalHostReady?: ((params: Readonly<{
         handle: import('@/integrations/terminalHost/_types').TerminalHostHandle;
+        lifecycle: 'owned' | 'borrowed';
         terminal: NonNullable<import('@/api/types').Metadata['terminal']>;
-        destroyOwnedHostForExplicitStop: () => Promise<void>;
+        stopTerminalHostForExplicitStop: () => Promise<void>;
     }>) => void | Promise<void>)
     signal?: AbortSignal
 }
@@ -175,11 +181,13 @@ export async function loop(opts: LoopOptions): Promise<number> {
         startedBy: opts.startedBy ?? 'terminal',
         terminalRuntime: opts.terminalRuntime ?? null,
         defaultSystemPromptText: opts.defaultSystemPromptText,
+        observeClaudePermissionTranscript: opts.observeClaudePermissionTranscript,
         precomputedMcpBridge: opts.precomputedMcpBridge ?? null,
         reportSessionMetadataToDaemon: opts.reportSessionMetadataToDaemon ?? null,
         runtimeActivityContributions,
     });
     session.claudeCodeExperimentalAgentTeamsEnabled = opts.claudeCodeExperimentalAgentTeamsEnabled === true;
+    session.claudeCodeIncludeInNativeHistory = opts.claudeCodeIncludeInNativeHistory;
 
     // Seed permission mode without blocking on transcript fetches.
     // The session's metadata snapshot is already available locally, and for fresh sessions
@@ -212,6 +220,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
                 model: opts.model,
                 claudeUnifiedTerminalEnabled: true,
                 claudeCodeExperimentalAgentTeamsEnabled: opts.claudeCodeExperimentalAgentTeamsEnabled,
+                claudeCodeIncludeInNativeHistory: opts.claudeCodeIncludeInNativeHistory,
             },
             expectedExistingTerminalHostAttachmentId: opts.expectedExistingTerminalHostAttachmentId,
             onTerminalHostReady: opts.onTerminalHostReady,
@@ -231,13 +240,19 @@ export async function loop(opts: LoopOptions): Promise<number> {
     let mode: 'local' | 'remote' = opts.startingMode ?? 'local';
     let localEntry: 'initial' | 'switch' = mode === 'local' ? 'initial' : 'switch';
     while (true) {
+        // Runner termination may land while one launcher hands off to the other; never start the next.
+        if (opts.signal?.aborted) {
+            return 0;
+        }
         logger.debug(`[loop] Iteration with mode: ${mode}`);
         switch (mode) {
             case 'local': {
                 logger.infoFile('[CLAUDE_STARTUP] stage=provider_launcher_entered', { runtime: 'local' });
                 const result = await claudeLocalLauncher(session, {
                     entry: localEntry,
+                    startupModelId: opts.model,
                     remoteSwitchingEnabled: true,
+                    signal: opts.signal,
                 });
                 localEntry = 'switch';
                 switch (result.type) {
@@ -257,6 +272,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
                 logger.infoFile('[CLAUDE_STARTUP] stage=provider_launcher_entered', { runtime: 'agent-sdk' });
                 const reason = await claudeRemoteLauncher(session, {
                     initialMode: opts.initialClaudeUnifiedTerminalMode,
+                    signal: opts.signal,
                 });
                 switch (reason) {
                     case 'exit':

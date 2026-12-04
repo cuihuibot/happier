@@ -5,10 +5,14 @@ import { join } from 'node:path';
 
 import { logger } from '@/ui/logger';
 import { refreshRetainedClaudeHookPlugin } from '@/backends/claude/utils/generateHookSettings';
+import { readTerminalAttachmentInfo } from '@/terminal/attachment/terminalAttachmentInfo';
+import { createDefaultTerminalHostRegistry } from '@/integrations/terminalHost/defaultRegistry';
+import { evaluateTerminalHostLivenessForRecovery } from '@/integrations/terminalHost/livenessPolicy';
 import {
   HAPPIER_CLAUDE_ENDPOINT_STATE_ENV_KEY,
   type AttachmentBoundClaudeEndpointState,
   parseAttachmentBoundClaudeEndpointState,
+  readClaudeEndpointDescriptor,
   writeClaudeEndpointDescriptor,
 } from './claudeEndpointArtifacts';
 
@@ -96,6 +100,7 @@ export async function resolveClaudeAdoptEndpointRecoveryForState(
   state: AttachmentBoundClaudeEndpointState,
   options: Readonly<{
     permissionHookTimeoutSeconds?: number;
+    observeNativeToolPrompts?: boolean;
   }> = {},
 ): Promise<ClaudeAdoptEndpointRecovery | null> {
   if (!state.hookPluginDir) return null;
@@ -148,6 +153,7 @@ export async function resolveClaudeAdoptEndpointRecoveryForState(
     refreshRetainedClaudeHookPlugin({
       pluginDir: state.hookPluginDir,
       port: state.hookServerPort,
+      observeNativeToolPrompts: options.observeNativeToolPrompts,
       ...(options.permissionHookTimeoutSeconds === undefined
         ? {}
         : { permissionHookTimeoutSeconds: options.permissionHookTimeoutSeconds }),
@@ -161,8 +167,20 @@ export async function resolveClaudeAdoptEndpointRecoveryForState(
 
 export async function resolveClaudeAdoptEndpointRecovery(options: Readonly<{
   permissionHookTimeoutSeconds?: number;
+  observeNativeToolPrompts?: boolean;
+  /** Explicit continuation, consumed only after this runner's Session lock admission. */
+  existingSession?: Readonly<{ happyHomeDir: string; sessionId: string }>;
 }> = {}): Promise<ClaudeAdoptEndpointRecovery | null> {
-  const state = parseClaudeEndpointStateFromEnv();
+  let state = parseClaudeEndpointStateFromEnv();
+  if (!hasClaudeEndpointRecoveryRequest() && options.existingSession) {
+    const attachment = await readTerminalAttachmentInfo(options.existingSession);
+    // A foreground shell is not transferable owned-host custody. A dead or
+    // unproven host still belongs to the existing terminal disposition owner.
+    if (attachment?.version !== 2) return null;
+    const adapter = (await createDefaultTerminalHostRegistry({ forExistingAttachments: true }))[attachment.handle.kind];
+    if (!adapter || (await evaluateTerminalHostLivenessForRecovery(adapter, attachment.handle)).status !== 'alive') return null;
+    state = await readClaudeEndpointDescriptor({ ...options.existingSession, attachmentId: attachment.attachmentId });
+  }
   return state ? await resolveClaudeAdoptEndpointRecoveryForState(state, options) : null;
 }
 

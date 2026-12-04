@@ -1,15 +1,17 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
 import { projectPath } from '@/projectPath';
 import { resolveCliTsxTsconfigPath, resolveTsxImportHookPath } from '@/utils/spawnHappyCLI';
 import { writeSecureMcpRuntimeConfigFile } from '@/mcp/runtime/writeSecureMcpRuntimeConfigFile';
+import { removeWrittenMcpRuntimeConfigFile } from '@/mcp/runtime/writeSecureMcpRuntimeConfigFile';
 
 function resolveEnvRecord(): Record<string, string> {
   const out: Record<string, string> = {};
@@ -44,7 +46,26 @@ function resolveLauncherInvocation(options: Readonly<{ forceSource?: boolean }> 
 }
 
 describe('stdioMcpServerLauncher', () => {
-  it('removes the writer-owned default runtime directory after consuming its config', async () => {
+  it('cleans up an owned config directory when its writer exits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'happier-mcp-writer-exit-test-'));
+    try {
+      const invocation = resolveLauncherInvocation({ forceSource: true });
+      const writer = pathToFileURL(join(projectPath(), 'src', 'mcp', 'runtime', 'writeSecureMcpRuntimeConfigFile.ts'));
+      const { stdout } = await promisify(execFile)(invocation.command, [
+        ...invocation.args.slice(0, -1), '--input-type=module', '--eval',
+        `const writer = await import(${JSON.stringify(writer.href)});
+         const writeConfig = writer.writeSecureMcpRuntimeConfigFile ?? writer.default.writeSecureMcpRuntimeConfigFile;
+         process.stdout.write(await writeConfig({ prefix: 'happier-mcp-stdio-launcher', tmpDir: null, payload: {} }));`,
+      ], { env: { ...process.env, ...invocation.env, TMPDIR: root, TMP: root, TEMP: root } });
+      const configPath = stdout.trim();
+      expect(configPath).toContain('happier-mcp-stdio-launcher');
+      expect(existsSync(dirname(configPath))).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves the writer-owned config for relaunch until its owner cleans up', async () => {
     const prefix = 'happier-mcp-stdio-launcher';
     const configPath = await writeSecureMcpRuntimeConfigFile({
       prefix,
@@ -72,22 +93,22 @@ describe('stdioMcpServerLauncher', () => {
       });
 
       expect(exitCode).not.toBe(0);
-      if (existsSync(configPath)) {
-        throw new Error(`Launcher did not consume its runtime config: ${stderr}`);
-      }
+      expect(stderr).not.toContain('ENOENT');
+      expect(existsSync(configPath)).toBe(true);
+      removeWrittenMcpRuntimeConfigFile(configPath, true);
       expect(existsSync(ownedDirectory)).toBe(false);
     } finally {
       await rm(ownedDirectory, { recursive: true, force: true });
     }
   });
 
-  it('removes the config file when startup fails before config parsing succeeds', async () => {
+  it('preserves the config file when startup fails before config parsing succeeds', async () => {
     const tmp = await mkdtemp(join(tmpdir(), 'happier-mcp-stdio-launcher-test-'));
     try {
       const configPath = join(tmp, 'happier-mcp-stdio-launcher.test.json');
       await writeFile(configPath, '{"env":{"API_KEY":"SHOULD_NOT_PERSIST"}', { mode: 0o600 });
 
-      const launcherInvocation = resolveLauncherInvocation();
+      const launcherInvocation = resolveLauncherInvocation({ forceSource: true });
       const child = spawn(launcherInvocation.command, launcherInvocation.args, {
         env: {
           ...resolveEnvRecord(),
@@ -103,7 +124,7 @@ describe('stdioMcpServerLauncher', () => {
       });
 
       expect(exitCode).not.toBe(0);
-      expect(existsSync(configPath)).toBe(false);
+      expect(existsSync(configPath)).toBe(true);
       expect(existsSync(tmp)).toBe(true);
     } finally {
       await rm(tmp, { recursive: true, force: true });
@@ -119,7 +140,7 @@ describe('stdioMcpServerLauncher', () => {
       const configPath = join(tmp, 'happier-mcp-stdio-launcher.outside-tmp.json');
       await writeFile(configPath, '{"env":{"API_KEY":"SHOULD_NOT_PERSIST"}', { mode: 0o600 });
 
-      const launcherInvocation = resolveLauncherInvocation();
+      const launcherInvocation = resolveLauncherInvocation({ forceSource: true });
       const child = spawn(launcherInvocation.command, launcherInvocation.args, {
         env: {
           ...resolveEnvRecord(),

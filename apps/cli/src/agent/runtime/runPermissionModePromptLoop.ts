@@ -3,7 +3,7 @@ import type { PermissionMode } from '@/api/types';
 import { parseSpecialCommand } from '@/cli/parsers/specialCommands';
 import type { ProviderEnforcedPermissionHandler } from '@/agent/permissions/ProviderEnforcedPermissionHandler';
 import type { MessageQueue2 } from '@/agent/runtime/modeMessageQueue';
-import { resolveAppendSystemPromptBaseOverride } from '@/agent/runtime/permission/appendSystemPromptField';
+import { resolveAppendSystemPromptBaseOverride, resolveAppendSystemPromptQueueKeyValue } from '@/agent/runtime/permission/appendSystemPromptField';
 import {
   initializePermissionModeStateSync,
 } from '@/agent/runtime/permission/permissionModeStateSync';
@@ -11,20 +11,25 @@ import { waitForNextPermissionModeMessage } from '@/agent/runtime/waitForNextPer
 import type { SessionProviderInputConsumer } from '@/agent/runtime/sessionInput/types';
 import type { MessageBuffer } from '@/ui/ink/messageBuffer';
 import type { PermissionModeQueuedPrompt } from '@/agent/runtime/permission/permissionModeQueuedPrompt';
+import type { InFlightSteerController } from '@/agent/runtime/permission/bindPermissionModeQueue';
 import { resolveProviderPromptForDispatch } from '@/agent/runtime/prompt/resolveProviderPromptForDispatch';
 import { normalizePendingDeliveryLocalIds } from '@/agent/runtime/session/pendingDelivery/undeliverableProviderPrompt';
 import { isAbortLikeError } from '@/agent/executionRuns/runtime/turnDelivery';
 import { configuration } from '@/configuration';
+import { logger } from '@/ui/logger';
 import { isAgentNativeResumeIdentityMismatchError } from '@/session/agentTransition/agentNativeReturn';
 import { readNonBlankOpaqueIdentifier } from '@/utils/opaqueIdentifiers';
 import { readPendingLocalId } from '@happier-dev/protocol';
 import { readNewestSessionModelsMetadataStateV1 } from '@happier-dev/agents';
 import {
   resolveProviderPromptFailureDeliveryReason,
+  type ProviderPromptTurnOwner,
   type ProviderPromptWithMeta,
+  type ProviderTurnCompletionResult,
 } from '@/agent/runtime/providerPromptSubmission';
 
 type PromptRuntime = {
+  promptTurnOwner?: ProviderPromptTurnOwner;
   beginTurn: () => void;
   startOrLoad: (opts: { resumeId?: string; importHistory?: boolean; deferPendingDrain?: boolean }) => Promise<unknown>;
   drainPendingAfterStartOrLoad?: () => Promise<void>;
@@ -33,10 +38,10 @@ type PromptRuntime = {
   // Read at dispatch to reconstruct provider context for composer references (INV-9).
   listVendorPlugins?: () => Promise<unknown>;
   listSkills?: () => Promise<unknown>;
-  isProviderNativeCommand?: (prompt: string) => Promise<boolean>;
+  isProviderNativeCommand?: InFlightSteerController['isProviderNativeCommand'];
   compactContext?: (command: string) => Promise<void>;
   failTurn?: (error: unknown) => void | boolean | Promise<void | boolean>;
-  flushTurn: () => void | Promise<void>;
+  flushTurn: () => void | ProviderTurnCompletionResult | Promise<void | ProviderTurnCompletionResult>;
   /**
    * Settle a provider-owned autonomous continuation before the next client turn claims the
    * runtime. Optional: only ACP providers that opt into autonomous continuation implement it.
@@ -52,12 +57,19 @@ type PromptRuntime = {
   isProviderConnectionForceClosed?: () => boolean;
   isProviderSessionResumePoisoned?: () => boolean;
   shouldResumeAfterPermissionModeChange?: () => boolean;
+  /** Apply the session's current permission mode to the running provider session; false means it needs a restart. */
+  applyPermissionModeInPlace?: () => Promise<boolean>;
 };
 
 type OverrideSynchronizer = {
   syncFromMetadata: () => void;
-  flushPendingAfterStart: () => Promise<void>;
+  flushPendingAfterStart: () => Promise<void | boolean>;
 };
+
+export type ProviderStartupControls = Readonly<{
+  initialControlsApplied: boolean;
+  prepareLocalAttachment: () => Promise<boolean>;
+}>;
 
 type QueuedPermissionModeMessage = {
   message: PermissionModeQueuedPrompt;
@@ -65,11 +77,13 @@ type QueuedPermissionModeMessage = {
   hash: string;
   maxUserMessageSeq: number | null;
   userMessageLocalIds: readonly string[];
+  providerPromptMeta?: unknown;
 };
 
 export type ReadyNotificationTurnContext = Readonly<{
   turnToken: string | null;
   startSeqExclusive: number | null;
+  turnResult?: ProviderTurnCompletionResult;
 }>;
 
 class StrictInitialResumeError extends Error {
@@ -111,6 +125,8 @@ async function waitForCommittedUserPromptBoundary(
   }));
 }
 
+export type DescribeUnavailableRuntimeReset = (cause: 'clear' | 'permission_change' | 'settings_change') => string;
+
 export async function runPermissionModePromptLoop(opts: {
   providerName: string;
   providerId?: string;
@@ -133,11 +149,14 @@ export async function runPermissionModePromptLoop(opts: {
    * needs to complete.
    */
   waitForAbortSettled?: () => Promise<void>;
+  waitForPendingAbort?: () => Promise<void> | null;
   keepAlive: () => void;
   setThinking: (value: boolean) => void;
   sendReady: (context?: ReadyNotificationTurnContext) => void;
   currentPermissionModeUpdatedAt: number;
+  getCurrentPermissionMode?: () => PermissionMode;
   setCurrentPermissionMode: (mode: PermissionMode) => void;
+  guardPermissionModeRequests?: (accept: (mode: PermissionMode) => boolean) => void;
   setCurrentPermissionModeUpdatedAt: (updatedAt: number) => void;
   initialResumeId?: string;
   strictInitialResume?: boolean;
@@ -151,15 +170,25 @@ export async function runPermissionModePromptLoop(opts: {
   }>) => void | Promise<void>) | null;
   failClosedOnResumeFailure?: boolean;
   startRuntimeBeforeFirstPrompt?: boolean;
-  onAfterStart?: (() => void | Promise<void>) | null;
+  onAfterStart?: ((controls: ProviderStartupControls) => void | Promise<void>) | null;
   onAfterReset?: (() => void | Promise<void>) | null;
   resolveFreshSessionSystemPrompt?: (args: {
     baseOverride?: string | null;
   }) => Promise<string | null | undefined>;
   formatPromptErrorMessage: (error: unknown) => string;
+  /**
+   * Present when this runtime cannot be reset (its provider process is the user's own terminal):
+   * returns the notice shown instead of `/clear` or of a restart for changed queue settings.
+   */
+  describeUnavailableRuntimeReset?: DescribeUnavailableRuntimeReset | null;
 }): Promise<void> {
   let wasStarted = false;
   let currentModeHash: string | null = null;
+  let currentMode: QueuedPermissionModeMessage['mode'] | null = null;
+  let liveModeApply: Promise<void> = Promise.resolve();
+  let launchPermissionMode: PermissionMode | null = null;
+  let lastRequestedPermissionMode: PermissionMode | null = null;
+  let previousAppendSystemPrompt: ReturnType<typeof resolveAppendSystemPromptQueueKeyValue> | undefined;
   let pending: QueuedPermissionModeMessage | null = null;
   let storedSessionIdForResume: { value: string; origin: 'initial' | 'restart' } | null = null;
   let didReplaySeedBootstrap = false;
@@ -187,9 +216,14 @@ export async function runPermissionModePromptLoop(opts: {
     currentPermissionModeUpdatedAt: opts.currentPermissionModeUpdatedAt,
     take: 50,
     applyMode: ({ mode, updatedAt }) => {
+      if (launchPermissionMode !== null) {
+        acceptPermissionMode(mode);
+        return;
+      }
       opts.setCurrentPermissionMode(mode);
       opts.setCurrentPermissionModeUpdatedAt(updatedAt);
       opts.permissionHandler.setPermissionMode(mode);
+      applyPermissionModeToRunningProvider(mode);
     },
   });
   opts.setCurrentPermissionModeUpdatedAt(permissionModeStateSync.permissionModeUpdatedAt);
@@ -222,6 +256,7 @@ export async function runPermissionModePromptLoop(opts: {
   const confirmQueuedUserMessageDeliveredToProvider = (
     message: QueuedPermissionModeMessage,
     appliedModelId?: string | null,
+    delivery?: Readonly<{ kind: 'command' | 'terminal_handoff' }>,
   ): void => {
     const localIds = normalizePendingDeliveryLocalIds(message.userMessageLocalIds);
     if (localIds.length !== 1) return;
@@ -229,6 +264,7 @@ export async function runPermissionModePromptLoop(opts: {
     opts.providerInputOutcomeObserver?.({
       kind: 'accepted',
       localId: localIds[0],
+      ...(delivery ? { delivery } : {}),
       ...(normalizedAppliedModelId ? { appliedModelId: normalizedAppliedModelId } : {}),
     });
   };
@@ -255,6 +291,11 @@ export async function runPermissionModePromptLoop(opts: {
     });
   };
 
+  const postNotice = (message: string): void => {
+    opts.messageBuffer.addMessage(message, 'status');
+    opts.session.sendAgentMessage(opts.agentMessageType, { type: 'message', message });
+  };
+
   const ensureFreshSessionSnapshotBeforeTurnBestEffort = async (): Promise<void> => {
     if (snapshotFreshForNextPromptBoundary) {
       return;
@@ -275,6 +316,8 @@ export async function runPermissionModePromptLoop(opts: {
    * rather than polling a signal that cannot change until it does.
    */
   const settleEmptyInputWait = async (): Promise<void> => {
+    // A shutdown that aborted the wait exits through the loop condition without any delay.
+    if (opts.shouldExit()) return;
     if (opts.getAbortSignal().aborted) {
       try {
         await opts.waitForAbortSettled?.();
@@ -284,6 +327,64 @@ export async function runPermissionModePromptLoop(opts: {
     }
     await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
   };
+
+  const prepareLocalAttachment = async (): Promise<boolean> => {
+    if (!wasStarted || opts.shouldExit()) return false;
+    overrideSync.syncFromMetadata();
+    return await overrideSync.flushPendingAfterStart() === true && !opts.shouldExit();
+  };
+
+  /**
+   * A permission mode chosen in the composer reaches the running provider session as soon as it is observed,
+   * idle or mid-turn, instead of waiting for the next prompt. A provider that cannot take it in place keeps
+   * the change for the next prompt, which restarts its session.
+   */
+  function applyPermissionModeToRunningProvider(mode: PermissionMode): void {
+    liveModeApply = liveModeApply.then(async () => {
+      if (!wasStarted || !currentMode || opts.shouldExit() || opts.describeUnavailableRuntimeReset) return;
+      if (typeof opts.runtime.applyPermissionModeInPlace !== 'function') return;
+      const next = { ...currentMode, permissionMode: mode };
+      const nextHash = opts.messageQueue.modeHasher(next);
+      const appliedOver = currentModeHash;
+      if (nextHash === appliedOver) return;
+      try {
+        if (await opts.runtime.applyPermissionModeInPlace() !== true) return;
+      } catch (error) {
+        logger.warn('[permissionMode] Could not apply the permission mode to the running session; the next prompt applies it', error);
+        return;
+      }
+      if (wasStarted && currentModeHash === appliedOver) {
+        currentModeHash = nextHash;
+        currentMode = next;
+      }
+    });
+  }
+
+  /** Metadata is otherwise read only between turns; observe composer permission changes while a turn runs. */
+  const observePermissionModeWhileTurnRuns = (): (() => void) => {
+    const controller = new AbortController();
+    if (typeof opts.session.waitForMetadataUpdate !== 'function') return () => {};
+    void (async () => {
+      while (!controller.signal.aborted && await opts.session.waitForMetadataUpdate(controller.signal)) {
+        if (controller.signal.aborted) return;
+        syncPermissionModeFromMetadata();
+      }
+    })().catch((error: unknown) => {
+      logger.debug('[permissionMode] Stopped observing permission changes during the turn', error);
+    });
+    return () => controller.abort();
+  };
+
+  function acceptPermissionMode(mode: PermissionMode): boolean {
+    if (launchPermissionMode === null) return true;
+    const accepted = mode === launchPermissionMode;
+    if (!accepted && mode !== lastRequestedPermissionMode) {
+      const notice = opts.describeUnavailableRuntimeReset?.('permission_change');
+      if (notice) postNotice(notice);
+    }
+    lastRequestedPermissionMode = mode;
+    return accepted;
+  }
 
   const ensureRuntimeStarted = async (): Promise<{ startedFreshSessionForTurn: boolean }> => {
     if (wasStarted) {
@@ -374,17 +475,21 @@ export async function runPermissionModePromptLoop(opts: {
     if (opts.shouldExit()) return { startedFreshSessionForTurn };
     if (strictAbort) throw strictAbort;
 
-    await opts.onAfterStart?.();
-    if (opts.shouldExit()) return { startedFreshSessionForTurn };
     wasStarted = true;
-    await overrideSync.flushPendingAfterStart();
+    const initialControlsApplied = await overrideSync.flushPendingAfterStart() === true;
     if (opts.shouldExit()) return { startedFreshSessionForTurn };
     // Provider startup can publish metadata after the prompt-boundary refresh, so keep one post-start catch-up.
     await refreshSessionSnapshotBeforeTurnBestEffort();
     if (opts.shouldExit()) return { startedFreshSessionForTurn };
     syncPermissionModeFromMetadata();
     overrideSync.syncFromMetadata();
-    await overrideSync.flushPendingAfterStart();
+    const catchUpControlsApplied = await overrideSync.flushPendingAfterStart() === true;
+    if (opts.shouldExit()) return { startedFreshSessionForTurn };
+    await opts.onAfterStart?.({
+      // A settled/rejected command may disappear during catch-up; absence cannot erase its failure.
+      initialControlsApplied: initialControlsApplied && catchUpControlsApplied,
+      prepareLocalAttachment,
+    });
     if (opts.shouldExit()) return { startedFreshSessionForTurn };
     await opts.runtime.drainPendingAfterStartOrLoad?.();
     return { startedFreshSessionForTurn };
@@ -393,6 +498,12 @@ export async function runPermissionModePromptLoop(opts: {
   if (opts.startRuntimeBeforeFirstPrompt === true && !wasStarted) {
     await ensureFreshSessionSnapshotBeforeTurnBestEffort();
     if (opts.shouldExit()) return;
+    if (opts.describeUnavailableRuntimeReset && opts.getCurrentPermissionMode) {
+      syncPermissionModeFromMetadata();
+      launchPermissionMode = opts.getCurrentPermissionMode();
+      opts.guardPermissionModeRequests?.(acceptPermissionMode);
+      opts.permissionHandler.setPermissionMode(launchPermissionMode);
+    }
     overrideSync.syncFromMetadata();
     const eagerStart = await ensureRuntimeStarted();
     if (opts.shouldExit()) return;
@@ -400,6 +511,13 @@ export async function runPermissionModePromptLoop(opts: {
   }
 
   while (!opts.shouldExit()) {
+    // The runner owns replacement of the input signal after provider cancellation.
+    // Join that operation before another input wait instead of retrying an aborted signal.
+    const pendingAbort = opts.waitForPendingAbort?.();
+    if (pendingAbort) {
+      await pendingAbort;
+      if (opts.shouldExit()) break;
+    }
     let message: QueuedPermissionModeMessage | null = pending;
     pending = null;
 
@@ -428,12 +546,35 @@ export async function runPermissionModePromptLoop(opts: {
         hash: next.hash,
         maxUserMessageSeq: next.maxUserMessageSeq ?? null,
         userMessageLocalIds: next.userMessageLocalIds ?? [],
+        providerPromptMeta: next.providerPromptMeta,
       };
     }
     if (!message) continue;
 
-    opts.permissionHandler.setPermissionMode(message.mode.permissionMode);
-
+    await liveModeApply;
+    if (opts.shouldExit()) break;
+    const appendSystemPromptKey = resolveAppendSystemPromptQueueKeyValue(message.mode);
+    if (launchPermissionMode !== null) {
+      // Messages queued before the startup lock can still carry an older request.
+      if (message.mode.permissionMode !== launchPermissionMode) acceptPermissionMode(message.mode.permissionMode);
+      if (previousAppendSystemPrompt !== undefined && appendSystemPromptKey !== previousAppendSystemPrompt) {
+        const notice = opts.describeUnavailableRuntimeReset?.('settings_change');
+        if (notice) postNotice(notice);
+      }
+      currentModeHash = message.hash;
+    } else {
+      opts.permissionHandler.setPermissionMode(message.mode.permissionMode);
+      if (wasStarted && currentModeHash && message.hash !== currentModeHash) {
+        if (opts.describeUnavailableRuntimeReset) {
+          currentModeHash = message.hash;
+          postNotice(opts.describeUnavailableRuntimeReset('settings_change'));
+        } else if (appendSystemPromptKey === previousAppendSystemPrompt
+          && await opts.runtime.applyPermissionModeInPlace?.() === true) {
+          if (opts.shouldExit()) break;
+          currentModeHash = message.hash;
+        }
+      }
+    }
     if (wasStarted && currentModeHash && message.hash !== currentModeHash) {
       const resumeId = opts.runtime.getSessionId();
       currentModeHash = message.hash;
@@ -463,17 +604,26 @@ export async function runPermissionModePromptLoop(opts: {
     }
 
     currentModeHash = message.hash;
+    currentMode = message.mode;
+    previousAppendSystemPrompt = appendSystemPromptKey;
     await ensureFreshSessionSnapshotBeforeTurnBestEffort();
     syncPermissionModeFromMetadata();
     overrideSync.syncFromMetadata();
     await overrideSync.flushPendingAfterStart();
     opts.messageBuffer.addMessage(message.message.text, 'user');
 
+    const providerOwnsPromptTurn = opts.runtime.promptTurnOwner === 'provider';
     const special = parseSpecialCommand(message.message.text);
+    if (special.type === 'clear' && opts.describeUnavailableRuntimeReset) {
+      postNotice(opts.describeUnavailableRuntimeReset('clear'));
+      confirmQueuedUserMessageDeliveredToProvider(message, undefined, { kind: 'command' });
+      if (!providerOwnsPromptTurn) opts.sendReady();
+      continue;
+    }
     if (special.type === 'clear') {
       opts.messageBuffer.addMessage(`Resetting ${opts.providerName} session…`, 'status');
       await opts.runtime.reset();
-      confirmQueuedUserMessageDeliveredToProvider(message);
+      confirmQueuedUserMessageDeliveredToProvider(message, undefined, { kind: 'command' });
       wasStarted = false;
       pendingFreshSessionSystemPrompt = false;
       await opts.onAfterReset?.();
@@ -499,7 +649,7 @@ export async function runPermissionModePromptLoop(opts: {
     // entire carry-over context onto the next message.
     let pendingReplaySeedSettlement: (() => Promise<unknown>) | null = null;
     let replaySeedSettlement: Promise<unknown> | null = null;
-    const confirmProviderAccepted = (): void => {
+    const confirmProviderDelivery = (delivery?: Readonly<{ kind: 'terminal_handoff' }>): void => {
       if (didConfirmProviderAccepted) return;
       didConfirmProviderAccepted = true;
       const settle = pendingReplaySeedSettlement;
@@ -507,7 +657,7 @@ export async function runPermissionModePromptLoop(opts: {
       // The seed owner reports its own failures and never rejects; the promise is
       // awaited below so retirement is durable before the next prompt resolves.
       if (settle) replaySeedSettlement = settle();
-      confirmQueuedUserMessageDeliveredToProvider(message, appliedModelIdForPrompt);
+      confirmQueuedUserMessageDeliveredToProvider(message, delivery ? undefined : appliedModelIdForPrompt, delivery);
     };
     const awaitReplaySeedSettlement = async (): Promise<void> => {
       const settlement = replaySeedSettlement;
@@ -515,11 +665,14 @@ export async function runPermissionModePromptLoop(opts: {
       replaySeedSettlement = null;
       await settlement;
     };
+    const stopObservingPermissionMode = observePermissionModeWhileTurnRuns();
     try {
       turnInFlight = true;
       let shouldApplyFreshSessionSystemPrompt = pendingFreshSessionSystemPrompt;
       const localId = typeof message.message.localId === 'string' && message.message.localId ? message.message.localId : null;
-      const committedUserMessageSeq = await waitForCommittedUserPromptBoundary(opts.session, localId);
+      const committedUserMessageSeq = providerOwnsPromptTurn
+        ? null
+        : await waitForCommittedUserPromptBoundary(opts.session, localId);
       if (opts.shouldExit()) {
         shouldSendReady = false;
         break;
@@ -530,7 +683,7 @@ export async function runPermissionModePromptLoop(opts: {
       const startSeqExclusive = committedUserMessageSeq !== null && lastObservedMessageSeq !== null
         ? Math.max(committedUserMessageSeq, lastObservedMessageSeq)
         : committedUserMessageSeq ?? lastObservedMessageSeq;
-      if (typeof opts.session.beginTurnAssistantTextSnapshot === 'function') {
+      if (!providerOwnsPromptTurn && typeof opts.session.beginTurnAssistantTextSnapshot === 'function') {
         const turnToken = opts.session.beginTurnAssistantTextSnapshot({
           startSeqExclusive,
         });
@@ -542,8 +695,10 @@ export async function runPermissionModePromptLoop(opts: {
       if (typeof opts.runtime.settleAutonomousContinuation === 'function') {
         await opts.runtime.settleAutonomousContinuation();
       }
-      opts.runtime.beginTurn();
-      didBeginRuntimeTurn = true;
+      if (!providerOwnsPromptTurn) {
+        opts.runtime.beginTurn();
+        didBeginRuntimeTurn = true;
+      }
       // A provider connection closed by the bounded cancellation fallback rejects every prompt,
       // so a started-but-closed session still has to go back through the start path.
       if (!wasStarted || opts.runtime.isProviderConnectionForceClosed?.() === true) {
@@ -585,30 +740,23 @@ export async function runPermissionModePromptLoop(opts: {
         : false;
 
       const nowMs = Date.now();
-      const seedResolution = providerNativeCommand
-        ? {
-            providerPrompt: message.message.text,
-            meta: message.message.meta,
-            seedApplied: false,
-            settleReplaySeedOnProviderAcceptance: async () => undefined,
-          }
-        : await resolveProviderPromptForDispatch({
-            session: opts.session,
-            userText: message.message.text,
-            allowSeed: special.type === null,
-            localId,
-            nowMs,
-            refreshMetadataBeforeRead: false,
-            meta: message.message.meta,
-            catalogs: {
-              ...(typeof opts.runtime.listSkills === 'function'
-                ? { listSkills: () => opts.runtime.listSkills!() }
-                : {}),
-              ...(typeof opts.runtime.listVendorPlugins === 'function'
-                ? { listVendorPlugins: () => opts.runtime.listVendorPlugins!() }
-                : {}),
-            },
-          });
+      const seedResolution = await resolveProviderPromptForDispatch({
+        session: opts.session,
+        userText: message.message.text,
+        allowSeed: special.type === null && !providerNativeCommand,
+        localId,
+        nowMs,
+        refreshMetadataBeforeRead: false,
+        meta: message.providerPromptMeta,
+        catalogs: {
+          ...(typeof opts.runtime.listSkills === 'function'
+            ? { listSkills: () => opts.runtime.listSkills!() }
+            : {}),
+          ...(typeof opts.runtime.listVendorPlugins === 'function'
+            ? { listVendorPlugins: () => opts.runtime.listVendorPlugins!() }
+            : {}),
+        },
+      });
       const dispatchMeta = seedResolution.meta;
       if (seedResolution.seedApplied) {
         pendingReplaySeedSettlement = seedResolution.settleReplaySeedOnProviderAcceptance;
@@ -654,15 +802,18 @@ export async function runPermissionModePromptLoop(opts: {
             text: providerPrompt,
             localId,
             ...(dispatchMeta ? { meta: dispatchMeta as Record<string, unknown> } : {}),
-            onProviderPromptAccepted: confirmProviderAccepted,
+            onProviderPromptAccepted: () => confirmProviderDelivery(),
+            ...(providerOwnsPromptTurn
+              ? { onProviderPromptHandedOff: () => confirmProviderDelivery({ kind: 'terminal_handoff' }) }
+              : {}),
           });
-          confirmProviderAccepted();
+          if (!providerOwnsPromptTurn) confirmProviderDelivery();
         } else {
           didAttemptProviderSend = true;
           await opts.runtime.sendPrompt(providerPrompt);
-          confirmProviderAccepted();
+          if (!providerOwnsPromptTurn) confirmProviderDelivery();
         }
-        // Retirement was already started by `confirmProviderAccepted`; awaiting it here
+        // Retirement was already started by the delivery callback. Awaiting it here
         // keeps an ordinary turn's ordering unchanged. An accepted prompt whose turn
         // then fails skips this line, so the `finally` below awaits it instead.
         await awaitReplaySeedSettlement();
@@ -691,7 +842,7 @@ export async function runPermissionModePromptLoop(opts: {
       }
       if (!isAbortLikeError(error)) {
         let surfacedStructuredFailure = false;
-        if (typeof opts.runtime.failTurn === 'function') {
+        if (!providerOwnsPromptTurn && typeof opts.runtime.failTurn === 'function') {
           try {
             const result = await opts.runtime.failTurn(error);
             surfacedStructuredFailure = result !== false;
@@ -704,6 +855,7 @@ export async function runPermissionModePromptLoop(opts: {
         }
       }
     } finally {
+      stopObservingPermissionMode();
       turnInFlight = false;
       // The provider confirmed delivery but the turn then failed, was cancelled, or
       // the backend was disposed. Retirement is already in flight; drain it here so
@@ -715,14 +867,23 @@ export async function runPermissionModePromptLoop(opts: {
             await opts.runtime.flushTurn();
           } catch {}
         } else {
-          await opts.runtime.flushTurn();
+          const turnResult = await opts.runtime.flushTurn();
+          if (turnResult) {
+            readyTurnContext = {
+              turnToken: readyTurnContext?.turnToken ?? null,
+              startSeqExclusive: readyTurnContext?.startSeqExclusive ?? null,
+              turnResult,
+            };
+          }
         }
       }
       // Metadata updates can arrive while we're mid-turn.
       overrideSync.syncFromMetadata();
-      opts.setThinking(false);
+      // Once a turn began, the runtime flush owns provider activity, including native work
+      // that outlives command callback completion. Setup/exit paths have no runtime flush.
+      if (!providerOwnsPromptTurn && (!didBeginRuntimeTurn || opts.shouldExit())) opts.setThinking(false);
       opts.keepAlive();
-      if (shouldSendReady && !opts.shouldExit()) {
+      if (shouldSendReady && !providerOwnsPromptTurn && !opts.shouldExit()) {
         opts.sendReady(readyTurnContext);
       }
     }

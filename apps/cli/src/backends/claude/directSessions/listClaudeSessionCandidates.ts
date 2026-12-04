@@ -8,6 +8,7 @@ import { mapWithConcurrency } from '@/api/directSessions/discovery/mapWithConcur
 import { logger } from '@/utils/logger';
 
 import { readClaudeSessionTitle } from './readClaudeSessionTitle';
+import { readClaudeSessionWorkingDirectory } from './getClaudeDirectSessionWorkingDirectory';
 import { resolveClaudeConfigDirForDirectSessions } from './resolveClaudeConfigDir';
 
 type IndexCursorV1 = Readonly<{ v: 1; kind: 'index'; offset: number }>;
@@ -83,24 +84,111 @@ async function buildClaudeCandidate(params: Readonly<{
   } catch {
     title = null;
   }
+  const cwd = await readClaudeSessionWorkingDirectory(params.session.fullPath);
 
   return {
     remoteSessionId: params.session.remoteSessionId,
     ...(title ? { title } : {}),
     updatedAtMs: params.session.updatedAtMs,
     activity: deriveDirectSessionActivityFromTimestamp({ updatedAtMs: params.session.updatedAtMs, env: params.env }),
-    details: { projectId: params.session.projectId },
+    details: { projectId: params.session.projectId, ...(cwd ? { cwd } : {}) },
   };
 }
 
-export async function listClaudeSessionCandidates(params: Readonly<{
+type ListClaudeSessionCandidatesParams = Readonly<{
   source: DirectSessionsSource;
   env?: NodeJS.ProcessEnv;
   cursor?: string;
   limit: number;
   searchTerm?: string;
   searchMode?: 'fast' | 'full';
-}>): Promise<Readonly<{ candidates: DirectSessionCandidateV1[]; nextCursor: string | null; searchIncomplete?: boolean }>> {
+}>;
+
+type ClaudeSessionCandidatesListing = Readonly<{ candidates: DirectSessionCandidateV1[]; nextCursor: string | null; searchIncomplete?: boolean }>;
+
+// Clients poll the candidate list, and a listing reads every transcript. Listing is a
+// local filesystem scan that always settles, so an identical call arriving while one
+// is running shares it instead of stacking another full scan on the daemon event loop.
+// Only calls on the process environment are shared: a caller-supplied env is an input
+// the key does not capture.
+const inFlightListings = new Map<string, Promise<ClaudeSessionCandidatesListing>>();
+
+export async function listClaudeSessionCandidates(params: ListClaudeSessionCandidatesParams): Promise<ClaudeSessionCandidatesListing> {
+  if (params.env) return await scanClaudeSessionCandidates(params);
+  const key = JSON.stringify([params.source, params.cursor ?? null, params.limit, params.searchTerm ?? null, params.searchMode ?? null]);
+  const pending = inFlightListings.get(key);
+  if (pending) return await pending;
+  const started = scanClaudeSessionCandidates(params);
+  inFlightListings.set(key, started);
+  try {
+    return await started;
+  } finally {
+    if (inFlightListings.get(key) === started) inFlightListings.delete(key);
+  }
+}
+
+export async function readClaudeSessionLogFacts(
+  configDir: string,
+  env = process.env,
+  projectEntries?: Awaited<ReturnType<typeof readClaudeProjectEntries>>,
+): Promise<DiscoveredClaudeSession[]> {
+  const projectsDir = join(configDir, 'projects');
+  const discoveryConcurrency = resolveClaudeSessionDiscoveryConcurrency(env);
+  const entries = projectEntries ?? await readClaudeProjectEntries(projectsDir);
+  return (
+    await mapWithConcurrency(entries, discoveryConcurrency, async (projectEntry): Promise<DiscoveredClaudeSession[]> => {
+      if (!projectEntry.isDirectory()) return [];
+      if (projectEntry.isSymbolicLink()) return [];
+
+      const projectId = typeof projectEntry.name === 'string' ? projectEntry.name : String(projectEntry.name);
+      const projectPath = join(projectsDir, projectId);
+
+      let sessionEntries: Awaited<ReturnType<typeof readClaudeProjectEntries>>;
+      try {
+        sessionEntries = await readdir(projectPath, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+
+      const sessions = await mapWithConcurrency(sessionEntries, discoveryConcurrency, async (entry): Promise<DiscoveredClaudeSession | null> => {
+        if (!entry.isFile()) return null;
+        if (entry.isSymbolicLink()) return null;
+        const name = typeof entry.name === 'string' ? entry.name : String(entry.name);
+        if (!name.endsWith('.jsonl')) return null;
+        const remoteSessionId = name.slice(0, -'.jsonl'.length);
+        if (!remoteSessionId) return null;
+        if (remoteSessionId.includes('/') || remoteSessionId.includes('\\')) return null;
+
+        const full = join(projectPath, name);
+        try {
+          const s = await stat(full);
+          return {
+            remoteSessionId,
+            projectId,
+            fullPath: full,
+            updatedAtMs: Math.trunc(s.mtimeMs),
+          } satisfies DiscoveredClaudeSession;
+        } catch {
+          return null;
+        }
+      });
+
+      return sessions.filter((session): session is DiscoveredClaudeSession => session !== null);
+    })
+  ).flat();
+
+}
+
+async function readClaudeProjectEntries(projectsDir: string) {
+  try {
+    return await readdir(projectsDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+async function scanClaudeSessionCandidates(params: ListClaudeSessionCandidatesParams): Promise<ClaudeSessionCandidatesListing> {
   const env = params.env ?? process.env;
   const startedAtMs = Date.now();
   const startMemory = process.memoryUsage();
@@ -113,12 +201,7 @@ export async function listClaudeSessionCandidates(params: Readonly<{
   const rawSearchTerm = typeof params.searchTerm === 'string' ? params.searchTerm.trim() : '';
   const searchTerm = rawSearchTerm.toLowerCase();
 
-  let projectEntries: any[];
-  try {
-    projectEntries = await readdir(projectsDir, { withFileTypes: true });
-  } catch {
-    projectEntries = [];
-  }
+  const projectEntries = await readClaudeProjectEntries(projectsDir).catch(() => []);
 
   const exactSessionMatches = searchTerm && canSearchClaudeFilename(rawSearchTerm)
     ? (await mapWithConcurrency(projectEntries, discoveryConcurrency, async (projectEntry): Promise<DiscoveredClaudeSession | null> => {
@@ -158,47 +241,7 @@ export async function listClaudeSessionCandidates(params: Readonly<{
     return { candidates, nextCursor };
   }
 
-  const discoveredSessions = (
-    await mapWithConcurrency(projectEntries, discoveryConcurrency, async (projectEntry): Promise<DiscoveredClaudeSession[]> => {
-      if (!projectEntry.isDirectory()) return [];
-      if (projectEntry.isSymbolicLink()) return [];
-
-      const projectId = typeof projectEntry.name === 'string' ? projectEntry.name : String(projectEntry.name);
-      const projectPath = join(projectsDir, projectId);
-
-      let sessionEntries: any[];
-      try {
-        sessionEntries = await readdir(projectPath, { withFileTypes: true });
-      } catch {
-        return [];
-      }
-
-      const sessions = await mapWithConcurrency(sessionEntries, discoveryConcurrency, async (entry): Promise<DiscoveredClaudeSession | null> => {
-        if (!entry.isFile()) return null;
-        if (entry.isSymbolicLink()) return null;
-        const name = typeof entry.name === 'string' ? entry.name : String(entry.name);
-        if (!name.endsWith('.jsonl')) return null;
-        const remoteSessionId = name.slice(0, -'.jsonl'.length);
-        if (!remoteSessionId) return null;
-        if (remoteSessionId.includes('/') || remoteSessionId.includes('\\')) return null;
-
-        const full = join(projectPath, name);
-        try {
-          const s = await stat(full);
-          return {
-            remoteSessionId,
-            projectId,
-            fullPath: full,
-            updatedAtMs: Math.trunc(s.mtimeMs),
-          } satisfies DiscoveredClaudeSession;
-        } catch {
-          return null;
-        }
-      });
-
-      return sessions.filter((session): session is DiscoveredClaudeSession => session !== null);
-    })
-  ).flat();
+  const discoveredSessions = await readClaudeSessionLogFacts(configDir, env, projectEntries);
 
   const sortedSessions = discoveredSessions
     .sort((a, b) => b.updatedAtMs - a.updatedAtMs || String(a.remoteSessionId).localeCompare(String(b.remoteSessionId)));

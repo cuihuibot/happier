@@ -8,10 +8,26 @@ import {
 } from '@/daemon/spawn/spawnExplicitEnvKeysMarker';
 import { isValidEnvVarKey } from '@/terminal/runtime/envVarSanitization';
 import { isAllowedExactEnvKey } from '@/utils/env/isAllowedExactEnvKey';
+import { DBUS_SESSION_BUS_ADDRESS_ENV_KEY } from '@/utils/env/linuxUserSessionEnv';
+import { PLAYWRIGHT_BROWSERS_PATH_ENV_KEY } from '@/utils/env/userCacheEnvironment';
+import { isWindowsSystemEnvKey } from '@/utils/env/windowsSystemEnv';
 
 import { resolveClaudeConfigDirEnvOverlay } from '../utils/resolveClaudeConfigDirEnvOverlay';
 import { isolateClaudeRuntimeAuthEnv } from './isolateClaudeRuntimeAuthEnv';
 import { resolveClaudeExternalSandboxEnv } from './resolveClaudeExternalSandboxEnv';
+import { stripNestedSessionDetectionEnv } from '@/utils/processEnv/stripNestedSessionDetectionEnv';
+
+export function prepareClaudeSubprocessEnv(params: Readonly<{
+  baseEnv: NodeJS.ProcessEnv;
+  envOverlay?: Readonly<NodeJS.ProcessEnv>;
+}>): NodeJS.ProcessEnv {
+  const env = stripNestedSessionDetectionEnv({ ...params.baseEnv, ...params.envOverlay });
+  if (typeof params.envOverlay?.CLAUDE_CODE_ENTRYPOINT === 'string') {
+    env.CLAUDE_CODE_ENTRYPOINT = params.envOverlay.CLAUDE_CODE_ENTRYPOINT;
+  }
+  delete env[HAPPIER_SPAWN_EXPLICIT_ENV_KEYS_JSON_ENV_VAR];
+  return isolateClaudeRuntimeAuthEnv(env);
+}
 
 export function buildClaudeSubprocessEnv(params?: Readonly<{
   baseEnv?: NodeJS.ProcessEnv;
@@ -33,6 +49,8 @@ export function buildClaudeSubprocessEnv(params?: Readonly<{
     'TEMP',
     'TMP',
     'SSH_AUTH_SOCK',
+    DBUS_SESSION_BUS_ADDRESS_ENV_KEY,
+    PLAYWRIGHT_BROWSERS_PATH_ENV_KEY,
     'HTTP_PROXY',
     'HTTPS_PROXY',
     'NO_PROXY',
@@ -47,12 +65,6 @@ export function buildClaudeSubprocessEnv(params?: Readonly<{
     HAPPIER_CONNECTED_SERVICE_MATERIALIZED_ENV_KEYS_ENV_KEY,
   ]);
 
-  if (process.platform === 'win32') {
-    for (const key of ['USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'ComSpec', 'PATHEXT', 'WINDIR']) {
-      allowExact.add(key);
-    }
-  }
-
   const allowPrefixes = [
     'XDG_',
     'CLAUDE_',
@@ -66,25 +78,25 @@ export function buildClaudeSubprocessEnv(params?: Readonly<{
   ];
 
   const out: Record<string, string> = Object.create(null);
-  const denyExact = new Set<string>([
-    'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
-    'CLAUDE_CODE_OAUTH_SCOPES',
-  ]);
-
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (!isValidEnvVarKey(key)) continue;
-    if (denyExact.has(key)) continue;
+    const windowsSystemKey = isWindowsSystemEnvKey(key);
+    // Windows defines system names such as ProgramFiles(x86), which are not
+    // valid POSIX shell assignment names. Do not widen explicit env validation.
+    if (!windowsSystemKey && !isValidEnvVarKey(key)) continue;
     if (typeof value !== 'string') continue;
-    if (explicitSpawnEnvKeys.has(key) || isAllowedExactEnvKey(key, allowExact) || allowPrefixes.some((prefix) => key.startsWith(prefix))) {
+    if (windowsSystemKey || isAllowedExactEnvKey(key, explicitSpawnEnvKeys) || isAllowedExactEnvKey(key, allowExact) || allowPrefixes.some((prefix) => key.startsWith(prefix))) {
       out[key] = value;
     }
   }
 
   delete out[HAPPIER_SPAWN_EXPLICIT_ENV_KEYS_JSON_ENV_VAR];
-  return isolateClaudeRuntimeAuthEnv({
-    ...out,
-    ...resolveClaudeExternalSandboxEnv(baseEnv),
-    ...resolveClaudeConfigDirEnvOverlay(baseEnv),
-    ...(params?.envOverlay ?? {}),
+  const env = prepareClaudeSubprocessEnv({
+    baseEnv: out,
+    envOverlay: {
+      ...resolveClaudeExternalSandboxEnv(baseEnv),
+      ...resolveClaudeConfigDirEnvOverlay(baseEnv),
+      ...(params?.envOverlay ?? {}),
+    },
   });
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
 }

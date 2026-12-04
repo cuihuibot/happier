@@ -1,6 +1,6 @@
+import { useThemeProfilesMutable } from '@/sync/domains/state/storage';
 import React from 'react';
-import { Appearance, Platform, View } from 'react-native';
-import { setStatusBarStyle } from 'expo-status-bar';
+import { Platform, View } from 'react-native';
 import { Item } from '@/components/ui/lists/Item';
 import { ItemGroup } from '@/components/ui/lists/ItemGroup';
 import { ItemList } from '@/components/ui/lists/ItemList';
@@ -13,6 +13,7 @@ import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/forms/dropd
 import { ThemeSelectionDropdown, type ThemeSelectionOption } from '@/components/settings/appearance/themeProfiles/ThemeSelectionDropdown';
 import { t, getLanguageNativeName, SUPPORTED_LANGUAGES } from '@/text';
 import { useDeviceType } from '@/utils/platform/responsive';
+import { useWindowFoldMetrics } from '@/utils/platform/useWindowFoldMetrics';
 import {
     AVATAR_STYLE_OPTIONS,
     isAvatarStyleId,
@@ -20,18 +21,32 @@ import {
 } from '@/components/ui/avatar/avatarStyleOptions';
 import { getGeneratedAvatarComponentForStyle } from '@/components/ui/avatar/avatarComponentRegistry';
 import type { AvatarStyleId } from '@/sync/domains/settings/registry/account/avatarStyleSetting';
-import { resolveStatusBarStyleForThemePreference } from '@/components/ui/layout/statusBarStyle';
 import { useReducedMotionPreference } from '@/hooks/ui/useReducedMotionPreference';
-import { runThemePreferenceChange } from '@/components/settings/appearance/themePreferenceTransition';
-import { applyThemeRuntimeSelection } from '@/theme/profiles/themeProfileRuntime';
+import { useApplyThemeSelection } from '@/components/settings/appearance/useApplyThemeSelection';
 import {
     DEFAULT_THEME_PROFILES_LOCAL_STATE,
     findActiveThemeProfileForMode,
     setActiveThemeProfileForMode,
 } from '@/theme/profiles/themeProfilePersistence';
-import type { ThemeProfileMode, ThemeProfilesLocalStateV1 } from '@/theme/profiles/themeProfileTypes';
+import type { ThemeProfileMode } from '@/theme/profiles/themeProfileTypes';
 import type { LocalSettings } from '@/sync/domains/settings/localSettings';
 import { Icon } from '@/components/ui/icons/Icon';
+import { resolveAppIconHost } from '@/components/settings/appearance/appIcon/appIconHost';
+import { isNativeBlurAvailable } from '@/components/ui/glass/blurMaterial';
+import {
+    LOADING_INDICATOR_STYLE_LABEL_KEYS,
+    LoadingIndicatorStylePreview,
+} from '@/components/settings/appearance/LoadingIndicatorStylePreview';
+import { loadingIndicatorTimingControls } from '@/components/ui/feedback/activitySpinner/dotSpinnerStyles';
+import {
+    isLoadingIndicatorStyleId,
+    LOADING_INDICATOR_PAUSE_IDS,
+    LOADING_INDICATOR_SPEED_IDS,
+    LOADING_INDICATOR_STYLE_IDS,
+    LoadingIndicatorPauseIdSchema,
+    LoadingIndicatorSpeedIdSchema,
+    normalizeLoadingIndicatorStyleId,
+} from '@/sync/domains/settings/registry/local/loadingIndicatorStyleSetting';
 
 const UI_FONT_SCALE_PRESETS = {
     xxsmall: 0.8,
@@ -76,18 +91,29 @@ function AvatarStylePreviewIcon(props: Readonly<{ styleId: AvatarStyleId }>) {
 export default React.memo(function AppearanceSettingsScreen() {
     const { theme } = useUnistyles();
     const router = useRouter();
+    // Shown only where this device can change its icon: iOS and Android binaries with the native
+    // module (an older binary on a JS update has none), and the desktop app. Not on the web.
+    const appIconAvailable = React.useMemo(() => resolveAppIconHost() !== null, []);
     const deviceType = useDeviceType();
+    const foldMetrics = useWindowFoldMetrics();
+    const [systemTabBarEnabled, setSystemTabBarEnabled] = useLocalSettingMutable('systemTabBarEnabled');
     const reduceMotion = useReducedMotionPreference();
     const panelsSupported = Platform.OS === 'web' || deviceType === 'tablet';
     const [avatarStyle, setAvatarStyle] = useSettingMutable('avatarStyle');
     const [showFlavorIcons, setShowFlavorIcons] = useSettingMutable('showFlavorIcons');
+    const [showChatCodeBlockWrapControls, setShowChatCodeBlockWrapControls] = useSettingMutable('showChatCodeBlockWrapControls');
+    const [wrapChatCodeBlocks, setWrapChatCodeBlocks] = useSettingMutable('wrapChatCodeBlocks');
     const [themePreference, setThemePreference] = useLocalSettingMutable('themePreference');
-    const [themeProfiles, setThemeProfiles] = useLocalSettingMutable('themeProfiles');
+    const [themeProfiles, setThemeProfiles] = useThemeProfilesMutable();
     const [uiFontScale, setUiFontScale] = useLocalSettingMutable('uiFontScale');
     const [uiItemDensity, setUiItemDensity] = useLocalSettingMutable('uiItemDensity');
+    const [loadingIndicatorStyle, setLoadingIndicatorStyle] = useLocalSettingMutable('loadingIndicatorStyle');
+    const [loadingIndicatorSpeed, setLoadingIndicatorSpeed] = useLocalSettingMutable('loadingIndicatorSpeed');
+    const [loadingIndicatorPause, setLoadingIndicatorPause] = useLocalSettingMutable('loadingIndicatorPause');
     const [uiContentWidthMode, setUiContentWidthMode] = useLocalSettingMutable('uiContentWidthMode');
     const [uiMultiPanePanelsEnabled, setUiMultiPanePanelsEnabled] = useLocalSettingMutable('uiMultiPanePanelsEnabled');
     const [uiBackdropBlurEnabled, setUiBackdropBlurEnabled] = useLocalSettingMutable('uiBackdropBlurEnabled');
+    const [hapticsEnabled, setHapticsEnabled] = useLocalSettingMutable('hapticsEnabled');
     const [detailsPaneTabsBehavior, setDetailsPaneTabsBehavior] = useLocalSettingMutable('detailsPaneTabsBehavior');
     const [tabBarGitBadgeMode, setTabBarGitBadgeMode] = useSettingMutable('tabBarGitBadgeMode');
     const [tabBarFriendsBadgeEnabled, setTabBarFriendsBadgeEnabled] = useSettingMutable('tabBarFriendsBadgeEnabled');
@@ -106,6 +132,9 @@ export default React.memo(function AppearanceSettingsScreen() {
     const [openContentWidthMenu, setOpenContentWidthMenu] = React.useState(false);
     const [openDetailsTabsMenu, setOpenDetailsTabsMenu] = React.useState(false);
     const [openAvatarStyleMenu, setOpenAvatarStyleMenu] = React.useState(false);
+    const [openLoadingIndicatorMenu, setOpenLoadingIndicatorMenu] = React.useState(false);
+    const [openLoadingIndicatorSpeedMenu, setOpenLoadingIndicatorSpeedMenu] = React.useState(false);
+    const [openLoadingIndicatorPauseMenu, setOpenLoadingIndicatorPauseMenu] = React.useState(false);
     const [openGitBadgeMenu, setOpenGitBadgeMenu] = React.useState(false);
     const [openTabBarSizeMenu, setOpenTabBarSizeMenu] = React.useState(false);
     const [openGlassBlurMenu, setOpenGlassBlurMenu] = React.useState(false);
@@ -148,6 +177,24 @@ export default React.memo(function AppearanceSettingsScreen() {
             icon: <AvatarStylePreviewIcon styleId={option.id} />,
         }));
     }, []);
+
+    const loadingIndicatorMenuItems = React.useMemo(() => {
+        return LOADING_INDICATOR_STYLE_IDS.map((styleId) => ({
+            id: styleId,
+            title: t(LOADING_INDICATOR_STYLE_LABEL_KEYS[styleId]),
+            icon: <LoadingIndicatorStylePreview styleId={styleId} />,
+        }));
+    }, []);
+
+    const loadingIndicatorSpeedMenuItems = React.useMemo(() => LOADING_INDICATOR_SPEED_IDS.map((id) => ({
+        id,
+        title: t(`settingsAppearance.loadingIndicatorSpeedOptions.${id}`),
+    })), []);
+
+    const loadingIndicatorPauseMenuItems = React.useMemo(() => LOADING_INDICATOR_PAUSE_IDS.map((id) => ({
+        id,
+        title: t(`settingsAppearance.loadingIndicatorPauseOptions.${id}`),
+    })), []);
 
     const gitBadgeMenuItems = React.useMemo((): readonly DropdownMenuItem[] => {
         return [
@@ -232,27 +279,7 @@ export default React.memo(function AppearanceSettingsScreen() {
         setUiFontScale(UI_FONT_SCALE_PRESETS[itemId]);
     }, [setUiFontScale]);
 
-    const applyThemeSelection = React.useCallback((nextThemePreference: 'adaptive' | 'light' | 'dark', nextThemeProfiles: ThemeProfilesLocalStateV1) => {
-        const systemTheme = Appearance.getColorScheme() === 'dark' ? 'dark' : 'light';
-        void runThemePreferenceChange({
-            currentPreference: themePreference,
-            nextPreference: nextThemePreference,
-            platform: Platform.OS,
-            reduceMotion,
-            forceAnimate: true,
-            systemTheme,
-            mutation: () => {
-                setThemePreference(nextThemePreference);
-                setThemeProfiles(nextThemeProfiles);
-                applyThemeRuntimeSelection({
-                    themePreference: nextThemePreference,
-                    themeProfiles: nextThemeProfiles,
-                    systemTheme,
-                });
-                setStatusBarStyle(resolveStatusBarStyleForThemePreference(nextThemePreference, systemTheme), true);
-            },
-        });
-    }, [reduceMotion, setThemePreference, setThemeProfiles, themePreference]);
+    const applyThemeSelection = useApplyThemeSelection({ themePreference, setThemePreference, setThemeProfiles, reduceMotion });
 
     const selectCurrentTheme = React.useCallback((option: ThemeSelectionOption) => {
         if (option.kind === 'adaptive') {
@@ -276,6 +303,10 @@ export default React.memo(function AppearanceSettingsScreen() {
 
     // Ensure we have a valid style for display, defaulting to gradient for unknown values
     const displayStyle = normalizeAvatarStyleId(avatarStyle);
+    const displayLoadingIndicatorStyle = normalizeLoadingIndicatorStyleId(loadingIndicatorStyle);
+    // A timing choice the chosen style ignores stays visible but disabled, and says why once: the
+    // Classic Ring's note on Speed also covers the Pause row beneath it.
+    const loadingIndicatorTiming = loadingIndicatorTimingControls(displayLoadingIndicatorStyle);
     
     // Language display
     const getLanguageDisplayText = () => {
@@ -336,6 +367,18 @@ export default React.memo(function AppearanceSettingsScreen() {
                 />
             </ItemGroup>
 
+            {appIconAvailable ? (
+                <ItemGroup>
+                    <Item
+                        testID="settings-appearance-appIcon"
+                        title={t('settingsAppearance.appIcon.title')}
+                        subtitle={t('settingsAppearance.appIcon.rowSubtitle')}
+                        icon={<Icon name="smiley" size={29} color={theme.colors.accent.indigo} />}
+                        onPress={() => router.push('/settings/appearance/app-icon')}
+                    />
+                </ItemGroup>
+            ) : null}
+
             {/* Language Settings */}
             <ItemGroup title={t('settingsLanguage.title')} footer={t('settingsLanguage.description')}>
                 <Item
@@ -388,6 +431,35 @@ export default React.memo(function AppearanceSettingsScreen() {
                         if (!isUiItemDensity(itemId)) return;
                         setUiItemDensity(itemId);
                     }}
+                />
+            </ItemGroup>
+
+            <ItemGroup title={t('settingsAppearance.chatCodeBlocks.title')}>
+                <Item
+                    title={t('settingsAppearance.chatCodeBlocks.showWrapControls')}
+                    subtitle={t('settingsAppearance.chatCodeBlocks.showWrapControlsDescription')}
+                    rightElement={
+                        <Switch
+                            testID="settings-appearance-showChatCodeBlockWrapControls-switch"
+                            accessibilityLabel={t('settingsAppearance.chatCodeBlocks.showWrapControls')}
+                            value={showChatCodeBlockWrapControls}
+                            onValueChange={setShowChatCodeBlockWrapControls}
+                        />
+                    }
+                    showChevron={false}
+                />
+                <Item
+                    title={t('settingsAppearance.chatCodeBlocks.wrapByDefault')}
+                    subtitle={t('settingsAppearance.chatCodeBlocks.wrapByDefaultDescription')}
+                    rightElement={
+                        <Switch
+                            testID="settings-appearance-wrapChatCodeBlocks-switch"
+                            accessibilityLabel={t('settingsAppearance.chatCodeBlocks.wrapByDefault')}
+                            value={wrapChatCodeBlocks}
+                            onValueChange={setWrapChatCodeBlocks}
+                        />
+                    }
+                    showChevron={false}
                 />
             </ItemGroup>
 
@@ -466,6 +538,25 @@ export default React.memo(function AppearanceSettingsScreen() {
                 />
             </ItemGroup>
 
+            {(Platform.OS === 'ios' || Platform.OS === 'android') && (
+                <ItemGroup title={t('settingsAppearance.feedback')}>
+                    <Item
+                        testID="settings-appearance-haptics"
+                        title={t('settingsAppearance.haptics')}
+                        subtitle={t('settingsAppearance.hapticsDescription')}
+                        icon={<Icon name="device-mobile" size={29} color={theme.colors.accent.blue} />}
+                        rightElement={
+                            <Switch
+                                testID="settings-appearance-haptics-switch"
+                                value={hapticsEnabled !== false}
+                                onValueChange={setHapticsEnabled}
+                            />
+                        }
+                        showChevron={false}
+                    />
+                </ItemGroup>
+            )}
+
             {/* Style */}
             <ItemGroup title={t('settingsAppearance.avatarStyle')}>
                 <DropdownMenu
@@ -504,8 +595,95 @@ export default React.memo(function AppearanceSettingsScreen() {
                 />
             </ItemGroup>
 
+            {/* Loading indicator */}
+            <ItemGroup title={t('settingsAppearance.loadingIndicator')} footer={t('settingsAppearance.loadingIndicatorFooter')}>
+                <DropdownMenu
+                    open={openLoadingIndicatorMenu}
+                    onOpenChange={setOpenLoadingIndicatorMenu}
+                    variant="selectable"
+                    search={false}
+                    selectedId={displayLoadingIndicatorStyle}
+                    showCategoryTitles={false}
+                    matchTriggerWidth={true}
+                    connectToTrigger={true}
+                    rowKind="item"
+                    itemTrigger={{
+                        title: t('settingsAppearance.loadingIndicatorStyle'),
+                        subtitle: t('settingsAppearance.loadingIndicatorDescription'),
+                        icon: <LoadingIndicatorStylePreview styleId={displayLoadingIndicatorStyle} />,
+                        showSelectedSubtitle: false,
+                        itemProps: { testID: 'settings-appearance-loadingIndicator-select' },
+                    }}
+                    items={loadingIndicatorMenuItems}
+                    onSelect={(itemId) => {
+                        if (!isLoadingIndicatorStyleId(itemId)) return;
+                        setLoadingIndicatorStyle(itemId);
+                    }}
+                />
+                <DropdownMenu
+                    open={openLoadingIndicatorSpeedMenu && loadingIndicatorTiming.speed}
+                    onOpenChange={setOpenLoadingIndicatorSpeedMenu}
+                    variant="selectable"
+                    search={false}
+                    selectedId={loadingIndicatorSpeed}
+                    showCategoryTitles={false}
+                    matchTriggerWidth={true}
+                    connectToTrigger={true}
+                    rowKind="item"
+                    itemTrigger={{
+                        title: t('settingsAppearance.loadingIndicatorSpeed'),
+                        subtitle: loadingIndicatorTiming.speed
+                            ? t('settingsAppearance.loadingIndicatorSpeedDescription')
+                            : t('settingsAppearance.loadingIndicatorSpeedUnavailable'),
+                        icon: <Icon name="speedometer" size={29} color={theme.colors.accent.indigo} />,
+                        showSelectedSubtitle: false,
+                        itemProps: { testID: 'settings-appearance-loadingIndicatorSpeed-select', disabled: !loadingIndicatorTiming.speed },
+                    }}
+                    items={loadingIndicatorSpeedMenuItems}
+                    onSelect={(itemId) => setLoadingIndicatorSpeed(LoadingIndicatorSpeedIdSchema.parse(itemId))}
+                />
+                <DropdownMenu
+                    open={openLoadingIndicatorPauseMenu && loadingIndicatorTiming.pause}
+                    onOpenChange={setOpenLoadingIndicatorPauseMenu}
+                    variant="selectable"
+                    search={false}
+                    selectedId={loadingIndicatorPause}
+                    showCategoryTitles={false}
+                    matchTriggerWidth={true}
+                    connectToTrigger={true}
+                    rowKind="item"
+                    itemTrigger={{
+                        title: t('settingsAppearance.loadingIndicatorPause'),
+                        subtitle: loadingIndicatorTiming.pause || !loadingIndicatorTiming.speed
+                            ? t('settingsAppearance.loadingIndicatorPauseDescription')
+                            : t('settingsAppearance.loadingIndicatorPauseUnavailable'),
+                        icon: <Icon name="hourglass" size={29} color={theme.colors.accent.purple} />,
+                        showSelectedSubtitle: false,
+                        itemProps: { testID: 'settings-appearance-loadingIndicatorPause-select', disabled: !loadingIndicatorTiming.pause },
+                    }}
+                    items={loadingIndicatorPauseMenuItems}
+                    onSelect={(itemId) => setLoadingIndicatorPause(LoadingIndicatorPauseIdSchema.parse(itemId))}
+                />
+            </ItemGroup>
+
             {/* Tab bar appearance */}
             <ItemGroup title={t('settingsAppearance.tabBarAppearance.title')} footer={t('settingsAppearance.tabBarAppearance.footer')}>
+                {Platform.OS === 'ios' && foldMetrics?.verticalBarEdge != null ? (
+                    <Item
+                        title={t('settingsAppearance.tabBarAppearance.sideRailTitle')}
+                        subtitle={t('settingsAppearance.tabBarAppearance.sideRailSubtitle')}
+                        icon={<Icon name="stack" size={29} color={theme.colors.accent.blue} />}
+                        rightElement={
+                            <Switch
+                                testID="settings-appearance-systemTabBar-switch"
+                                accessibilityLabel={t('settingsAppearance.tabBarAppearance.sideRailTitle')}
+                                value={systemTabBarEnabled}
+                                onValueChange={setSystemTabBarEnabled}
+                            />
+                        }
+                        showChevron={false}
+                    />
+                ) : null}
                 <DropdownMenu
                     open={openTabBarSizeMenu}
                     onOpenChange={setOpenTabBarSizeMenu}
@@ -556,7 +734,8 @@ export default React.memo(function AppearanceSettingsScreen() {
                     }
                     showChevron={false}
                 />
-                {glassBlurEnabled ? (
+                {/* Intensity only tunes a real blur; Android glass is an unblurred tint. */}
+                {glassBlurEnabled && (Platform.OS === 'web' || isNativeBlurAvailable()) ? (
                     <DropdownMenu
                         open={openGlassBlurMenu}
                         onOpenChange={setOpenGlassBlurMenu}

@@ -1,9 +1,10 @@
 import type { DirectTranscriptRawMessageV1 } from '@happier-dev/protocol';
 
 import { resolveClaudeSessionMessageRole } from '@/api/session/messageRole';
-import { isClaudeInternalTranscriptMessage } from '@/backends/claude/utils/isClaudeInternalTranscriptMessage';
+import { isClaudeHiddenTranscriptMessage } from '@/backends/claude/utils/isClaudeInternalTranscriptMessage';
 import { normalizeClaudeToolUseNamesInRawJsonLines } from '@/backends/claude/utils/normalizeClaudeToolUseNames';
 import { parseRawJsonLinesObject } from '@/backends/claude/utils/parseRawJsonLines';
+import { readClaudeUserMessageText } from '@/backends/claude/utils/readClaudeUserMessageText';
 
 function extractEnvelopeTimestampMs(value: unknown): number {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 0;
@@ -84,12 +85,14 @@ export function mapClaudeJsonlLineToDirectMessages(params: Readonly<{
     return typeof tag === 'string' ? tag : null;
   })();
 
-  // Drop noisy internal/non-transcript events before schema validation so we don't surface them as opaque schema mismatches.
-  if (rawType && rawType !== 'user' && rawType !== 'assistant') {
+  const parsed = parseRawJsonLinesObject(rawObject);
+  // Native peer attachments become conversation rows at the shared parser owner. Other
+  // internal events still never surface as opaque schema mismatches.
+  const conversationType = parsed?.type ?? rawType;
+  if (conversationType && conversationType !== 'user' && conversationType !== 'assistant') {
     return [];
   }
 
-  const parsed = parseRawJsonLinesObject(rawObject);
   if (!parsed) {
     return [
       {
@@ -119,18 +122,14 @@ export function mapClaudeJsonlLineToDirectMessages(params: Readonly<{
   }
 
   const normalized = normalizeClaudeToolUseNamesInRawJsonLines(parsed);
-  if (isClaudeInternalTranscriptMessage(normalized)) {
+  if (isClaudeHiddenTranscriptMessage(normalized)) {
     return [];
   }
   const normalizedForOutput = ensureClaudeOutputMessageRole(normalized);
   const messageRole = resolveClaudeSessionMessageRole(normalized);
 
-  if (
-    normalized.type === 'user' &&
-    typeof (normalized as any).message?.content === 'string' &&
-    (normalized as any).isSidechain !== true &&
-    (normalized as any).isMeta !== true
-  ) {
+  const userText = readClaudeUserMessageText(normalized);
+  if (userText !== null) {
     return [
       {
         id: stableId,
@@ -139,7 +138,7 @@ export function mapClaudeJsonlLineToDirectMessages(params: Readonly<{
         messageRole,
         raw: {
           role: 'user',
-          content: { type: 'text', text: String((normalized as any).message.content) },
+          content: { type: 'text', text: userText },
         },
       },
     ];

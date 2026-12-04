@@ -4,8 +4,10 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 
 import { shadowLevelStyle } from '@/shadowElevation';
 import { resolveThemeSurfaceBorderStyle } from '@/components/ui/surfaces/resolveThemeHairlineBorderStyle';
+import { RoundButtonSizeScope } from '@/components/ui/buttons/RoundButton';
 import { ModalCardBody } from './ModalCardBody';
 import { ModalCardHeader } from './ModalCardHeader';
+import { ModalCloseButton } from './ModalCloseButton';
 import { useModalCardDimensions, type ModalCardDimensionOptions, type ModalCardSizePreset } from './useModalCardDimensions';
 
 type ModalCardFrameProps = Readonly<{
@@ -22,6 +24,8 @@ type ModalCardFrameProps = Readonly<{
     titleTestID?: string;
     subtitleTestID?: string;
     closeButtonTestID?: string;
+    /** `floatingClose`: no header bar, only the close button over the body's top-right corner. */
+    header?: 'bar' | 'floatingClose';
     style?: StyleProp<ViewStyle>;
     headerStyle?: StyleProp<ViewStyle>;
     bodyStyle?: StyleProp<ViewStyle>;
@@ -51,9 +55,13 @@ const stylesheet = StyleSheet.create((theme) => ({
         flexDirection: 'column',
         minHeight: 0,
     },
-    footer: {
-        borderTopWidth: 1,
-        borderTopColor: theme.colors.border.default,
+    footer: {},
+    // Above the scrolling body, in the corner the header's close button would sit in.
+    floatingClose: {
+        position: 'absolute',
+        top: 14,
+        right: 14,
+        zIndex: 2,
     },
     bodyFillLayout: {
         flexBasis: 0,
@@ -79,11 +87,12 @@ export function ModalCardFrame(props: ModalCardFrameProps) {
         size: props.size ?? props.dimensions?.size,
     });
 
-    const hasHeader = props.leading != null
+    const floatingClose = props.header === 'floatingClose';
+    const hasHeader = !floatingClose && (props.leading != null
         || props.title != null
         || props.subtitle != null
         || props.actions != null
-        || typeof props.onClose === 'function';
+        || typeof props.onClose === 'function');
 
     const frameSizingStyle: ViewStyle = {
         width: dimensions.width,
@@ -145,8 +154,15 @@ export function ModalCardFrame(props: ModalCardFrameProps) {
                 )}
 
                 {props.footer != null ? (
-                    <View style={[styles.footer, props.footerStyle]}>
-                        {props.footer}
+                    <View testID="modal-card-footer" style={[styles.footer, props.footerStyle]}>
+                        <RoundButtonSizeScope size="small">{props.footer}</RoundButtonSizeScope>
+                    </View>
+                ) : null}
+
+                {/* Last, so it paints over the body on every platform. */}
+                {floatingClose && typeof props.onClose === 'function' ? (
+                    <View style={styles.floatingClose}>
+                        <ModalCloseButton testID={props.closeButtonTestID} onPress={props.onClose} />
                     </View>
                 ) : null}
             </View>

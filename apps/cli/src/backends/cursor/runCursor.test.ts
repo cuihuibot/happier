@@ -76,6 +76,7 @@ describe('runCursor', () => {
       toolDelivery: 'unsupported',
       turnAssistantPreviewTracker: {} as never,
       providerInputConsumer: {} as never,
+      requestRunnerTermination: vi.fn(),
     });
 
     expect(createCursorAcpRuntimeMock).toHaveBeenCalledWith(expect.objectContaining({
@@ -91,6 +92,6 @@ describe('runCursor', () => {
     await runCursor({ credentials });
 
     const config = runStandardAcpProviderMock.mock.calls[0]?.[1] as StandardAcpProviderConfig | undefined;
-    expect(config?.failClosedOnResumeFailure).toBe(true);
+    expect(config?.declaredSessionLoadSupport).toBe(true);
   });
 });

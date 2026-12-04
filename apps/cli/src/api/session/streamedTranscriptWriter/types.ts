@@ -16,6 +16,7 @@ export type StreamedTranscriptEnqueueOptions = StreamedTranscriptCommitOptions &
 }>;
 
 export type StreamedTranscriptWriterSession = Readonly<{
+  subscribeToTranscriptReplayReady?: (listener: (signal: AbortSignal) => Promise<void>) => () => void;
   sendAgentMessage?: (
     provider: ACPProvider,
     body: ACPMessageData,
@@ -82,10 +83,15 @@ export type StreamedTranscriptWriter = Readonly<{
   setCommitProvenance: (provenance: SessionTranscriptObservationProvenanceV1 | null) => void;
   enableDurableCommits: () => void;
   discard: () => void;
+  hasPendingSegments: () => boolean;
   flushAll: (opts: {
     reason: 'tool-call-boundary' | 'turn-end' | 'abort';
     interruptedReason?: string;
   }) => Promise<StreamedTranscriptFlushSummary>;
+  flushAllThroughDurableAdmission: (opts: {
+    reason: 'tool-call-boundary' | 'turn-end' | 'abort';
+    interruptedReason?: string;
+  }) => Promise<void>;
 }>;
 
 export type StreamedTranscriptSegmentFlushSummary = Readonly<{

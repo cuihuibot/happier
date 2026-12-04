@@ -42,15 +42,23 @@ export interface TrackedSession {
    */
   sessionRunnerPid?: number;
   /**
-   * Hash of the observed process command line for PID reuse safety.
+   * Hash of the observed runner command line, for sessionRunnerPid ?? pid.
    * If present, we require this to match before sending SIGTERM by PID.
    */
   processCommandHash?: string;
-  /** Exact OS process-instance fingerprint used to distinguish PID generations. */
+  /** Exact OS process-instance fingerprint for sessionRunnerPid ?? pid. */
   processInstanceFingerprint?: string;
   /** Best-effort observed process command line used for startup runtime refresh checks. */
   processCommand?: string;
   childProcess?: ChildProcess;
+  /** Transient correlated report writes; shared across wrapper promotion, never persisted. */
+  reportMarkerCustody?: { pending: Promise<void>; retiring: boolean };
+  /** Transient startup custody only; never persisted or projected to public metadata. */
+  startupCustody?: Readonly<{
+    finalization: Promise<void>;
+    promotePid?: (pid: number) => void;
+    observeExit: (exit: Readonly<{ reason: string; code: number | null; signal: string | null }>) => void;
+  }>;
   error?: string;
   directoryCreated?: boolean;
   message?: string;
@@ -74,5 +82,7 @@ export interface TrackedSession {
    * Prevents repeated capability probes when the runner reports unrelated metadata later.
    */
   publishedTerminalControlServiceabilityAttachmentId?: string;
+  /** Lifecycle of the exact attachment whose serviceability was published. */
+  publishedTerminalControlServiceabilityAttachmentLifecycle?: 'owned' | 'borrowed';
   terminalHostHealth?: TerminalHostHealthState;
 }

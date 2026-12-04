@@ -3,9 +3,18 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ConnectedServiceCredentialRecordV1, ConnectedServiceQuotaSnapshotV1 } from '@happier-dev/protocol';
 import { buildConnectedServiceCredentialRecord } from '@happier-dev/protocol';
 
-import { createConnectedServiceQuotaFetchers } from './createConnectedServiceQuotaFetchers';
+import { resolveConnectedServiceAccountUsageReads } from '@happier-dev/agents';
+
+import { createConnectedServiceAccountFetchers, createConnectedServiceQuotaFetchers } from './createConnectedServiceQuotaFetchers';
 
 describe('createConnectedServiceQuotaFetchers', () => {
+  it('gives every catalog quota or usage reader a declared "Read account usage" switch', () => {
+    const { quotaFetchers, subscriptionFetchers } = createConnectedServiceAccountFetchers({});
+    const serviceIds = [...new Set([...quotaFetchers, ...subscriptionFetchers].map((fetcher) => fetcher.serviceId))];
+    expect(serviceIds.length).toBeGreaterThan(0);
+    expect(serviceIds.filter((serviceId) => resolveConnectedServiceAccountUsageReads(serviceId) === null)).toEqual([]);
+  });
+
   it('builds fetchers from provider descriptors and forwards generic host params unchanged', () => {
     const env = {
       HAPPIER_CONNECTED_SERVICES_QUOTAS_STALE_AFTER_MS: '45000',
@@ -210,6 +219,6 @@ describe('createConnectedServiceQuotaFetchers', () => {
     const claudeHeaders = fetchMock.mock.calls.find((call) => String(call[0]).includes('/api/oauth/usage'))
       ?.[1] as { headers?: Record<string, string> } | undefined;
     expect(codexHeaders?.headers?.['User-Agent']).toBe('codex-specific-agent/1.0');
-    expect(claudeHeaders?.headers?.['User-Agent']).toMatch(/^claude-code\//u);
+    expect(claudeHeaders?.headers?.['User-Agent']).toMatch(/^claude-cli\/[0-9][a-zA-Z0-9._+-]* \(external, cli\)$/u);
   });
 });

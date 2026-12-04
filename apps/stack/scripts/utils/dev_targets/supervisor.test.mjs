@@ -1,15 +1,98 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
   resolveDefaultRemoteServerPort,
+  resolveRemoteServerReadyTimeoutMs,
   startStackDevTargets,
   startStackDevTargetsInBackground,
 } from './supervisor.mjs';
-import { renderMutagenProject } from './mutagen_project.mjs';
+import { loadSiblingMutagenOwner, renderMutagenProject } from './mutagen_project.mjs';
+
+test('predecessor Stack borrows the sibling sync owner without creating or releasing a private project', async (t) => {
+  const sourceDir = fileURLToPath(new URL('../../../../../', import.meta.url));
+  if (!await loadSiblingMutagenOwner(sourceDir)) {
+    t.skip('requires the optional executable sibling 0.3 checkout');
+    return;
+  }
+  const sibling = new URL('../../../../../../0.3/apps/stack/scripts/utils/dev_targets/', import.meta.url);
+  const { resolveDevTargetMutagenRuntime } = await import(new URL('mutagen_runtime.mjs', sibling));
+  const { renderMutagenProject: renderSharedProject, resolveMutagenSessionName } = await import(new URL('mutagen_project.mjs', sibling));
+  const root = await mkdtemp(join(tmpdir(), 'hstack-predecessor-sync-'));
+  const env = { HAPPIER_STACK_STORAGE_DIR: root, PATH: root + ':' + process.env.PATH };
+  const stackBaseDir = join(root, 'predecessor-stack');
+  const target = { name: 'mac-host', platform: 'posix', ssh: 'mac-ssh', repoDir: '/mirror/0.2', cliHomeDir: '/remote/home' };
+  const runtime = resolveDevTargetMutagenRuntime({ stackBaseDir, sourceDir, env });
+  const sessionName = resolveMutagenSessionName(target.name, sourceDir);
+  const project = renderSharedProject({ sourceDir, targets: [target], ownerId: 'dev-target-sync-service' });
+  const calls = [];
+  const options = {
+    stackName: 'predecessor-test', stackBaseDir, sourceDir, targets: [target],
+    targetPlans: [{ target, services: { server: false, expo: true, daemon: false } }],
+    localServerPort: 3000, localExpoPort: 8081, env,
+  };
+  try {
+    await mkdir(join(runtime.projectFile, '..'), { recursive: true });
+    await writeFile(runtime.projectFile, project);
+    // Real process capture must supply the canonical owner's JSON output.
+    for (const executable of ['mutagen', 'ssh']) {
+      const path = join(root, executable);
+      await writeFile(path, '#!' + process.execPath + '\nif(process.argv.some(arg => arg.includes(".Name}}|"))) console.log(' + JSON.stringify(sessionName + '|Watching|false|true|1|0/0|0/0|true|1|0/0|0/0|active|1|ok|0|0|no-watch|no-watch') + '); else console.log(' + JSON.stringify(JSON.stringify([{
+        name: sessionName, paused: false, status: 'watching', successfulCycles: 1,
+        alpha: { connected: true, scanned: true }, beta: { connected: true, scanned: true },
+      }])) + ');\n');
+      await chmod(path, 0o700);
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let reportedUnavailable = false;
+      const controller = await startStackDevTargets(options, {
+        // Mutagen and SSH are process boundaries; all owner/lifecycle logic is real.
+        runProcess: attempt === 2 ? undefined : async (input) => {
+          calls.push(input);
+          const unavailable = attempt === 0 && !reportedUnavailable
+            && input.command === 'mutagen' && input.args[0] === 'sync' && input.args[1] === 'list';
+          if (unavailable) reportedUnavailable = true;
+          return { code: 0, out: JSON.stringify([{
+            name: sessionName, paused: false, status: unavailable ? 'disconnected' : 'watching', successfulCycles: 1,
+            alpha: { connected: true, scanned: true }, beta: { connected: !unavailable, scanned: true },
+          }]) };
+        },
+        spawnProcess: (input) => { calls.push(input); return { ...input, exitCode: null }; },
+        stopProcess: async (child) => { if (child) child.exitCode = 0; },
+      });
+      await controller.close();
+    }
+    assert.equal(await readFile(runtime.projectFile, 'utf8'), project);
+    await assert.rejects(readFile(join(stackBaseDir, 'mutagen', 'mutagen.yml')), { code: 'ENOENT' });
+    const syncCalls = calls.filter(call => call.command === 'mutagen');
+    assert.ok(syncCalls.some(call => call.args[1] === 'flush' && call.args[2] === sessionName));
+    assert.ok(syncCalls.every(call => call.env.MUTAGEN_DATA_DIRECTORY === runtime.dataDir));
+    assert.equal(syncCalls.some(call => ['start', 'terminate', 'pause', 'reset'].includes(call.args[1])), false);
+    assert.ok(syncCalls.filter(call => call.args[1] === 'monitor').every(call => call.args.includes(sessionName)));
+    const noProcesses = {
+      runProcess: async () => { assert.fail('invalid shared endpoints must fail before process dispatch'); },
+      spawnProcess: () => { assert.fail('invalid shared endpoints must fail before service startup'); },
+    };
+    for (const wrongProject of [
+      renderSharedProject({ sourceDir: '/other/0.2', targets: [target] }),
+      renderSharedProject({ sourceDir, targets: [{ ...target, repoDir: '/other/mirror' }] }),
+      renderSharedProject({ sourceDir, targets: [{ ...target, ssh: 'other-host' }] }),
+    ]) {
+      await writeFile(runtime.projectFile, wrongProject);
+      await assert.rejects(startStackDevTargets(options, noProcesses), /shared synchronization endpoints do not match/);
+      assert.equal(await readFile(runtime.projectFile, 'utf8'), wrongProject);
+    }
+    await rm(runtime.projectFile);
+    await assert.rejects(startStackDevTargets(options, noProcesses), { code: 'ENOENT' });
+    await assert.rejects(readFile(join(stackBaseDir, 'mutagen', 'mutagen.yml')), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('background dev target startup never gates the local stack and remains closeable while preparing', async () => {
   let resolveStartup;
@@ -75,6 +158,14 @@ test('default remote tunnel port varies by Stack process instance', () => {
   assert.notEqual(first, replacement);
   assert.ok(first >= 40_000 && first <= 59_999);
   assert.ok(replacement >= 40_000 && replacement <= 59_999);
+});
+
+test('remote server readiness covers the remote package-roll startup budget', () => {
+  assert.equal(resolveRemoteServerReadyTimeoutMs({}), 1_800_000);
+  assert.equal(
+    resolveRemoteServerReadyTimeoutMs({ HAPPIER_STACK_SERVER_READY_TIMEOUT_MS: '90000' }),
+    90_000,
+  );
 });
 
 test('authoritative remote server retires the prior target owner and becomes running only after stable-tunnel readiness', async () => {
@@ -1142,6 +1233,7 @@ test('a failed target retries while another target is still preparing', async ()
   let markWindowsPreparationStarted;
   let markLinuxWorkerStarted;
   let linuxProbeAttempts = 0;
+  const linuxTunnels = [];
   const windowsPreparationPending = new Promise((resolve) => {
     releaseWindowsPreparation = resolve;
   });
@@ -1198,6 +1290,7 @@ test('a failed target retries while another target is still preparing', async ()
         },
         spawnProcess: ({ label, command, args, env }) => {
           const worker = { label, command, args, env, exitCode: null };
+          if (label === 'remote:linux' && args.includes('-N')) linuxTunnels.push(worker);
           if (label === 'remote:linux' && !args.includes('-N')) markLinuxWorkerStarted();
           return worker;
         },
@@ -1220,6 +1313,11 @@ test('a failed target retries while another target is still preparing', async ()
       retriedBeforeWindowsFinished,
       true,
       'the failed Linux target should not wait for the unrelated Windows preparation',
+    );
+    assert.equal(
+      linuxTunnels.length,
+      1,
+      'a transient reverse-forward refusal must not replace the live tunnel',
     );
   } finally {
     releaseWindowsPreparation?.({ code: 0 });
@@ -1309,7 +1407,9 @@ test('dev target supervisor owns Mutagen publication, remote bootstrap, auth see
     assert.doesNotMatch(workerSpawn.args.join(' '), /-R /);
     assert.ok(
       calls.filter((call) => call.command === 'ssh' || call.command === 'scp')
-        .every((call) => call.args.includes('-F') && call.args.includes('ControlMaster=no')),
+        .every((call) => call.args.includes('-F')
+          && call.args.includes('ControlMaster=no')
+          && call.args.includes('ControlPath=none')),
     );
     assert.match(
       calls.find((call) => call.command === 'mutagen' && call.args.includes('start')).env.MUTAGEN_SSH_PATH,
@@ -1330,7 +1430,7 @@ test('dev target supervisor owns Mutagen publication, remote bootstrap, auth see
   }
 });
 
-test('dev target supervisor terminates a started Mutagen project when every target flush fails', async () => {
+test('dev target supervisor terminates its project when the authoritative server sync fails', async () => {
   const root = await mkdtemp(join(tmpdir(), 'hstack-dev-target-cleanup-'));
   const calls = [];
   const target = {
@@ -1354,6 +1454,7 @@ test('dev target supervisor terminates a started Mutagen project when every targ
           activeServerId: 'stack_repo-test__id_default',
           credentialPath,
           targets: [target],
+          targetPlans: [{ target, services: { server: true, expo: false, daemon: false } }],
           env: {},
         },
         {
@@ -1383,5 +1484,78 @@ test('dev target supervisor terminates a started Mutagen project when every targ
     assert.deepEqual(mutagenCommands, ['version', 'terminate', 'start', 'list', 'resume', 'flush', 'terminate']);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('optional targets recover after every initial synchronization fails', async () => {
+  for (const recover of [true, false]) {
+    const root = await mkdtemp(join(tmpdir(), 'hstack-dev-target-sync-recovery-'));
+    const credentialPath = join(root, 'access.key');
+    const calls = [];
+    const states = [];
+    let releaseRetry;
+    let notifyRunning;
+    const retryGate = new Promise((resolve) => { releaseRetry = resolve; });
+    const recovered = new Promise((resolve) => { notifyRunning = resolve; });
+    const targets = ['linux', 'mac'].map((name) => ({
+      name, platform: 'posix', ssh: name + '-ssh',
+      repoDir: '/home/dev/' + name, cliHomeDir: '/home/dev/.happier/' + name,
+    }));
+    const flushAttempts = new Map();
+    let controller;
+    await writeFile(credentialPath, '{"token":"secret"}\n', { mode: 0o600 });
+    try {
+      controller = await startStackDevTargets({
+        stackName: 'repo-test', stackBaseDir: join(root, 'stack'),
+        sourceDir: '/source/happier', localServerPort: 3005,
+        activeServerId: 'stack_repo-test__id_default', credentialPath, targets, env: {},
+        onTargetStateChange(state) {
+          states.push(state);
+          if (states.filter((entry) => entry.status === 'running').length === targets.length) notifyRunning();
+        },
+      }, {
+        // SSH and Mutagen are external process boundaries; lifecycle decisions stay real.
+        runProcess: async (input) => {
+          calls.push({ kind: 'run', ...input });
+          if (input.command === 'mutagen' && input.args.includes('flush')) {
+            const session = input.args.at(-1);
+            const count = (flushAttempts.get(session) ?? 0) + 1;
+            flushAttempts.set(session, count);
+            if (count === 1) return { code: 1 };
+          }
+          return { code: 0 };
+        },
+        spawnProcess(input) {
+          const child = { ...input, exitCode: null };
+          calls.push({ kind: 'spawn', ...input, child });
+          return child;
+        },
+        stopProcess: async (child) => { child.exitCode = 0; },
+        waitForRetry: async () => { await retryGate; },
+        logger: { error() {} },
+      });
+      assert.equal(controller.workers.length, 0);
+      assert.deepEqual(controller.targetFailures.map(({ name }) => name).sort(), ['linux', 'mac']);
+      assert.equal(calls.some((call) => call.kind === 'run' && call.args[1] === 'pause'), false);
+
+      if (recover) {
+        releaseRetry();
+        await recovered;
+        assert.deepEqual(controller.workers.map(({ label }) => label).sort(), ['remote:linux', 'remote:mac']);
+        assert.deepEqual(controller.targetFailures, []);
+        const workers = calls.filter((call) => call.kind === 'spawn' && call.label.startsWith('remote:') && !call.args.includes('-N'));
+        assert.equal(workers.length, targets.length, 'each recovered target must have one service owner');
+        assert.deepEqual([...flushAttempts.values()], [2, 2]);
+      }
+      await controller.close();
+      const workers = calls.filter((call) => call.kind === 'spawn' && call.label.startsWith('remote:') && !call.args.includes('-N'));
+      assert.equal(workers.length, recover ? targets.length : 0);
+      assert.ok(workers.every(({ child }) => child.exitCode === 0));
+      assert.equal(calls.filter((call) => call.kind === 'run' && call.args[1] === 'pause').length, 1);
+    } finally {
+      releaseRetry();
+      await controller?.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });

@@ -40,6 +40,7 @@ const appPaneScopeHostRenderSpy = vi.hoisted(() => vi.fn());
 const deferredRenderSpy = vi.hoisted(() => vi.fn());
 const agentContentViewRenderSpy = vi.hoisted(() => vi.fn());
 const agentInputRenderSpy = vi.hoisted(() => vi.fn());
+const sessionScreenRenderSpy = vi.hoisted(() => vi.fn());
 const pendingMessagesHookSpy = vi.hoisted(() => vi.fn());
 const subagentSourceMessagesHookSpy = vi.hoisted(() => vi.fn());
 const sessionExecutionRunsSupportedHookSpy = vi.hoisted(() => vi.fn());
@@ -128,7 +129,7 @@ function getStorageStateForTest() {
             sessionMessageSendMode: 'agent_queue',
             sessionBusySteerSendPolicy: 'steerImmediately',
         },
-        sessionListViewDataByServerId: sessionListViewDataByServerIdState,
+        sessionListRenderables: {}, sessionListViewDataByServerId: sessionListViewDataByServerIdState,
     };
 }
 
@@ -268,7 +269,10 @@ installSessionShellCommonModuleMocks({
                     sessionState = next;
                 },
                 useIsDataReady: () => true,
-                useRealtimeStatus: () => realtimeStatusValue.current,
+                useRealtimeStatus: () => {
+                    sessionScreenRenderSpy();
+                    return realtimeStatusValue.current;
+                },
                 useSessionMessages: () => React.useSyncExternalStore(
                     (listener) => {
                         committedMessagesListeners.add(listener);
@@ -424,19 +428,20 @@ vi.mock('@/utils/platform/responsive', () => ({
     useIsTablet: () => false,
 }));
 vi.mock('@/hooks/session/useDraft', () => ({
-    useDraft: (_sessionId: string, value: string, onChange: (next: string) => void) => {
-        const latestValue = React.useRef(value);
-        latestValue.current = value;
+    useDraft: (_sessionId: string, textStore: { getPrompt: () => string; setPrompt: (next: string) => void }) => {
+        const latestValue = React.useRef(textStore.getPrompt());
 
         const setDraftValue = React.useCallback((nextValueOrUpdater: string | ((currentValue: string) => string)) => {
             const nextValue = typeof nextValueOrUpdater === 'function'
                 ? nextValueOrUpdater(latestValue.current)
                 : nextValueOrUpdater;
             latestValue.current = nextValue;
-            onChange(nextValue);
-        }, [onChange]);
+            textStore.setPrompt(nextValue);
+        }, [textStore]);
 
         return {
+            draftConflict: null,
+            draftStatus: 'clean',
             clearDraft: () => setDraftValue(''),
             setDraftValue,
             clearDraftForSessionIfCurrentValueMatches: (snapshot: Readonly<{ text: string }>) => {
@@ -579,10 +584,9 @@ vi.mock('@/sync/domains/permissions/permissionModeApply', () => ({
 vi.mock('@/sync/domains/sessionControl/sessionModeControl', () => ({
     supportsSessionModeOverrides: () => false,
 }));
-vi.mock('@/sync/domains/session/control/localControlSwitch', () => ({
+vi.mock('@/sync/domains/session/control/localControlSwitch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/sync/domains/session/control/localControlSwitch')>()),
     shouldRenderChatTimelineForSession: (args: any) => shouldRenderChatTimelineForSessionMock(args),
-    shouldRequestRemoteControl: () => false,
-    shouldRequestRemoteControlAfterPendingEnqueue: () => false,
 }));
 vi.mock('@/sync/runtime/time', () => ({
     nowServerMs: () => 0,
@@ -633,6 +637,7 @@ describe('SessionView (transcript rendering for seq-only sessions)', () => {
         appPaneScopeHostRenderSpy.mockClear();
         deferredRenderSpy.mockClear();
         agentInputRenderSpy.mockClear();
+        sessionScreenRenderSpy.mockClear();
         fetchPendingMessagesSpy.mockClear();
         pendingMessagesHookSpy.mockClear();
         subagentSourceMessagesHookSpy.mockClear();
@@ -976,6 +981,8 @@ describe('SessionView (transcript rendering for seq-only sessions)', () => {
                 await vi.runOnlyPendingTimersAsync();
             });
             chatListRenderSpy.mockClear();
+            surfaceMountSpy.mockClear();
+            surfaceUnmountSpy.mockClear();
             shouldRenderChatTimelineForSessionMock.mockClear();
             fetchPendingMessagesSpy.mockClear();
 
@@ -993,7 +1000,8 @@ describe('SessionView (transcript rendering for seq-only sessions)', () => {
                 await vi.runOnlyPendingTimersAsync();
             });
 
-            expect(chatListRenderSpy).not.toHaveBeenCalled();
+            expect(surfaceMountSpy).not.toHaveBeenCalled();
+            expect(surfaceUnmountSpy).not.toHaveBeenCalled();
             expect(shouldRenderChatTimelineForSessionMock).not.toHaveBeenCalled();
             expect(fetchPendingMessagesSpy).toHaveBeenCalledWith('s1');
 
@@ -1256,6 +1264,36 @@ describe('SessionView (transcript rendering for seq-only sessions)', () => {
         await screen.unmount();
     });
 
+    // Web retains every visit in the stack for Back/Forward. A retained visit of the session the
+    // reader just reopened matches the pathname, but another screen owns it: it mounted a second
+    // full surface per earlier visit (issue #864, live 2026-11-05: 827 hidden fibers per copy).
+    it('mounts no surface for an unfocused history entry of the session a later entry is showing', async () => {
+        sessionScreenFocusState.current = false;
+        routerPathnameState.current = '/session/s1';
+        const { SessionView } = await import('./SessionView');
+
+        const screen = await renderScreen(<SessionView id="s1" />, { wrapper: AppPaneProviderWrapper });
+        await flushHookEffects();
+
+        expect(screen.findAllByType('ChatList' as any)).toHaveLength(0);
+        expect(isSessionVisible('s1')).toBe(false);
+
+        await screen.unmount();
+    });
+
+    it('keeps the surface under a sub-route of its own session', async () => {
+        sessionScreenFocusState.current = false;
+        routerPathnameState.current = '/session/s1/files';
+        const { SessionView } = await import('./SessionView');
+
+        const screen = await renderScreen(<SessionView id="s1" />, { wrapper: AppPaneProviderWrapper });
+        await flushHookEffects();
+
+        expect(screen.findAllByType('ChatList' as any)).toHaveLength(1);
+
+        await screen.unmount();
+    });
+
     it('tracks route-anchored painted sessions as visible under the accepted session server for realtime routing', async () => {
         sessionScreenFocusState.current = false;
         routerPathnameState.current = '/new';
@@ -1286,6 +1324,27 @@ describe('SessionView (transcript rendering for seq-only sessions)', () => {
         );
 
         expect(sessionExecutionRunsSupportedHookSpy).not.toHaveBeenCalled();
+
+        await screen.unmount();
+    });
+
+    it('re-renders only the composer input while typing, not the session screen or transcript', async () => {
+        const screen = await renderSessionView();
+        const typeIntoComposer = (text: string) => agentInputRenderSpy.mock.calls.at(-1)?.[0]?.onChangeText(text);
+        expect(chatListRenderSpy).toHaveBeenCalled();
+        sessionScreenRenderSpy.mockClear();
+        chatListRenderSpy.mockClear();
+
+        await act(async () => {
+            typeIntoComposer('h');
+        });
+        await act(async () => {
+            typeIntoComposer('he');
+        });
+
+        expect(agentInputRenderSpy.mock.calls.at(-1)?.[0]?.value).toBe('he');
+        expect(chatListRenderSpy).not.toHaveBeenCalled();
+        expect(sessionScreenRenderSpy).not.toHaveBeenCalled();
 
         await screen.unmount();
     });

@@ -90,7 +90,6 @@ export type CopilotSdkRuntimeParams = Readonly<{
   /** Explicit fixture path for the durable sanitized accounting sink. */
   usageSinkPath?: string;
   processEnv?: NodeJS.ProcessEnv;
-  pendingQueueDrainMaxPopPerWake?: number;
 }>;
 
 export function createCopilotSdkRuntime(params: CopilotSdkRuntimeParams) {
@@ -141,7 +140,6 @@ export function createCopilotSdkRuntime(params: CopilotSdkRuntimeParams) {
     pendingQueue: {
       drainAfterStartOrLoad: true,
       drainDuringTurn: true,
-      maxPopPerWake: params.pendingQueueDrainMaxPopPerWake,
       inputConsumer: params.providerInputConsumer,
     },
     ensureBackend: async (): Promise<AcpRuntimeBackend> =>

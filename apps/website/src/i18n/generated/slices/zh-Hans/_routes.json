@@ -4,8 +4,7 @@
   "faq",
   "features",
   "navigation",
-  "pageProse",
-  "providers"
+  "pageProse"
  ],
  "agents": [
   "agents",
@@ -109,5 +108,20 @@
   "enterprise",
   "navigation",
   "pageProse"
+ ],
+ "download": [
+  "navigation",
+  "pageProse"
+ ],
+ "open": [
+  "navigation",
+  "open",
+  "pageProse",
+  "plans"
+ ],
+ "plans": [
+  "navigation",
+  "pageProse",
+  "plans"
  ]
 }

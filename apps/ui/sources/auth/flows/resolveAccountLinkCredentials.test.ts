@@ -40,7 +40,7 @@ describe('resolveAccountLinkCredentials', () => {
         });
 
         expect(fetchSettingsCiphertext).toHaveBeenCalledExactlyOnceWith('transferred-token');
-        if (!('encryption' in credentials)) throw new Error('expected dataKey credentials');
+        if (!credentials.encryption) throw new Error('expected dataKey credentials');
         expect(credentials.encryption.machineKey).toBe(encodeBase64(dataKeyBytes));
     });
 

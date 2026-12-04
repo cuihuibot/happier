@@ -12,6 +12,7 @@ export type SessionListIndexItem =
         title: string;
         headerKind?: 'date' | 'server' | 'active' | 'inactive' | 'sessions' | 'project' | 'pinned' | 'attention' | 'working' | 'shared' | 'folder';
         groupKey?: string;
+        projectSection?: Extract<SessionListViewItem, { type: 'header' }>['projectSection'];
         workspaceKey?: string;
         seedSessionId?: string | null;
         workspaceScopeHint?: Readonly<{ serverId: string; machineId: string; rootPath: string }> | null;
@@ -46,7 +47,6 @@ export type SessionListIndexItem =
 export type SessionListIndexFolderDragEligibilityReason =
     | 'eligible'
     | 'feature-disabled'
-    | 'direct-session'
     | 'unsupported-item';
 
 export type SessionListIndexFolderDragEligibility = Readonly<{
@@ -94,7 +94,7 @@ function areWorkspaceRefsEqual(
         && previous.rootPath === next.rootPath;
 }
 
-function areSessionListIndexItemsEqual(
+export function areSessionListIndexItemsEqual(
     previous: SessionListIndexItem | null | undefined,
     next: SessionListIndexItem | null | undefined,
 ): boolean {
@@ -129,6 +129,7 @@ function areSessionListIndexItemsEqual(
     return previous.title === next.title
         && previous.headerKind === next.headerKind
         && previous.groupKey === next.groupKey
+        && previous.projectSection === next.projectSection
         && previous.workspaceKey === next.workspaceKey
         && (previous.seedSessionId ?? null) === (next.seedSessionId ?? null)
         && previous.serverId === next.serverId
@@ -143,6 +144,48 @@ function areSessionListIndexItemsEqual(
         && areMachineDisplayRenderablesEqual(previous.machine ?? null, next.machine ?? null);
 }
 
+export function buildSessionListIndexItemFromViewItem(item: SessionListViewItem): SessionListIndexItem {
+    if (item.type === 'header') {
+        return {
+            type: 'header',
+            title: item.title,
+            headerKind: item.headerKind,
+            groupKey: item.groupKey,
+            projectSection: item.projectSection,
+            workspaceKey: item.workspaceKey,
+            seedSessionId: item.seedSessionId ?? null,
+            workspaceScopeHint: item.workspaceScopeHint ?? null,
+            serverId: item.serverId,
+            serverName: item.serverName,
+            subtitle: item.subtitle,
+            machine: item.machine,
+            folderId: item.folderId,
+            folderDepth: item.depth,
+            workspace: item.workspace,
+        };
+    }
+
+    return {
+        type: 'session',
+        sessionId: item.session.id,
+        storageKind: getSessionStorageKind(item.session),
+        section: item.section,
+        groupKey: item.groupKey,
+        groupKind: item.groupKind,
+        pinned: item.pinned,
+        variant: item.variant,
+        archivedAt: item.session.archivedAt ?? null,
+        keepVisibleWhenInactive: item.session.keepVisibleWhenInactive === true,
+        attentionPromotionReason: item.attentionPromotionReason,
+        workingPlacementReason: item.workingPlacementReason,
+        serverId: item.serverId,
+        serverName: item.serverName,
+        folderId: item.folderId,
+        folderDepth: item.folderDepth,
+        workspace: item.workspace,
+    };
+}
+
 /**
  * Node-id inputs shared by index items and the view rows they were built from, so
  * both sides of a rebuild address the same node through one implementation.
@@ -150,6 +193,7 @@ function areSessionListIndexItemsEqual(
 type SessionListNodeIdHeaderInput = Readonly<{
     headerKind?: string;
     groupKey?: string;
+    projectSection?: Extract<SessionListViewItem, { type: 'header' }>['projectSection'];
     serverId?: string;
     workspaceKey?: string;
     folderId?: string;
@@ -169,10 +213,13 @@ function buildSessionListIndexHeaderNodeId(item: SessionListNodeIdHeaderInput): 
     const hintMachineId = String(workspaceScopeHint?.machineId ?? '').trim();
     const hintRootPath = String(workspaceScopeHint?.rootPath ?? '').trim();
 
-    if (groupKey) return `header:${headerKind}:${groupKey}${folderId ? `:${folderId}` : ''}`;
+    // Collapse/order keys identify the project across sections; node ids identify each rendered row.
+    const sectionSuffix = item.projectSection ? `:section:${item.projectSection}` : '';
+    if (groupKey) return `header:${headerKind}:${groupKey}${folderId ? `:${folderId}` : ''}${sectionSuffix}`;
 
     const parts = [
         `header:${headerKind}`,
+        item.projectSection ? `section:${item.projectSection}` : null,
         serverId ? `server:${serverId}` : null,
         workspaceKey ? `workspace:${workspaceKey}` : null,
         folderId ? `folder:${folderId}` : null,
@@ -235,51 +282,7 @@ export function buildSessionListIndexFromViewData(
 
     let didChange = false;
     const next = items.map((item) => {
-        if (item.type === 'header') {
-            const nextItem: SessionListIndexItem = {
-                type: 'header',
-                title: item.title,
-                headerKind: item.headerKind,
-                groupKey: item.groupKey,
-                workspaceKey: item.workspaceKey,
-                seedSessionId: item.seedSessionId ?? null,
-                workspaceScopeHint: item.workspaceScopeHint ?? null,
-                serverId: item.serverId,
-                serverName: item.serverName,
-                subtitle: item.subtitle,
-                machine: item.machine,
-                folderId: item.folderId,
-                folderDepth: item.depth,
-                workspace: item.workspace,
-            };
-            const key = buildSessionListIndexNodeId(nextItem);
-            const previousItem = previousByKey?.get(key) ?? null;
-            if (previousItem && areSessionListIndexItemsEqual(previousItem, nextItem)) {
-                return previousItem;
-            }
-            didChange = true;
-            return nextItem;
-        }
-
-        const nextItem: SessionListIndexItem = {
-            type: 'session',
-            sessionId: item.session.id,
-            storageKind: getSessionStorageKind(item.session),
-            section: item.section,
-            groupKey: item.groupKey,
-            groupKind: item.groupKind,
-            pinned: item.pinned,
-            variant: item.variant,
-            archivedAt: item.session.archivedAt ?? null,
-            keepVisibleWhenInactive: item.session.keepVisibleWhenInactive === true,
-            attentionPromotionReason: item.attentionPromotionReason,
-            workingPlacementReason: item.workingPlacementReason,
-            serverId: item.serverId,
-            serverName: item.serverName,
-            folderId: item.folderId,
-            folderDepth: item.folderDepth,
-            workspace: item.workspace,
-        };
+        const nextItem = buildSessionListIndexItemFromViewItem(item);
         const key = buildSessionListIndexNodeId(nextItem);
         const previousItem = previousByKey?.get(key) ?? null;
         if (previousItem && areSessionListIndexItemsEqual(previousItem, nextItem)) {
@@ -320,14 +323,6 @@ export function resolveSessionListIndexFolderDragEligibility(
 
     if (item.type === 'session') {
         const storageKind = item.storageKind ?? 'persisted';
-        if (storageKind === 'direct') {
-            return {
-                canUseSessionFolders: false,
-                foldersFeatureEnabled: true,
-                reason: 'direct-session',
-                storageKind,
-            };
-        }
         return {
             canUseSessionFolders: true,
             foldersFeatureEnabled: true,

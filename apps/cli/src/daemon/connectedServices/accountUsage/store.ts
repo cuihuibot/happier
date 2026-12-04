@@ -1,11 +1,14 @@
 import {
   ConnectedServiceUsageSourceV1Schema,
+  compareConnectedServiceQuotaObservationRecency,
   mergeProviderAccountSubscription,
+  isProviderAccountUsageOrganizationContextMatch,
   ProviderAccountUsageSnapshotV1Schema,
   type ConnectedServiceUsageSourceV1,
   type ProviderAccountUsageRecordId,
   type ProviderAccountUsageRecordKeyV1,
   type ProviderAccountUsageSnapshotV1,
+  type ProviderAccountUsageOrganizationContext,
 } from '@happier-dev/protocol';
 
 import { computeProviderAccountUsageSnapshotMaterialRevision } from './fingerprint';
@@ -41,6 +44,11 @@ export type ProviderAccountUsageStore = Readonly<{
   resolveRecordId(recordId: string): ProviderAccountUsageSnapshotV1 | null;
   resolveBySource(source: ConnectedServiceUsageSourceV1): ProviderAccountUsageSnapshotV1 | null;
   listSnapshots(): readonly ProviderAccountUsageSnapshotV1[];
+  retainSourcesForProfile(input: Readonly<{
+    serviceId: ConnectedServiceUsageSourceV1['serviceId'];
+    profileId: string;
+    context: ProviderAccountUsageOrganizationContext | null;
+  }>): void;
 }>;
 
 function sourceKey(source: ConnectedServiceUsageSourceV1): string {
@@ -75,7 +83,9 @@ function normalizeObservation(
   };
 }
 
-export function createProviderAccountUsageStore(): ProviderAccountUsageStore {
+export function createProviderAccountUsageStore(options: Readonly<{
+  onSnapshotAdvanced?: (previous: ProviderAccountUsageSnapshotV1 | null, current: ProviderAccountUsageSnapshotV1) => void;
+}> = {}): ProviderAccountUsageStore {
   const snapshotsByRecordId = new Map<string, ProviderAccountUsageSnapshotV1>();
   const redirectsByRecordId = new Map<string, string>();
   const stableRecordKeysByRecordId = new Map<string, ProviderAccountUsageRecordKeyV1>();
@@ -135,11 +145,25 @@ export function createProviderAccountUsageStore(): ProviderAccountUsageStore {
       ? mergeSources(existingSources, normalized.sources)
       : existingSources;
 
-    const olderUsage = existing !== undefined && parsed.fetchedAtMs < existing.fetchedAtMs;
-    const usage = olderUsage ? existing : parsed;
+    const recency = existing
+      ? compareConnectedServiceQuotaObservationRecency({
+          existingObservedAtMs: existing.fetchedAtMs,
+          incomingObservedAtMs: parsed.fetchedAtMs,
+          nowMs: Date.now(),
+        })
+      : 'incoming_newer';
+    const olderUsage = recency === 'incoming_older' || recency === 'incoming_future';
+    const olderOutcome = existing && parsed.observedAtMs < existing.observedAtMs;
+    const usage = existing && (olderUsage || (recency === 'same' && olderOutcome)) ? existing : parsed;
+    // Failure time describes the refresh outcome; it must not replace newer provider data.
+    const outcome = existing && olderOutcome ? existing : parsed;
+    const refreshOutcome = outcome.state === 'error_last_known_good'
+      ? { state: outcome.state, diagnostics: outcome.diagnostics, observedAtMs: outcome.observedAtMs }
+      : {};
     const subscription = mergeProviderAccountSubscription(existing?.subscription, parsed.subscription);
     const next = ProviderAccountUsageSnapshotV1Schema.parse({
       ...usage,
+      ...refreshOutcome,
       ...(subscription ? { subscription } : {}),
       recordId: targetRecordId,
       recordKey: targetRecordKey,
@@ -152,15 +176,19 @@ export function createProviderAccountUsageStore(): ProviderAccountUsageStore {
         },
     });
     const snapshotAdvanced = !existing
-      || parsed.fetchedAtMs > existing.fetchedAtMs
-      || computeProviderAccountUsageSnapshotMaterialRevision(next)
-        !== computeProviderAccountUsageSnapshotMaterialRevision(existing);
+      || recency === 'incoming_newer'
+      || (
+        recency !== 'incoming_future'
+        && computeProviderAccountUsageSnapshotMaterialRevision(next)
+          !== computeProviderAccountUsageSnapshotMaterialRevision(existing)
+      );
     if (snapshotAdvanced) snapshotsByRecordId.set(targetRecordId, next);
     if (sourceLinked || !existing) setRecordSources(targetRecordId, sources);
     if (targetRecordId !== parsed.recordId) {
       snapshotsByRecordId.delete(parsed.recordId);
       sourcesByRecordId.delete(parsed.recordId);
     }
+    if (snapshotAdvanced) options.onSnapshotAdvanced?.(existing ?? null, next);
     return {
       status: snapshotAdvanced ? 'snapshot_advanced' : sourceLinked ? 'source_linked' : olderUsage ? 'older' : 'duplicate',
       recordId: targetRecordId as ProviderAccountUsageRecordId,
@@ -186,10 +214,25 @@ export function createProviderAccountUsageStore(): ProviderAccountUsageStore {
     return snapshotsByRecordId.get(resolveRedirect(recordId)) ?? null;
   }
 
+  function retainSourcesForProfile(input: Parameters<ProviderAccountUsageStore['retainSourcesForProfile']>[0]): void {
+    for (const [recordId, sources] of sourcesByRecordId) {
+      const snapshot = snapshotsByRecordId.get(recordId);
+      if (snapshot && isProviderAccountUsageOrganizationContextMatch(snapshot.recordKey, input.context)) continue;
+      const retained = sources.filter((source) => {
+        if (source.serviceId !== input.serviceId || source.profileId !== input.profileId) return true;
+        const key = sourceKey(source);
+        if (sourceRecordIdsByKey.get(key) === recordId) sourceRecordIdsByKey.delete(key);
+        return false;
+      });
+      if (retained.length !== sources.length) sourcesByRecordId.set(recordId, retained);
+    }
+  }
+
   return {
     recordSnapshot,
     resolveRecordId,
     resolveBySource,
     listSnapshots,
+    retainSourcesForProfile,
   };
 }

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 import {
   inspectReleaseResumeOrigin,
@@ -15,6 +20,7 @@ const STANDARD_OPTIONAL_SURFACE_IDS = ['deploy_ui', 'deploy_server', 'deploy_web
 function originRun(overrides = {}) {
   return {
     id: RUN_ID,
+    run_number: 337,
     path: '.github/workflows/nightly-dev.yml',
     event: 'workflow_dispatch',
     status: 'completed',
@@ -115,11 +121,134 @@ function standardOptionalSurfaces(requested) {
   }));
 }
 
+test('combined release resume selects the channel-specific status artifact from the combined workflow run', () => {
+  const combinedRun = originRun({ path: '.github/workflows/release-preview-and-production.yml' });
+  const inspected = inspectReleaseResumeOrigin({
+    originRun: combinedRun,
+    artifacts: [
+      statusArtifact(),
+      statusArtifact({ id: 5678, name: 'happier-release-status-preview' }),
+    ],
+    expected: {
+      repository: REPOSITORY,
+      workflowPath: '.github/workflows/release-preview-and-production.yml',
+      channel: 'preview',
+      statusArtifactName: 'happier-release-status-preview',
+    },
+  });
+
+  assert.equal(inspected.artifactId, 5678);
+});
+
 const expected = {
   repository: REPOSITORY,
   workflowPath: '.github/workflows/nightly-dev.yml',
   channel: 'dev',
 };
+
+test('combined release resume reuses only exact-source, channel-scoped successful mobile and OTA flows', () => {
+  const workflowPath = '.github/workflows/release-preview-and-production.yml';
+  const surfaces = [previewCliCandidate(), ...standardOptionalSurfaces(true)];
+  surfaces.find((surface) => surface.id === 'deploy_ui').identity.expoAction = 'full';
+  const prefix = 'Publish preview channel / deploy_ui / ';
+  const flows = [
+    ['promote', ['Publish Android OTA from validated bytes', 'Publish iOS OTA from validated bytes']],
+    ['Mobile native (local runner) / Build (ios)', ['EAS build (pipeline)']],
+    ['Mobile native (local runner) / Build (android)', ['EAS build (pipeline)']],
+    ['Mobile APK release (local runner) / Sign and publish Android APK', ['Sign and publish APK with trusted control']],
+  ];
+  const jobs = flows.map(([name, steps], index) => ({
+    id: 2000 + index, run_id: RUN_ID, head_sha: SOURCE_SHA,
+    name: `${prefix}${name}`, status: 'completed', conclusion: 'success',
+    steps: steps.map((name) => ({ name, status: 'completed', conclusion: 'success' })),
+  }));
+  const input = {
+    originRun: originRun({ path: workflowPath }), artifacts: [statusArtifact()], downloadedDigest: DIGEST,
+    status: status({ channel: 'preview', operationId: 'current-release', surfaces }),
+    expected: { repository: REPOSITORY, workflowPath, channel: 'preview', sourceSha: SOURCE_SHA, operationId: 'current-release' },
+    jobs: [{ jobs: jobs.slice(0, 2) }, { jobs: jobs.slice(2) }],
+  };
+  const complete = { ota: true, nativeIos: true, nativeAndroid: true, apk: true };
+  const incomplete = { ota: false, nativeIos: false, nativeAndroid: false, apk: false };
+  assert.deepEqual(resolveReleaseResume(input).uiCompleted, complete);
+  assert.equal(resolveReleaseResume(input).resumeInputs.deployUi.expoAction, 'full', 'reuse does not reduce the approved release intent');
+  assert.deepEqual(resolveReleaseResume({ ...input, jobs: undefined }).uiCompleted, incomplete);
+  for (const patch of [
+    { conclusion: 'failure' }, { conclusion: 'skipped' }, { status: 'in_progress' },
+    { run_id: RUN_ID + 1 }, { head_sha: 'c'.repeat(40) },
+    { name: 'Publish production channel / deploy_ui / promote' },
+    { steps: jobs[0].steps.map((step) => ({ ...step, conclusion: 'skipped' })) },
+    { steps: [...jobs[0].steps, jobs[0].steps[0]] },
+  ]) {
+    assert.deepEqual(resolveReleaseResume({ ...input, jobs: [{ ...jobs[0], ...patch }, ...jobs.slice(1)] }).uiCompleted,
+      { ...complete, ota: false }, 'unproven OTA completion must not suppress publishing');
+  }
+  assert.deepEqual(resolveReleaseResume({ ...input, jobs: [...jobs, jobs[0]] }).uiCompleted, { ...complete, ota: false }, 'duplicate job evidence is ambiguous');
+  assert.deepEqual(resolveReleaseResume({ ...input, jobs: jobs.filter((job) => !job.name.endsWith('Build (ios)')) }).uiCompleted,
+    { ...complete, nativeIos: false }, 'a missing native platform remains scheduled');
+  assert.deepEqual(resolveReleaseResume({ ...input, expected: { ...input.expected, sourceSha: '' } }).uiCompleted, incomplete);
+  assert.deepEqual(resolveReleaseResume({ ...input, originRun: originRun({ path: workflowPath, head_sha: 'c'.repeat(40) }),
+    artifacts: [statusArtifact({ workflow_run: { id: RUN_ID, head_sha: 'c'.repeat(40) } })] }).uiCompleted, incomplete,
+  'control head alone cannot prove a different candidate checkout');
+  for (const workflowPath of ['.github/workflows/release-preview-and-production.yml', '.github/workflows/release.yml']) {
+    const workflowSha = 'c'.repeat(40);
+    const prefix = workflowPath.endsWith('release-preview-and-production.yml') ? 'Publish preview channel / deploy_ui / ' : 'deploy_ui / ';
+    const pinnedInput = {
+      ...input,
+      originRun: originRun({ path: workflowPath, head_sha: workflowSha }),
+      artifacts: [statusArtifact({ workflow_run: { id: RUN_ID, head_sha: workflowSha } })],
+      expected: { ...input.expected, workflowPath },
+      jobs: jobs.map((job, index) => ({ ...job, head_sha: workflowSha, name: `${prefix}${flows[index][0]}` })),
+    };
+    assert.deepEqual(resolveReleaseResume(pinnedInput).uiCompleted, complete,
+      'candidate-bound status and successful origin steps retain native completion under a different control SHA');
+    assert.throws(() => resolveReleaseResume({ ...pinnedInput, expected: { ...pinnedInput.expected, sourceSha: workflowSha } }), /authorized source SHA/);
+    for (const patch of [
+      { run_id: RUN_ID + 1 }, { head_sha: SOURCE_SHA },
+      { steps: [{ name: 'EAS build (pipeline)', status: 'completed', conclusion: 'skipped' }] },
+    ]) {
+      assert.deepEqual(resolveReleaseResume({ ...pinnedInput, jobs: pinnedInput.jobs.map((job, index) => index === 1 ? { ...job, ...patch } : job) }).uiCompleted,
+        { ...complete, nativeIos: false }, 'different control must still require exact-origin successful native steps');
+    }
+  }
+});
+
+test('resume artifact download preserves binary bytes and fails on digest mismatch or failed GitHub download', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'resume-download-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bytes = Buffer.from([0x50, 0x4b, 0, 0xff, 0x80, 1]);
+  const archivePath = path.join(root, 'artifact.zip');
+  // GitHub's process boundary is faked; the downloader and digest policy remain real.
+  fs.writeFileSync(path.join(root, 'gh'), `#!/usr/bin/env node\nprocess.stdout.write(Buffer.from(${JSON.stringify([...bytes])}));process.exitCode=Number(process.env.FAKE_GH_EXIT || 0);\n`, { mode: 0o755 });
+  const download = (digest, exit = '0') => spawnSync(process.execPath, [
+    new URL('./resolve-release-resume.mjs', import.meta.url).pathname, '--mode', 'download',
+    '--expected-repository', REPOSITORY, '--artifact-id', '1234', '--artifact-digest', digest, '--archive-path', archivePath,
+  ], { env: { ...process.env, PATH: `${root}${path.delimiter}${process.env.PATH}`, FAKE_GH_EXIT: exit }, encoding: 'utf8' });
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const downloaded = download(digest);
+  assert.equal(downloaded.status, 0, downloaded.stderr);
+  assert.deepEqual(fs.readFileSync(archivePath), bytes);
+  const corrupt = download(DIGEST);
+  assert.notEqual(corrupt.status, 0);
+  assert.match(corrupt.stderr, /digest.*match/);
+  assert.notEqual(download(digest, '1').status, 0);
+  fs.writeFileSync(path.join(root, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const marker = ${JSON.stringify(path.join(root, 'retried'))};
+if (!fs.existsSync(marker)) {
+  fs.writeFileSync(marker, 'failed');
+  process.stdout.write(Buffer.alloc(100, 0xff));
+  process.stderr.write('gh: Service Unavailable (HTTP 503)');
+  process.exitCode = 1;
+} else {
+  process.stdout.write(Buffer.from(${JSON.stringify([...bytes])}));
+}
+`, { mode: 0o755 });
+  const retried = download(digest);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.match(retried.stderr, /retrying/);
+  assert.deepEqual(fs.readFileSync(archivePath), bytes, 'retry replaces all partial archive bytes');
+});
 
 test('resume inspection binds one unexpired status artifact to the exact origin run and source', () => {
   assert.deepEqual(inspectReleaseResumeOrigin({
@@ -130,6 +259,8 @@ test('resume inspection binds one unexpired status artifact to the exact origin 
     artifactDigest: DIGEST,
     artifactId: 1234,
     workflowSha: SOURCE_SHA,
+    workflowPath: expected.workflowPath,
+    statusArtifactName: 'happier-release-status',
   });
 });
 
@@ -142,6 +273,10 @@ test('resume resolution reuses only successful verified immutable candidates', (
     expected,
   }), {
     sourceSha: SOURCE_SHA,
+    uiCompleted: { ota: false, nativeIos: false, nativeAndroid: false, apk: false },
+    // No reusable desktop bytes: no inherited run number, so rebuilt candidates carry the new run's own number
+    // and a later resume from that run binds the number they actually contain (2026-11-26, preview .229 vs .230).
+    desktop: { artifacts: {} },
     versions: {
       cli: '0.2.10-dev.73',
       stack: '',
@@ -169,6 +304,96 @@ test('resume resolution reuses only successful verified immutable candidates', (
       uiWebRolling: false,
     },
   });
+});
+
+test('nightly desktop resume admits exact unsigned artifacts independently of missing or expired siblings', () => {
+  const workflowSha = 'c'.repeat(40);
+  const desktopArtifact = (platform, id, overrides = {}) => statusArtifact({
+    id, name: `tauri-candidate-${platform}`, workflow_run: { id: RUN_ID, head_sha: workflowSha }, ...overrides,
+  });
+  const input = {
+    originRun: originRun({ head_sha: workflowSha }),
+    artifacts: [statusArtifact({ workflow_run: { id: RUN_ID, head_sha: workflowSha } }),
+      desktopArtifact('darwin-aarch64', 101), desktopArtifact('darwin-x86_64', 102),
+      desktopArtifact('linux-x86_64', 103), desktopArtifact('windows-x86_64', 104)],
+    downloadedDigest: DIGEST, status: status(), expected,
+  };
+  assert.deepEqual(resolveReleaseResume(input).desktop, {
+    runNumber: 337,
+    artifacts: Object.fromEntries(['darwin-aarch64', 'darwin-x86_64', 'linux-x86_64', 'windows-x86_64']
+      .map((platform, index) => [platform, { id: index + 101, digest: DIGEST }])),
+  });
+  const desktopStatus = (candidateOriginRunId) => status({ surfaces: [...status().surfaces,
+    { id: 'ui_desktop', state: 'failed', result: 'failed', identity: { sourceSha: SOURCE_SHA, verified: false, candidateOriginRunId } }] });
+  assert.deepEqual(resolveReleaseResume({ ...input, status: desktopStatus(RUN_ID) }).desktop, resolveReleaseResume(input).desktop);
+  assert.throws(() => resolveReleaseResume({ ...input, status: desktopStatus(RUN_ID - 1) }), new RegExp(`original desktop candidate run ${RUN_ID - 1}`));
+  assert.throws(() => resolveReleaseResume({ ...input, status: desktopStatus('337\\nother=true') }), /origin run ID/);
+  assert.deepEqual(resolveReleaseResume({ ...input, artifacts: [input.artifacts[0],
+    desktopArtifact('darwin-aarch64', 101), desktopArtifact('linux-x86_64', 103, { expired: true })] }).desktop,
+  { runNumber: 337, artifacts: { 'darwin-aarch64': { id: 101, digest: DIGEST } } });
+
+  for (const artifacts of [
+    [desktopArtifact('linux-x86_64', 103), desktopArtifact('linux-x86_64', 105)],
+    [desktopArtifact('unknown', 103)],
+    [desktopArtifact('linux-x86_64', 103, { workflow_run: { id: RUN_ID + 1, head_sha: workflowSha } })],
+    [desktopArtifact('linux-x86_64', 103, { workflow_run: { id: RUN_ID, head_sha: SOURCE_SHA } })],
+    [desktopArtifact('linux-x86_64', -1)],
+    [desktopArtifact('linux-x86_64', 103, { digest: 'invalid' })],
+    [desktopArtifact('linux-x86_64', 103, { expired: 'false' })],
+  ]) {
+    assert.throws(() => resolveReleaseResume({ ...input, artifacts: [input.artifacts[0], ...artifacts] }), /desktop|artifact/);
+  }
+  assert.throws(() => resolveReleaseResume({ ...input, originRun: { ...input.originRun, run_number: '337\nother=true' } }), /run number/);
+});
+
+test('nightly desktop resume selects channel-scoped artifacts and retains unambiguous legacy single-channel recovery', () => {
+  const input = {
+    originRun: originRun(), downloadedDigest: DIGEST, status: status(), expected,
+    artifacts: [statusArtifact(),
+      statusArtifact({ id: 101, name: 'tauri-candidate-dev-linux-x86_64' }),
+      statusArtifact({ id: 102, name: 'tauri-candidate-preview-linux-x86_64' }),
+      statusArtifact({ id: 103, name: 'tauri-candidate-production-linux-x86_64' })],
+  };
+  assert.deepEqual(resolveReleaseResume(input).desktop.artifacts, { 'linux-x86_64': { id: 101, digest: DIGEST } });
+  assert.deepEqual(resolveReleaseResume({ ...input, artifacts: [input.artifacts[0], ...input.artifacts.slice(2)] }).desktop.artifacts, {});
+  const legacy = statusArtifact({ id: 104, name: 'tauri-candidate-linux-x86_64' });
+  assert.deepEqual(resolveReleaseResume({ ...input, artifacts: [input.artifacts[0], legacy] }).desktop.artifacts,
+    { 'linux-x86_64': { id: 104, digest: DIGEST } });
+  assert.throws(() => resolveReleaseResume({ ...input, artifacts: [...input.artifacts, legacy] }), /duplicate desktop/);
+  assert.throws(() => resolveReleaseResume({ ...input, artifacts: [input.artifacts[0], input.artifacts[1], input.artifacts[1]] }), /duplicate desktop/);
+});
+
+test('standard and combined release recovery admit only exact channel finalized desktop artifacts for the requested desktop intent', () => {
+  for (const workflowPath of ['.github/workflows/release.yml', '.github/workflows/release-preview-and-production.yml']) {
+    const optional = standardOptionalSurfaces(true);
+    optional.find((surface) => surface.id === 'deploy_ui').identity.desktopMode = 'build_and_publish';
+    const input = {
+      originRun: originRun({ path: workflowPath }), downloadedDigest: DIGEST,
+      expected: { repository: REPOSITORY, workflowPath, channel: 'preview', sourceSha: SOURCE_SHA, operationId: 'operation-37' },
+      status: status({ channel: 'preview', operationId: 'operation-37', surfaces: [previewCliCandidate(), ...optional] }),
+      artifacts: [statusArtifact(),
+        statusArtifact({ id: 101, name: 'tauri-updates-preview-linux-x86_64' }),
+        statusArtifact({ id: 102, name: 'tauri-updates-production-linux-x86_64' }),
+        statusArtifact({ id: 103, name: 'tauri-updates-preview-darwin-aarch64', expired: true }),
+        statusArtifact({ id: 104, name: 'tauri-candidate-preview-windows-x86_64' })],
+    };
+    const desktop = resolveReleaseResume(input).desktop;
+    assert.deepEqual(desktop, { runNumber: 337,
+      artifacts: { 'windows-x86_64': { id: 104, digest: DIGEST } },
+      finalizedArtifacts: { 'linux-x86_64': { id: 101, digest: DIGEST } } });
+    for (const extra of [
+      statusArtifact({ id: 105, name: 'tauri-updates-preview-linux-x86_64' }),
+      statusArtifact({ id: 105, name: 'tauri-updates-preview-unknown' }),
+      statusArtifact({ id: 105, name: 'tauri-updates-preview-darwin-x86_64', workflow_run: { id: RUN_ID + 1, head_sha: SOURCE_SHA } }),
+      statusArtifact({ id: 105, name: 'tauri-updates-preview-darwin-x86_64', digest: 'invalid' }),
+      statusArtifact({ id: 105, name: 'tauri-updates-linux-x86_64' }),
+    ]) assert.throws(() => resolveReleaseResume({ ...input, artifacts: [...input.artifacts, extra] }), /desktop|artifact/);
+    assert.throws(() => resolveReleaseResume({ ...input, expected: { ...input.expected, operationId: 'other' } }), /operation/);
+    assert.throws(() => resolveReleaseResume({ ...input, expected: { ...input.expected, sourceSha: 'c'.repeat(40) } }), /source SHA/);
+    const noDesktopStatus = { ...input.status, surfaces: input.status.surfaces.map((surface) => surface.id === 'deploy_ui'
+      ? { ...surface, identity: { ...surface.identity, desktopMode: 'none' } } : surface) };
+    assert.equal(resolveReleaseResume({ ...input, status: noDesktopStatus }).desktop, undefined);
+  }
 });
 
 test('release resume preserves originally requested optional publication surfaces', () => {
@@ -378,7 +603,8 @@ test('release resume preserves an explicitly requested UI no-op publication inte
   });
 });
 
-test('release resume preserves full UI publication intent for exact recovery', () => {
+for (const workflowPath of ['.github/workflows/release.yml', '.github/workflows/release-preview-and-production.yml']) {
+test(`${workflowPath} resume preserves full UI publication intent for exact recovery`, () => {
   const optionalSurfaces = standardOptionalSurfaces(false);
   const deployUiIndex = optionalSurfaces.findIndex((surface) => surface.id === 'deploy_ui');
   optionalSurfaces[deployUiIndex] = {
@@ -398,7 +624,7 @@ test('release resume preserves full UI publication intent for exact recovery', (
   };
 
   const resolved = resolveReleaseResume({
-    originRun: originRun({ path: '.github/workflows/release.yml' }),
+    originRun: originRun({ path: workflowPath }),
     artifacts: [statusArtifact()],
     downloadedDigest: DIGEST,
     status: status({
@@ -410,7 +636,7 @@ test('release resume preserves full UI publication intent for exact recovery', (
     }),
     expected: {
       repository: REPOSITORY,
-      workflowPath: '.github/workflows/release.yml',
+      workflowPath,
       channel: 'production',
     },
   });
@@ -421,6 +647,7 @@ test('release resume preserves full UI publication intent for exact recovery', (
     desktopMode: 'build_and_publish',
   });
 });
+}
 
 test('release resume fails closed when the origin status omits optional request intent', () => {
   assert.throws(() => resolveReleaseResume({
@@ -542,4 +769,92 @@ test('release resume binds the conductor operation and authorized source when su
     status: releaseStatus,
     expected: { ...releaseExpected, operationId: '' },
   }), /operation/, 'an emergency manual resume must not silently adopt a conductor-owned run');
+});
+
+
+test('canonical combined resume selects its channel status while accepting the historical combined origin', () => {
+  for (const channel of ['preview', 'production']) {
+    const inspected = inspectReleaseResumeOrigin({
+      originRun: originRun({ path: '.github/workflows/release.yml' }),
+      artifacts: [statusArtifact({ name: 'happier-release-status-preview' }), statusArtifact({ id: 5678, name: 'happier-release-status-production' })],
+      expected: { repository: REPOSITORY, workflowPath: '.github/workflows/release.yml', channel },
+    });
+    assert.equal(inspected.artifactId, channel === 'preview' ? statusArtifact().id : 5678);
+  }
+  assert.equal(inspectReleaseResumeOrigin({
+    originRun: originRun({ path: '.github/workflows/release-preview-and-production.yml' }),
+    artifacts: [statusArtifact(), statusArtifact({ id: 5678, name: 'happier-release-status-preview' })],
+    expected: { repository: REPOSITORY, workflowPath: '.github/workflows/release.yml', channel: 'preview' },
+  }).artifactId, 5678);
+});
+
+test('canonical combined resume binds successful OTA evidence to the selected channel prefix', () => {
+  const surfaces = [previewCliCandidate(), ...standardOptionalSurfaces(true)];
+  surfaces.find(surface => surface.id === 'deploy_ui').identity.expoAction = 'ota';
+  const input = {
+    originRun: originRun({ path: '.github/workflows/release.yml' }),
+    artifacts: [statusArtifact({ name: 'happier-release-status-preview' })], downloadedDigest: DIGEST,
+    status: status({ channel: 'preview', operationId: 'current-release', surfaces }),
+    expected: { repository: REPOSITORY, workflowPath: '.github/workflows/release.yml', channel: 'preview', sourceSha: SOURCE_SHA, operationId: 'current-release' },
+    jobs: [{ id: 2000, run_id: RUN_ID, head_sha: SOURCE_SHA, name: 'Release preview channel / deploy_ui / promote', status: 'completed', conclusion: 'success',
+      steps: ['Publish Android OTA from validated bytes', 'Publish iOS OTA from validated bytes'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }],
+  };
+  assert.equal(resolveReleaseResume(input).uiCompleted.ota, true);
+  assert.equal(resolveReleaseResume({ ...input, jobs: [{ ...input.jobs[0], name: 'Release production channel / deploy_ui / promote' }] }).uiCompleted.ota, false);
+});
+
+test('single-channel matrix resume accepts its channel job name and retains historical origins', () => {
+  const surfaces = [previewCliCandidate(), ...standardOptionalSurfaces(true)];
+  surfaces.find(surface => surface.id === 'deploy_ui').identity.expoAction = 'ota';
+  const input = {
+    originRun: originRun({ path: '.github/workflows/release.yml' }),
+    artifacts: [statusArtifact()], downloadedDigest: DIGEST,
+    status: status({ channel: 'preview', operationId: 'current-release', surfaces }),
+    expected: { repository: REPOSITORY, workflowPath: '.github/workflows/release.yml', channel: 'preview', sourceSha: SOURCE_SHA, operationId: 'current-release' },
+    jobs: [{ id: 2000, run_id: RUN_ID, head_sha: SOURCE_SHA, name: 'Release preview channel / deploy_ui / promote', status: 'completed', conclusion: 'success',
+      steps: ['Publish Android OTA from validated bytes', 'Publish iOS OTA from validated bytes'].map(name => ({ name, status: 'completed', conclusion: 'success' })) }],
+  };
+  for (const prefix of ['Release preview channel', 'Release single channel', '']) {
+    const name = `${prefix ? `${prefix} / ` : ''}deploy_ui / promote`;
+    assert.equal(resolveReleaseResume({ ...input, jobs: [{ ...input.jobs[0], name }] }).uiCompleted.ota, true, name);
+  }
+  assert.equal(resolveReleaseResume({ ...input, jobs: [{ ...input.jobs[0], name: 'Release production channel / deploy_ui / promote' }] }).uiCompleted.ota, false);
+});
+
+test('published partial candidates bind their version without completing rolling verification', () => {
+  for (const product of ['cli', 'stack', 'server', 'ui-web']) {
+    const candidate = {
+      id: `${product === 'stack' ? 'hstack' : product}-immutable-candidate`, requested: true,
+      state: 'partial', result: 'success',
+      identity: { product, version: '0.2.21-dev.1', sourceSha: SOURCE_SHA, verified: false },
+    };
+    const input = { originRun: originRun(), artifacts: [statusArtifact()], downloadedDigest: DIGEST,
+      status: status({ surfaces: [candidate] }), expected };
+    assert.equal(resolveReleaseResume(input).versions[product], '0.2.21-dev.1');
+    assert.equal(Object.values(resolveReleaseResume(input).completed).some(Boolean), false);
+    assert.throws(() => resolveReleaseResume({ ...input, status: status({ surfaces: [
+      { ...candidate, identity: { ...candidate.identity, sourceSha: 'c'.repeat(40) } },
+    ] }) }), /source SHA/);
+  }
+});
+
+test('legacy published partial candidate recovers only a unique public release tagged at its source', () => {
+  const candidate = { id: 'server-immutable-candidate', requested: true, state: 'partial', result: 'success',
+    identity: { sourceSha: SOURCE_SHA, verified: false } };
+  const input = { originRun: originRun(), artifacts: [statusArtifact()], downloadedDigest: DIGEST,
+    status: status({ surfaces: [status().surfaces[0], candidate] }), expected,
+    publishedReleases: [{ tag_name: 'server-v0.2.21-dev.1', draft: false }],
+    tagRefs: [{ ref: 'refs/tags/server-v0.2.21-dev.1', object: { type: 'commit', sha: SOURCE_SHA } }],
+  };
+  assert.equal(resolveReleaseResume(input).versions.server, '0.2.21-dev.1');
+  for (const change of [
+    { publishedReleases: [] },
+    { publishedReleases: [{ ...input.publishedReleases[0], draft: true }] },
+    { tagRefs: [{ ...input.tagRefs[0], object: { type: 'commit', sha: 'c'.repeat(40) } }] },
+    { publishedReleases: [...input.publishedReleases, { tag_name: 'server-v0.2.21-dev.2', draft: false }],
+      tagRefs: [...input.tagRefs, { ref: 'refs/tags/server-v0.2.21-dev.2', object: { type: 'commit', sha: SOURCE_SHA } }] },
+  ]) assert.throws(() => resolveReleaseResume({ ...input, ...change }), /unique published server candidate/);
+  assert.throws(() => resolveReleaseResume({ ...input, status: status({ surfaces: [
+    { ...candidate, identity: { ...candidate.identity, sourceSha: 'c'.repeat(40) } },
+  ] }) }), /source SHA/);
 });

@@ -10,10 +10,8 @@
 import chalk from 'chalk';
 
 import { isPermissionMode, type PermissionMode } from '@/api/types';
-import {
-  PERMISSION_INTENTS,
-  parsePermissionModeAlias as parsePermissionModeAliasShared,
-} from '@happier-dev/agents';
+import { parsePermissionModeAlias as parsePermissionModeAliasShared } from '@happier-dev/agents';
+import { SESSION_PERMISSION_INTENT_INPUTS } from '@happier-dev/protocol';
 
 export interface ProviderSessionArgPartitionResult {
   readonly startedBy?: 'daemon' | 'terminal';
@@ -48,9 +46,9 @@ export interface ProviderSessionArgPartitionOptions {
 }
 
 const PERMISSION_MODE_EXAMPLES = [
-  '--permission-mode read-only',
+  '--permission-mode read_only',
+  '--permission-mode auto',
   '--permission-mode yolo',
-  '--permission-mode accept-edits',
 ] as const;
 
 function parsePermissionModeAlias(raw: string): PermissionMode | null {
@@ -73,6 +71,16 @@ function readRequiredValue(args: readonly string[], index: number, label: string
     fail(`Missing value for ${label}`);
   }
   return value;
+}
+
+function readSessionControlTimestamp(args: readonly string[], index: number, flag: string): number {
+  const raw = readRequiredValue(args, index, `${flag} (expected: unix ms timestamp)`);
+  const parsed = Number(raw);
+  // Persisted session controls use zero before the first explicit update.
+  if (!raw.trim() || !Number.isFinite(parsed) || parsed < 0) {
+    fail(`Invalid ${flag} value: ${raw}. Expected a non-negative number (unix ms)`);
+  }
+  return Math.floor(parsed);
 }
 
 function isNumericOptionValue(value: string | undefined): boolean {
@@ -190,43 +198,38 @@ export function partitionProviderSessionArgs(options: ProviderSessionArgPartitio
       i += 1;
       continue;
     }
-    if (arg === '--permission-mode') {
-      const value = readRequiredValue(
+    if (arg === '--permission-mode' || arg === '--auto') {
+      const value = arg === '--auto' ? 'auto' : readRequiredValue(
         args,
         i,
-        `--permission-mode. Valid values: ${PERMISSION_INTENTS.join(', ')}. Examples: ${PERMISSION_MODE_EXAMPLES.join(' | ')}`,
+        `--permission-mode. Valid values: ${SESSION_PERMISSION_INTENT_INPUTS.join(', ')}. Examples: ${PERMISSION_MODE_EXAMPLES.join(' | ')}`,
       );
       const parsed = parsePermissionModeAlias(value);
       if (!parsed) {
         fail(
-          `Invalid --permission-mode value: ${value}. Valid values: ${PERMISSION_INTENTS.join(', ')}. Examples: ${PERMISSION_MODE_EXAMPLES.join(' | ')}`,
+          `Invalid --permission-mode value: ${value}. Valid values: ${SESSION_PERMISSION_INTENT_INPUTS.join(', ')}. Examples: ${PERMISSION_MODE_EXAMPLES.join(' | ')}`,
         );
       }
       permissionMode = parsed;
-      i += 1;
+      if (arg !== '--auto') i += 1;
       continue;
     }
     if (arg.startsWith('--permission-mode=')) {
       const value = arg.slice('--permission-mode='.length).trim();
       if (!value) {
-        fail(`Missing value for --permission-mode. Valid values: ${PERMISSION_INTENTS.join(', ')}`);
+        fail(`Missing value for --permission-mode. Valid values: ${SESSION_PERMISSION_INTENT_INPUTS.join(', ')}`);
       }
       const parsed = parsePermissionModeAlias(value);
       if (!parsed) {
         fail(
-          `Invalid --permission-mode value: ${value}. Valid values: ${PERMISSION_INTENTS.join(', ')}. Examples: ${PERMISSION_MODE_EXAMPLES.join(' | ')}`,
+          `Invalid --permission-mode value: ${value}. Valid values: ${SESSION_PERMISSION_INTENT_INPUTS.join(', ')}. Examples: ${PERMISSION_MODE_EXAMPLES.join(' | ')}`,
         );
       }
       permissionMode = parsed;
       continue;
     }
     if (arg === '--permission-mode-updated-at') {
-      const raw = readRequiredValue(args, i, '--permission-mode-updated-at (expected: unix ms timestamp)');
-      const parsedAt = Number(raw);
-      if (!Number.isFinite(parsedAt) || parsedAt <= 0) {
-        fail(`Invalid --permission-mode-updated-at value: ${raw}. Expected a positive number (unix ms)`);
-      }
-      permissionModeUpdatedAt = Math.floor(parsedAt);
+      permissionModeUpdatedAt = readSessionControlTimestamp(args, i, arg);
       i += 1;
       continue;
     }
@@ -239,12 +242,7 @@ export function partitionProviderSessionArgs(options: ProviderSessionArgPartitio
       continue;
     }
     if (arg === '--agent-mode-updated-at') {
-      const raw = readRequiredValue(args, i, '--agent-mode-updated-at (expected: unix ms timestamp)');
-      const parsedAt = Number(raw);
-      if (!Number.isFinite(parsedAt) || parsedAt <= 0) {
-        fail(`Invalid --agent-mode-updated-at value: ${raw}. Expected a positive number (unix ms)`);
-      }
-      agentModeUpdatedAt = Math.floor(parsedAt);
+      agentModeUpdatedAt = readSessionControlTimestamp(args, i, arg);
       i += 1;
       continue;
     }
@@ -260,12 +258,7 @@ export function partitionProviderSessionArgs(options: ProviderSessionArgPartitio
       continue;
     }
     if (arg === '--model-updated-at') {
-      const raw = readRequiredValue(args, i, '--model-updated-at (expected: unix ms timestamp)');
-      const parsedAt = Number(raw);
-      if (!Number.isFinite(parsedAt) || parsedAt <= 0) {
-        fail(`Invalid --model-updated-at value: ${raw}. Expected a positive number (unix ms)`);
-      }
-      modelUpdatedAt = Math.floor(parsedAt);
+      modelUpdatedAt = readSessionControlTimestamp(args, i, arg);
       i += 1;
       continue;
     }

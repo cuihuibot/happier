@@ -1,4 +1,7 @@
 import type { TrackedSession } from '../types';
+import type { ProcessRunState } from '../processRunState';
+import { isTrackedSessionRunnerCurrent, readTrackedSessionRunner } from '../sessionRunnerProcessIdentity';
+import { waitForTrackedRunnerProcessesExit } from './waitForTrackedRunnerProcessesExit';
 
 type ExitObservation = Readonly<{
   reason: 'process-missing';
@@ -6,17 +9,12 @@ type ExitObservation = Readonly<{
   signal: null;
 }>;
 
-function sleep(ms: number): Promise<void> {
-  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
-  return new Promise((resolve) => setTimeout(resolve, safeMs));
-}
-
 function trackedSessionMatchesExistingSessionId(trackedSession: TrackedSession, sessionId: string): boolean {
   if (trackedSession.happySessionId === sessionId) return true;
 
   const existingSessionId =
-    trackedSession.spawnOptions && typeof (trackedSession.spawnOptions as any).existingSessionId === 'string'
-      ? String((trackedSession.spawnOptions as any).existingSessionId).trim()
+    trackedSession.spawnOptions && typeof trackedSession.spawnOptions.existingSessionId === 'string'
+      ? trackedSession.spawnOptions.existingSessionId.trim()
       : '';
   return existingSessionId === sessionId;
 }
@@ -50,37 +48,54 @@ function collectStopRequestedMatchingPids(params: Readonly<{
 export async function waitForExistingSessionExitIfStopRequested(params: Readonly<{
   sessionId: string;
   pidToTrackedSession: ReadonlyMap<number, TrackedSession>;
-  isSessionRunnerActive: (sessionId: string) => Promise<boolean>;
+  readRunState?: (pid: number) => Promise<ProcessRunState>;
   timeoutMs: number;
   pollIntervalMs: number;
   trackedPids?: ReadonlyArray<number>;
   onExitObserved?: (pid: number, exit: ExitObservation) => void | Promise<void>;
-}>): Promise<void> {
+}>): Promise<boolean> {
   const normalizedSessionId = String(params.sessionId ?? '').trim();
-  if (!normalizedSessionId) return;
+  if (!normalizedSessionId) return false;
 
   const initialMatchingPids = collectStopRequestedMatchingPids({
     sessionId: normalizedSessionId,
     pidToTrackedSession: params.pidToTrackedSession,
     trackedPids: params.trackedPids,
   });
-  if (initialMatchingPids.length === 0) return;
+  return await waitForTrackedSessionRunnersExit({ ...params, trackedPids: initialMatchingPids });
+}
 
-  const timeoutMs = Math.max(0, Math.floor(params.timeoutMs));
-  const start = Date.now();
-  while (Date.now() - start <= timeoutMs) {
-    const active = await params.isSessionRunnerActive(normalizedSessionId);
-    if (!active) {
-      const matchingPids = collectStopRequestedMatchingPids({
-        sessionId: normalizedSessionId,
-        pidToTrackedSession: params.pidToTrackedSession,
-        trackedPids: params.trackedPids,
-      });
-      for (const pid of matchingPids) {
-        await params.onExitObserved?.(pid, { reason: 'process-missing', code: null, signal: null });
+export async function waitForTrackedSessionRunnersExit(params: Readonly<{
+  pidToTrackedSession: ReadonlyMap<number, TrackedSession>;
+  trackedPids: readonly number[];
+  readRunState?: (pid: number) => Promise<ProcessRunState>;
+  timeoutMs: number;
+  pollIntervalMs: number;
+  onExitObserved?: (pid: number, exit: ExitObservation) => void | Promise<void>;
+}>): Promise<boolean> {
+  const captured = params.trackedPids.flatMap((trackingPid) => {
+    const tracked = params.pidToTrackedSession.get(trackingPid);
+    return tracked ? [{ trackingPid, tracked, runner: readTrackedSessionRunner(tracked) }] : [];
+  });
+  let replaced = false;
+  // Serviceability is not death proof: paused or identity-unknown runners must retain custody.
+  const exited = await waitForTrackedRunnerProcessesExit({
+    runners: captured.map(({ runner }) => runner),
+    timeoutMs: params.timeoutMs,
+    pollIntervalMs: params.pollIntervalMs,
+    readRunState: params.readRunState,
+    onExitObserved: async (runnerPid, exit) => {
+      for (const { trackingPid, tracked, runner } of captured) {
+        if (runner.pid !== runnerPid) continue;
+        const current = params.pidToTrackedSession.get(trackingPid);
+        if (!current) continue;
+        if (current !== tracked || !isTrackedSessionRunnerCurrent(current, runner)) {
+          replaced = true;
+          continue;
+        }
+        await params.onExitObserved?.(trackingPid, exit);
       }
-      return;
-    }
-    await sleep(params.pollIntervalMs);
-  }
+    },
+  });
+  return exited && !replaced;
 }

@@ -1,13 +1,21 @@
-import { AGENTS_CORE, hasBuiltInAcpConfig, type AgentId } from '@happier-dev/agents';
+import {
+  AGENTS_CORE,
+  getBuiltInAcpConfig,
+  getProviderCliRuntimeSpec,
+  type AgentId,
+} from '@happier-dev/agents';
 
 import type { AgentCatalogEntry } from '@/backends/types';
 
 import { createCatalogDefinedCliAuthSpec } from './auth/createCatalogDefinedCliAuthSpec';
 import { createCatalogDefinedAcpBackend } from './createCatalogDefinedAcpBackend';
 import { createCatalogDefinedCliDetect } from './createCatalogDefinedCliDetect';
+import { createAcpSessionListCatalogHook } from './createAcpSessionListCatalogHook';
+import { resolveAcpCatalogTransportHandler } from './transport/resolveAcpCatalogTransportHandler';
 
 export function createCatalogDefinedAcpEntry(agentId: AgentId): AgentCatalogEntry {
-  if (!hasBuiltInAcpConfig(agentId)) {
+  const config = getBuiltInAcpConfig(agentId);
+  if (!config) {
     throw new Error(`Agent '${agentId}' is not registered as a built-in generic ACP agent`);
   }
 
@@ -24,9 +32,20 @@ export function createCatalogDefinedAcpEntry(agentId: AgentId): AgentCatalogEntr
     },
     getCliDetect: async () => createCatalogDefinedCliDetect(agentId),
     getCliAuthSpec: async () => createCatalogDefinedCliAuthSpec(agentId),
+    getCliCapabilityOverride: async () => {
+      const { createAcpCliCapability } = await import('@/capabilities/probes/createAcpCliCapability');
+      return createAcpCliCapability({
+        agentId,
+        title: getProviderCliRuntimeSpec(agentId).title,
+        acpArgs: [...config.launcher.args],
+        transport: resolveAcpCatalogTransportHandler(config.transportProfile, agentId),
+      });
+    },
     vendorResumeSupport: core.resume.vendorResume,
     getAcpBackendFactory: async () => {
       return (opts) => ({ backend: createCatalogDefinedAcpBackend(agentId, opts as never) });
     },
+    // The live handshake remains authoritative before `session/list` is dispatched.
+    ...createAcpSessionListCatalogHook(agentId),
   };
 }

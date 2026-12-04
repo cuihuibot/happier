@@ -24,7 +24,7 @@ import {
     refreshQuotaSnapshot,
     subscribeQuotaSnapshotEntry,
     type QuotaSnapshotLoadContext,
-} from './connectedServiceQuotaSnapshotStore';
+} from '@/sync/domains/connectedServices/connectedServiceQuotaSnapshotStore';
 import { useConnectedServiceRecoveryCreditMachineTarget } from './useConnectedServiceRecoveryCreditMachineTarget';
 
 export type UseConnectedServiceQuotaSnapshotResult = Readonly<{
@@ -182,7 +182,7 @@ export function useConnectedServiceQuotaSnapshot(params: Readonly<{
         recoveryCreditSummary,
         recoveryCreditMachineId,
         canConsumeRecoveryCredit,
-        canRefresh: credentialHealthUsable,
+        canRefresh: key !== null && loadContext !== null,
         isRefreshing: entry.refreshing,
         refresh,
         consumeRecoveryCredit,

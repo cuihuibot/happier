@@ -70,6 +70,8 @@ const DIAGNOSTIC_TITLE_KEYS = {
         'connectedServices.diagnostics.title.connected_service_restart_requested',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceCredentialReconnectRequired]:
         'connectedServices.diagnostics.title.connected_service_credential_reconnect_required',
+    [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceProfileMissing]:
+        'connectedServices.diagnostics.title.connected_service_profile_missing',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.claudeSubscriptionMissingClaudeCodeScope]:
         'connectedServices.diagnostics.title.claude_subscription_missing_claude_code_scope',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.claudeSubscriptionNativeAuthMaterializationFailed]:
@@ -119,6 +121,8 @@ const DIAGNOSTIC_BODY_KEYS = {
         'connectedServices.diagnostics.body.connected_service_restart_requested',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceCredentialReconnectRequired]:
         'connectedServices.diagnostics.body.connected_service_credential_reconnect_required',
+    [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceProfileMissing]:
+        'connectedServices.diagnostics.body.connected_service_profile_missing',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.claudeSubscriptionMissingClaudeCodeScope]:
         'connectedServices.diagnostics.body.claude_subscription_missing_claude_code_scope',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.claudeSubscriptionNativeAuthMaterializationFailed]:
@@ -168,6 +172,8 @@ const DIAGNOSTIC_STATUS_KEYS = {
         'connectedServices.diagnostics.status.connected_service_restart_requested',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceCredentialReconnectRequired]:
         'connectedServices.diagnostics.status.connected_service_credential_reconnect_required',
+    [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.connectedServiceProfileMissing]:
+        'connectedServices.diagnostics.status.connected_service_profile_missing',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.claudeSubscriptionMissingClaudeCodeScope]:
         'connectedServices.diagnostics.status.claude_subscription_missing_claude_code_scope',
     [CONNECTED_SERVICE_UX_DIAGNOSTIC_CODES.claudeSubscriptionNativeAuthMaterializationFailed]:
@@ -274,4 +280,37 @@ export function resolveConnectedServiceUxDiagnosticPresentation(
             labelKey: labelKeyForAction(action),
         })),
     };
+}
+
+export function resolveSessionConnectedServiceAuthSwitchErrorMessageKey(
+    errorCode: string | null | undefined,
+): TranslationKey {
+    switch (errorCode) {
+        case 'restart_disallowed_by_execution_policy':
+            return 'connectedServices.authSwitch.errors.restartDisallowedByExecutionPolicy';
+        case 'group_generation_conflict':
+            return 'connectedServices.authSwitch.errors.groupGenerationConflict';
+        case 'provider_state_sharing_unavailable':
+            return 'connectedServices.authSwitch.errors.providerStateSharingUnavailable';
+        case 'profile_disconnected':
+            return 'connectedServices.authSwitch.errors.profileDisconnected';
+        case 'profile_missing':
+            return 'connectedServices.authSwitch.errors.profileMissing';
+        case 'group_missing':
+            return 'connectedServices.authSwitch.errors.groupMissing';
+        case 'metadata_update_failed':
+            return 'connectedServices.authSwitch.errors.metadataUpdateFailed';
+        case 'restart_failed':
+            return 'connectedServices.authSwitch.errors.restartFailed';
+        case 'hot_apply_failed':
+            return 'connectedServices.authSwitch.errors.hotApplyFailed';
+        case 'agent_mismatch':
+            return 'connectedServices.authSwitch.errors.agentMismatch';
+        case 'session_not_found':
+            return 'connectedServices.authSwitch.errors.sessionNotFound';
+        case 'unsupported_service':
+            return 'connectedServices.authSwitch.errors.unsupportedService';
+        default:
+            return 'connectedServices.authSwitch.switchFailed';
+    }
 }

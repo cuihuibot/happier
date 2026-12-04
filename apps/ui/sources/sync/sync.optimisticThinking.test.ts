@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react-test-renderer';
+import { renderHook, standardCleanup } from '@/dev/testkit';
 import { scopedSessionLocalStateKey } from '@/sync/domains/state/sessionLocalStateKeys';
 import type { ManagedEndpointSupervisor } from '@happier-dev/connection-supervisor';
-import { createSocketIoAckTimeoutError } from '@/sync/runtime/socketIoAckTimeout';
+import { createSocketIoAckTimeoutError } from '@happier-dev/protocol/rpcErrors';
 
 type EndpointSupervisorLookup = typeof import('@/sync/runtime/connectivity/endpointSupervisorPool').getEndpointSupervisorForServer;
 type EndpointSupervisorAcquire = typeof import('@/sync/runtime/connectivity/endpointSupervisorPool').acquireEndpointSupervisor;
@@ -74,6 +76,7 @@ vi.mock('@/voice/context/voiceHooks', () => ({
 
 import { Encryption } from '@/sync/encryption/encryption';
 import { storage } from './domains/state/storage';
+import { useSessionPendingMessages } from './domains/state/storage';
 import type { Session } from './domains/state/storageTypes';
 import { apiSocket } from '@/sync/api/session/apiSocket';
 import { HappyError } from '@/utils/errors/errors';
@@ -159,8 +162,11 @@ function pendingOutboxFixture(params: Readonly<{
 }
 
 async function flushPendingOutboxRetryMicrotasks(): Promise<void> {
-    for (let index = 0; index < 20; index += 1) {
+    for (let index = 0; index < 100; index += 1) {
         await Promise.resolve();
+        // fake-indexeddb commits transactions on the host's immediate queue, not the Promise
+        // queue. Alternate both queues so the retry can read, mutate, and commit durably.
+        await new Promise<void>((resolve) => setImmediate(resolve));
     }
 }
 
@@ -177,6 +183,14 @@ function createFallbackSafeSessionRpcErrors(): Error[] {
         new Error('read ECONNRESET'),
         new Error('connect ECONNREFUSED 127.0.0.1:3005'),
     ];
+}
+
+function usePendingSchedulerFakeTimers(): void {
+    // Fake only the retry scheduler's clock. IndexedDB's test implementation commits through
+    // setImmediate; faking that system-boundary queue can strand an open transaction forever.
+    vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    });
 }
 
 function createAuthFailedEndpointSupervisor(): ManagedEndpointSupervisor {
@@ -276,7 +290,7 @@ function createReadyEndpointSupervisor(): ManagedEndpointSupervisor {
 
 describe('sync.sendMessage optimistic thinking', () => {
     it('releases the pending retry slot when the storage boundary stays unavailable', async () => {
-        vi.useFakeTimers();
+        usePendingSchedulerFakeTimers();
         try {
             const sessionId = 'pending-storage-failure';
             const localId = 'pending-storage-failure-local';
@@ -336,7 +350,7 @@ describe('sync.sendMessage optimistic thinking', () => {
         assertServerReachabilityAuthenticatedMock.mockReset();
         runtimeFetchWithServerReachabilityMock.mockReset();
         runtimeFetchWithServerReachabilityMock.mockImplementation(async (request: { url?: string }) =>
-            Response.json(request.url?.endsWith('/v1/features')
+            Response.json(request.url?.split('?')[0]?.endsWith('/v1/features')
                 ? buildServerFeaturesResponse()
                 : { requestedAction: { v: 1, kind: 'enqueue' } }),
         );
@@ -344,6 +358,7 @@ describe('sync.sendMessage optimistic thinking', () => {
     });
 
     afterEach(() => {
+        standardCleanup();
         vi.restoreAllMocks();
     });
 
@@ -520,6 +535,36 @@ describe('sync.sendMessage optimistic thinking', () => {
             { path: `/v2/sessions/${sessionId}/pending/${localId}/action`, method: 'PATCH' },
             { path: `/v2/sessions/${sessionId}/pending?includeDiscarded=1`, method: 'GET' },
         ]);
+    });
+
+    it.each([
+        { status: 404, code: 'not-found' },
+        { status: 409, code: 'action-conflict' },
+    ])('reconciles stale pending rows for every requested-action caller on $code', async ({ status, code }) => {
+        const sessionId = 's_pending_stale_action';
+        const localId = 'stale-pending-local';
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }),
+            encryptionMode: 'plain',
+        }]);
+        storage.getState().upsertPendingMessage(sessionId, {
+            id: localId, localId, createdAt: 1, updatedAt: 1,
+            source: 'server_pending', deliveryStatus: 'accepted', pendingDeliveryStatus: 'server_queued',
+            text: 'already materialized',
+            rawRecord: { role: 'user', content: { type: 'text', text: 'already materialized' } },
+        });
+        const { sync } = await import('./sync');
+        sync.encryption = await Encryption.create(new Uint8Array(32).fill(7));
+        vi.spyOn(apiSocket, 'request').mockImplementation(async (_path, init) => {
+            if (init?.method === 'PATCH') return Response.json({ error: code }, { status });
+            return Response.json({ pending: [] });
+        });
+
+        await expect(sync.updatePendingRequestedAction(
+            sessionId, localId, { v: 1, kind: 'enqueue' }, { resumeWhenAvailable: true },
+        )).rejects.toMatchObject({ code });
+
+        expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([]);
     });
 
     it('hydrates a missing active session before sending the user message', async () => {
@@ -776,6 +821,158 @@ describe('sync.sendMessage optimistic thinking', () => {
         sessionRpcSpy.mockRestore();
     });
 
+    it('retires a direct send’s optimistic row when its first Pending snapshot is already empty', async () => {
+        const sessionId = 's_runtime_rpc_pending_retired_before_snapshot';
+        const localId = 'original-request';
+        storage.getState().applySessions([{ ...createSession({ sessionId }), encryptionMode: 'plain' }]);
+        const { sync } = await import('./sync');
+        sync.encryption = await Encryption.create(new Uint8Array(32).fill(9));
+        let acknowledgeAdmission!: () => void;
+        const admission = new Promise<void>((resolve) => { acknowledgeAdmission = resolve; });
+        vi.spyOn(apiSocket, 'sessionRPC').mockImplementation(async () => {
+            await admission;
+            return { ok: true, providerAcceptancePending: true };
+        });
+        const request = vi.spyOn(apiSocket, 'request').mockImplementation(async (path) => {
+            if (path === `/v2/sessions/${sessionId}/messages/by-local-id`) {
+                return Response.json({ absentLocalIds: [localId] });
+            }
+            if (path.includes('/pending?')) return Response.json({ pending: [] });
+            return Response.json({ messages: [] });
+        });
+
+        const sending = sync.sendMessage(sessionId, 'original input', undefined, undefined, { localId });
+        try {
+            storage.getState().applyMessages(sessionId, [{
+                id: 'native-user-turn',
+                seq: 1,
+                localId: 'native-user-turn-local-id',
+                createdAt: Date.now(),
+                isSidechain: false,
+                role: 'user',
+                content: { type: 'text', text: 'input after Pi hooks' },
+            }]);
+            await sync.fetchPendingMessages(sessionId);
+            // The queue may already have retired this request. The app still owns the optimistic
+            // row until the runtime acknowledges that the original id was admitted to Pending.
+            expect(storage.getState().sessionPending[sessionId]?.messages.map((message) => message.localId)).toEqual([localId]);
+        } finally {
+            acknowledgeAdmission();
+            await sending;
+        }
+        await expect(sending).resolves.toEqual({ localId, persistence: 'provider_direct', providerAcceptancePending: true });
+        await vi.waitFor(() => expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([]));
+        expect(request).toHaveBeenCalledWith(`/v2/sessions/${sessionId}/messages/by-local-id`, expect.anything());
+        const transcript = storage.getState().sessionMessages[sessionId];
+        expect(transcript.messageIdsOldestFirst.map((id) => transcript.messagesById[id]?.localId)).toEqual([
+            'native-user-turn-local-id',
+        ]);
+    });
+
+    it('keeps an ordinary admitted send visible while Pending is empty and its transcript update is in flight', async () => {
+        const sessionId = 's_runtime_rpc_pending_commit_before_transcript';
+        const localId = 'ordinary-request';
+        const text = 'ordinary input';
+        storage.getState().applySessions([{ ...createSession({ sessionId }), encryptionMode: 'plain' }]);
+        const { sync } = await import('./sync');
+        sync.encryption = await Encryption.create(new Uint8Array(32).fill(9));
+        vi.spyOn(apiSocket, 'sessionRPC').mockResolvedValue({ ok: true, providerAcceptancePending: true });
+        const committed = {
+            id: 'committed-user-message',
+            seq: 1,
+            localId,
+            createdAt: 1,
+            updatedAt: 1,
+            content: { t: 'plain', v: { role: 'user', content: { type: 'text', text } } },
+        };
+        let deliverTranscript!: () => void;
+        const transcript = new Promise<void>((resolve) => { deliverTranscript = resolve; });
+        const request = vi.spyOn(apiSocket, 'request').mockImplementation(async (path) => {
+            if (path === `/v2/sessions/${sessionId}/messages/by-local-id`) {
+                return Response.json({ absentLocalIds: [] });
+            }
+            if (path.includes('/pending?')) return Response.json({ pending: [] });
+            await transcript;
+            return Response.json({ messages: [committed] });
+        });
+
+        try {
+            await sync.sendMessage(sessionId, text, undefined, undefined, { localId });
+            await sync.fetchPendingMessages(sessionId);
+            expect(request).toHaveBeenCalledWith(`/v2/sessions/${sessionId}/messages/by-local-id`, expect.anything());
+            expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([
+                expect.objectContaining({ localId, text }),
+            ]);
+        } finally {
+            deliverTranscript();
+        }
+        await vi.waitFor(() => {
+            const state = storage.getState();
+            const messages = state.sessionMessages[sessionId];
+            expect(messages?.messageIdsOldestFirst.map((id) => messages.messagesById[id]?.localId)).toEqual([localId]);
+            expect(state.sessionPending[sessionId]?.messages).toEqual([]);
+        });
+    });
+
+    it('keeps an admitted send when the exact transcript lookup is unavailable on an older server', async () => {
+        const sessionId = 's_runtime_rpc_pending_legacy_transcript';
+        const localId = 'legacy-request';
+        storage.getState().applySessions([{ ...createSession({ sessionId }), encryptionMode: 'plain' }]);
+        const { sync } = await import('./sync');
+        sync.encryption = await Encryption.create(new Uint8Array(32).fill(9));
+        vi.spyOn(apiSocket, 'sessionRPC').mockResolvedValue({ ok: true, providerAcceptancePending: true });
+        vi.spyOn(apiSocket, 'request').mockImplementation(async (path) => {
+            if (path === `/v2/sessions/${sessionId}/messages/by-local-id`) {
+                return Response.json({ error: 'Not found', method: 'POST', path }, { status: 404 });
+            }
+            if (path.includes('/pending?')) return Response.json({ pending: [] });
+            return Response.json({ messages: [] });
+        });
+
+        await sync.sendMessage(sessionId, 'legacy input', undefined, undefined, { localId });
+        await sync.fetchPendingMessages(sessionId);
+        expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([
+            expect.objectContaining({ localId, text: 'legacy input' }),
+        ]);
+    });
+
+    it('keeps an authoritative blocked Pending row that arrives before the direct send acknowledgement', async () => {
+        const sessionId = 's_runtime_rpc_pending_blocked_before_ack';
+        const localId = 'blocked-request';
+        const text = 'original input';
+        storage.getState().applySessions([{ ...createSession({ sessionId }), encryptionMode: 'plain' }]);
+        const { sync } = await import('./sync');
+        sync.encryption = await Encryption.create(new Uint8Array(32).fill(9));
+        vi.spyOn(apiSocket, 'request').mockImplementation(async () => Response.json({
+            pending: [{
+                localId,
+                content: { t: 'plain', v: { role: 'user', content: { type: 'text', text } } },
+                requestedAction: { v: 1, kind: 'enqueue' },
+                status: 'queued',
+                deliveryStatus: { status: 'blocked', reason: 'delivery_outcome_uncertain' },
+                position: 0,
+                createdAt: 1,
+                updatedAt: 2,
+            }],
+        }));
+        vi.spyOn(apiSocket, 'sessionRPC').mockImplementation(async () => {
+            await sync.fetchPendingMessages(sessionId);
+            return { ok: true, providerAcceptancePending: true };
+        });
+
+        await sync.sendMessage(sessionId, text, undefined, undefined, { localId });
+
+        expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([
+            expect.objectContaining({
+                localId,
+                text,
+                pendingDeliveryStatus: 'blocked',
+                pendingDeliveryBlockedReason: 'delivery_outcome_uncertain',
+                requestedAction: { v: 1, kind: 'enqueue' },
+            }),
+        ]);
+    });
+
     it('wakes an apparently active session with fresh user-request provenance when runtime RPC falls back to a durable commit', async () => {
         const sessionId = 's_active_runtime_rpc_post_boot_fallback';
         storage.getState().applySessions([createSession({
@@ -878,7 +1075,7 @@ describe('sync.sendMessage optimistic thinking', () => {
 
         expect(requestSpy).toHaveBeenCalledWith(
             `/v2/sessions/${sessionId}/pending?includeDiscarded=1`,
-            { method: 'GET' },
+            { method: 'GET', cache: 'no-store' },
         );
         expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([
             expect.objectContaining({
@@ -893,8 +1090,219 @@ describe('sync.sendMessage optimistic thinking', () => {
         requestSpy.mockRestore();
     });
 
+    it.each(['plain', 'e2ee'] as const)('coalesces concurrent pending refreshes through the public Sync owner (%s)', async (encryptionMode) => {
+        const sessionId = `s_pending_refresh_concurrent_${encryptionMode}`;
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }),
+            encryptionMode,
+            pendingVersion: 1,
+        }]);
+        let release!: () => void;
+        const responseGate = new Promise<void>((resolve) => { release = resolve; });
+        // HTTP boundary: keep the real owner resolution, snapshot reconciliation, and store.
+        const requestSpy = vi.spyOn(apiSocket, 'request').mockImplementation(async () => {
+            await responseGate;
+            return Response.json({ pending: [] });
+        });
+        const { sync } = await import('./sync');
+        sync.encryption = await Encryption.create(new Uint8Array(32).fill(9));
+        await sync.encryption.initializeSessions(new Map([[sessionId, null]]));
+        const refreshes = Array.from({ length: 10 }, () => sync.fetchPendingMessages(sessionId));
+        try {
+            await vi.waitFor(() => expect(requestSpy).toHaveBeenCalled());
+            await flushPendingOutboxRetryMicrotasks();
+            expect(requestSpy).toHaveBeenCalledTimes(1);
+
+            storage.getState().applySessions([{
+                ...storage.getState().sessions[sessionId], pendingVersion: 2,
+            }]);
+            refreshes.push(sync.fetchPendingMessages(sessionId));
+            await vi.waitFor(() => expect(requestSpy).toHaveBeenCalledTimes(2));
+        } finally {
+            release();
+            await Promise.all(refreshes);
+        }
+        expect(storage.getState().sessionPending[sessionId]?.isLoaded).toBe(true);
+        await sync.fetchPendingMessages(sessionId);
+        expect(requestSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['plain', 'e2ee'] as const)('coalesces scoped pending refreshes without freezing credentials (%s)', async (encryptionMode) => {
+        const sessionId = `s_pending_refresh_scoped_${encryptionMode}`;
+        const profile = upsertServerProfile({ serverUrl: 'https://pending-refresh-scoped.example.test', name: 'Scoped refresh' });
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }), serverId: profile.id, encryptionMode, pendingVersion: 1,
+        }]);
+        let token = tokenForSub('scoped-refresh-account');
+        let secretByte = 1;
+        vi.spyOn(TokenStorage, 'getCredentialsForServerUrl').mockImplementation(async () => ({
+            token, secret: Buffer.from(new Uint8Array(32).fill(secretByte)).toString('base64url'),
+        }));
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        runtimeFetchWithServerReachabilityMock.mockImplementation(async (request: { url: string }) => {
+            if (!request.url.includes('/pending?')) {
+                return Response.json({ session: {
+                    id: sessionId, seq: 1, createdAt: 1, updatedAt: 1, active: true, activeAt: 1,
+                    metadata: 'metadata', metadataVersion: 1, agentState: null, agentStateVersion: 0,
+                    pendingCount: 0, pendingVersion: 1, dataEncryptionKey: null, encryptionMode,
+                } });
+            }
+            await gate;
+            return Response.json({ pending: [] });
+        });
+        const pendingRequests = () => runtimeFetchWithServerReachabilityMock.mock.calls
+            .filter(([request]) => request.url.includes('/pending?'));
+        const { sync } = await import('./sync');
+        const refreshes = Array.from({ length: 10 }, () => sync.fetchPendingMessages(sessionId));
+        try {
+            await vi.waitFor(() => expect(pendingRequests().length).toBeGreaterThan(0));
+            await flushPendingOutboxRetryMicrotasks();
+            expect(pendingRequests()).toHaveLength(1);
+            secretByte = 2;
+            refreshes.push(sync.fetchPendingMessages(sessionId));
+            await vi.waitFor(() => expect(pendingRequests()).toHaveLength(2));
+            token = tokenForSub('replacement-scoped-account');
+            refreshes.push(sync.fetchPendingMessages(sessionId));
+            await vi.waitFor(() => expect(pendingRequests()).toHaveLength(3));
+        } finally {
+            release();
+            await Promise.all(refreshes);
+        }
+    });
+
+    it('retires a pending refresh when its active account changes', async () => {
+        const sessionId = 's_pending_refresh_account_change';
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }), encryptionMode: 'plain', pendingVersion: 1,
+        }]);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const requestSpy = vi.spyOn(apiSocket, 'request').mockImplementationOnce(async () => {
+            await gate;
+            return Response.json({ pending: [] });
+        }).mockResolvedValue(Response.json({ pending: [] }));
+        const { sync } = await import('./sync');
+        const oldRefresh = sync.fetchPendingMessages(sessionId);
+        await vi.waitFor(() => expect(requestSpy).toHaveBeenCalledTimes(1));
+        storage.getState().activateProfileScope({
+            serverId: getActiveServerSnapshot().serverId, accountId: 'replacement-account',
+        });
+        try {
+            release();
+            await expect(oldRefresh).rejects.toThrow('Pending queue owner scope changed');
+            expect(storage.getState().sessionPending[sessionId]?.isLoaded).not.toBe(true);
+            await sync.fetchPendingMessages(sessionId);
+            expect(requestSpy).toHaveBeenCalledTimes(2);
+            expect(storage.getState().sessionPending[sessionId]?.isLoaded).toBe(true);
+        } finally {
+            release();
+            await oldRefresh.catch(() => {});
+        }
+    });
+
+    it('reconciles a server-delivering row when its committed twin arrives without pending-changed', async () => {
+        const sessionId = 's_server_pending_commit_without_receipt';
+        const localId = 'delivered-local-id';
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }),
+            encryptionMode: 'plain',
+        }]);
+        storage.getState().upsertPendingMessage(sessionId, {
+            id: localId,
+            localId,
+            createdAt: 1_000,
+            updatedAt: 1_100,
+            source: 'server_pending',
+            deliveryStatus: 'accepted',
+            pendingDeliveryStatus: 'server_delivering',
+            text: 'already delivered',
+            rawRecord: {
+                role: 'user',
+                content: { type: 'text', text: 'already delivered' },
+                meta: {},
+            },
+        });
+        const requestSpy = vi.spyOn(apiSocket, 'request').mockResolvedValue(
+            Response.json({ pending: [] }),
+        );
+        const { sync } = await import('./sync');
+
+        (sync as any).applyMessages(sessionId, [{
+            id: 'committed-message-id',
+            seq: 1,
+            localId,
+            createdAt: 1_200,
+            isSidechain: false,
+            role: 'user',
+            content: { type: 'text', text: 'already delivered' },
+        }]);
+
+        await vi.waitFor(() => {
+            expect(requestSpy).toHaveBeenCalledWith(
+                `/v2/sessions/${sessionId}/pending?includeDiscarded=1`,
+                { method: 'GET', cache: 'no-store' },
+            );
+            expect(storage.getState().sessionPending[sessionId]?.messages).toEqual([]);
+        });
+    });
+
+    it('reconciles a mounted server-delivering row when the settlement repeats an unchanged committed twin', async () => {
+        const sessionId = 's_server_pending_repeated_commit_without_receipt';
+        const localId = 'repeated-delivered-local-id';
+        const committed = {
+            id: 'already-committed-message-id',
+            seq: 1,
+            localId,
+            createdAt: 1_200,
+            isSidechain: false,
+            role: 'user',
+            content: { type: 'text', text: 'already delivered' },
+        } as const;
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }),
+            encryptionMode: 'plain',
+        }]);
+        storage.getState().applyMessages(sessionId, [committed]);
+        storage.getState().upsertPendingMessage(sessionId, {
+            id: localId,
+            localId,
+            createdAt: 1_000,
+            updatedAt: 1_100,
+            source: 'server_pending',
+            deliveryStatus: 'accepted',
+            pendingDeliveryStatus: 'server_delivering',
+            text: 'already delivered',
+            rawRecord: {
+                role: 'user',
+                content: { type: 'text', text: 'already delivered' },
+                meta: {},
+            },
+        });
+        const mounted = await renderHook(() => useSessionPendingMessages(sessionId));
+        expect(mounted.getCurrent().messages.map((message) => message.localId)).toEqual([localId]);
+
+        const requestSpy = vi.spyOn(apiSocket, 'request').mockResolvedValue(
+            Response.json({ pending: [] }),
+        );
+        const { sync } = await import('./sync');
+
+        await act(async () => {
+            (sync as any).applyMessages(sessionId, [committed]);
+            await vi.waitFor(() => {
+                expect(requestSpy).toHaveBeenCalledWith(
+                    `/v2/sessions/${sessionId}/pending?includeDiscarded=1`,
+                    { method: 'GET', cache: 'no-store' },
+                );
+            });
+        });
+
+        expect(mounted.getCurrent().messages).toEqual([]);
+        await mounted.unmount();
+    });
+
     it('replays identical scoped enqueue identities independently through the real Sync scheduler', async () => {
-        vi.useFakeTimers();
+        usePendingSchedulerFakeTimers();
         try {
             const sessionId = 'same-session';
             const localId = 'same-local';
@@ -909,7 +1317,7 @@ describe('sync.sendMessage optimistic thinking', () => {
             (await savePendingOutboxMessage(pendingOutboxFixture({ sessionId, localId, text: 'scope B' }), scopeB));
 
             runtimeFetchWithServerReachabilityMock.mockImplementation(async (request: { url?: string; init?: RequestInit }) => {
-                if (request.url?.endsWith('/v1/features')) {
+                if (request.url?.split('?')[0]?.endsWith('/v1/features')) {
                     return Response.json(buildServerFeaturesResponse());
                 }
                 const body = JSON.parse(String(request.init?.body)) as { localId: string };
@@ -961,7 +1369,7 @@ describe('sync.sendMessage optimistic thinking', () => {
     });
 
     it('replays identical scoped cancellations independently through the real Sync scheduler', async () => {
-        vi.useFakeTimers();
+        usePendingSchedulerFakeTimers();
         try {
             const sessionId = 'same-cancel-session';
             const localId = 'same-cancel-local';
@@ -1328,7 +1736,7 @@ describe('sync.sendMessage optimistic thinking', () => {
     });
 
     it('forces endpoint auth convergence before a pending retry keeps backing off on timeout', async () => {
-        vi.useFakeTimers();
+        usePendingSchedulerFakeTimers();
         try {
             const sessionId = 's_pending_retry_probe_auth';
             storage.getState().applySessions([createSession({ sessionId })]);
@@ -1419,7 +1827,7 @@ describe('sync.sendMessage optimistic thinking', () => {
     });
 
     it('retries pending message commits with plaintext envelopes for plaintext sessions', async () => {
-        vi.useFakeTimers();
+        usePendingSchedulerFakeTimers();
         try {
             const sessionId = 's_plain_pending_retry';
             storage.getState().applySessions([{ ...createSession({ sessionId }), encryptionMode: 'plain' }]);
@@ -1716,12 +2124,37 @@ describe('sync.sendMessage optimistic thinking', () => {
         expect(storage.getState().sessions[sessionId].latestTurnStatus).toBe('completed');
     });
 
+    it('leaves a newer permission choice pending when an earlier prompt is admitted', async () => {
+        const sessionId = 's_perm_next_prompt_frozen';
+        storage.getState().applySessions([{
+            ...createSession({ sessionId }), encryptionMode: 'plain',
+            metadata: { path: '/repo', host: 'host', permissionMode: 'default', permissionModeUpdatedAt: 1 },
+        }]);
+        storage.getState().applySettingsLocal({ sessionPermissionModeApplyTiming: 'next_prompt' });
+        storage.getState().updateSessionPermissionMode(sessionId, 'yolo');
+        const { sync } = await import('./sync');
+        vi.spyOn(apiSocket, 'sessionRPC').mockRejectedValue(createRpcMethodNotAvailableError());
+        const emitMetadata = vi.spyOn(apiSocket, 'emitWithAck').mockResolvedValue({ result: 'success' });
+        sync.setMessageTransport({
+            // The transport's generic response is supplied by this JSON boundary fixture.
+            emitWithAck: async <T>() => {
+                storage.getState().updateSessionPermissionMode(sessionId, 'read-only');
+                return { ok: true, id: 'm1', seq: 1, localId: null, didWrite: true } as T;
+            },
+            send: vi.fn(),
+        });
+        await sync.sendMessage(sessionId, 'hello');
+        expect(emitMetadata.mock.calls.filter(([event]) => event === 'update-metadata')).toHaveLength(0);
+        expect(storage.getState().sessions[sessionId].permissionMode).toBe('read-only');
+        expect(storage.getState().sessions[sessionId].metadata?.permissionMode).toBe('default');
+    });
+
     it('publishes session metadata after send when apply timing is next_prompt and local permission selection is newer', async () => {
         const sessionId = 's_perm_next_prompt';
         storage.getState().applySessions([
             {
-                ...createSession({ sessionId }),
-                metadata: { permissionMode: 'default', permissionModeUpdatedAt: 1 } as any,
+                ...createSession({ sessionId }), encryptionMode: 'plain',
+                metadata: { path: '/repo', host: 'host', permissionMode: 'default', permissionModeUpdatedAt: 1 },
             },
         ]);
 
@@ -1748,25 +2181,79 @@ describe('sync.sendMessage optimistic thinking', () => {
             send: vi.fn(),
         });
 
-        const publish = vi.fn(async () => {});
-        (sync as any).publishSessionPermissionModeToMetadata = publish;
+        const publish = vi.spyOn(apiSocket, 'emitWithAck').mockImplementation(async <T>(_event: string, data: unknown) => ({
+            result: 'success', version: 1, metadata: (data as { metadata: string }).metadata,
+        }) as T);
 
         await sync.sendMessage(sessionId, 'hello');
 
-        expect(publish).toHaveBeenCalledTimes(1);
-        expect(publish).toHaveBeenCalledWith({
-            sessionId,
-            permissionMode: 'yolo',
-            permissionModeUpdatedAt: localUpdatedAt,
+        const writes = publish.mock.calls.filter(([event]) => event === 'update-metadata');
+        expect(writes).toHaveLength(1);
+        expect(JSON.parse((writes[0][1] as { metadata: string }).metadata)).toMatchObject({
+            permissionMode: 'yolo', permissionModeUpdatedAt: localUpdatedAt,
         });
+        expect(storage.getState().sessions[sessionId].metadata?.permissionMode).toBe('yolo');
+    });
+
+    it('does not publish an admitted prompt into a different account scope', async () => {
+        const sessionId = 's_perm_next_prompt_scope';
+        const session = {
+            ...createSession({ sessionId }), encryptionMode: 'plain' as const,
+            metadata: { path: '/repo', host: 'host', permissionMode: 'default', permissionModeUpdatedAt: 1 },
+        } satisfies Session;
+        storage.getState().applySessions([session]);
+        storage.getState().applySettingsLocal({ sessionPermissionModeApplyTiming: 'next_prompt' });
+        storage.getState().updateSessionPermissionMode(sessionId, 'yolo');
+        const { sync } = await import('./sync');
+        vi.spyOn(apiSocket, 'sessionRPC').mockRejectedValue(createRpcMethodNotAvailableError());
+        const emitMetadata = vi.spyOn(apiSocket, 'emitWithAck').mockResolvedValue({ result: 'success' });
+        sync.setMessageTransport({
+            // The transport's generic response is supplied by this JSON boundary fixture.
+            emitWithAck: async <T>() => {
+                storage.getState().activateProfileScope({ serverId: getActiveServerSnapshot().serverId, accountId: 'other-account' });
+                storage.getState().applySessions([session]);
+                storage.getState().applySettingsLocal({ sessionPermissionModeApplyTiming: 'next_prompt' });
+                storage.getState().updateSessionPermissionMode(sessionId, 'yolo');
+                return { ok: true, id: 'm1', seq: 1, localId: null, didWrite: true } as T;
+            },
+            send: vi.fn(),
+        });
+        await sync.sendMessage(sessionId, 'hello');
+        expect(emitMetadata.mock.calls.filter(([event]) => event === 'update-metadata')).toHaveLength(0);
+        expect(storage.getState().sessions[sessionId].permissionMode).toBe('yolo');
+        expect(storage.getState().sessions[sessionId].metadata?.permissionMode).toBe('default');
+    });
+
+    it('returns unpublished when the admitted permission write retires before acknowledgement', async () => {
+        const sessionId = 's_perm_next_prompt_retired';
+        const session = {
+            ...createSession({ sessionId }), encryptionMode: 'plain' as const,
+            metadata: { path: '/repo', host: 'host', permissionMode: 'default', permissionModeUpdatedAt: 1 },
+        } satisfies Session;
+        storage.getState().applySessions([session]);
+        storage.getState().applySettingsLocal({ sessionPermissionModeApplyTiming: 'next_prompt' });
+        storage.getState().updateSessionPermissionMode(sessionId, 'yolo');
+        const expectedAccountScope = storage.getState().profileScope;
+        const { sync } = await import('./sync');
+        vi.spyOn(apiSocket, 'emitWithAck').mockImplementation(async <T>(_event: string, data: unknown) => {
+            storage.getState().activateProfileScope({ serverId: getActiveServerSnapshot().serverId, accountId: 'other-account' });
+            storage.getState().applySessions([session]);
+            storage.getState().updateSessionPermissionMode(sessionId, 'read-only');
+            return { result: 'success', version: 1, metadata: (data as { metadata: string }).metadata } as T;
+        });
+        expect(await sync.publishNextPromptPermissionModeAfterAdmission({
+            sessionId, admittedPermissionMode: 'yolo', expectedAccountScope,
+        })).toBe(false);
+        expect(storage.getState().sessions[sessionId].permissionMode).toBe('read-only');
+        expect(storage.getState().sessions[sessionId].metadata?.permissionMode).toBe('default');
     });
 
     it('does not publish session metadata after send when apply timing is next_prompt but metadata is already up to date', async () => {
         const sessionId = 's_perm_next_prompt_noop';
         storage.getState().applySessions([
             {
-                ...createSession({ sessionId }),
-                metadata: { permissionMode: 'safe-yolo', permissionModeUpdatedAt: Date.now() } as any,
+                ...createSession({ sessionId }), encryptionMode: 'plain',
+                metadata: { path: '/repo', host: 'host', permissionMode: 'safe-yolo', permissionModeUpdatedAt: Date.now() },
             },
         ]);
 
@@ -1789,11 +2276,10 @@ describe('sync.sendMessage optimistic thinking', () => {
             send: vi.fn(),
         });
 
-        const publish = vi.fn(async () => {});
-        (sync as any).publishSessionPermissionModeToMetadata = publish;
+        const publish = vi.spyOn(apiSocket, 'emitWithAck').mockResolvedValue({ result: 'success' });
 
         await sync.sendMessage(sessionId, 'hello');
 
-        expect(publish).not.toHaveBeenCalled();
+        expect(publish.mock.calls.filter(([event]) => event === 'update-metadata')).toHaveLength(0);
     });
 });

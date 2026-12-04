@@ -19,6 +19,17 @@ This page does not claim that PR #3 is merged, released, deployed, or accepted.
 It also does not claim that moving current documentation removes environment
 details from earlier public Git history.
 
+Integration note (December 4, 2026): branch `integrate/voice-release-20261204`
+merges upstream `happier-dev/happier` `main` at `59cc5917bcf` (release line,
+`cli-v0.2.26`) into `custom/cuihui`. Entries below were re-pointed only where the
+upstream code moved: the desktop updater policy now lives in the shared updater
+store, and the runtime-activity schema type is carried by upstream's re-export.
+Behaviors that upstream now provides itself (complete session-list
+reconciliation and per-account warm caches after relay switches, remote
+auth-status envelope admission, Bun JIT entitlements for the `hsetup` sidecar)
+were taken from upstream and their local copies removed. This note is not a
+release, deployment or acceptance claim.
+
 ## Maintained behavior
 
 ### Standalone session-agent shell bridge
@@ -44,22 +55,24 @@ ordinary CLI and external MCP direct-tool behavior is unchanged.
 Regression coverage lives in the protocol shell-bridge parser, CLI tools
 command, canonical launcher/trust, catalog and permission tests. Standalone
 release validation must exercise the compiled launcher rather than substitute
-Node for it. The runtime-activity contribution schema also carries an explicit
-exact schema type for native declaration builds; its runtime value is unchanged.
+Node for it. The runtime-activity contribution schema keeps its exact schema type
+for native declaration builds through upstream's direct re-export; its runtime
+value is unchanged.
 
 ### Operator-managed desktop updates
 
 Custom desktop production exports can set
 `EXPO_PUBLIC_HAPPIER_DESKTOP_UPDATES_ENABLED=0` to keep the normal updater idle
-and block both check and install commands. The canonical owner is
-`apps/ui/sources/desktop/updates/useDesktopUpdater.ts`; its static environment
-property access lets Expo embed the build-time policy. Unset or explicitly
+and block check, download and install commands. The canonical owner is the
+shared updater store in `apps/ui/sources/desktop/updates/desktopUpdater.ts`
+(`useDesktopUpdater.ts` only subscribes to it); its static environment property
+access lets Expo embed the build-time policy. Unset or explicitly
 enabled production builds retain normal updater behavior. Native updater
 commands and feed configuration are unchanged.
 
 `apps/ui/sources/desktop/updates/useDesktopUpdater.test.ts` executes the real
-Expo production transform with an empty runtime environment to cover disabled,
-enabled and default policy. See
+Expo production transform of the updater store with an empty runtime environment
+to cover disabled, enabled and default policy. See
 [custom desktop release guidance](release-process.md#operator-managed-custom-desktop-updates)
 for export/rebuild requirements. Target-specific manual deployment and recovery
 remain outside the product repository.

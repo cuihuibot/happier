@@ -1,22 +1,24 @@
-import { describe, expect, it, vi } from 'vitest';
+import { getPriority } from 'node:os';
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Scheduling priority is an OS boundary; keep the real launch policy underneath it.
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return { ...actual, getPriority: vi.fn(() => 0) };
+});
 
 import {
   buildSystemdUserScopedLaunchSpec,
   isSystemdUserResourceGovernorReady,
-  shouldUseSystemdUserSessionResourceGovernor,
 } from './systemdUserResourceGovernor';
 
 describe('systemd user resource governor', () => {
-  it.each([
-    ['linux background service', 'linux', 'background-service', true],
-    ['linux self-restart', 'linux', 'self-restart', true],
-    ['linux manual daemon', 'linux', 'manual', true],
-    ['non-linux self-restart', 'darwin', 'self-restart', false],
-  ] as const)('selects the session governor for %s', (_label, platform, startupSource, expected) => {
-    expect(shouldUseSystemdUserSessionResourceGovernor({ platform, startupSource })).toBe(expected);
+  beforeEach(() => {
+    vi.mocked(getPriority).mockReturnValue(0);
   });
 
-  it('wraps an admitted runner in the disposable jobs slice without imposing a CPU or memory cap', () => {
+  it('wraps an admitted runner in the disposable jobs slice, keeping it alive when one of its tools is OOM-killed, without imposing a CPU or memory cap', () => {
     const spec = buildSystemdUserScopedLaunchSpec({
       launchSpec: {
         filePath: '/opt/happier/runtime/bin/happier-js-runtime',
@@ -39,6 +41,7 @@ describe('systemd user resource governor', () => {
         '--quiet',
         '--slice=happier-jobs.slice',
         '--nice=10',
+        '--property=OOMPolicy=continue',
         '--',
         '/opt/happier/runtime/bin/happier-js-runtime',
         '--no-warnings',
@@ -50,6 +53,17 @@ describe('systemd user resource governor', () => {
       env: { HAPPIER_TEST_ADMITTED_CLOSURE: 'immutable' },
     });
     expect(spec.args.join(' ')).not.toMatch(/CPUQuota|MemoryMax|MemoryHigh|TasksMax/u);
+  });
+
+  it('preserves an inherited lower scheduling priority instead of requiring permission to raise it', () => {
+    vi.mocked(getPriority).mockReturnValue(19);
+
+    const spec = buildSystemdUserScopedLaunchSpec({
+      launchSpec: { filePath: '/opt/happier/runtime/bin/happier-js-runtime', args: ['claude'] },
+    });
+
+    expect(spec.args).toContain('--nice=19');
+    expect(spec.args).not.toContain('--nice=10');
   });
 
   it('only enables the Linux wrapper when the provisioned jobs slice has its expected shares and finite soft memory boundary', async () => {
