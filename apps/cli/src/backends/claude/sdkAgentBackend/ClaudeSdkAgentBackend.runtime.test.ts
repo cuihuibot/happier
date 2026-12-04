@@ -449,6 +449,39 @@ describe('ClaudeSdkAgentBackend runtime bootstrap', () => {
     }
   });
 
+  it('settles every turn when Claude reports num_turns per prompt instead of cumulatively', async () => {
+    queryMock.mockImplementation((params: any) => {
+      const promptIterator = (params?.prompt as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'system', subtype: 'init', session_id: 'sess_1' };
+          for (const text of ['first', 'second', 'third']) {
+            await promptIterator.next();
+            yield { type: 'result', subtype: 'success', num_turns: 1, session_id: 'sess_1', result: text, is_error: false };
+          }
+        },
+        interrupt: vi.fn(async () => {}),
+      };
+    });
+
+    const { ClaudeSdkAgentBackend } = await import('./ClaudeSdkAgentBackend');
+    const backend = new ClaudeSdkAgentBackend({
+      cwd: '/tmp',
+      modelId: 'default',
+      permissionHandler: noToolsPermissionHandler(),
+    });
+
+    try {
+      const { sessionId } = await backend.startSession();
+      for (const prompt of ['one', 'two', 'three']) {
+        await backend.sendPrompt(sessionId, prompt);
+        await backend.waitForResponseComplete(1_000);
+      }
+    } finally {
+      await backend.dispose();
+    }
+  });
+
   it('keeps the backend working but accepts another prompt after a result with a background task', async () => {
     const resultProcessed = createDeferred<void>();
     const releaseBackgroundTask = createDeferred<void>();

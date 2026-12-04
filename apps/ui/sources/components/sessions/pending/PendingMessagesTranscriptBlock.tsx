@@ -53,6 +53,8 @@ import { resolvePreferredServerIdForSessionId } from '@/sync/runtime/orchestrati
 import { Icon, type IconName } from '@/components/ui/icons/Icon';
 import { useTemporaryCopyFeedback } from '@/components/ui/copy/useTemporaryCopyFeedback';
 import { setClipboardStringSafe } from '@/utils/ui/clipboard';
+import { getVoiceAdapterRegistry } from '@/voice/session/voiceAdapterRegistry';
+import { resendBlockedVoiceTurn } from '@/voice/sessionBinding/sendVoiceSessionComposerText';
 
 function getPendingText(message: PendingMessage | DiscardedPendingMessage): string {
     const raw = (message.displayText ?? message.text) ?? '';
@@ -499,12 +501,25 @@ export function PendingMessagesTranscriptBlock(props: Readonly<{
             );
             if (!confirmed) return;
             try {
+                const voiceResend = await resendBlockedVoiceTurn({
+                    conversationSessionId: props.sessionId,
+                    blockedLocalId: message.id,
+                    text: message.text,
+                    sessionMetadata: session?.metadata,
+                    getAdapter: (adapterId) => getVoiceAdapterRegistry().get(adapterId),
+                });
+                if (voiceResend) {
+                    if (!voiceResend.ok) {
+                        Modal.alert(t('common.error'), voiceResend.message ?? t('errors.voiceServiceUnavailable'));
+                    }
+                    return;
+                }
                 await sync.sendPendingDeliveryAsNew(props.sessionId, message.id);
             } catch (e) {
                 Modal.alert(t('common.error'), e instanceof Error ? e.message : t('session.pendingMessages.errors.sendFailed'));
             }
         });
-    }, [props.sessionId, runPendingDeliveryAction]);
+    }, [props.sessionId, session?.metadata, runPendingDeliveryAction]);
 
     const handleInterruptAndRun = React.useCallback(async (
         message: PendingMessage,

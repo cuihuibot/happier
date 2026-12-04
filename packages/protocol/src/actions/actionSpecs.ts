@@ -762,6 +762,12 @@ const SessionSpawnPickerInputSchema = lazySchema(() => z.object({
   initialMessage: z.string().min(1).optional(),
 }).passthrough());
 
+const ScreenCaptureInputSchema = lazySchema(() => z.object({
+  sessionId: z.string().min(1).optional(),
+  sessionTitle: z.string().min(1).optional(),
+  message: z.string().min(1).optional(),
+}).passthrough());
+
 const PathsListRecentInputSchema = lazySchema(() => z.object({
   machineId: z.string().min(1).optional(),
   limit: z.number().int().min(1).max(50).optional(),
@@ -1021,11 +1027,23 @@ const SessionListInputSchema = lazySchema(() => z.object({
   includeSystem: z.boolean().optional(),
   resumableOnly: z.boolean().optional(),
   includeRows: z.boolean().optional(),
+  query: z.string().max(200).nullable().optional(),
 }).passthrough());
 
 const SessionActivityInputSchema = lazySchema(() => z.object({
   sessionId: z.string().min(1),
   windowSeconds: z.number().int().min(1).max(86_400).optional(),
+}).passthrough());
+
+const SessionBriefInputSchema = lazySchema(() => z.object({
+  sessionId: z.string().min(1).optional(),
+  sessionTitle: z.string().trim().min(1).optional(),
+  fresh: z.boolean().optional(),
+}).passthrough());
+
+const SessionAttentionListInputSchema = lazySchema(() => z.object({
+  includeWorking: z.boolean().optional(),
+  limit: z.number().int().min(1).max(10).optional(),
 }).passthrough());
 
 const SessionRecentMessagesInputSchema = lazySchema(() => z.object({
@@ -1228,7 +1246,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ui_button: false,
       ui_slash_command: false,
       voice_tool: true,
-      voice_action_block: false,
+      voice_action_block: true,
       session_agent: true,
       mcp: true,
       cli: false,
@@ -2062,6 +2080,38 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ],
     },
     inputSchema: SessionSpawnPickerInputSchema,
+  },
+  {
+    id: 'screen.capture',
+    title: 'Capture screen',
+    description:
+      'Take a screenshot of the desktop the user is looking at. Without a session, returns a local image path for you to open and look at; with sessionId or sessionTitle, attaches the screenshot to a message sent to that session.',
+    safety: 'safe',
+    approval: APPROVAL_RESULT_REQUIRED,
+    placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
+    bindings: { voiceClientToolName: 'captureScreen' },
+    examples: {
+      voice: { argsExample: '{"sessionTitle":"Revit helper","message":"What is wrong in this view?"}' },
+    },
+    surfaces: {
+      ui_button: false,
+      ui_slash_command: false,
+      voice_tool: true,
+      voice_action_block: true,
+      session_agent: false,
+      mcp: false,
+      cli: false,
+    },
+    inputHints: {
+      title: 'Capture screen',
+      fields: [
+        { path: 'sessionId', title: 'Session id', description: 'Send the screenshot to this session instead of looking at it yourself.', widget: 'text' },
+        { path: 'sessionTitle', title: 'Session title', description: 'Exact title of the session to send the screenshot to.', widget: 'text' },
+        { path: 'message', title: 'Message', description: "The user's question or instruction to send with the screenshot.", widget: 'textarea' },
+      ],
+    },
+    inputSchema: ScreenCaptureInputSchema,
   },
   {
     id: 'paths.list_recent',
@@ -3089,6 +3139,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
     safety: 'safe',
     approval: APPROVAL_RESULT_REQUIRED,
     placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
     bindings: { voiceClientToolName: 'getSessionTranscript', mcpToolName: 'session_transcript_get' },
     examples: {
       mcp: { argsExample: '{"sessionId":"{{sessionId}}","limit":20,"roles":["user","assistant"],"maxCharsPerMessage":null}' },
@@ -3472,7 +3523,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
   {
     id: 'session.list',
     title: 'List sessions',
-    description: 'List recent sessions the user can target.',
+    description: 'List recent sessions the user can target, or find sessions by title words with query.',
     safety: 'safe',
     approval: APPROVAL_RESULT_REQUIRED,
     placements: ['voice_panel'],
@@ -3497,6 +3548,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
         { path: 'cursor', title: 'Cursor', widget: 'text' },
         { path: 'includeLastMessagePreview', title: 'Include last message preview', widget: 'toggle' },
         { path: 'includeRows', title: 'Include rows', widget: 'toggle' },
+        { path: 'query', title: 'Title search', widget: 'text' },
       ],
     },
     inputSchema: SessionListInputSchema,
@@ -3516,7 +3568,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ui_button: false,
       ui_slash_command: false,
       voice_tool: true,
-      voice_action_block: true,
+      voice_action_block: false,
       session_agent: true,
       mcp: true,
       cli: true,
@@ -3529,6 +3581,67 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       ],
     },
     inputSchema: SessionActivityInputSchema,
+  },
+  {
+    id: 'session.brief.get',
+    title: 'Get session brief',
+    description: 'Spoken-ready status of a session: its task, latest result, blocker or question, and a suggested next step.',
+    safety: 'safe',
+    approval: APPROVAL_RESULT_REQUIRED,
+    placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
+    bindings: { voiceClientToolName: 'getSessionBrief' },
+    examples: {
+      voice: { argsExample: '{"sessionTitle":"API refactor"}' },
+    },
+    surfaces: {
+      ui_button: false,
+      ui_slash_command: false,
+      voice_tool: true,
+      voice_action_block: true,
+      session_agent: false,
+      mcp: false,
+      cli: false,
+    },
+    inputHints: {
+      title: 'Get session brief',
+      fields: [
+        { path: 'sessionTitle', title: 'Session title', widget: 'text' },
+        { path: 'sessionId', title: 'Session id', widget: 'text' },
+        { path: 'fresh', title: 'Fresh', widget: 'toggle' },
+      ],
+    },
+    inputSchema: SessionBriefInputSchema,
+  },
+  {
+    id: 'session.attention.list',
+    title: 'List sessions needing attention',
+    description: 'Triage active sessions: which are waiting on the user, errored, finished, or still working, with a spoken summary.',
+    safety: 'safe',
+    approval: APPROVAL_RESULT_REQUIRED,
+    placements: ['voice_panel'],
+    prompting: { voiceHotPath: true },
+    bindings: { voiceClientToolName: 'getSessionsNeedingAttention' },
+    examples: {
+      voice: { argsExample: '{"limit":3}' },
+    },
+    surfaces: {
+      ui_button: false,
+      ui_slash_command: false,
+      voice_tool: true,
+      voice_action_block: true,
+      session_agent: false,
+      mcp: false,
+      cli: false,
+    },
+    inputHints: {
+      title: 'List sessions needing attention',
+      fields: [
+        { path: 'includeWorking', title: 'Include working sessions', widget: 'toggle' },
+        { path: 'limit', title: 'Limit', widget: 'text' },
+      ],
+    },
+    inputSchema: SessionAttentionListInputSchema,
   },
   {
     id: 'session.messages.recent.get',

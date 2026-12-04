@@ -22,6 +22,14 @@ export type VoiceTextTurnPendingPort = Readonly<{
     conversationSessionId: string;
     localId: string;
   }>) => Promise<void>;
+  dismissPendingDelivery?: (params: Readonly<{
+    conversationSessionId: string;
+    localId: string;
+  }>) => Promise<void>;
+  deleteDiscardedPendingDelivery?: (params: Readonly<{
+    conversationSessionId: string;
+    localId: string;
+  }>) => Promise<void>;
 }>;
 
 export type DurableVoiceTextTurnResult =
@@ -49,7 +57,15 @@ export const voiceTextTurnPendingPort: VoiceTextTurnPendingPort = {
     await sync.blockPendingDelivery(conversationSessionId, localId, reason),
   markPendingDeliveryHandled: async ({ conversationSessionId, localId }) =>
     await sync.markPendingDeliveryHandled(conversationSessionId, localId),
+  dismissPendingDelivery: async ({ conversationSessionId, localId }) =>
+    await sync.dismissPendingDelivery(conversationSessionId, localId),
+  deleteDiscardedPendingDelivery: async ({ conversationSessionId, localId }) =>
+    await sync.deleteDiscardedPendingMessage(conversationSessionId, localId),
 };
+
+function isPendingTranscriptConflictError(error: unknown): boolean {
+  return error instanceof Error && /\(409\)$/.test(error.message.trim());
+}
 
 export async function submitDurableVoiceTextTurn(params: Readonly<{
   conversationSessionId: string;
@@ -129,6 +145,18 @@ export async function submitDurableVoiceTextTurn(params: Readonly<{
       localId,
     });
   } catch (error) {
+    // The voice agent persists the user transcript under this same localId, so committing the pending
+    // copy conflicts (409) and the server blocks the row. The turn was delivered: retire the duplicate.
+    if (handoffAcknowledged && isPendingTranscriptConflictError(error) && pendingPort.dismissPendingDelivery) {
+      try {
+        await pendingPort.dismissPendingDelivery({ conversationSessionId: params.conversationSessionId, localId });
+        // The transcript already holds this turn; don't leave a "Discarded" duplicate in the queue UI.
+        await pendingPort.deleteDiscardedPendingDelivery?.({ conversationSessionId: params.conversationSessionId, localId }).catch(() => {});
+        return { ok: true, localId, disposition: 'handoff_acknowledged' };
+      } catch {
+        // Fall through to the uncertain-delivery handling below.
+      }
+    }
     const providerEffectIsDefinitelyFalse = !handoffAcknowledged && isRpcMethodNotAvailableError(error);
     const message = error instanceof Error && error.message.trim().length > 0
       ? error.message
@@ -211,4 +239,43 @@ export async function sendVoiceSessionComposerText(params: Readonly<{
     pendingPort: params.pendingPort,
     dispatch,
   });
+}
+
+/**
+ * "Send as new" for a blocked turn in a voice conversation session. A plain send-as-new would hand
+ * the text to the carrier session's own provider instead of the voice agent, so resend it through
+ * the voice adapter and retire the stuck row only after the new turn is accepted.
+ * Returns null when the session is not a voice conversation session.
+ */
+export async function resendBlockedVoiceTurn(params: Readonly<{
+  conversationSessionId: string;
+  blockedLocalId: string;
+  text: string;
+  store?: typeof voiceSessionBindingStore;
+  sessionMetadata?: unknown;
+  getAdapter: (adapterId: string) => VoiceAdapterController | null;
+  pendingPort?: VoiceTextTurnPendingPort;
+}>): Promise<Awaited<ReturnType<typeof sendVoiceSessionComposerText>> | null> {
+  const routing = resolveVoiceSessionComposerRouting({
+    conversationSessionId: params.conversationSessionId,
+    store: params.store,
+    sessionMetadata: params.sessionMetadata,
+  });
+  if (!routing) return null;
+
+  const result = await sendVoiceSessionComposerText({
+    conversationSessionId: params.conversationSessionId,
+    text: params.text,
+    store: params.store,
+    sessionMetadata: params.sessionMetadata,
+    getAdapter: params.getAdapter,
+    pendingPort: params.pendingPort,
+  });
+  if (!result.ok) return result;
+
+  const pendingPort = params.pendingPort ?? voiceTextTurnPendingPort;
+  const conversationSessionId = routing.binding.conversationSessionId;
+  await pendingPort.dismissPendingDelivery?.({ conversationSessionId, localId: params.blockedLocalId }).catch(() => {});
+  await pendingPort.deleteDiscardedPendingDelivery?.({ conversationSessionId, localId: params.blockedLocalId }).catch(() => {});
+  return result;
 }

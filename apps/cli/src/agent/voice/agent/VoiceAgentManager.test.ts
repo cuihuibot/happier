@@ -678,6 +678,7 @@ describe('VoiceAgentManager', () => {
       idleTtlSeconds: 60,
       initialContext: 'CTX',
       verbosity: 'balanced',
+      role: 'direct_assistant',
     });
 
     await manager.sendTurn({ voiceAgentId: started.voiceAgentId, userText: 'hi' });
@@ -1196,6 +1197,42 @@ describe('VoiceAgentManager', () => {
     const done = read.events.find((e) => e.t === 'done') as any;
     expect(done.assistantText).toBe('I sent that to the coding assistant and am waiting for its update.');
     expect(done.actions?.[0]?.t).toBe('sendSessionMessage');
+  });
+
+  it('keeps heard_as and leading third-person narration out of streamed deltas and the final reply', async () => {
+    const { VoiceAgentManager } = await import('./VoiceAgentManager');
+
+    const chatBackend = createMultiDeltaBackend('chat', [
+      '<heard_',
+      'as>Alo 123, ok.</heard_as>\n\nThe user',
+      " is chatting, so I'll reply briefly.\n\n",
+      'Nghe rõ.',
+    ]);
+    const commitBackend = createDeterministicBackend('commit');
+    const createBackend: BackendFactory = ({ modelId }) => (modelId === 'commit-model' ? commitBackend : chatBackend);
+
+    const manager = new VoiceAgentManager({ createBackend });
+    const started = await manager.start({
+      agentId: 'claude',
+      chatModelId: 'chat-model',
+      commitModelId: 'commit-model',
+      permissionPolicy: 'read_only',
+      idleTtlSeconds: 60,
+      initialContext: 'CTX',
+    });
+
+    const stream = await manager.startTurnStream({ voiceAgentId: started.voiceAgentId, userText: 'hello' });
+    const read = await manager.readTurnStream({
+      voiceAgentId: started.voiceAgentId,
+      streamId: stream.streamId,
+      cursor: 0,
+      maxEvents: 64,
+    });
+
+    const deltaText = read.events.filter((e) => e.t === 'delta').map((e) => (e as any).textDelta).join('');
+    expect(deltaText.trim()).toBe('Nghe rõ.');
+    const done = read.events.find((e) => e.t === 'done') as any;
+    expect(done.assistantText).toBe('Nghe rõ.');
   });
 
   it('extracts inline canonical voice action blocks from streamed assistant text', async () => {

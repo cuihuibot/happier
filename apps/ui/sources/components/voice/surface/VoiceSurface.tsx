@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { resolveVoiceSurfacePrimaryAction } from './voiceSurfacePrimaryAction';
 import { Platform, Pressable, ScrollView, View, type StyleProp, type ViewStyle } from 'react-native';
 import { usePathname } from 'expo-router';
 
@@ -190,7 +191,18 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
       case 'connecting':
         return { dot: theme.colors.status.connecting, label: t('voiceAssistant.connecting') };
       case 'connected':
-        return { dot: theme.colors.status.connected, label: t('voiceAssistant.active') };
+        switch (snap.mode) {
+          case 'listening':
+            return { dot: theme.colors.status.connected, label: t('voiceAssistant.listening') };
+          case 'transcribing':
+            return { dot: theme.colors.status.connecting, label: t('voiceAssistant.transcribing') };
+          case 'thinking':
+            return { dot: theme.colors.status.connecting, label: t('voiceAssistant.waitingForReply') };
+          case 'speaking':
+            return { dot: theme.colors.status.connected, label: t('voiceAssistant.speaking') };
+          default:
+            return { dot: theme.colors.status.connected, label: t('voiceAssistant.active') };
+        }
       case 'error':
         return { dot: theme.colors.status.error, label: t('voiceAssistant.connectionError') };
       case 'disconnected':
@@ -204,6 +216,8 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
   const isSpeaking = isConnected && snap.mode === 'speaking';
   const canStop = props.readingAloud || (snap.canStop && snap.status !== 'disconnected');
   const showConnectingSpinner = snap.status === 'connecting' && !canStop;
+  const isProcessingTurn = isConnected && (snap.mode === 'transcribing' || snap.mode === 'thinking');
+  const statusDotPulsing = snap.status === 'connecting' || isProcessingTurn;
   const toggleDisabledReason = !canStop && !canStart
     ? (daemonLocalVoiceUnavailable
       ? t('settingsVoice.local.conversation.resumability.disabledVoiceAgent')
@@ -237,16 +251,36 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
       )
       : null;
 
+  const primaryAction = resolveVoiceSurfacePrimaryAction({
+    readingAloud: Boolean(props.readingAloud),
+    canStop,
+    providerId,
+    mode: snap.mode,
+    sessionId: snap.sessionId,
+    status: snap.status,
+    adapterId: snap.adapterId,
+  });
+  const activeSessionId = typeof snap.sessionId === 'string' ? snap.sessionId.trim() : '';
+  const canDiscardRecording = primaryAction === 'send_recording';
+
   const onTogglePress = () => {
-    if (props.readingAloud) {
+    if (primaryAction === 'stop_read_aloud') {
       stopReadAloud();
       return;
     }
-    if (canStop) {
+    if (primaryAction === 'send_recording') {
+      fireAndForget(toggleLocalVoiceTurn(activeSessionId), { tag: 'VoiceSurface.sendRecording' });
+      return;
+    }
+    if (primaryAction === 'stop') {
       fireAndForget(voiceSessionManager.stop(''), { tag: 'VoiceSurface.stop' });
       return;
     }
     const resolvedStartSessionId = allowsGlobalStart ? (startSessionId ?? '') : startSessionId;
+    if (primaryAction === 'record' && !resolvedStartSessionId && !allowsGlobalStart) {
+      fireAndForget(toggleLocalVoiceTurn(activeSessionId), { tag: 'VoiceSurface.recordNextTurn' });
+      return;
+    }
     if (!resolvedStartSessionId && !allowsGlobalStart) return;
     fireAndForget(voiceSessionManager.toggle(resolvedStartSessionId ?? ''), { tag: 'VoiceSurface.toggle' });
   };
@@ -279,12 +313,12 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
                 { backgroundColor: theme.colors.surface.inset, borderColor: theme.colors.border.default, opacity: pressed ? 0.72 : 1 },
               ]}
             >
-              <StatusDot color={statusInfo.dot} isPulsing={snap.status === 'connecting'} size={7} style={styles.dot as any} />
+              <StatusDot color={statusInfo.dot} isPulsing={statusDotPulsing} size={7} style={styles.dot as any} />
               <Icon name="microphone-slash" size={14} color={theme.colors.text.primary} style={styles.micIcon as any} />
             </Pressable>
           ) : (
             <View style={[styles.micBadge, { backgroundColor: theme.colors.surface.inset, borderColor: theme.colors.border.default }]}>
-              <StatusDot color={statusInfo.dot} isPulsing={snap.status === 'connecting'} size={7} style={styles.dot as any} />
+              <StatusDot color={statusInfo.dot} isPulsing={statusDotPulsing} size={7} style={styles.dot as any} />
               <Icon name={props.readingAloud ? 'speaker-high' : snap.mode === 'listening' ? 'microphone' : 'microphone-slash'} size={14} color={theme.colors.text.primary} style={styles.micIcon as any} />
             </View>
           )}
@@ -320,6 +354,32 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
 
         <View style={styles.statusRight}>
           {isSpeaking ? <VoiceBars isActive color={theme.colors.text.secondary} size="small" /> : null}
+
+          {canDiscardRecording ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('voiceSurface.a11y.discardRecording')}
+              onPress={() => {
+                fireAndForget(voiceSessionManager.interrupt(activeSessionId), { tag: 'VoiceSurface.discardRecording' });
+              }}
+              style={({ pressed }) => [{ opacity: pressed ? 0.72 : 1 }, styles.iconAction as any]}
+            >
+              <Icon name="x-circle" size={16} color={theme.colors.text.secondary} />
+            </Pressable>
+          ) : null}
+
+          {primaryAction === 'record' ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('voiceAssistant.tapToEnd')}
+              onPress={() => {
+                fireAndForget(voiceSessionManager.stop(''), { tag: 'VoiceSurface.endVoice' });
+              }}
+              style={({ pressed }) => [{ opacity: pressed ? 0.72 : 1 }, styles.iconAction as any]}
+            >
+              <Icon name="stop-circle" size={16} color={theme.colors.text.secondary} />
+            </Pressable>
+          ) : null}
 
           {canCancelTurn ? (
             <Pressable
@@ -393,9 +453,15 @@ function VoiceSurfaceContent(props: VoiceSurfaceProps & Readonly<{
             disabled={!canStop && !canStart}
             loading={showConnectingSpinner}
             active={snap.status !== 'disconnected' || providerId !== 'off'}
-            accessibilityLabel={props.readingAloud ? t('message.stopReadAloudA11y') : canStop ? t('voiceAssistant.tapToEnd') : t('voiceAssistant.label')}
+            accessibilityLabel={props.readingAloud
+              ? t('message.stopReadAloudA11y')
+              : primaryAction === 'send_recording'
+                ? t('voiceSurface.a11y.sendRecording')
+                : canStop && primaryAction !== 'record' ? t('voiceAssistant.tapToEnd') : t('voiceAssistant.label')}
           >
-            {canStop ? (
+            {primaryAction === 'send_recording' ? (
+              <Icon name="paper-plane-tilt" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
+            ) : canStop && primaryAction !== 'record' ? (
               <Icon name="stop-circle" size={20} color={theme.colors.button?.primary?.tint ?? theme.colors.text.primary} />
             ) : (
               <Image
@@ -508,6 +574,7 @@ function VoiceSurfaceActivityEventsList(props: Readonly<{
 }>): React.ReactElement {
   const { theme } = useUnistyles();
   const styles = stylesheet;
+  const showSystemNotices = useSetting('voice')?.ui?.showSystemNotices === true;
   const sessionEvents = useVoiceActivityStore((state) => props.sessionId !== null
     ? (state.eventsBySessionId[props.sessionId] ?? EMPTY_EVENTS) : EMPTY_EVENTS);
   const eventsBySessionId = useVoiceActivityStore((state) => props.sessionId === null ? state.eventsBySessionId : EMPTY_EVENT_GROUPS);
@@ -540,7 +607,7 @@ function VoiceSurfaceActivityEventsList(props: Readonly<{
       ) : (
         visibleEvents.map((event) => (
           <Text key={event.id} style={[styles.eventText, { color: theme.colors.text.primary }]} numberOfLines={3}>
-            {formatVoiceActivityEvent(event, sessionLabelById)}
+            {formatVoiceActivityEvent(event, sessionLabelById, { showSystemNotices })}
           </Text>
         ))
       )}

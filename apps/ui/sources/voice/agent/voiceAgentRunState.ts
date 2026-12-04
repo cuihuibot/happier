@@ -24,17 +24,31 @@ import {
 
 import type { VoiceAgentHandle, VoiceAgentStartParams } from './types';
 
+// Providers without runtime local control that the voice agent can still drive through
+// ordinary session messages, which is all its target-session tools require.
+const MESSAGE_DRIVEN_VOICE_TARGET_AGENT_IDS: ReadonlySet<string> = new Set(['copilot']);
+
+/** False only for a known target session whose provider cannot be driven by the daemon voice agent. */
+export function supportsDaemonVoiceAgentTargetSession(sessionId: string): boolean {
+    if (sessionId === VOICE_AGENT_GLOBAL_SESSION_ID) return true;
+    const state = storage.getState();
+    const session: any = state.sessions?.[sessionId] ?? null;
+    if (!session) return true;
+    const agentId = resolveAgentIdFromFlavor(session?.metadata?.flavor) ?? DEFAULT_AGENT_ID;
+    if (MESSAGE_DRIVEN_VOICE_TARGET_AGENT_IDS.has(agentId)) return true;
+    return supportsEffectiveLocalControlForSession({
+        agentId,
+        metadata: session?.metadata,
+        accountSettings: state.settings,
+    });
+}
+
 export function assertActiveDaemonTargetSession(sessionId: string): void {
     if (sessionId === VOICE_AGENT_GLOBAL_SESSION_ID) return;
     const state = storage.getState();
     const session: any = state.sessions?.[sessionId] ?? null;
     if (!session) return;
-    const agentId = resolveAgentIdFromFlavor(session?.metadata?.flavor) ?? DEFAULT_AGENT_ID;
-    if (!supportsEffectiveLocalControlForSession({
-        agentId,
-        metadata: session?.metadata,
-        accountSettings: state.settings,
-    })) {
+    if (!supportsDaemonVoiceAgentTargetSession(sessionId)) {
         throw Object.assign(
             new Error('Target session provider does not support local voice control.'),
             { code: 'VOICE_AGENT_TARGET_SESSION_UNSUPPORTED' },

@@ -54,6 +54,7 @@ export async function initializeVoiceAgentHandle({
     const permissionPolicy = (agentCfg?.permissionPolicy ?? 'read_only') as 'no_tools' | 'read_only';
     const idleTtlSeconds = Number(agentCfg?.idleTtlSeconds ?? 300);
     const verbosity = (agentCfg?.verbosity ?? 'short') as 'short' | 'balanced';
+    const role = agentCfg?.role === 'direct_assistant' ? 'direct_assistant' : 'chief_of_staff';
     const agentSource = (agentCfg?.agentSource ?? 'session') as 'session' | 'agent';
     const agentId = agentSource === 'agent' ? (agentCfg?.agentId ?? 'claude') : null;
 
@@ -305,6 +306,7 @@ export async function initializeVoiceAgentHandle({
         agentSource,
         profileId: normalizeNonEmptyString((storage.getState() as any)?.sessions?.[rpcSessionId]?.metadata?.profileId),
         verbosity,
+        role,
         permissionPolicy,
         idleTtlSeconds,
         initialContext: effectiveInitialContext,

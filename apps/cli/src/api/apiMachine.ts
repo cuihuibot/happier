@@ -74,11 +74,13 @@ import { resolveServerHttpBaseUrl } from '@/session/transport/http/serverHttpBas
 import { fetchAccountProfile } from '@/api/accountProfile';
 import type { RpcHandlerActiveExecution } from '@/api/rpc/types';
 import { PushNotificationClient } from './pushNotifications';
+import { buildRunningDaemonState, type ProcessOwnedDaemonState } from '@/api/machine/buildRunningDaemonState';
 
 export type ApiMachineClientDeps = Readonly<{
     initialKeptDueAtMs?: number | null;
     connectedAccounts?: ScmConnectedAccountCredentialResolver;
     connectedServiceImportAccount?: import('@/cloud/connectedServices/connectedServiceImport').ConnectedServiceImportAccount;
+    processOwnedDaemonState?: ProcessOwnedDaemonState;
 }>;
 
 export type AccountSettingsVersionHintSource = 'changes' | 'cursor-gone' | 'page-limit';
@@ -199,6 +201,7 @@ export class ApiMachineClient {
     private readonly rpcLifecycleRegistrations: RpcLifecycleRegistration[] = [];
     private readonly machineRpcWorkingDirectory: string;
     private readonly filesystemAccessPolicy: FilesystemAccessPolicy;
+    private readonly processOwnedDaemonState: ProcessOwnedDaemonState | undefined;
     private readonly ownershipMetadata: Readonly<{
         runtimeId?: string;
         cliVersion?: string;
@@ -294,12 +297,13 @@ export class ApiMachineClient {
         }
 
         const promise = this.updateDaemonState((state) => ({
-            ...state,
+            ...buildRunningDaemonState({
+                previous: state,
+                processOwned: this.processOwnedDaemonState,
+                pid: process.pid,
+                now: Date.now(),
+            }),
             ...(this.keptDueAtMs === undefined ? {} : { keptDueAtMs: this.keptDueAtMs }),
-            status: 'running',
-            pid: process.pid,
-            httpPort: this.machine.daemonState?.httpPort,
-            startedAt: Date.now(),
         })).then(() => {
             if (
                 this.socket === socket
@@ -340,6 +344,7 @@ export class ApiMachineClient {
         this.ownershipMetadata = ownershipMetadata ?? {};
         this.keptDueAtMs = deps?.initialKeptDueAtMs;
         this.connectedServiceImportAccount = deps?.connectedServiceImportAccount;
+        this.processOwnedDaemonState = deps?.processOwnedDaemonState;
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
             scopePrefix: this.machine.id,

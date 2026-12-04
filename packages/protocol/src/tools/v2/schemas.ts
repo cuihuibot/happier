@@ -451,13 +451,13 @@ export const ChangeTitleResultV2Schema = lazySchema(() => BaseEnvelopeSchema.ext
   title: z.string().optional(),
 }).passthrough());
 
-export const TaskCompleteInputV2Schema = BaseEnvelopeSchema.extend({
+export const TaskCompleteInputV2Schema = lazySchema(() => BaseEnvelopeSchema.extend({
   summary: z.string().optional(),
-}).passthrough();
+}).passthrough());
 
-export const TaskCompleteResultV2Schema = BaseEnvelopeSchema.extend({
+export const TaskCompleteResultV2Schema = lazySchema(() => BaseEnvelopeSchema.extend({
   summary: z.string().optional(),
-}).passthrough();
+}).passthrough());
 
 const TOOL_INPUT_SCHEMAS: Record<KnownCanonicalToolNameV2, z.ZodTypeAny> = {
   Bash: BashInputV2Schema,

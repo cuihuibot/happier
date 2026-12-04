@@ -1030,6 +1030,15 @@ describe('createActionExecutor (session control)', () => {
     }));
   });
 
+  it('passes the session.list title query through to deps.sessionList', async () => {
+    const sessionList = vi.fn(async () => ({ sessions: [] }));
+    const executor = createExecutor({ sessionList });
+
+    await executor.execute('session.list' as any, { query: 'arch01 outage' }, { surface: 'cli', defaultSessionId: null });
+
+    expect(sessionList).toHaveBeenCalledWith(expect.objectContaining({ query: 'arch01 outage' }));
+  });
+
   it('routes deprecated session.messages.recent.get to deps.sessionTranscriptGet', async () => {
     const sessionTranscriptGet = vi.fn(async () => ({ ok: true }));
     const executor = createExecutor({ sessionTranscriptGet });

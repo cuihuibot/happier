@@ -42,9 +42,11 @@ import type { ArtifactHeader } from '@/sync/domains/artifacts/artifactTypes';
 import { openSessionForVoiceTool } from '@/voice/tools/actionImpl/openSession';
 import { spawnSessionForVoiceTool } from '@/voice/tools/actionImpl/spawnSession';
 import { spawnSessionWithPickerForVoiceTool } from '@/voice/tools/actionImpl/spawnSessionPicker';
+import { captureScreenForVoiceTool } from '@/voice/tools/actionImpl/captureScreen';
 import { setPrimaryActionSessionId, setTrackedSessionIds } from '@/voice/tools/actionImpl/sessionTargets';
 import { listSessionsForVoiceTool } from '@/voice/tools/actionImpl/sessionList';
 import { getSessionActivityForVoiceTool } from '@/voice/tools/actionImpl/sessionActivity';
+import { getSessionBriefForVoiceTool, listSessionsNeedingAttentionForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 import { getSessionRecentMessagesForVoiceTool } from '@/voice/tools/actionImpl/sessionRecentMessages';
 import { listRecentPathsForVoiceTool } from '@/voice/tools/actionImpl/pathsListRecent';
 import { listMachinesForVoiceTool } from '@/voice/tools/actionImpl/machinesList';
@@ -311,8 +313,16 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       return await listAgentModelsForVoiceTool({ agentId, machineId, limit, backendTargetKey });
     },
 
-    sessionSendMessage: async ({ sessionId, message, requestedAction, serverId }) =>
-      await sendSessionMessageWithServerScope({ sessionId, message, requestedAction, serverId }),
+    sessionSendMessage: async ({ sessionId, message, requestedAction, serverId }) => {
+      // The session list is bounded, so the target may only exist as a list renderable until loaded.
+      const scopedServerId = typeof serverId === 'string' && serverId.trim().length > 0 ? serverId.trim() : null;
+      try {
+        await sync.ensureSessionVisibleForMessageRoute(sessionId, scopedServerId ? { serverId: scopedServerId } : undefined);
+      } catch {
+        // Sending reports its own failure if the session still cannot be resolved.
+      }
+      return await sendSessionMessageWithServerScope({ sessionId, message, requestedAction, serverId });
+    },
 
     sessionTitleSet: async ({ sessionId, title, serverId }) => {
       const sid = String(sessionId ?? '').trim();
@@ -445,8 +455,16 @@ export function createDefaultActionExecutor(opts?: Readonly<{
 
     sessionTargetPrimarySet: async ({ sessionId }) => await setPrimaryActionSessionId({ sessionId }),
     sessionTargetTrackedSet: async ({ sessionIds }) => await setTrackedSessionIds({ sessionIds }),
-    sessionList: async ({ limit, cursor, includeLastMessagePreview }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview }),
+    sessionList: async ({ limit, cursor, includeLastMessagePreview, query }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview, query }),
     sessionActivityGet: async ({ sessionId, windowSeconds }) => await getSessionActivityForVoiceTool({ sessionId, windowSeconds }),
+    screenCapture: async (args) => await captureScreenForVoiceTool(args),
+    sessionBriefGet: async (args) => await getSessionBriefForVoiceTool(args, {
+      ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
+      ensureMessagesLoaded: (sessionId) => sync.refreshSessionMessages(sessionId),
+    }),
+    sessionAttentionList: async (args) => await listSessionsNeedingAttentionForVoiceTool(args, {
+      ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
+    }),
     sessionTranscriptGet: async ({ sessionId, limit, cursor, roles, maxCharsPerMessage }) => {
       const roleSet = Array.isArray(roles) ? new Set(roles) : null;
       const res = await getSessionRecentMessagesForVoiceTool({
@@ -456,6 +474,9 @@ export function createDefaultActionExecutor(opts?: Readonly<{
         includeUser: roleSet ? roleSet.has('user') : true,
         includeAssistant: roleSet ? roleSet.has('assistant') : true,
         maxCharsPerMessage,
+      }, {
+        refreshMessages: (id) => sync.refreshSessionMessages(id),
+        loadOlderMessages: (id) => sync.loadOlderMessages(id),
       });
       if (!res.ok) return res;
       return {
@@ -469,7 +490,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
           text: String(message.text ?? ''),
         })),
         nextCursor: res.nextCursor,
-        hasMore: Boolean(res.nextCursor),
+        hasMore: res.hasMore,
       };
     },
     sessionRecentMessagesGet: async ({ sessionId, defaultSessionId, limit, cursor, includeUser, includeAssistant, maxCharsPerMessage }) =>

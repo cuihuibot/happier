@@ -15,10 +15,32 @@ import {
 } from './shared';
 import { collectVoiceSessionRows } from './voiceSessionRows';
 
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase();
+}
+
+function tokenizeSearchText(value: string): readonly string[] {
+  return normalizeSearchText(value).split(/[^\p{L}\p{N}]+/u).filter((token) => token.length >= 2);
+}
+
+// Speech recognition often garbles one or two words of a spoken title, so a session matches when
+// at least half of the query words appear in its title or location, ranked by how many matched.
+function scoreSessionQueryMatch(queryTokens: readonly string[], haystack: string): number {
+  const normalizedHaystack = normalizeSearchText(haystack);
+  const matched = queryTokens.filter((token) => normalizedHaystack.includes(token)).length;
+  return matched >= Math.ceil(queryTokens.length / 2) ? matched : 0;
+}
+
 export async function listSessionsForVoiceTool(params: Readonly<{
   limit?: number;
   cursor?: string | null;
   includeLastMessagePreview?: boolean;
+  query?: string | null;
 }>): Promise<Readonly<{ ok: true; sessions: readonly any[]; nextCursor: string | null }>> {
   const state: any = storage.getState();
   const limit =
@@ -53,9 +75,19 @@ export async function listSessionsForVoiceTool(params: Readonly<{
 
   const prefs = resolveVoiceUpdatesPrefs((state?.settings ?? {}) as any);
 
+  const queryTokens = tokenizeSearchText(normalizeNonEmptyString(params.query) ?? '');
+  const matchScoreById = new Map<string, number>();
+  if (queryTokens.length > 0) {
+    for (const row of rows) {
+      matchScoreById.set(row.id, scoreSessionQueryMatch(queryTokens, `${row.title ?? ''} ${row.locationLabel ?? ''}`));
+    }
+  }
+
   const sessions = rows
-    .sort((a: any, b: any) => compareSessionKeyDesc(a.key, b.key))
-    .filter((s: any) => (cursorKey ? shouldIncludeAfterCursor(s.key, cursorKey) : true))
+    .filter((s: any) => (queryTokens.length > 0 ? (matchScoreById.get(s.id) ?? 0) > 0 : true))
+    .sort((a: any, b: any) =>
+      ((matchScoreById.get(b.id) ?? 0) - (matchScoreById.get(a.id) ?? 0)) || compareSessionKeyDesc(a.key, b.key))
+    .filter((s: any) => (cursorKey && queryTokens.length === 0 ? shouldIncludeAfterCursor(s.key, cursorKey) : true))
     .slice(0, limit)
     .map((s: any) => {
       const out: any = {
@@ -97,7 +129,7 @@ export async function listSessionsForVoiceTool(params: Readonly<{
     });
 
   const nextCursor =
-    sessions.length > 0
+    queryTokens.length === 0 && sessions.length > 0
       ? formatCursorKey({ updatedAt: sessions[sessions.length - 1].updatedAt ?? 0, id: sessions[sessions.length - 1].id })
       : null;
 

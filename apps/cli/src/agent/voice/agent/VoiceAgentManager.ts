@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 
 import type { AgentBackend, SessionId } from '@/agent/core/AgentBackend';
 import { logger } from '@/ui/logger';
-import { extractVoiceActionsFromAssistantText, type ExecutionRunResumeHandle, type VoiceAssistantAction } from '@happier-dev/protocol';
+import {
+  createVoiceReplyStreamFilter,
+  extractVoiceActionsFromAssistantText,
+  sanitizeVoiceAssistantReply,
+  type ExecutionRunResumeHandle, type VoiceAssistantAction } from '@happier-dev/protocol';
 
 import { appendVoiceAgentHistoryTurn } from './voiceAgentHistory';
 import {
@@ -20,6 +24,7 @@ import type {
   VoiceAgentTurnStreamState,
   PermissionPolicy,
   Verbosity,
+  VoiceAssistantRole,
   VoiceAgentCommitResult,
   VoiceAgentSendTurnResult,
   VoiceAgentStartParams,
@@ -75,6 +80,18 @@ async function awaitWithinVoiceAgentBootstrapBudget<T>(promise: Promise<T>, budg
   }
 }
 
+function ingestFilteredStreamDelta(stream: VoiceAgentTurnStreamState, textDelta: string): void {
+  if (!textDelta) return;
+  ingestVoiceAgentStreamingDelta(
+    stream,
+    (next) => {
+      if (typeof next.deltaHold === 'string') stream.deltaHold = next.deltaHold;
+      if (typeof next.suppressActionDeltas === 'boolean') stream.suppressActionDeltas = next.suppressActionDeltas;
+    },
+    textDelta,
+  );
+}
+
 export class VoiceAgentManager {
   private static readonly MAX_HISTORY_TURNS = 48;
   private static readonly MAX_TURN_TEXT_CHARS = 4_000;
@@ -99,7 +116,7 @@ export class VoiceAgentManager {
     assistantText: string,
     actions: readonly VoiceAssistantAction[],
   ): string {
-    const trimmed = assistantText.trim();
+    const trimmed = sanitizeVoiceAssistantReply(assistantText).text;
     if (actions.some((action) => action?.t === 'sendSessionMessage')) {
       return 'I sent that to the coding assistant and am waiting for its update.';
     }
@@ -235,6 +252,7 @@ export class VoiceAgentManager {
     const idleTtlMs =
       Math.max(VoiceAgentManager.MIN_IDLE_TTL_SECONDS, Math.min(VoiceAgentManager.MAX_IDLE_TTL_SECONDS, rawTtlSeconds)) * 1000;
     const verbosity: Verbosity = params.verbosity === 'balanced' ? 'balanced' : 'short';
+    const role: VoiceAssistantRole = params.role === 'direct_assistant' ? 'direct_assistant' : 'chief_of_staff';
     const disabledActionIds = Array.isArray(params.disabledActionIds)
       ? params.disabledActionIds.map((value) => String(value ?? '').trim()).filter(Boolean)
       : [];
@@ -310,16 +328,7 @@ export class VoiceAgentManager {
         if (typeof msg.textDelta === 'string') {
           if (instanceRef) instanceRef.chatBuffer += msg.textDelta;
           const stream = instanceRef?.activeTurnStream ?? null;
-          if (stream && !stream.done) {
-            ingestVoiceAgentStreamingDelta(
-              stream,
-              (next) => {
-                if (typeof next.deltaHold === 'string') stream.deltaHold = next.deltaHold;
-                if (typeof next.suppressActionDeltas === 'boolean') stream.suppressActionDeltas = next.suppressActionDeltas;
-              },
-              msg.textDelta,
-            );
-          }
+          if (stream && !stream.done) ingestFilteredStreamDelta(stream, stream.replyFilter.push(msg.textDelta));
         }
         if (typeof msg.fullText === 'string') {
           if (instanceRef) instanceRef.chatBuffer = msg.fullText;
@@ -357,6 +366,7 @@ export class VoiceAgentManager {
         commitResumeSessionId: resume.commitSessionId,
         permissionPolicy: params.permissionPolicy,
         verbosity,
+        role,
         chatModelId: params.chatModelId,
         commitModelId: params.commitModelId,
         initialContext: params.initialContext,
@@ -391,6 +401,7 @@ export class VoiceAgentManager {
           instance.clearChatBuffer();
           const prompt = buildVoiceAgentBootstrapPrompt({
             verbosity: instance.verbosity,
+            role: instance.role,
             initialContext: shouldDeferInitialContextUntilFirstTurn ? '' : instance.initialContext,
             mode: 'ready_handshake',
             disabledActionIds: instance.disabledActionIds,
@@ -463,6 +474,7 @@ export class VoiceAgentManager {
             ? buildVoiceAgentUserTurnPrompt({ userText: params.userText })
             : buildVoiceAgentSeededUserTurnPrompt({
                 verbosity: voiceAgent.verbosity,
+                role: voiceAgent.role,
                 initialContext: voiceAgent.initialContext,
                 userText: params.userText,
                 disabledActionIds: voiceAgent.disabledActionIds,
@@ -501,6 +513,7 @@ export class VoiceAgentManager {
       voiceAgent.clearChatBuffer();
       const prompt = buildVoiceAgentBootstrapPrompt({
         verbosity: voiceAgent.verbosity,
+                role: voiceAgent.role,
         initialContext: voiceAgent.initialContext,
         mode: 'welcome',
         welcomeText: params.welcomeText,
@@ -539,6 +552,7 @@ export class VoiceAgentManager {
       cancelled: false,
       deltaHold: '',
       suppressActionDeltas: false,
+      replyFilter: createVoiceReplyStreamFilter(),
     };
     voiceAgent.activeTurnStream = stream;
 
@@ -548,6 +562,7 @@ export class VoiceAgentManager {
               ? buildVoiceAgentUserTurnPrompt({ userText: params.userText })
               : buildVoiceAgentSeededUserTurnPrompt({
                   verbosity: voiceAgent.verbosity,
+                role: voiceAgent.role,
                   initialContext: voiceAgent.initialContext,
                   userText: params.userText,
                   disabledActionIds: voiceAgent.disabledActionIds,
@@ -560,6 +575,7 @@ export class VoiceAgentManager {
 		        }
             voiceAgent.bootstrapped = true;
 
+        ingestFilteredStreamDelta(stream, stream.replyFilter.flush());
         // Flush any held chars that were buffered for action-tag detection.
         if (!stream.suppressActionDeltas && stream.deltaHold) {
           stream.events.push({ t: 'delta', textDelta: stream.deltaHold });

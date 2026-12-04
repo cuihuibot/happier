@@ -14,6 +14,7 @@
     "allow-desktop-pet-overlay-apply-momentum-delta",
     "allow-desktop-pet-overlay-end-drag-session",
     "allow-desktop-pet-overlay-sync-element-metrics",
-    "allow-desktop-pet-overlay-show-main-window"
+    "allow-desktop-pet-overlay-show-main-window",
+    "allow-desktop-pet-overlay-request-voice-action"
   ]
 }

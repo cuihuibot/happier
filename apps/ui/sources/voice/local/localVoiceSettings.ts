@@ -9,6 +9,7 @@ import {
 } from '@/sync/domains/settings/voiceLocalSttSettings';
 import { isVoiceLocalTtsConfigured, VoiceLocalTtsSchema } from '@/sync/domains/settings/voiceLocalTtsSettings';
 import { normalizeTurnEndpointPolicy, type TurnEndpointPolicy } from '@/voice/input/TurnEndpointDetector';
+import { isWebPcmRecordingSupported } from '@/voice/input/webPcmRecorder';
 
 export type LocalVoiceSettingsInput = Readonly<Pick<Settings, 'voice'>>;
 
@@ -61,11 +62,13 @@ export function resolveLocalSttProvider(settings: LocalVoiceSettingsInput): Voic
 }
 
 /**
- * Hands-free needs a live recognizer that reports end-of-speech. Recorder-based providers
- * (`openai_compat`, `google_gemini`) upload a finished file, so they stay push-to-talk.
+ * Hands-free needs end-of-speech detection. Live recognizers (`device`, `local_neural`) report it;
+ * recorder-based providers upload a finished file, so they get it from the web PCM recorder's
+ * energy VAD and stay push-to-talk where that recorder is unavailable.
  */
 export function localSttProviderSupportsHandsFree(provider: VoiceLocalSttProvider): boolean {
-  return provider === 'device' || provider === 'local_neural';
+  if (provider === 'device' || provider === 'local_neural') return true;
+  return Platform.OS === 'web' && isWebPcmRecordingSupported();
 }
 
 export function isHandsFreeSttEnabled(settings: LocalVoiceSettingsInput): boolean {
@@ -109,4 +112,12 @@ export function isReadAloudAvailable(settings: LocalVoiceSettingsInput): boolean
   const { config } = resolveLocalVoiceAdapterSettings(settings);
   const parsed = VoiceLocalTtsSchema.safeParse(config?.tts ?? {});
   return parsed.success && isVoiceLocalTtsConfigured(parsed.data);
+}
+
+/** Phrase transcripts are only useful where the daemon voice agent is prompted to reconcile them with the full one. */
+export function shouldCollectPhraseTranscripts(settings: LocalVoiceSettingsInput): boolean {
+  const { adapterId, config } = resolveLocalVoiceAdapterSettings(settings);
+  return adapterId === 'local_conversation'
+    && config?.conversationMode === 'agent'
+    && (config?.agent?.backend ?? 'daemon') === 'daemon';
 }

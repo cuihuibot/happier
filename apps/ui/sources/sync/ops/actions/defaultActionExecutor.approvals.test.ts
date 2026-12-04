@@ -129,6 +129,7 @@ vi.mock('@/sync/sync', () => ({
         fetchArtifactWithBody: vi.fn(async () => null),
         updateArtifactWithHeader,
         patchSessionMetadataWithRetry,
+        ensureSessionVisibleForMessageRoute: vi.fn(async () => ({ status: "available" })),
     },
 }));
 

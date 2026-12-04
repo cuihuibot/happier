@@ -68,6 +68,9 @@ export const resolveRuntimeFeatureDecision = vi.fn(async (args: any) => ({
 
 let platformOs: 'ios' | 'web' = 'ios';
 let nextRecorderPrepareError: Error | null = null;
+let nextRecorderPrepareGate: PromiseLike<void> | null = null;
+/** Recorders that finished preparing and were never stopped: each one is a live microphone. */
+export const openRecorders = new Set<object>();
 let speechRecRecognitionAvailable = true;
 
 const EXPO_SPEECH_STATE_KEY = Symbol.for('happier.vitest.expoSpeechStub.state');
@@ -215,6 +218,10 @@ export function setPlatformOs(next: 'ios' | 'web') {
     platformOs = next;
 }
 
+export function setNextRecorderPrepareGate(next: PromiseLike<void> | null) {
+    nextRecorderPrepareGate = next;
+}
+
 export function setNextRecorderPrepareError(next: Error | null) {
     nextRecorderPrepareError = next;
 }
@@ -236,6 +243,7 @@ vi.mock('@/sync/sync', () => ({
         enqueuePendingMessage,
         ensureSessionVisibleForMessageRoute: vi.fn(async () => {}),
         refreshSessionMessages: vi.fn(async () => {}),
+        loadOlderMessages: vi.fn(async () => ({ loaded: 0, hasMore: false, status: 'no_more' })),
         patchSessionMetadataWithRetry: async (sessionId: string, patch: (metadata: any) => any) => {
             (patchSessionMetadataWithRetry as any)(sessionId, patch);
             const { storage } = await import('@/sync/domains/state/storage');
@@ -387,9 +395,14 @@ vi.mock('expo-audio', () => {
                 nextRecorderPrepareError = null;
                 throw error;
             }
+            const gate = nextRecorderPrepareGate;
+            nextRecorderPrepareGate = null;
+            if (gate) await gate;
+            openRecorders.add(this);
         }
         record() { }
         async stop() {
+            openRecorders.delete(this);
             this.uri = platformOs === 'web' ? 'blob:voice-recording' : 'file:///tmp/rec.m4a';
         }
     }
@@ -537,6 +550,8 @@ export function registerLocalVoiceEngineHarnessHooks() {
         platformOs = 'ios';
         createdAudioPlayers.length = 0;
         nextRecorderPrepareError = null;
+        nextRecorderPrepareGate = null;
+        openRecorders.clear();
         fileDelete.mockReset();
         expoSpeechSpeak.mockReset();
         expoSpeechStop.mockReset();

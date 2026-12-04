@@ -466,8 +466,13 @@ export type ActionExecutorDeps = Readonly<{
     includeSystem?: boolean;
     resumableOnly?: boolean;
     includeRows?: boolean;
+    query?: string | null;
   }>) => Promise<unknown>;
   sessionActivityGet: (args: Readonly<{ sessionId: string; windowSeconds?: number }>) => Promise<unknown>;
+  sessionBriefGet?: (args: Readonly<{ sessionId?: string; sessionTitle?: string; fresh?: boolean }>) => Promise<unknown>;
+  /** Desktop app only: screenshot for the caller (no sessionId) or attached to a message sent to sessionId. */
+  screenCapture?: (args: Readonly<{ sessionId?: string; message?: string }>) => Promise<unknown>;
+  sessionAttentionList?: (args: Readonly<{ includeWorking?: boolean; limit?: number }>) => Promise<unknown>;
   sessionRecentMessagesGet: (args: Readonly<{
     sessionId: string;
     defaultSessionId?: string | null;
@@ -2286,6 +2291,29 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           return { ok: true, result: res };
         }
 
+        if (actionId === 'screen.capture') {
+          if (!deps.screenCapture) {
+            return { ok: false, errorCode: 'screen_capture_unavailable', error: 'screen_capture_unavailable' };
+          }
+          // Only an explicit target sends the screenshot; otherwise it is for the caller to look at.
+          const explicitSessionId = normalizeId((parsed.data as any).sessionId);
+          const rawTitle = (parsed.data as any).sessionTitle;
+          const titleResolution = explicitSessionId || !normalizeId(rawTitle) ? null : await resolveSessionIdByTitle(deps, rawTitle);
+          if (titleResolution?.kind === 'ambiguous') {
+            return { ok: false, errorCode: 'session_id_ambiguous', error: 'session_id_ambiguous' };
+          }
+          if (titleResolution?.kind === 'not_found') {
+            return { ok: false, errorCode: 'session_not_found', error: 'session_not_found' };
+          }
+          const sessionId = explicitSessionId || (titleResolution?.kind === 'resolved' ? titleResolution.sessionId : null);
+          const message = typeof (parsed.data as any).message === 'string' ? (parsed.data as any).message.trim() : '';
+          const res = await deps.screenCapture({
+            ...(sessionId ? { sessionId } : {}),
+            ...(sessionId && message ? { message } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
         if (actionId === 'paths.list_recent') {
           const res = await deps.pathsListRecent({
             ...(((parsed.data as any).machineId) ? { machineId: String((parsed.data as any).machineId) } : {}),
@@ -2939,6 +2967,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             ...(typeof (parsed.data as any).includeSystem === 'boolean' ? { includeSystem: (parsed.data as any).includeSystem } : {}),
             ...(typeof (parsed.data as any).resumableOnly === 'boolean' ? { resumableOnly: (parsed.data as any).resumableOnly } : {}),
             ...(typeof (parsed.data as any).includeRows === 'boolean' ? { includeRows: (parsed.data as any).includeRows } : {}),
+            ...(typeof (parsed.data as any).query === 'string' ? { query: (parsed.data as any).query } : {}),
           });
           return { ok: true, result: res };
         }
@@ -2949,6 +2978,33 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           const res = await deps.sessionActivityGet({
             sessionId,
             ...(typeof (parsed.data as any).windowSeconds === 'number' ? { windowSeconds: (parsed.data as any).windowSeconds } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.brief.get') {
+          if (!deps.sessionBriefGet) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.brief.get' };
+          }
+          const sessionTitle = normalizeId((parsed.data as any).sessionTitle);
+          const sessionId = sessionTitle
+            ? normalizeId((parsed.data as any).sessionId)
+            : resolveSessionIdFromInput(parsed.data, ctx);
+          const res = await deps.sessionBriefGet({
+            ...(sessionId ? { sessionId } : {}),
+            ...(sessionTitle ? { sessionTitle } : {}),
+            ...((parsed.data as any).fresh === true ? { fresh: true } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.attention.list') {
+          if (!deps.sessionAttentionList) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.attention.list' };
+          }
+          const res = await deps.sessionAttentionList({
+            ...(typeof (parsed.data as any).includeWorking === 'boolean' ? { includeWorking: (parsed.data as any).includeWorking } : {}),
+            ...(typeof (parsed.data as any).limit === 'number' ? { limit: (parsed.data as any).limit } : {}),
           });
           return { ok: true, result: res };
         }

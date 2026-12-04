@@ -778,6 +778,38 @@ describe('VoiceAgentSessionController (persistence)', () => {
     expect(sendTurn).toHaveBeenCalledTimes(2);
   });
 
+  it('stops the stale run and starts fresh when sendTurn reports the adopted run has no live voice agent', async () => {
+    sessionExecutionRunList.mockResolvedValue({
+      runs: [{ runId: 'run_zombie', intent: 'voice_agent', status: 'running', backendId: 'claude', startedAtMs: 10 }],
+    });
+    sessionExecutionRunGet.mockResolvedValue({
+      run: {
+        runId: 'run_zombie',
+        backendId: 'claude',
+        transcript: { persistenceMode: 'persistent', epoch: 1 },
+        resumeHandle: { kind: 'vendor_session.v1', backendId: 'claude', vendorSessionId: 'vs_z' },
+      },
+    });
+    sendTurn
+      .mockRejectedValueOnce(Object.assign(new Error('Voice agent not found'), { rpcErrorCode: 'execution_run_not_found' }))
+      .mockResolvedValueOnce({ assistantText: 'recovered', actions: [] });
+    sessionExecutionRunStop.mockImplementation(async (_sid: any, args: any) => {
+      if (args?.runId === 'run_zombie') sessionExecutionRunList.mockResolvedValue({ runs: [] });
+      return { ok: true };
+    });
+
+    const { VOICE_AGENT_GLOBAL_SESSION_ID, createVoiceAgentSessionController } = await loadVoiceAgentPersistenceHarness();
+    const controller = createVoiceAgentSessionController();
+
+    await expect(controller.sendTurn(VOICE_AGENT_GLOBAL_SESSION_ID, 'hello')).resolves.toMatchObject({
+      assistantText: 'recovered',
+    });
+
+    expect(sessionExecutionRunStop).toHaveBeenCalledWith(expect.any(String), { runId: 'run_zombie' });
+    expect(start).toHaveBeenNthCalledWith(1, expect.objectContaining({ existingRunId: 'run_zombie' }));
+    expect(start).toHaveBeenNthCalledWith(2, expect.objectContaining({ existingRunId: null }));
+  });
+
   it('clears a stale cached handle when immediate welcome fails with the plain Voice agent not found message', async () => {
     state.settings.voice.adapters.local_conversation.agent.welcome = {
       enabled: true,

@@ -26,6 +26,12 @@ mod system_tasks;
 mod desktop_notification;
 
 #[cfg(desktop)]
+mod screen_capture;
+
+#[cfg(desktop)]
+mod voice_shortcut;
+
+#[cfg(desktop)]
 mod window_chrome;
 
 #[cfg(desktop)]
@@ -128,6 +134,12 @@ pub fn run() {
             .manage(shutdown::DesktopShutdownState::default())
             .manage(desktop_notification::PendingNotificationData::default())
             .manage(menu_bar::MenuBarState::default())
+            .manage(voice_shortcut::VoiceShortcutState::default())
+            .plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(voice_shortcut::handle_voice_shortcut)
+                    .build(),
+            )
             .invoke_handler(tauri::generate_handler![
                 app_updates::desktop_fetch_update,
                 app_updates::desktop_download_update,
@@ -146,6 +158,7 @@ pub fn run() {
                 pet_overlay::desktop_pet_overlay_reset_position,
                 pet_overlay::emit_desktop_pet_overlay_interaction_result,
                 pet_overlay::desktop_pet_overlay_show_main_window,
+                pet_overlay::desktop_pet_overlay_request_voice_action,
                 system_tasks::start_system_task,
                 system_tasks::cancel_system_task,
                 system_tasks::get_system_task_snapshot,
@@ -164,7 +177,9 @@ pub fn run() {
                 window_chrome::desktop_start_window_dragging,
                 shutdown::desktop_finish_shutdown,
                 app_icon::desktop_get_app_icon,
-                app_icon::desktop_set_app_icon
+                app_icon::desktop_set_app_icon,
+                screen_capture::desktop_capture_screen,
+                voice_shortcut::desktop_set_voice_shortcut_enabled
             ]);
     }
 

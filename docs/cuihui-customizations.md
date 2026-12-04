@@ -27,8 +27,11 @@ store, and the runtime-activity schema type is carried by upstream's re-export.
 Behaviors that upstream now provides itself (complete session-list
 reconciliation and per-account warm caches after relay switches, remote
 auth-status envelope admission, Bun JIT entitlements for the `hsetup` sidecar)
-were taken from upstream and their local copies removed. This note is not a
-release, deployment or acceptance claim.
+were taken from upstream and their local copies removed. The same branch then
+merges the desktop voice work (`poc/voice-on-custom-merge`), which carries the
+opaque-CLI-version spawn fix and desktop microphone entitlements; the desktop
+`Entitlements.plist` keeps the Bun JIT entitlement that bundled `hsetup` needs.
+This note is not a release, deployment or acceptance claim.
 
 ## Maintained behavior
 

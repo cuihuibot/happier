@@ -199,6 +199,34 @@ describe('speakAssistantText', () => {
     });
   });
 
+  describe('spoken replies', () => {
+    const first = 'I checked the ETABS model for level five.';
+    const rest = Array.from({ length: 4 }, (_, i) => `Issue ${i + 1} is about wind load combinations on the transfer beams.`).join(' ');
+    const inputs = () => fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).input as string);
+
+    it('starts a long reply with its first sentence so audio begins before the whole reply is synthesized', async () => {
+      fetchMock.mockImplementation(async () => new Response(new Uint8Array([1, 2])));
+
+      await expect(speak(`${first} ${rest}`, OPENAI_TTS)).resolves.toBe(true);
+
+      expect(inputs()[0]).toBe(first);
+      expect(inputs().join(' ')).toBe(`${first} ${rest}`);
+      expect(playedSources.length).toBe(inputs().length);
+    });
+
+    it('requests the next chunk before playing the current one so chunks play back to back', async () => {
+      const playedAtFetch: number[] = [];
+      fetchMock.mockImplementation(async () => {
+        playedAtFetch.push(playedSources.length);
+        return new Response(new Uint8Array([1, 2]));
+      });
+
+      await expect(speak(`${first} ${rest}`, OPENAI_TTS)).resolves.toBe(true);
+
+      expect(playedAtFetch.slice(0, 2)).toEqual([0, 0]);
+    });
+  });
+
   it('speaks inline-code link labels as visible text while preserving literal links in code', async () => {
     await speak('See [`parser`](https://example.test/docs) and literal `[x](url)`.', { provider: 'device' });
     expect(speech.speak).toHaveBeenCalledWith('See parser and literal [x](url).', expect.anything());

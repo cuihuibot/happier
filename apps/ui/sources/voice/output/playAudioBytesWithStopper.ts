@@ -1,7 +1,7 @@
 import { Platform } from 'react-native';
 
 import type { VoicePlaybackStopperRegistrar } from '@/voice/runtime/VoicePlaybackController';
-import { getOrCreateWebAudioContext } from '@/voice/output/webAudioContext';
+import { getOrCreateWebAudioContext, getWebPlaybackOutput } from '@/voice/output/webAudioContext';
 
 export async function playAudioBytesWithStopper(opts: {
   bytes: ArrayBuffer;
@@ -65,7 +65,7 @@ export async function playAudioBytesWithStopper(opts: {
             const s = ctx.createBufferSource();
             source = s;
             s.buffer = audioBuffer;
-            if (typeof s.connect === 'function') s.connect(ctx.destination);
+            if (typeof s.connect === 'function') s.connect(getWebPlaybackOutput(ctx));
             s.onended = () => {
               cleanup();
               safeResolve();

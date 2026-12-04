@@ -41,6 +41,7 @@ const VoiceUiSchema = z.object({
   surfaceLocation: z.enum(['sidebar', 'session', 'auto']).default('auto'),
   activityFeedEnabled: z.boolean().default(false),
   activityFeedAutoExpandOnStart: z.boolean().default(false),
+  showSystemNotices: z.boolean().default(false),
   updates: VoiceUiUpdatesSchema.prefault({}),
 });
 
@@ -227,6 +228,10 @@ const VoiceLocalConversationSchema = z.object({
         })
         .prefault({}),
       verbosity: z.enum(['short', 'balanced']).default('short'),
+      // chief_of_staff briefs on session work and suggests next steps; direct_assistant keeps the older behavior.
+      role: z.enum(['chief_of_staff', 'direct_assistant']).default('chief_of_staff'),
+      // Which session transitions the assistant announces without being asked.
+      proactivity: z.enum(['off', 'needs_you_and_errors', 'all']).default('needs_you_and_errors'),
     })
     .prefault({}),
 	  streaming: z
@@ -304,6 +309,9 @@ export function voiceSettingsParse(input: unknown): VoiceSettings {
 
     const activityFeedAutoExpandOnStart = z.boolean().safeParse(u.activityFeedAutoExpandOnStart);
     if (activityFeedAutoExpandOnStart.success) base.ui.activityFeedAutoExpandOnStart = activityFeedAutoExpandOnStart.data;
+
+    const showSystemNotices = z.boolean().safeParse(u.showSystemNotices);
+    if (showSystemNotices.success) base.ui.showSystemNotices = showSystemNotices.data;
 
     if (u.updates && typeof u.updates === 'object') {
       const upd = u.updates as Record<string, unknown>;

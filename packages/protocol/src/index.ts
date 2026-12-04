@@ -2451,9 +2451,19 @@ export {
 export {
   VOICE_ACTIONS_BLOCK,
   VoiceAssistantActionSchema,
+  describeVoiceActionsBlockRejection,
   extractVoiceActionsFromAssistantText,
+  type VoiceActionsBlockRejection,
   type VoiceAssistantAction,
 } from './voiceActions.js';
+
+export {
+  VOICE_HEARD_AS_BLOCK,
+  VOICE_PHRASE_SEPARATOR,
+  buildVoiceHeardInput,
+  createVoiceReplyStreamFilter,
+  sanitizeVoiceAssistantReply,
+} from './voiceHeardInput.js';
 
 export {
   HAPPIER_SKILL_MENTIONS_METADATA_KEY,

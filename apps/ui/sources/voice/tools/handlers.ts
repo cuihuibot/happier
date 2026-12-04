@@ -1,3 +1,4 @@
+import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSystemSessionLookup';
 import type { ActionId } from '@happier-dev/protocol';
 import { getActionSpec, listActionSpecs } from '@happier-dev/protocol';
 
@@ -373,10 +374,20 @@ export function createVoiceToolHandlers(
     if (!resolved.ok) return jsonError('session_not_selected', resolved.error);
 
     const sessionId = resolved.sessionId;
+    if (!storage.getState().sessions?.[sessionId]) {
+      try {
+        await sync.ensureSessionVisibleForMessageRoute(sessionId);
+      } catch {
+        // Falls through to the not-found error below.
+      }
+    }
     const session: any = storage.getState().sessions?.[sessionId] ?? null;
     if (!session) {
       voiceActivityController.appendError(sessionId, resolveAdapterId(), 'session_not_found', 'session_not_found');
       return jsonError('session_not_found', 'session_not_found', { sessionId });
+    }
+    if (isVoiceConversationSystemSessionMetadata(session.metadata ?? null)) {
+      return jsonError('session_not_selected', 'That is the voice conversation itself; ask the user which coding session to send to.');
     }
 
     const targetServerId = resolveSessionServerIdFromCaches(sessionId);

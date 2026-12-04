@@ -1,9 +1,15 @@
 import { t } from '@/text';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 
+import { readVoiceSystemNoticeBody } from '@/voice/runtime/voiceSystemNotice';
+
 import type { VoiceActivityEvent } from './voiceActivityEvents';
 
-export function formatVoiceActivityEvent(event: VoiceActivityEvent, sessionLabelById?: ReadonlyMap<string, string>): string {
+export function formatVoiceActivityEvent(
+  event: VoiceActivityEvent,
+  sessionLabelById?: ReadonlyMap<string, string>,
+  options?: Readonly<{ showSystemNotices?: boolean }>,
+): string {
   const prefix = (() => {
     const sid = typeof event?.sessionId === 'string' ? event.sessionId : '';
     if (!sid) return '';
@@ -13,8 +19,11 @@ export function formatVoiceActivityEvent(event: VoiceActivityEvent, sessionLabel
   })();
 
   switch (event.kind) {
-    case 'user.text':
+    case 'user.text': {
+      const notice = options?.showSystemNotices === true ? null : readVoiceSystemNoticeBody(event.text);
+      if (notice !== null) return `${prefix}${t('voiceActivity.format.systemNotice')}: ${notice}`;
       return `${prefix}${t('voiceActivity.format.you')}: ${event.text}`;
+    }
     case 'assistant.text':
       return `${prefix}${t('voiceActivity.format.assistant')}: ${event.text}`;
     case 'assistant.delta':

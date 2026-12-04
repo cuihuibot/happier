@@ -12,6 +12,10 @@ import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSes
 import { voiceAgentSessions } from '@/voice/agent/voiceAgentSessions';
 import type { VoiceAdapterController, VoiceSessionMode, VoiceSessionSnapshot, VoiceSessionStatus } from '@/voice/session/types';
 import { voiceSessionBindingManager } from '@/voice/sessionBinding/voiceSessionBindingRuntime';
+import { applyVoiceSessionTargetSelection } from '@/voice/sessionBinding/applyVoiceSessionTargetSelection';
+import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSystemSessionLookup';
+import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
+import { getSessionName } from '@/utils/sessions/sessionUtils';
 import { localVoicePlaybackController } from '@/voice/runtime/VoicePlaybackController';
 
 function mapLocalStatus(status: any): { status: VoiceSessionStatus; mode: VoiceSessionMode } {
@@ -72,6 +76,27 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
         controlSessionId: resolvedSessionId,
         requestedTargetSessionId: startSessionId || null,
       });
+      // The mic was pressed inside a specific coding session: make it the voice agent's action target.
+      const startSession = startSessionId ? (storage.getState() as any)?.sessions?.[startSessionId] : null;
+      if (
+        startSessionId
+        && startSessionId !== VOICE_AGENT_GLOBAL_SESSION_ID
+        && !isVoiceConversationSystemSessionMetadata(startSession?.metadata ?? null)
+      ) {
+        const previousTargetSessionId = useVoiceTargetStore.getState().primaryActionSessionId;
+        applyVoiceSessionTargetSelection({
+          controlSessionId: resolvedSessionId,
+          targetSessionId: startSessionId,
+          updateLastFocused: true,
+        });
+        if (previousTargetSessionId !== startSessionId) {
+          const name = startSession ? getSessionName({ id: startSessionId, metadata: startSession.metadata } as any) : startSessionId;
+          appendLocalVoiceAgentContextUpdate(
+            resolvedSessionId,
+            `The user started voice from the session "${name}" (sessionId ${startSessionId}). Treat it as the current target: "this session", status questions, and requests to send/do something refer to it unless the user names another session.`,
+          );
+        }
+      }
     }
     const snap = getSnapshot();
     if (snap.sessionId && snap.sessionId !== resolvedSessionId && snap.status !== 'disconnected') {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createSessionFixture } from '@/dev/testkit/fixtures/sessionFixtures';
 import { createSessionMessagesFixture, createToolCallMessageFixture } from '@/dev/testkit/fixtures/transcriptFixtures';
@@ -249,5 +249,31 @@ describe('voice reply binding through the real transcript store', () => {
     expect(settled).toBeUndefined();
     publish(turns('voice', 'completed', [12], 13), [user('u1', 'voice-input', 12), agent('a1', 'Your answer.', 13)]);
     await expect(waiting).resolves.toBe('Your answer.');
+  });
+
+  it('reads an unanchored producer reply when the turns projection never catches up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    try {
+      const unanchored = (turnId: string): NonNullable<Session['sessionTurns']> => ({
+        v: 1, sessionId: 's1', latestTurnId: turnId, updatedAt: Date.now(),
+        turns: [{ turnId, status: 'completed', startedAt: 1, updatedAt: 1 }],
+      });
+      publish(unanchored('old'), []);
+      const baseline = captureSessionTurnBaseline('s1');
+      let settled: string | null | undefined;
+      const waiting = waitForTurnFinalAssistantText({
+        sessionId: 's1', baseline, signal: abort.signal, submittedUserLocalId: 'voice-input',
+      }).then(text => { settled = text; return text; });
+      const stale = storage.getState().sessions.s1!;
+      storage.setState({ sessions: { s1: { ...stale, latestTurnId: 'voice', latestTurnStatus: 'completed', latestTurnStatusObservedAt: Date.now() } },
+        sessionMessages: { s1: createSessionMessagesFixture({ messageIdsOldestFirst: ['u1', 'a1'],
+          messagesById: { u1: user('u1', 'voice-input', 12), a1: agent('a1', 'Claude answer.', 13) } }) } });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expect(waiting).resolves.toBe('Claude answer.');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

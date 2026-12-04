@@ -34,7 +34,7 @@ export async function speakWithLocalTtsProvider(ctx: {
       stopDeviceSpeech();
     });
     try {
-      await speakDeviceText(ctx.text, ctx.onSpeaking);
+      await speakDeviceText(ctx.text, ctx.onSpeaking, { language: ctx.settings?.voice?.assistantLanguage ?? null });
     } catch (error) {
       if (!stopped) throw error;
     } finally {

@@ -250,20 +250,21 @@ export function createVoiceAgentSessionController(): VoiceAgentSessionController
     };
 
     try {
-      return await sendWithHandle(userText);
+      return await sendWithHandle(options?.displayUserText ?? userText);
     } catch (error) {
       if (isVoiceAgentBusyError(error)) {
         await stop(sessionId).catch(() => {});
-        return await sendWithHandle(userText);
+        return await sendWithHandle(options?.displayUserText ?? userText);
       }
       if (isVoiceAgentRpcMethodUnavailable(error)) {
         await clearStaleDaemonRunState(sessionId, lastHandle).catch(() => {});
         voiceAgentBySessionId.delete(sessionId);
-        return await sendWithHandle(userText);
+        return await sendWithHandle(options?.displayUserText ?? userText);
       }
       if (!isVoiceAgentNotFoundError(error)) throw error;
+      await clearStaleDaemonRunState(sessionId, lastHandle).catch(() => {});
       voiceAgentBySessionId.delete(sessionId);
-      return await sendWithHandle(userText);
+      return await sendWithHandle(options?.displayUserText ?? userText);
     }
   };
 

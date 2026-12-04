@@ -28,8 +28,9 @@ use self::native_mouse::{
 };
 use self::placement::{
     normalize_pet_overlay_drag_offset, resolve_pet_overlay_monitor_for_position,
-    resolve_pet_overlay_offset_from_position, resolve_pet_overlay_placement,
-    DesktopPetOverlayMonitorRect, DesktopPetOverlayPosition, Rect, Size,
+    resolve_pet_overlay_offset_from_position, resolve_pet_overlay_offset_inside_usable_area,
+    resolve_pet_overlay_placement, DesktopPetOverlayMonitorRect, DesktopPetOverlayPosition, Rect,
+    Size,
 };
 use self::storage::{
     clear_persisted_drag_offset_path, persist_drag_offset_to_path, read_persisted_drag_offset,
@@ -38,8 +39,8 @@ use self::storage::{
 use self::window_lifecycle::{
     ensure_pet_overlay_window, park_pet_overlay_window_offscreen,
     resolve_pet_overlay_available_monitor_rects, resolve_pet_overlay_ignore_cursor_events,
-    resolve_pet_overlay_monitor_rect_with_id, set_pet_overlay_window_frame,
-    show_pet_overlay_window_if_hidden,
+    resolve_pet_overlay_monitor_rect_with_id, resolve_pet_overlay_usable_area_for_monitor,
+    set_pet_overlay_window_frame, show_pet_overlay_window_if_hidden,
 };
 
 pub(crate) const PET_OVERLAY_WINDOW_LABEL: &str = "pet_overlay";
@@ -50,6 +51,10 @@ pub(crate) const PET_OVERLAY_INTERACTION_RESULT_EVENT: &str =
 pub(crate) const PET_OVERLAY_SHOW_MAIN_WINDOW_REQUESTED_EVENT: &str =
     "desktop_pet_overlay_show_main_window_requested";
 pub(crate) const PET_OVERLAY_NATIVE_MOUSE_EVENT: &str = "desktop_pet_overlay_native_mouse_changed";
+/// Voice runs in the main window; the voice bar asks it to toggle listening.
+pub(crate) const VOICE_ACTION_REQUESTED_EVENT: &str = "desktop_voice_action_requested";
+/// Typed chat text is the largest action; this bounds what the overlay can push into the main window.
+pub(crate) const VOICE_ACTION_MAX_BYTES: usize = 16 * 1024;
 pub(crate) const PET_MOMENTUM_TICK_MS: u64 = 16;
 pub(crate) const PET_MOMENTUM_FRICTION: f64 = 0.88;
 pub(crate) const PET_MOMENTUM_STOP_SPEED_PX_PER_S: f64 = 65.0;
@@ -352,6 +357,9 @@ pub struct DesktopPetOverlaySyncPayload {
     pub native_mouse_tracking_enabled: bool,
     #[serde(default)]
     pub activity: Option<Value>,
+    /// Voice status shown when the overlay runs as the voice bar; opaque to the native layer.
+    #[serde(default)]
+    pub voice_bar: Option<Value>,
     pub policy: DesktopPetOverlayPolicyPayload,
 }
 
@@ -367,6 +375,8 @@ pub struct DesktopPetOverlayWindowStatePayload {
     pub last_placement_recovery_code: Option<String>,
     pub placement_diagnostics: Option<DesktopPetOverlayPlacementDiagnosticsPayload>,
     pub activity: Option<Value>,
+    #[serde(default)]
+    pub voice_bar: Option<Value>,
     pub layout: Option<DesktopPetOverlayMeasuredLayoutPayload>,
 }
 
@@ -904,6 +914,39 @@ pub fn desktop_pet_overlay_show_main_window<R: Runtime>(
     Ok(())
 }
 
+fn validate_voice_action_payload(payload: &Value) -> Result<(), String> {
+    let has_kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| !kind.trim().is_empty());
+    if !has_kind {
+        return Err("Voice action needs a kind".to_string());
+    }
+    let size = serde_json::to_vec(payload)
+        .map_err(|error| error.to_string())?
+        .len();
+    if size > VOICE_ACTION_MAX_BYTES {
+        return Err("Voice action is too large".to_string());
+    }
+    Ok(())
+}
+
+/// The floating voice bar runs in the overlay window; the voice runtime lives in the main window.
+#[tauri::command]
+pub fn desktop_pet_overlay_request_voice_action<R: Runtime>(
+    app: AppHandle<R>,
+    caller_window: WebviewWindow<R>,
+    payload: Value,
+) -> Result<(), String> {
+    validate_pet_overlay_command_caller_for_command(
+        "desktop_pet_overlay_request_voice_action",
+        caller_window.label(),
+    )?;
+    validate_voice_action_payload(&payload)?;
+    app.emit_to(MAIN_WINDOW_LABEL, VOICE_ACTION_REQUESTED_EVENT, payload)
+        .map_err(|error| error.to_string())
+}
+
 fn ensure_drag_offset_loaded<R: Runtime>(
     app: &AppHandle<R>,
     state: &mut DesktopPetOverlayRuntimeState,
@@ -1005,6 +1048,27 @@ fn resolve_drag_offset_after_window_delta_for_monitors(
     }))
 }
 
+/// A bar that was never placed starts just above the Dock. After that it is placed against the whole
+/// screen like the pet: the usable area changes with the Dock and full-screen Spaces, and following it
+/// made the bar jump whenever you switched apps.
+fn resolve_voice_bar_initial_drag_offset(
+    payload: &DesktopPetOverlaySyncPayload,
+    drag_offset: PersistedPetOverlayDragOffset,
+    monitor: Rect,
+    usable: Option<Rect>,
+) -> PersistedPetOverlayDragOffset {
+    if payload.voice_bar.is_none() || drag_offset.monitor_id.is_some() {
+        return drag_offset;
+    }
+    let inside =
+        resolve_pet_overlay_offset_inside_usable_area(monitor, usable, payload.policy.anchor);
+    PersistedPetOverlayDragOffset {
+        x: inside.x,
+        y: inside.y,
+        monitor_id: None,
+    }
+}
+
 fn resolve_drag_offset_after_window_delta<R: Runtime>(
     app: &AppHandle<R>,
     payload: &DesktopPetOverlaySyncPayload,
@@ -1020,20 +1084,15 @@ fn resolve_drag_offset_after_window_delta<R: Runtime>(
             monitor_id: current_drag_offset.monitor_id,
         });
     };
-    resolve_drag_offset_after_window_delta_for_monitors(
-        &resolve_pet_overlay_available_monitor_rects(app, &window),
-        payload,
-        window_state,
-        dx,
-        dy,
-    )
-    .unwrap_or_else(|| {
-        sanitize_drag_offset(PersistedPetOverlayDragOffset {
-            x: current_drag_offset.x + dx,
-            y: current_drag_offset.y + dy,
-            monitor_id: current_drag_offset.monitor_id,
+    let monitors = resolve_pet_overlay_available_monitor_rects(app, &window);
+    resolve_drag_offset_after_window_delta_for_monitors(&monitors, payload, window_state, dx, dy)
+        .unwrap_or_else(|| {
+            sanitize_drag_offset(PersistedPetOverlayDragOffset {
+                x: current_drag_offset.x + dx,
+                y: current_drag_offset.y + dy,
+                monitor_id: current_drag_offset.monitor_id,
+            })
         })
-    })
 }
 
 fn validate_pet_overlay_command_caller(
@@ -1064,7 +1123,8 @@ fn validate_pet_overlay_command_caller_for_command(
         | "desktop_pet_overlay_apply_momentum_delta"
         | "desktop_pet_overlay_end_drag_session"
         | "desktop_pet_overlay_sync_element_metrics"
-        | "desktop_pet_overlay_show_main_window" => &[PET_OVERLAY_WINDOW_LABEL],
+        | "desktop_pet_overlay_show_main_window"
+        | "desktop_pet_overlay_request_voice_action" => &[PET_OVERLAY_WINDOW_LABEL],
         "desktop_pet_overlay_read_window_state" => &[MAIN_WINDOW_LABEL, PET_OVERLAY_WINDOW_LABEL],
         _ => {
             return Err(format!(
@@ -1119,12 +1179,25 @@ fn require_visible_enabled_overlay_state(
     }
 }
 
+/// Element metrics describe the pet; the voice bar sizes the window from its payload instead.
+fn effective_pet_overlay_element_metrics<'a>(
+    payload: &DesktopPetOverlaySyncPayload,
+    element_metrics: Option<&'a DesktopPetOverlayMeasuredContentMetricsPayload>,
+) -> Option<&'a DesktopPetOverlayMeasuredContentMetricsPayload> {
+    if payload.voice_bar.is_some() {
+        None
+    } else {
+        element_metrics
+    }
+}
+
 fn apply_desktop_pet_overlay_payload<R: Runtime>(
     app: &AppHandle<R>,
     payload: &DesktopPetOverlaySyncPayload,
     drag_offset: PersistedPetOverlayDragOffset,
     element_metrics: Option<&DesktopPetOverlayMeasuredContentMetricsPayload>,
 ) -> Result<AppliedDesktopPetOverlayPayload, String> {
+    let element_metrics = effective_pet_overlay_element_metrics(payload, element_metrics);
     let window_size = sanitize_pet_overlay_window_size(payload.window.clone());
     if !payload.visible || !payload.policy.enabled {
         if let Some(window) = app.get_webview_window(PET_OVERLAY_WINDOW_LABEL) {
@@ -1142,6 +1215,7 @@ fn apply_desktop_pet_overlay_payload<R: Runtime>(
                 last_placement_recovery_code: None,
                 placement_diagnostics: None,
                 activity: payload.activity.clone(),
+                voice_bar: payload.voice_bar.clone(),
                 layout: None,
             },
         });
@@ -1151,6 +1225,12 @@ fn apply_desktop_pet_overlay_payload<R: Runtime>(
     let target_monitor =
         resolve_pet_overlay_monitor_rect_with_id(app, &window, drag_offset.monitor_id.as_deref());
     let monitor = target_monitor.rect;
+    let drag_offset = resolve_voice_bar_initial_drag_offset(
+        payload,
+        drag_offset,
+        monitor,
+        resolve_pet_overlay_usable_area_for_monitor(app, &window, &target_monitor.id),
+    );
     let normalized_drag_offset = if let Some(metrics) = element_metrics {
         let layout =
             resolve_desktop_pet_overlay_measured_layout(DesktopPetOverlayMeasuredLayoutInput {
@@ -1264,6 +1344,7 @@ fn apply_desktop_pet_overlay_payload<R: Runtime>(
                 position,
             )),
             activity: payload.activity.clone(),
+            voice_bar: payload.voice_bar.clone(),
             layout,
         },
     })
@@ -1468,6 +1549,7 @@ mod tests {
             },
             native_mouse_tracking_enabled: false,
             activity: None,
+            voice_bar: None,
             policy: DesktopPetOverlayPolicyPayload {
                 enabled: true,
                 always_on_top: true,
@@ -1488,6 +1570,7 @@ mod tests {
             },
             native_mouse_tracking_enabled: false,
             activity: None,
+            voice_bar: Some(json!({ "status": "listening" })),
             policy: DesktopPetOverlayPolicyPayload {
                 enabled: true,
                 always_on_top: true,
@@ -1498,6 +1581,7 @@ mod tests {
 
         let json = serde_json::to_value(payload).expect("payload should serialize");
 
+        assert_eq!(json["voiceBar"]["status"], "listening");
         assert_eq!(json["policy"]["alwaysOnTop"], true);
         assert_eq!(json["policy"]["inputLocked"], false);
         assert_eq!(json["window"]["width"], 192.0);
@@ -1561,6 +1645,32 @@ mod tests {
             command_name,
             PET_OVERLAY_WINDOW_LABEL,
             &["main"]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn only_the_overlay_window_can_request_a_voice_action() {
+        assert!(validate_pet_overlay_command_caller_for_command(
+            "desktop_pet_overlay_request_voice_action",
+            PET_OVERLAY_WINDOW_LABEL,
+        )
+        .is_ok());
+        assert!(validate_pet_overlay_command_caller_for_command(
+            "desktop_pet_overlay_request_voice_action",
+            "main",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn voice_actions_need_a_kind_and_a_bounded_size() {
+        assert!(validate_voice_action_payload(&serde_json::json!({ "kind": "primary" })).is_ok());
+        assert!(validate_voice_action_payload(&serde_json::json!({ "text": "hi" })).is_err());
+        assert!(validate_voice_action_payload(&serde_json::json!("primary")).is_err());
+        let oversized = "x".repeat(VOICE_ACTION_MAX_BYTES + 1);
+        assert!(validate_voice_action_payload(
+            &serde_json::json!({ "kind": "sendText", "text": oversized })
         )
         .is_err());
     }
@@ -1691,6 +1801,7 @@ mod tests {
             "allow-desktop-pet-overlay-end-drag-session",
             "allow-desktop-pet-overlay-sync-element-metrics",
             "allow-desktop-pet-overlay-show-main-window",
+            "allow-desktop-pet-overlay-request-voice-action",
         ] {
             assert!(
                 permissions.contains(&Value::String(required_permission.to_string())),
@@ -1854,6 +1965,42 @@ mod tests {
     }
 
     #[test]
+    fn the_voice_bar_ignores_element_metrics_measured_for_the_pet() {
+        let pet_metrics = DesktopPetOverlayMeasuredContentMetricsPayload {
+            is_tray_visible: false,
+            mascot: measured_layout::DesktopPetOverlayRelativeRectPayload {
+                x: 0.0,
+                y: 0.0,
+                width: 96.0,
+                height: 80.0,
+            },
+            tray: None,
+            controls: None,
+        };
+        let mut payload = DesktopPetOverlaySyncPayload {
+            visible: true,
+            expanded: false,
+            window: DesktopPetOverlaySizePayload {
+                width: 320.0,
+                height: 56.0,
+            },
+            native_mouse_tracking_enabled: false,
+            activity: None,
+            voice_bar: None,
+            policy: DesktopPetOverlayPolicyPayload {
+                enabled: true,
+                always_on_top: true,
+                anchor: placement::DesktopPetOverlayAnchor::BottomRight,
+                input_locked: false,
+            },
+        };
+        assert!(effective_pet_overlay_element_metrics(&payload, Some(&pet_metrics)).is_some());
+
+        payload.voice_bar = Some(serde_json::json!({ "status": "listening" }));
+        assert!(effective_pet_overlay_element_metrics(&payload, Some(&pet_metrics)).is_none());
+    }
+
+    #[test]
     fn overlay_interaction_commands_require_a_visible_enabled_payload() {
         let mut runtime_state = DesktopPetOverlayRuntimeState::default();
 
@@ -1866,6 +2013,7 @@ mod tests {
             },
             native_mouse_tracking_enabled: false,
             activity: None,
+            voice_bar: None,
             policy: DesktopPetOverlayPolicyPayload {
                 enabled: true,
                 always_on_top: true,
@@ -1887,6 +2035,7 @@ mod tests {
             },
             native_mouse_tracking_enabled: false,
             activity: None,
+            voice_bar: None,
             policy: DesktopPetOverlayPolicyPayload {
                 enabled: false,
                 always_on_top: true,
@@ -1908,6 +2057,7 @@ mod tests {
             },
             native_mouse_tracking_enabled: false,
             activity: None,
+            voice_bar: None,
             policy: DesktopPetOverlayPolicyPayload {
                 enabled: true,
                 always_on_top: true,
@@ -1949,6 +2099,7 @@ mod tests {
             last_placement_recovery_code: None,
             placement_diagnostics: None,
             activity: None,
+            voice_bar: None,
             layout: None,
         };
         let monitors = vec![
@@ -1984,6 +2135,68 @@ mod tests {
         assert_eq!(next.monitor_id, Some("right".to_string()));
         assert_eq!(next.x, -652.0);
         assert_eq!(next.y, -120.0);
+    }
+
+    #[test]
+    fn a_new_voice_bar_starts_above_the_dock_and_keeps_its_dragged_position_after() {
+        let mut payload = sync_payload_with_input_lock(false);
+        payload.voice_bar = Some(serde_json::json!({ "status": "listening" }));
+        let monitor = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        let usable = Rect {
+            x: 0.0,
+            y: 33.0,
+            width: 1512.0,
+            height: 860.0,
+        };
+        let never_placed = PersistedPetOverlayDragOffset::default();
+
+        let first = resolve_voice_bar_initial_drag_offset(
+            &payload,
+            never_placed.clone(),
+            monitor,
+            Some(usable),
+        );
+        assert_eq!((first.x, first.y), (0.0, -89.0));
+
+        let dragged = PersistedPetOverlayDragOffset {
+            x: -40.0,
+            y: -300.0,
+            monitor_id: Some("built-in".to_string()),
+        };
+        // The usable area changes with the Dock and full-screen Spaces; a placed bar ignores it.
+        let full_screen_space = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        for usable_now in [Some(usable), Some(full_screen_space), None] {
+            assert_eq!(
+                resolve_voice_bar_initial_drag_offset(
+                    &payload,
+                    dragged.clone(),
+                    monitor,
+                    usable_now
+                ),
+                dragged
+            );
+        }
+
+        payload.voice_bar = None;
+        assert_eq!(
+            resolve_voice_bar_initial_drag_offset(
+                &payload,
+                never_placed.clone(),
+                monitor,
+                Some(usable)
+            ),
+            never_placed
+        );
     }
 
     #[test]

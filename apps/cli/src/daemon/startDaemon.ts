@@ -8681,7 +8681,11 @@ export async function startDaemon(options: Readonly<{ takeover?: boolean }> = {}
                   startupSource,
                   serviceManaged: isDaemonStartupSourceServiceManaged(startupSource),
                   ...(serviceLabel ? { serviceLabel } : null),
-                }, keptDueAtMs);
+                }, keptDueAtMs, {
+                  httpPort: initialDaemonState.httpPort,
+                  startedWithCliVersion: initialDaemonState.startedWithCliVersion,
+                  daemonPendingSessionActivationSupported: initialDaemonState.daemonPendingSessionActivationSupported,
+                });
             apiMachine = connectedApiMachine;
             apiMachineForSessions = connectedApiMachine;
             await reconcileSessionMachineAccessBindings();

@@ -20,6 +20,7 @@ it('accepts the existing empty mode id to clear a native override', () => {
 
 const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'action.spec.search',
+  'screen.capture',
   'action.spec.get',
   'action.options.resolve',
   'execution.run.list',
@@ -41,6 +42,8 @@ const RESULT_REQUIRED_BLOCKING_ACTION_IDS = [
   'session.wait.idle',
   'session.list',
   'session.activity.get',
+  'session.brief.get',
+  'session.attention.list',
   'session.messages.recent.get',
   'agents.backends.list',
   'agents.models.list',
@@ -1473,6 +1476,7 @@ describe('Action Spec Registry', () => {
     expect(hotPathIds).toContain('session.mode.set');
     expect(hotPathIds).toContain('subagents.plan.start');
     expect(hotPathIds).toContain('subagents.delegate.start');
+    expect(hotPathIds).toContain('session.transcript.get');
     expect(hotPathIds).not.toContain('memory.get_window');
   });
 
@@ -1522,4 +1526,11 @@ describe('Action Spec Registry', () => {
       expect((spec.inputSchema as any).safeParse(parsedJson).success).toBe(true);
     }
   });
+
+  it('exposes screen capture to the voice agent only', () => {
+    const spec = getActionSpec('screen.capture');
+    expect(spec.bindings?.voiceClientToolName).toBe('captureScreen');
+    expect(spec.surfaces).toMatchObject({ voice_action_block: true, voice_tool: true, session_agent: false, mcp: false, cli: false });
+  });
 });
+

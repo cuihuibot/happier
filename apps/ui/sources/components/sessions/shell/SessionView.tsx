@@ -168,7 +168,7 @@ import {
 import { buildSessionOrganizationListViewState } from '@/sync/domains/session/organization/viewState';
 import { shadowLevelStyle } from '@/shadowElevation';
 import { t, type TranslationKey } from '@/text';
-import { trackMessageSent, trackVoiceSessionError, trackVoiceSessionToggled } from '@/track';
+import { trackMessageSent } from '@/track';
 import { isRunningOnMac } from '@/utils/platform/platform';
 import { randomUUID } from '@/platform/randomUUID';
 import { useDeviceType, useIsLandscape, useIsTablet } from '@/utils/platform/responsive';
@@ -275,7 +275,7 @@ import { shouldRenderChatTimelineForSession, shouldOfferLocalControlRelease, sho
 import { supportsEffectiveLocalControlForSession } from '@/sync/domains/session/control/effectiveRuntimeControlSurface';
 import { readControlSwitchUiTimeoutMsFromEnv } from '@/sync/domains/session/control/controlSwitchUiTimeout';
 import { getActiveServerSnapshot } from '@/sync/domains/server/serverRuntime';
-import { useVoiceSessionSnapshot, voiceSessionManager } from '@/voice/session/voiceSession';
+import { useVoiceSessionSnapshot } from '@/voice/session/voiceSession';
 import { getVoiceAdapterRegistry } from '@/voice/session/voiceAdapterRegistry';
 import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSession';
 import { resolveVoiceSessionComposerRouting } from '@/voice/sessionBinding/voiceSessionComposerRouting';
@@ -3787,7 +3787,6 @@ function SessionViewLoaded({
             : 5 * 60 * 1000;
     const voice = useSetting('voice') as any;
     const voiceProviderId = voice?.providerId ?? 'off';
-    const voiceSnap = useVoiceSessionSnapshot();
     const settings = useSettings();
     const voiceEnabled = useFeatureEnabled('voice');
     const reviewCommentsEnabled = useFeatureEnabled('files.reviewComments');
@@ -4887,29 +4886,6 @@ function SessionViewLoaded({
         },
     }), []);
 
-
-    // Handle microphone button press - memoized to prevent button flashing
-    const handleMicrophonePress = React.useCallback(async () => {
-        try {
-            await voiceSessionManager.toggle(sessionId);
-            trackVoiceSessionToggled(voiceProviderId);
-        } catch {
-            Modal.alert(t('common.error'), t('errors.voiceSessionFailed'));
-            trackVoiceSessionError(voiceProviderId);
-        }
-    }, [sessionId, voiceProviderId]);
-
-    // Memoize mic button state to prevent flashing during chat transitions
-    const micButtonState = useMemo(
-        () => ({
-            onMicPress:
-                voiceProviderId !== 'off' || voiceSnap.status !== 'disconnected'
-                    ? handleMicrophonePress
-                    : undefined,
-            isMicActive: voiceSnap.status !== 'disconnected',
-        }),
-        [handleMicrophonePress, voiceProviderId, voiceSnap.status],
-    );
 
     const showInactiveNotResumableNotice = inactiveUi.noticeKind === 'not-resumable';
     const showMachineOfflineNotice = inactiveUi.noticeKind === 'machine-offline';
@@ -6490,8 +6466,6 @@ function SessionViewLoaded({
                 canSendNextQueued={canChooseComposerSendActions}
                 isSendDisabled={!shouldShowInput || isResuming || isReadOnly || isUploadingAttachments}
                 isSending={isComposerSendPending}
-                onMicPress={micButtonState.onMicPress}
-                isMicActive={micButtonState.isMicActive}
                 onAbort={handleAgentInputAbort}
                 inactiveStatusText={inactiveStatusText}
                 onFileViewerPress={handleAgentInputFileViewerPress}

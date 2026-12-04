@@ -9,7 +9,8 @@ import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 const trackPermissionResponse = vi.fn();
 const sendMessage = vi.fn();
 const ensureSessionVisibleForMessageRoute = vi.fn();
-const refreshSessionMessages = vi.fn();
+const refreshSessionMessages = vi.fn(async (_sessionId: string) => {});
+const loadOlderMessages = vi.fn(async (_sessionId: string) => ({ loaded: 0, hasMore: false, status: 'no_more' as const }));
 const getSessionEncryption = vi.fn<(sessionId: string) => unknown>((_sessionId) => ({}));
 const executionRunStart = vi.fn();
 const executionRunList = vi.fn();
@@ -207,6 +208,7 @@ vi.mock('@/sync/sync', () => ({
     ensureSessionVisibleForMessageRoute: (sessionId: string, options?: { forceRefresh?: boolean }) =>
       ensureSessionVisibleForMessageRoute(sessionId, options),
     refreshSessionMessages: (sessionId: string) => refreshSessionMessages(sessionId),
+    loadOlderMessages: (sessionId: string) => loadOlderMessages(sessionId),
     encryption: {
       getSessionEncryption: (sessionId: string) => getSessionEncryption(sessionId),
     },
@@ -1124,6 +1126,22 @@ describe('voice tool handlers', () => {
 
     expect(ensureSessionVisibleForMessageRoute).toHaveBeenCalledWith('s1', { forceRefresh: true });
     expect(JSON.parse(result)).toMatchObject({ ok: true, sessionId: 's1', requestId: 'req_question_after_force_refresh' });
+  });
+
+  it('loads a session that is not hydrated yet before sending to it', async () => {
+    sendSessionMessageWithServerScope.mockResolvedValue({ ok: true });
+    ensureSessionVisibleForMessageRoute.mockImplementation(async (sessionId: string) => {
+      state.sessions = { ...state.sessions, [sessionId]: { ...state.sessions.s1, id: sessionId } };
+      return { kind: 'available', sessionId };
+    });
+
+    const { createVoiceToolHandlers } = await import('./handlers');
+    const tools = createVoiceToolHandlers({ resolveSessionId: (explicit) => (explicit ? (explicit as any) : 's1') });
+
+    const result = await tools.sendSessionMessage({ sessionId: 's_not_loaded', message: 'run the tests' });
+
+    expect(ensureSessionVisibleForMessageRoute).toHaveBeenCalledWith('s_not_loaded', undefined);
+    expect(JSON.parse(result)).toMatchObject({ ok: true, sessionId: 's_not_loaded' });
   });
 
   it('routes sendSessionMessage to an explicit sessionId override', async () => {

@@ -142,6 +142,31 @@ describe('DaemonVoiceAgentClient', () => {
     );
   });
 
+  it('forwards the assistant role in the start payload', async () => {
+    const { sessionRpcWithServerScope } = await import('@/sync/runtime/orchestration/serverScopedRpc/serverScopedSessionRpc');
+    vi.mocked(sessionRpcWithServerScope).mockResolvedValueOnce({ ok: true, runId: 'run_1', created: true } as any);
+
+    const { DaemonVoiceAgentClient } = await import('./daemonVoiceAgentClient');
+    await new DaemonVoiceAgentClient().start({
+      sessionId: 's1',
+      agentSource: 'agent',
+      agentId: 'claude',
+      verbosity: 'short',
+      role: 'chief_of_staff',
+      chatModelId: 'haiku',
+      commitModelId: 'haiku',
+      permissionPolicy: 'read_only',
+      idleTtlSeconds: 300,
+      initialContext: 'ctx',
+    });
+
+    expect(vi.mocked(sessionRpcWithServerScope)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ start: expect.objectContaining({ role: 'chief_of_staff' }) }),
+      }),
+    );
+  });
+
   it('forwards replay seed requests through the ensureOrStart start payload', async () => {
     const { sessionRpcWithServerScope } = await import('@/sync/runtime/orchestration/serverScopedRpc/serverScopedSessionRpc');
     vi.mocked(sessionRpcWithServerScope).mockResolvedValueOnce({ ok: true, runId: 'run_1', created: true } as any);

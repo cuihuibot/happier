@@ -19,10 +19,18 @@ export async function speakBufferedSpeech(opts: {
         ? undefined
         : { maxChars: opts.readAloudChunkChars, mode: 'early-start' },
     });
-    for (const input of batches) {
+    const request = (input: string) => {
+      const pending = opts.fetchAudio(input, speech.signal);
+      pending.catch(() => {});
+      return pending;
+    };
+    let next = batches.length > 0 ? request(batches[0]) : null;
+    for (let i = 0; i < batches.length; i += 1) {
+      if (speech.signal.aborted || !next) return;
+      const bytes = await next;
       if (speech.signal.aborted) return;
-      const bytes = await opts.fetchAudio(input, speech.signal);
-      if (speech.signal.aborted) return;
+      // Synthesize the following chunk while this one plays so chunks play back to back.
+      next = i + 1 < batches.length ? request(batches[i + 1]) : null;
       await playAudioBytesWithStopper({
         bytes,
         format: opts.format,

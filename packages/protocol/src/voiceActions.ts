@@ -177,6 +177,80 @@ function parseVoiceAssistantAction(rawAction: unknown): VoiceAssistantAction | n
   return { t: toolName, args: coerced.data };
 }
 
+/**
+ * Models occasionally emit stray characters around the JSON object (for example a trailing quote).
+ * Fall back to the first balanced top-level object so a valid action is not silently dropped.
+ */
+function parseVoiceActionsJsonLeniently(jsonRaw: string): unknown {
+  try {
+    return JSON.parse(jsonRaw);
+  } catch (error) {
+    const start = jsonRaw.indexOf('{');
+    if (start < 0) throw error;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < jsonRaw.length; i += 1) {
+      const ch = jsonRaw[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return JSON.parse(jsonRaw.slice(start, i + 1));
+      }
+    }
+    throw error;
+  }
+}
+
+export type VoiceActionsBlockRejection =
+  | Readonly<{ reason: 'invalid_json' }>
+  | Readonly<{
+      reason: 'rejected_actions';
+      rejected: ReadonlyArray<Readonly<{ t: string; problem: 'unknown_action' | 'invalid_args' }>>;
+    }>;
+
+/**
+ * Explains why the last action block produced no actions, so the model is told whether to fix its
+ * JSON or stop asking for an action it cannot use. Returns null when there is no complete block.
+ */
+export function describeVoiceActionsBlockRejection(assistantTextRaw: string): VoiceActionsBlockRejection | null {
+  const assistantText = String(assistantTextRaw ?? '');
+  const startIndex = assistantText.lastIndexOf(VOICE_ACTIONS_BLOCK.startTag);
+  if (startIndex < 0) return null;
+  const endIndex = assistantText.indexOf(VOICE_ACTIONS_BLOCK.endTag, startIndex);
+  if (endIndex < 0) return null;
+  const jsonRaw = assistantText.slice(startIndex + VOICE_ACTIONS_BLOCK.startTag.length, endIndex).trim();
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = parseVoiceActionsJsonLeniently(jsonRaw);
+  } catch {
+    return { reason: 'invalid_json' };
+  }
+  const rawActions = parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)
+    ? (parsedJson as { actions?: unknown }).actions
+    : undefined;
+  if (!Array.isArray(rawActions)) return { reason: 'invalid_json' };
+
+  const rejected = rawActions.flatMap((rawAction) => {
+    if (parseVoiceAssistantAction(rawAction)) return [];
+    const t = rawAction && typeof rawAction === 'object' && typeof (rawAction as { t?: unknown }).t === 'string'
+      ? (rawAction as { t: string }).t.trim()
+      : '';
+    const toolName = t ? resolveVoiceClientToolNameAlias(t) : null;
+    const known = toolName ? getVoiceActionSchemaByToolName().has(toolName) : false;
+    return [{ t: t || '(missing t)', problem: known ? 'invalid_args' as const : 'unknown_action' as const }];
+  });
+  return { reason: 'rejected_actions', rejected };
+}
+
 export function extractVoiceActionsFromAssistantText(
   assistantTextRaw: string,
 ): Readonly<{ assistantText: string; actions: VoiceAssistantAction[] }> {
@@ -193,7 +267,7 @@ export function extractVoiceActionsFromAssistantText(
     .trim();
 
   try {
-    const parsedJson = JSON.parse(jsonRaw) as unknown;
+    const parsedJson = parseVoiceActionsJsonLeniently(jsonRaw);
     if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
       return { assistantText: assistantText.trim(), actions: [] };
     }

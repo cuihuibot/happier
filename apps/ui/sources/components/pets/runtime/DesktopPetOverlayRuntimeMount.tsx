@@ -23,6 +23,8 @@ import { resolveServerIdForSessionIdFromLocalCache } from '@/sync/runtime/orches
 import { useLocalSettings, useSettings } from '@/sync/domains/state/storage';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { isTauriDesktop } from '@/utils/platform/tauri';
+import { useDesktopVoiceBarActionRequests } from '@/voice/desktop/desktopVoiceBarRuntime';
+import { useDesktopVoiceBar } from '@/voice/desktop/useDesktopVoiceBar';
 
 const EMPTY_DESKTOP_PET_ACTIVITY: PetCompanionActivityState = {
     state: 'idle',
@@ -111,21 +113,51 @@ function TauriDesktopPetOverlayRuntimeMount(): React.ReactElement {
     }), [compactGeometry.windowHeight, compactGeometry.windowWidth]);
 
     if (!policy.enabled || !selectedPetPackage.enabled || !selectedPetPackage.source) {
-        return (
-            <DesktopPetOverlayRuntime
-                visible={false}
-                expanded={false}
-                window={compactWindow}
-                nativeMouseTrackingEnabled={false}
-                activity={EMPTY_DESKTOP_PET_ACTIVITY}
-                policy={policy}
-            />
-        );
+        return <TauriDesktopVoiceBarOverlayRuntimeMount petPolicy={policy} hiddenWindow={compactWindow} />;
     }
 
     return (
         <TauriDesktopPetOverlayActivityRuntimeMount
             localSettings={localSettings}
+            policy={policy}
+        />
+    );
+}
+
+/** Without a pet the overlay window is the voice bar, shown while Happier is in the background. */
+function TauriDesktopVoiceBarOverlayRuntimeMount(props: Readonly<{
+    petPolicy: ReturnType<typeof resolveDesktopPetOverlayPolicy>;
+    hiddenWindow: Readonly<{ width: number; height: number }>;
+}>): React.ReactElement {
+    const voiceBar = useDesktopVoiceBar();
+    useDesktopVoiceBarActionRequests();
+    useDesktopPetOverlayMainWindowRequests();
+    const policy = React.useMemo(() => ({
+        ...props.petPolicy,
+        enabled: voiceBar.visible,
+        alwaysOnTop: true,
+        inputLocked: false,
+    }), [props.petPolicy, voiceBar.visible]);
+    if (!voiceBar.visible || !voiceBar.model) {
+        return (
+            <DesktopPetOverlayRuntime
+                visible={false}
+                expanded={false}
+                window={props.hiddenWindow}
+                nativeMouseTrackingEnabled={false}
+                activity={EMPTY_DESKTOP_PET_ACTIVITY}
+                policy={props.petPolicy}
+            />
+        );
+    }
+    return (
+        <DesktopPetOverlayRuntime
+            visible
+            expanded={false}
+            window={voiceBar.window}
+            nativeMouseTrackingEnabled={false}
+            activity={EMPTY_DESKTOP_PET_ACTIVITY}
+            voiceBar={voiceBar.model}
             policy={policy}
         />
     );

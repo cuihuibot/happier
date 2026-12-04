@@ -44,6 +44,7 @@ type VoiceAgentSessionsLike = Readonly<{
           onTextDelta?: (delta: string) => void;
           signal?: AbortSignal;
           userTranscript?: import('@happier-dev/protocol').ExecutionRunUserTranscriptDirective;
+          displayUserText?: string;
         }
       | undefined,
   ) => Promise<{ assistantText: string; actions?: ReadonlyArray<unknown> }>;
@@ -53,6 +54,8 @@ export async function sendVoiceTextTurn(params: {
   sessionId: string;
   settings: any;
   userText: string;
+  /** Model-only payload (e.g. both speech transcripts); userText is what the chat shows. */
+  agentUserText?: string;
   playbackController: VoicePlaybackControllerLike;
   voiceAgentSessions: VoiceAgentSessionsLike;
   signal?: AbortSignal;
@@ -111,12 +114,13 @@ async function dispatchVoiceTextTurn(
     });
     if (!result.ok) throw new Error(result.message ?? result.reason);
     if (result.disposition === 'settled') return;
-    if (result.disposition !== 'handoff_acknowledged') {
+    if (result.disposition === 'ambiguous') {
       throw new Error(
-        result.disposition === 'ambiguous'
-          ? 'voice_turn_dispatch_ambiguous'
-          : 'voice_turn_pending',
+        result.message ? `voice_turn_dispatch_ambiguous: ${result.message}` : 'voice_turn_dispatch_ambiguous',
       );
+    }
+    if (result.disposition !== 'handoff_acknowledged') {
+      throw new Error('voice_turn_pending');
     }
     return;
   }
@@ -238,6 +242,7 @@ async function dispatchVoiceTextTurn(
       await runVoiceAgentTurnWithTools({
         sessionId,
         userText,
+        ...(params.agentUserText ? { agentUserText: params.agentUserText } : {}),
         durableLocalId,
         currentToolSessionId,
         voiceAgentSessions: params.voiceAgentSessions,

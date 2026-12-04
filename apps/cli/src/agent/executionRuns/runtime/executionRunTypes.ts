@@ -65,6 +65,7 @@ export type ExecutionRunManagerStartParams = Readonly<{
   initialContext?: string;
   initialContextMode?: 'bootstrap' | 'first_turn';
   verbosity?: 'short' | 'balanced';
+  role?: 'chief_of_staff' | 'direct_assistant';
   bootstrapMode?: 'ready_handshake' | 'none';
   bootstrapTimeoutMs?: number;
   disabledActionIds?: readonly string[];
@@ -136,6 +137,7 @@ export type ExecutionRunState = Readonly<{
     initialContext: string;
     initialContextMode: 'bootstrap' | 'first_turn';
     verbosity: 'short' | 'balanced';
+    role?: 'chief_of_staff' | 'direct_assistant';
     bootstrapTimeoutMs?: number;
     disabledActionIds: readonly string[];
     transcript: Readonly<{ persistenceMode: 'ephemeral' | 'persistent'; epoch: number }>;
