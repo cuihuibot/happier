@@ -7171,6 +7171,12 @@ export const ru: TranslationStructure = {
       waitingForReply: "Жду ответа…",
       speaking: "Говорю…",
       chatPlaceholder: 'Сообщение голосовому ассистенту…',
+      notificationsTitle: 'Ждут вас',
+      notificationsMarkAllRead: 'Отметить всё прочитанным',
+      notificationsBack: 'Все',
+      notificationsNeedsYou: 'Нужны вы',
+      notificationsError: 'Ошибка',
+      notificationsDismiss: 'Скрыть',
     },
 
         voiceSurface: {

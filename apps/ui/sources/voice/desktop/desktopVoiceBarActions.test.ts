@@ -37,9 +37,14 @@ describe('desktop voice bar actions', () => {
     expect(parseDesktopVoiceBarAction({ kind: 'sendText', text: 'hi', requestId: 'r1' })).toEqual({ kind: 'sendText', text: 'hi', requestId: 'r1' });
     expect(parseDesktopVoiceBarAction({ kind: 'sendText', text: 3, requestId: 'r1' })).toBeNull();
     expect(parseDesktopVoiceBarAction({ kind: 'answer', sessionId: 's1' })).toBeNull();
-    expect(parseDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true }))
-      .toEqual({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true });
-    expect(parseDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:7' })).toBeNull();
+    expect(parseDesktopVoiceBarAction({ kind: 'setInboxOpen', open: true })).toEqual({ kind: 'setInboxOpen', open: true });
+    expect(parseDesktopVoiceBarAction({ kind: 'setInboxOpen' })).toBeNull();
+    expect(parseDesktopVoiceBarAction({ kind: 'openNotification', key: 's1:7' })).toEqual({ kind: 'openNotification', key: 's1:7' });
+    expect(parseDesktopVoiceBarAction({ kind: 'openNotification', key: '' })).toBeNull();
+    expect(parseDesktopVoiceBarAction({ kind: 'backToInbox' })).toEqual({ kind: 'backToInbox' });
+    expect(parseDesktopVoiceBarAction({ kind: 'dismissNotification', key: 's1:7' })).toEqual({ kind: 'dismissNotification', key: 's1:7' });
+    expect(parseDesktopVoiceBarAction({ kind: 'markAllRead', keys: ['s1:7', 3, 's2:8'] })).toEqual({ kind: 'markAllRead', keys: ['s1:7', 's2:8'] });
+    expect(parseDesktopVoiceBarAction({ kind: 'markAllRead' })).toBeNull();
     expect(parseDesktopVoiceBarAction({ kind: 'launchMissiles' })).toBeNull();
     expect(parseDesktopVoiceBarAction(null)).toBeNull();
   });
@@ -92,17 +97,52 @@ describe('desktop voice bar actions', () => {
     expect(deps.answerSession).toHaveBeenCalledWith('s1', 'Wait for the user');
   });
 
-  it('keeps chat, card collapse and panel size as bar state', async () => {
+  it('keeps chat and panel size as bar state', async () => {
     const deps = createDeps({});
     await runDesktopVoiceBarAction({ kind: 'setChatOpen', open: true }, deps);
-    await runDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:10', collapsed: true }, deps);
     await runDesktopVoiceBarAction({ kind: 'panelHeight', height: 5000 }, deps);
     const state = useDesktopVoiceBarStore.getState();
     expect(state.chatOpen).toBe(true);
-    expect(state.collapsedAttentionKeys).toContain('s1:10');
     expect(state.panelHeight).toBe(480);
+  });
 
-    await runDesktopVoiceBarAction({ kind: 'setAttentionCollapsed', key: 's1:10', collapsed: false }, deps);
-    expect(useDesktopVoiceBarStore.getState().collapsedAttentionKeys).not.toContain('s1:10');
+  it('shares the panel between the chat and the notification list', async () => {
+    const deps = createDeps({});
+    await runDesktopVoiceBarAction({ kind: 'setChatOpen', open: true }, deps);
+    await runDesktopVoiceBarAction({ kind: 'setInboxOpen', open: true }, deps);
+    expect(useDesktopVoiceBarStore.getState()).toMatchObject({ chatOpen: false, inbox: { kind: 'list' } });
+
+    await runDesktopVoiceBarAction({ kind: 'setChatOpen', open: true }, deps);
+    expect(useDesktopVoiceBarStore.getState()).toMatchObject({ chatOpen: true, inbox: null });
+  });
+
+  it('marks a notification read when it is opened, and goes back to the list', async () => {
+    const deps = createDeps({});
+    await runDesktopVoiceBarAction({ kind: 'openNotification', key: 's1:7' }, deps);
+    expect(useDesktopVoiceBarStore.getState()).toMatchObject({ inbox: { kind: 'notification', key: 's1:7' } });
+    expect(useDesktopVoiceBarStore.getState().seenNotificationKeys).toContain('s1:7');
+
+    await runDesktopVoiceBarAction({ kind: 'backToInbox' }, deps);
+    expect(useDesktopVoiceBarStore.getState().inbox).toEqual({ kind: 'list' });
+
+    await runDesktopVoiceBarAction({ kind: 'setInboxOpen', open: false }, deps);
+    expect(useDesktopVoiceBarStore.getState().inbox).toBeNull();
+  });
+
+  it('dismisses notifications and marks them all read', async () => {
+    const deps = createDeps({});
+    await runDesktopVoiceBarAction({ kind: 'dismissNotification', key: 's1:7' }, deps);
+    await runDesktopVoiceBarAction({ kind: 'markAllRead', keys: ['s2:8', 's3:9'] }, deps);
+    const state = useDesktopVoiceBarStore.getState();
+    expect(state.dismissedNotificationKeys).toEqual(['s1:7']);
+    expect(state.seenNotificationKeys).toEqual(expect.arrayContaining(['s1:7', 's2:8', 's3:9']));
+  });
+
+  it('returns to the list after answering from a notification', async () => {
+    const deps = createDeps({});
+    await runDesktopVoiceBarAction({ kind: 'openNotification', key: 's1:7' }, deps);
+    await runDesktopVoiceBarAction({ kind: 'answer', sessionId: 's1', option: 'Go' }, deps);
+    expect(deps.answerSession).toHaveBeenCalledWith('s1', 'Go');
+    expect(useDesktopVoiceBarStore.getState().inbox).toEqual({ kind: 'list' });
   });
 });

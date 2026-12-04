@@ -6887,6 +6887,12 @@ localTailscale: {
     waitingForReply: "返信を待っています…",
     speaking: "読み上げ中…",
     chatPlaceholder: '音声アシスタントにメッセージ…',
+    notificationsTitle: 'あなたの対応待ち',
+    notificationsMarkAllRead: 'すべて既読にする',
+    notificationsBack: 'すべて',
+    notificationsNeedsYou: '対応が必要',
+    notificationsError: 'エラー',
+    notificationsDismiss: '閉じる',
   },
 
   voiceSurface: {

@@ -23,17 +23,29 @@ export type DesktopVoiceBarChatMessage = Readonly<{ id: string; role: 'user' | '
 export type DesktopVoiceBarChatResult = Readonly<{ requestId: string; ok: boolean; error: string | null }>;
 
 /** A session waiting on you: one click on an option answers it, as in the transcript. */
-export type DesktopVoiceBarAttention = Readonly<{
-  /** Session plus its latest message, so a closed card returns when the session says something new. */
+export type DesktopVoiceBarNotification = Readonly<{
+  /** Session plus its latest message, so a newer reply is a new, unread notification. */
   key: string;
   sessionId: string;
   title: string;
+  state: 'needs_you' | 'error';
+  /** One line for the list. */
+  preview: string;
+  /** Markdown for the opened notification. */
   message: string;
   options: readonly string[];
   canAnswer: boolean;
-  /** Collapsed cards show only their title row. */
-  collapsed: boolean;
+  createdAt: number | null;
+  unread: boolean;
 }>;
+
+export type DesktopVoiceBarNotifications = Readonly<{
+  /** Newest first. */
+  items: readonly DesktopVoiceBarNotification[];
+  unreadCount: number;
+}>;
+
+export type DesktopVoiceBarInboxView = Readonly<{ kind: 'list' }> | Readonly<{ kind: 'notification'; key: string }>;
 
 export type DesktopVoiceBarPanel =
   | Readonly<{
@@ -42,7 +54,8 @@ export type DesktopVoiceBarPanel =
     sending: boolean;
     result: DesktopVoiceBarChatResult | null;
   }>
-  | Readonly<{ kind: 'attention'; attention: DesktopVoiceBarAttention }>;
+  | Readonly<{ kind: 'inbox'; items: readonly DesktopVoiceBarNotification[] }>
+  | Readonly<{ kind: 'notification'; notification: DesktopVoiceBarNotification; position: number; total: number }>;
 
 /** What the floating voice bar shows. Produced in the main window, rendered by the overlay window. */
 export type DesktopVoiceBarModel = Readonly<{
@@ -59,8 +72,8 @@ export type DesktopVoiceBarModel = Readonly<{
   canEndVoice: boolean;
   canCancelTurn: boolean;
   chatAvailable: boolean;
-  /** The session waiting on you; collapsed it is only the bar's bell button. */
-  attention: DesktopVoiceBarAttention | null;
+  /** Sessions waiting on you, behind the bar's bell button; they never open by themselves. */
+  notifications: DesktopVoiceBarNotifications;
   panel: DesktopVoiceBarPanel | null;
   /** The panel opens away from the screen edge the bar is anchored to. */
   panelSide: 'above' | 'below';
@@ -140,6 +153,24 @@ function recentChatMessages(events: ReadonlyArray<VoiceActivityEvent>): readonly
   return messages;
 }
 
+function sortNotifications(items: readonly DesktopVoiceBarNotification[]): DesktopVoiceBarNotifications {
+  const sorted = [...items].sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0));
+  return { items: sorted, unreadCount: sorted.filter((item) => item.unread).length };
+}
+
+function resolveInboxPanel(
+  items: readonly DesktopVoiceBarNotification[],
+  view: DesktopVoiceBarInboxView | null,
+): DesktopVoiceBarPanel | null {
+  if (!view || items.length === 0) return null;
+  if (view.kind === 'notification') {
+    const index = items.findIndex((item) => item.key === view.key);
+    // An answered session leaves the list; show what is still waiting.
+    if (index >= 0) return { kind: 'notification', notification: items[index]!, position: index + 1, total: items.length };
+  }
+  return { kind: 'inbox', items };
+}
+
 export function resolveDesktopVoiceBarModel(params: Readonly<{
   snapshot: VoiceSessionSnapshot;
   providerId: string;
@@ -147,7 +178,8 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
   shortcutLabel: string | null;
   chatAvailable: boolean;
   chat: Readonly<{ open: boolean; sending: boolean; result: DesktopVoiceBarChatResult | null }>;
-  attention: DesktopVoiceBarAttention | null;
+  notifications: readonly DesktopVoiceBarNotification[];
+  inbox: DesktopVoiceBarInboxView | null;
   panelSide: 'above' | 'below';
   showSystemNotices?: boolean;
 }>): DesktopVoiceBarModel {
@@ -173,11 +205,10 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
     adapterId: snapshot.adapterId,
   }) as DesktopVoiceBarPrimaryAction;
   const connected = snapshot.status === 'connected';
+  const notifications = sortNotifications(params.notifications);
   const panel: DesktopVoiceBarPanel | null = params.chatAvailable && params.chat.open
     ? { kind: 'chat', messages: recentChatMessages(events), sending: params.chat.sending, result: params.chat.result }
-    : params.attention && !params.attention.collapsed
-      ? { kind: 'attention', attention: params.attention }
-      : null;
+    : resolveInboxPanel(notifications.items, params.inbox);
   return {
     status,
     line,
@@ -191,7 +222,7 @@ export function resolveDesktopVoiceBarModel(params: Readonly<{
     canEndVoice: primaryAction === 'record',
     canCancelTurn: connected && sessionId.length > 0 && (snapshot.mode === 'thinking' || snapshot.mode === 'speaking'),
     chatAvailable: params.chatAvailable,
-    attention: params.attention,
+    notifications,
     panel,
     panelSide: params.panelSide,
   };
@@ -247,22 +278,45 @@ function parsePanel(value: unknown): DesktopVoiceBarPanel | null {
         : null,
     };
   }
-  const attention = parseAttention(panel?.attention);
-  return panel?.kind === 'attention' && attention ? { kind: 'attention', attention } : null;
+  if (panel?.kind === 'inbox') return { kind: 'inbox', items: parseNotifications(panel.items) };
+  const notification = parseNotification(panel?.notification);
+  if (panel?.kind !== 'notification' || !notification) return null;
+  return {
+    kind: 'notification',
+    notification,
+    position: typeof panel.position === 'number' ? panel.position : 1,
+    total: typeof panel.total === 'number' ? panel.total : 1,
+  };
 }
 
-function parseAttention(value: unknown): DesktopVoiceBarAttention | null {
-  const attention = readRecord(value);
-  if (!attention || typeof attention.key !== 'string' || typeof attention.sessionId !== 'string') return null;
+function parseNotification(value: unknown): DesktopVoiceBarNotification | null {
+  const item = readRecord(value);
+  if (!item || typeof item.key !== 'string' || typeof item.sessionId !== 'string') return null;
   return {
-    key: attention.key,
-    sessionId: attention.sessionId,
-    title: readNullableString(attention.title) ?? '',
-    message: readNullableString(attention.message) ?? '',
-    options: readStrings(attention.options),
-    canAnswer: attention.canAnswer === true,
-    collapsed: attention.collapsed === true,
+    key: item.key,
+    sessionId: item.sessionId,
+    title: readNullableString(item.title) ?? '',
+    state: item.state === 'error' ? 'error' : 'needs_you',
+    preview: readNullableString(item.preview) ?? '',
+    message: readNullableString(item.message) ?? '',
+    options: readStrings(item.options),
+    canAnswer: item.canAnswer === true,
+    createdAt: typeof item.createdAt === 'number' ? item.createdAt : null,
+    unread: item.unread === true,
   };
+}
+
+function parseNotifications(value: unknown): DesktopVoiceBarNotification[] {
+  return (Array.isArray(value) ? value : []).flatMap((item) => {
+    const notification = parseNotification(item);
+    return notification ? [notification] : [];
+  });
+}
+
+function parseNotificationSummary(value: unknown): DesktopVoiceBarNotifications {
+  const record = readRecord(value);
+  const items = parseNotifications(record?.items);
+  return { items, unreadCount: typeof record?.unreadCount === 'number' ? record.unreadCount : items.filter((item) => item.unread).length };
 }
 
 /** The overlay receives the model as JSON through the native window state. */
@@ -284,7 +338,7 @@ export function parseDesktopVoiceBarModel(value: unknown): DesktopVoiceBarModel 
     canEndVoice: record.canEndVoice === true,
     canCancelTurn: record.canCancelTurn === true,
     chatAvailable: record.chatAvailable === true,
-    attention: parseAttention(record.attention),
+    notifications: parseNotificationSummary(record.notifications),
     panel: parsePanel(record.panel),
     panelSide: record.panelSide === 'below' ? 'below' : 'above',
   };

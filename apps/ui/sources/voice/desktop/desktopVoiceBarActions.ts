@@ -12,7 +12,11 @@ export type DesktopVoiceBarAction =
   | Readonly<{ kind: 'setChatOpen'; open: boolean }>
   | Readonly<{ kind: 'sendText'; text: string; requestId: string }>
   | Readonly<{ kind: 'answer'; sessionId: string; option: string }>
-  | Readonly<{ kind: 'setAttentionCollapsed'; key: string; collapsed: boolean }>
+  | Readonly<{ kind: 'setInboxOpen'; open: boolean }>
+  | Readonly<{ kind: 'openNotification'; key: string }>
+  | Readonly<{ kind: 'backToInbox' }>
+  | Readonly<{ kind: 'dismissNotification'; key: string }>
+  | Readonly<{ kind: 'markAllRead'; keys: readonly string[] }>
   | Readonly<{ kind: 'panelHeight'; height: number }>;
 
 export type DesktopVoiceBarActionDeps = Readonly<{
@@ -25,6 +29,8 @@ export type DesktopVoiceBarActionDeps = Readonly<{
   sendChatText: (text: string) => Promise<Readonly<{ ok: true } | { ok: false; message: string }>>;
   answerSession: (sessionId: string, option: string) => Promise<void>;
 }>;
+
+const MAX_MARKED_KEYS = 50;
 
 function readString(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
@@ -52,12 +58,19 @@ export function parseDesktopVoiceBarAction(payload: unknown): DesktopVoiceBarAct
       const option = readString(record.option);
       return sessionId && option ? { kind: 'answer', sessionId, option } : null;
     }
-    case 'setAttentionCollapsed': {
+    case 'setInboxOpen':
+      return typeof record.open === 'boolean' ? { kind: 'setInboxOpen', open: record.open } : null;
+    case 'openNotification':
+    case 'dismissNotification': {
       const key = readString(record.key);
-      return key && typeof record.collapsed === 'boolean'
-        ? { kind: 'setAttentionCollapsed', key, collapsed: record.collapsed }
-        : null;
+      return key ? { kind: record.kind, key } : null;
     }
+    case 'backToInbox':
+      return { kind: 'backToInbox' };
+    case 'markAllRead':
+      return Array.isArray(record.keys)
+        ? { kind: 'markAllRead', keys: record.keys.filter((key): key is string => typeof key === 'string' && key.length > 0).slice(0, MAX_MARKED_KEYS) }
+        : null;
     case 'panelHeight':
       return typeof record.height === 'number' ? { kind: 'panelHeight', height: record.height } : null;
     default:
@@ -132,9 +145,23 @@ export async function runDesktopVoiceBarAction(action: DesktopVoiceBarAction, de
     }
     case 'answer':
       await deps.answerSession(action.sessionId, action.option);
+      // The answered session starts working and leaves the list; show what still waits.
+      if (useDesktopVoiceBarStore.getState().inbox?.kind === 'notification') useDesktopVoiceBarStore.getState().backToInbox();
       return;
-    case 'setAttentionCollapsed':
-      store.setAttentionCollapsed(action.key, action.collapsed);
+    case 'setInboxOpen':
+      store.setInboxOpen(action.open);
+      return;
+    case 'openNotification':
+      store.openNotification(action.key);
+      return;
+    case 'backToInbox':
+      store.backToInbox();
+      return;
+    case 'dismissNotification':
+      store.dismissNotification(action.key);
+      return;
+    case 'markAllRead':
+      store.markNotificationsRead(action.keys);
       return;
     case 'panelHeight':
       store.setPanelHeight(action.height);

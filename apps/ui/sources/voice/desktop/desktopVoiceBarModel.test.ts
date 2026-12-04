@@ -6,7 +6,9 @@ import type { VoiceSessionSnapshot } from '@/voice/session/types';
 import {
   DESKTOP_VOICE_BAR_WINDOW,
   formatDesktopVoiceShortcut,
+  parseDesktopVoiceBarModel,
   resolveDesktopVoiceBarModel,
+  type DesktopVoiceBarNotification,
   resolveDesktopVoiceBarWindow,
   shouldShowDesktopVoiceBar,
 } from './desktopVoiceBarModel';
@@ -19,6 +21,21 @@ function text(kind: 'user.text' | 'assistant.text', value: string, ts: number): 
   return { id: `${kind}-${ts}`, ts, sessionId: 'voice-1', adapterId: 'local_conversation', kind, text: value } as VoiceActivityEvent;
 }
 
+function notification(sessionId: string, createdAt: number, unread: boolean): DesktopVoiceBarNotification {
+  return {
+    key: `${sessionId}:${createdAt}`,
+    sessionId,
+    title: `Session ${sessionId}`,
+    state: 'needs_you',
+    preview: 'Pick one',
+    message: 'Pick **one**',
+    options: ['Wait', 'Go'],
+    canAnswer: true,
+    createdAt,
+    unread,
+  };
+}
+
 function model(overrides: Partial<Parameters<typeof resolveDesktopVoiceBarModel>[0]> = {}) {
   return resolveDesktopVoiceBarModel({
     snapshot: snapshot(),
@@ -27,7 +44,8 @@ function model(overrides: Partial<Parameters<typeof resolveDesktopVoiceBarModel>
     shortcutLabel: '⌥ Space',
     chatAvailable: true,
     chat: { open: false, sending: false, result: null },
-    attention: null,
+    notifications: [],
+    inbox: null,
     panelSide: 'above',
     ...overrides,
   });
@@ -88,22 +106,45 @@ describe('resolveDesktopVoiceBarModel', () => {
     expect(shown?.kind === 'chat' ? shown.messages.at(-1)?.text : null).toBe(notice);
   });
 
-  it('shows a waiting session when the chat is closed, and the chat wins when both apply', () => {
-    const attention = { key: 's1:7', sessionId: 's1', title: 'AutoCAD', message: 'Pick one', options: ['Wait'], canAnswer: true, collapsed: false };
+  it('counts unread notifications on the bell without opening anything', () => {
+    const notifications = [notification('s1', 300, true), notification('s2', 100, false), notification('s3', 200, true)];
+    const bar = model({ notifications });
 
-    expect(model({ attention }).panel).toEqual({ kind: 'attention', attention });
-    expect(model({ attention }).attention).toEqual(attention);
-    expect(model({ attention, chat: { open: true, sending: false, result: null } }).panel?.kind).toBe('chat');
-    expect(model({ attention, chatAvailable: false, chat: { open: true, sending: false, result: null } }).panel?.kind).toBe('attention');
+    expect(bar.panel).toBeNull();
+    expect(bar.notifications.unreadCount).toBe(2);
+    expect(bar.notifications.items.map((item) => item.sessionId)).toEqual(['s1', 's3', 's2']);
+    expect(model({}).notifications).toEqual({ items: [], unreadCount: 0 });
   });
 
-  it('folds a collapsed card into the bar button', () => {
-    const attention = { key: 's1:7', sessionId: 's1', title: 'AutoCAD', message: 'Pick one', options: ['Wait'], canAnswer: true, collapsed: true };
-    const folded = model({ attention });
+  it('opens the list, then one notification with its place in the list', () => {
+    const notifications = [notification('s1', 300, true), notification('s2', 100, false)];
 
-    expect(folded.panel).toBeNull();
-    expect(folded.attention).toEqual(attention);
-    expect(model({}).attention).toBeNull();
+    expect(model({ notifications, inbox: { kind: 'list' } }).panel).toMatchObject({ kind: 'inbox', items: [{ sessionId: 's1' }, { sessionId: 's2' }] });
+    expect(model({ notifications, inbox: { kind: 'notification', key: 's2:100' } }).panel)
+      .toMatchObject({ kind: 'notification', notification: { sessionId: 's2' }, position: 2, total: 2 });
+  });
+
+  it('falls back to the list when the open notification is gone, and closes when nothing waits', () => {
+    const notifications = [notification('s1', 300, true)];
+
+    expect(model({ notifications, inbox: { kind: 'notification', key: 's9:1' } }).panel?.kind).toBe('inbox');
+    expect(model({ notifications: [], inbox: { kind: 'list' } }).panel).toBeNull();
+  });
+
+  it('gives the panel to the chat while it is open', () => {
+    const notifications = [notification('s1', 300, true)];
+    const chat = { open: true, sending: false, result: null };
+
+    expect(model({ notifications, inbox: { kind: 'list' }, chat }).panel?.kind).toBe('chat');
+    expect(model({ notifications, inbox: { kind: 'list' }, chat, chatAvailable: false }).panel?.kind).toBe('inbox');
+  });
+
+  it('survives the trip to the overlay window', () => {
+    const notifications = [notification('s1', 300, true), notification('s2', 100, false)];
+    for (const inbox of [null, { kind: 'list' } as const, { kind: 'notification', key: 's2:100' } as const]) {
+      const bar = model({ notifications, inbox });
+      expect(parseDesktopVoiceBarModel(JSON.parse(JSON.stringify(bar)))).toEqual(bar);
+    }
   });
 });
 

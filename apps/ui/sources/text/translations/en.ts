@@ -6279,6 +6279,12 @@ export const en = {
         waitingForReply: 'Waiting for reply…',
         speaking: 'Speaking…',
         chatPlaceholder: 'Message the voice assistant…',
+        notificationsTitle: 'Waiting on you',
+        notificationsMarkAllRead: 'Mark all read',
+        notificationsBack: 'All',
+        notificationsNeedsYou: 'Needs you',
+        notificationsError: 'Error',
+        notificationsDismiss: 'Dismiss',
     },
 
     voiceSurface: {

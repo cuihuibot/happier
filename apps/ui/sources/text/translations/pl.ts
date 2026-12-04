@@ -6637,6 +6637,12 @@ export const pl: TranslationStructure = {
     waitingForReply: "Czekam na odpowiedź…",
     speaking: "Mówię…",
     chatPlaceholder: 'Napisz do asystenta głosowego…',
+    notificationsTitle: 'Czeka na ciebie',
+    notificationsMarkAllRead: 'Oznacz wszystko jako przeczytane',
+    notificationsBack: 'Wszystko',
+    notificationsNeedsYou: 'Potrzebuje cię',
+    notificationsError: 'Błąd',
+    notificationsDismiss: 'Odrzuć',
   },
 
   voiceSurface: {

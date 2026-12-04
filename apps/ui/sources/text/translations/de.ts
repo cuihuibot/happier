@@ -6259,6 +6259,12 @@ export const de: TranslationStructure = {
         waitingForReply: 'Warte auf Antwort…',
         speaking: 'Spricht…',
         chatPlaceholder: 'Nachricht an den Sprachassistenten…',
+        notificationsTitle: 'Wartet auf dich',
+        notificationsMarkAllRead: 'Alle als gelesen markieren',
+        notificationsBack: 'Alle',
+        notificationsNeedsYou: 'Braucht dich',
+        notificationsError: 'Fehler',
+        notificationsDismiss: 'Ausblenden',
     },
 
     voiceSurface: {

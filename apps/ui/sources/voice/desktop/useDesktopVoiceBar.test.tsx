@@ -54,6 +54,22 @@ async function renderBar(): Promise<{ current: Bar | null }> {
   return seen;
 }
 
+function waiting(sessionId: string, title: string, text: string, createdAt: number) {
+  return {
+    brief: {
+      sessionId,
+      title,
+      state: 'needs_you',
+      latestMessage: { role: 'assistant', text, createdAt },
+      pendingQuestion: null,
+      lastResult: null,
+      lastError: null,
+      options: [{ label: 'Wait for the user', description: null }, { label: 'Start AutoCAD now', description: null }],
+    },
+    hasPendingRequest: false,
+  };
+}
+
 describe('useDesktopVoiceBar', () => {
   afterEach(async () => {
     state.providerId = 'local_conversation';
@@ -108,43 +124,48 @@ describe('useDesktopVoiceBar', () => {
     expect(bar.current?.visible).toBe(false);
   });
 
-  it('shows a waiting session as a card you can collapse and expand again', async () => {
+  it('lists waiting sessions behind the bell without opening a panel', async () => {
     vi.spyOn(document, 'hasFocus').mockReturnValue(false);
-    attention.items = [{
-      brief: {
-        sessionId: 's1',
-        title: 'AutoCAD MCP research',
-        latestMessage: { role: 'assistant', text: 'UBJN6NM is the last untested machine.', createdAt: 7 },
-        pendingQuestion: null,
-        lastResult: null,
-        options: [{ label: 'Wait for the user', description: null }, { label: 'Start AutoCAD now', description: null }],
-      },
-      hasPendingRequest: false,
-    }];
+    attention.items = [
+      waiting('s1', 'AutoCAD MCP research', 'UBJN6NM is the last untested machine.\n\nPick one.', 7),
+      { ...waiting('s2', 'Billing tests', 'Ignored message', 9), brief: { ...waiting('s2', 'Billing tests', 'Ignored message', 9).brief, state: 'error', lastError: 'yarn test failed' } },
+    ];
 
     const bar = await renderBar();
-    expect(bar.current?.model?.panel).toEqual({
-      kind: 'attention',
-      attention: {
+    expect(bar.current?.model?.panel).toBeNull();
+    expect(bar.current?.window.height).toBe(56);
+    expect(bar.current?.model?.notifications.unreadCount).toBe(2);
+    expect(bar.current?.model?.notifications.items).toEqual([
+      expect.objectContaining({ key: 's2:9', state: 'error', preview: 'yarn test failed', message: 'yarn test failed', unread: true }),
+      {
         key: 's1:7',
         sessionId: 's1',
         title: 'AutoCAD MCP research',
-        message: 'UBJN6NM is the last untested machine.',
+        state: 'needs_you',
+        preview: 'UBJN6NM is the last untested machine. Pick one.',
+        message: 'UBJN6NM is the last untested machine.\n\nPick one.',
         options: ['Wait for the user', 'Start AutoCAD now'],
         canAnswer: true,
-        collapsed: false,
+        createdAt: 7,
+        unread: true,
       },
-    });
+    ]);
+  });
+
+  it('marks opened notifications read and hides dismissed ones', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    attention.items = [waiting('s1', 'AutoCAD', 'Pick one', 7), waiting('s2', 'Billing', 'Pick two', 9)];
+    const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
+
+    const bar = await renderBar();
+    await act(async () => { useDesktopVoiceBarStore.getState().openNotification('s1:7'); });
+    expect(bar.current?.model?.notifications.unreadCount).toBe(1);
+    expect(bar.current?.model?.panel).toMatchObject({ kind: 'notification', notification: { key: 's1:7', unread: false } });
     expect(bar.current?.window.height).toBeGreaterThan(56);
 
-    const { useDesktopVoiceBarStore } = await import('./desktopVoiceBarStore');
-    await act(async () => { useDesktopVoiceBarStore.getState().setAttentionCollapsed('s1:7', true); });
-    expect(bar.current?.model?.panel).toBeNull();
-    expect(bar.current?.model?.attention).toMatchObject({ key: 's1:7', collapsed: true });
-    expect(bar.current?.window.height).toBe(56);
-
-    await act(async () => { useDesktopVoiceBarStore.getState().setAttentionCollapsed('s1:7', false); });
-    expect(bar.current?.model?.panel).toMatchObject({ kind: 'attention', attention: { collapsed: false } });
+    await act(async () => { useDesktopVoiceBarStore.getState().dismissNotification('s2:9'); });
+    expect(bar.current?.model?.notifications.items.map((item) => item.key)).toEqual(['s1:7']);
+    expect(bar.current?.model?.notifications.unreadCount).toBe(0);
   });
 
   it('opens the chat panel and closes it when Happier comes back to the front', async () => {

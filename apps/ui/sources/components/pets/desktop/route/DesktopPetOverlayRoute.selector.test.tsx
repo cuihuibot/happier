@@ -512,7 +512,7 @@ describe('DesktopPetOverlayRoute selectors', () => {
             canEndVoice: false,
             canCancelTurn: false,
             chatAvailable: true,
-            attention: null,
+            notifications: { items: [], unreadCount: 0 },
             panel: null,
             panelSide: 'above',
             ...overrides,
@@ -680,67 +680,77 @@ describe('DesktopPetOverlayRoute selectors', () => {
         expect(screen.getTextContent()).toContain('Voice is unavailable');
     });
 
-    it('answers a waiting session from its card, collapses it, or opens the session', async () => {
-        const attention = {
-            key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
-            message: 'UBJN6NM is the last untested machine.',
-            options: ['Wait for the user', 'Start AutoCAD now'], canAnswer: true, collapsed: false,
+    function waitingNotification(sessionId: string, unread: boolean, overrides: Record<string, unknown> = {}) {
+        return {
+            key: `${sessionId}:7`, sessionId, title: `Session ${sessionId}`, state: 'needs_you',
+            preview: 'UBJN6NM is the last untested machine.', message: 'UBJN6NM is the last **untested** machine.',
+            options: ['Wait for the user', 'Start AutoCAD now'], canAnswer: true, createdAt: Date.now() - 120_000, unread,
+            ...overrides,
         };
-        const screen = await renderVoiceBar(voiceBarModel({ attention, panel: { kind: 'attention', attention } }));
+    }
+
+    it('shows waiting sessions as a bell with the unread count, which opens and closes the list', async () => {
+        const items = [waitingNotification('s1', true), waitingNotification('s2', true), waitingNotification('s3', false)];
+        const closed = await renderVoiceBar(voiceBarModel({ notifications: { items, unreadCount: 2 } }));
+
+        const bell = closed.findByTestId('desktop-voice-bar-notifications');
+        expect(bell?.props.accessibilityState).toEqual({ expanded: false });
+        expect(closed.findByTestId('desktop-voice-bar-notifications-count')?.props.children).toBe('2');
+        expect(closed.findByTestId('desktop-voice-bar-inbox')).toBeNull();
+        await act(async () => { closed.pressByTestId('desktop-voice-bar-notifications'); });
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenLastCalledWith({ kind: 'setInboxOpen', open: true });
+        await closed.unmount();
+
+        const open = await renderVoiceBar(voiceBarModel({ notifications: { items, unreadCount: 2 }, panel: { kind: 'inbox', items } }));
+        expect(open.findByTestId('desktop-voice-bar-notifications')?.props.accessibilityState).toEqual({ expanded: true });
+        await act(async () => { open.pressByTestId('desktop-voice-bar-notifications'); });
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenLastCalledWith({ kind: 'setInboxOpen', open: false });
+        await open.unmount();
+
+        const none = await renderVoiceBar(voiceBarModel({ notifications: { items: [], unreadCount: 0 } }));
+        expect(none.findByTestId('desktop-voice-bar-notifications')).toBeNull();
+    });
+
+    it('lists notifications to open, dismiss, or mark all read', async () => {
+        const items = [waitingNotification('s1', true), waitingNotification('s2', false, { state: 'error', preview: 'yarn test failed' })];
+        const screen = await renderVoiceBar(voiceBarModel({ notifications: { items, unreadCount: 1 }, panel: { kind: 'inbox', items } }));
 
         const text = screen.getTextContent();
-        expect(text).toContain('AutoCAD MCP research');
-        expect(text).toContain('UBJN6NM is the last untested machine.');
+        expect(text).toContain('Session s1');
+        expect(text).toContain('yarn test failed');
+        expect(text).toContain('2m');
+        expect(screen.findByTestId('desktop-voice-bar-notification-unread-s1:7')).not.toBeNull();
+        expect(screen.findByTestId('desktop-voice-bar-notification-unread-s2:7')).toBeNull();
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-notification-s2:7'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-notification-dismiss-s1:7'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-inbox-mark-all-read'); });
+
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'openNotification', key: 's2:7' },
+            { kind: 'dismissNotification', key: 's1:7' },
+            { kind: 'markAllRead', keys: ['s1:7'] },
+        ]);
+    });
+
+    it('shows one notification to answer, open its session, or go back to the list', async () => {
+        const notification = waitingNotification('s1', false);
+        const screen = await renderVoiceBar(voiceBarModel({
+            notifications: { items: [notification, waitingNotification('s2', true)], unreadCount: 1 },
+            panel: { kind: 'notification', notification, position: 1, total: 2 },
+        }));
+
+        const text = screen.getTextContent();
+        expect(text).toContain('Session s1');
+        expect(text).toContain('1 / 2');
         await act(async () => { screen.pressByTestId('desktop-voice-bar-option-1'); });
-        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention-toggle'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-notification-back'); });
         await act(async () => { screen.pressByTestId('desktop-voice-bar-attention-open'); });
 
         expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
             { kind: 'answer', sessionId: 's1', option: 'Start AutoCAD now' },
-            { kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true },
+            { kind: 'backToInbox' },
         ]);
         expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledWith({ reason: 'tray-action', targetSessionId: 's1' });
-    });
-
-    it('folds a collapsed card into a bar button that opens it again', async () => {
-        const attention = {
-            key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
-            message: 'UBJN6NM is the last untested machine.',
-            options: ['Wait for the user'], canAnswer: true, collapsed: true,
-        };
-        const screen = await renderVoiceBar(voiceBarModel({ attention, panel: null }));
-
-        expect(screen.getTextContent()).not.toContain('UBJN6NM is the last untested machine.');
-        expect(screen.findByTestId('desktop-voice-bar-attention-toggle')).toBeNull();
-        const button = screen.findByTestId('desktop-voice-bar-attention');
-        expect(button?.props.accessibilityLabel).toBe('AutoCAD MCP research');
-        expect(button?.props.accessibilityState).toEqual({ expanded: false });
-
-        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention'); });
-        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: false });
-    });
-
-    it('opens the card over the chat and collapses it from the same bar button', async () => {
-        const attention = {
-            key: 's1:7', sessionId: 's1', title: 'AutoCAD MCP research',
-            message: 'Pick one', options: ['Wait for the user'], canAnswer: true, collapsed: false,
-        };
-        const chat = await renderVoiceBar(voiceBarModel({
-            attention: { ...attention, collapsed: false },
-            panel: { kind: 'chat', messages: [], sending: false, result: null },
-        }));
-        await act(async () => { chat.pressByTestId('desktop-voice-bar-attention'); });
-        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
-            { kind: 'setChatOpen', open: false },
-            { kind: 'setAttentionCollapsed', key: 's1:7', collapsed: false },
-        ]);
-        await chat.unmount();
-        requestDesktopVoiceActionFromOverlayMock.mockClear();
-
-        const open = await renderVoiceBar(voiceBarModel({ attention, panel: { kind: 'attention', attention } }));
-        expect(open.findByTestId('desktop-voice-bar-attention')?.props.accessibilityState).toEqual({ expanded: true });
-        await act(async () => { open.pressByTestId('desktop-voice-bar-attention'); });
-        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({ kind: 'setAttentionCollapsed', key: 's1:7', collapsed: true });
     });
 
     it('keeps rendering the pet when the native window-state event bridge is not ready yet', async () => {

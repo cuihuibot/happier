@@ -6730,6 +6730,12 @@ export const pt: TranslationStructure = {
     waitingForReply: "Aguardando resposta…",
     speaking: "Falando…",
     chatPlaceholder: 'Escreva para o assistente de voz…',
+    notificationsTitle: 'Aguardando você',
+    notificationsMarkAllRead: 'Marcar tudo como lido',
+    notificationsBack: 'Tudo',
+    notificationsNeedsYou: 'Precisa de você',
+    notificationsError: 'Erro',
+    notificationsDismiss: 'Dispensar',
   },
 
   voiceSurface: {

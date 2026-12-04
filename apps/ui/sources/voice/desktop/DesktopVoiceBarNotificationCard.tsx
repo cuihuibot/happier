@@ -10,43 +10,48 @@ import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 
 import type { DesktopVoiceBarAction } from './desktopVoiceBarActions';
-import type { DesktopVoiceBarAttention } from './desktopVoiceBarModel';
+import type { DesktopVoiceBarNotification } from './desktopVoiceBarModel';
 
 /**
- * A session waiting on you. An option answers it like the transcript's option buttons; the first is the suggested one.
- * The title row folds it into the bar's bell button, which opens it again.
+ * One session waiting on you, opened from the notification list. An option answers it like the transcript's option
+ * buttons; the first is the suggested one.
  */
-export function DesktopVoiceBarAttentionCard(props: Readonly<{
-  attention: DesktopVoiceBarAttention;
+export function DesktopVoiceBarNotificationCard(props: Readonly<{
+  notification: DesktopVoiceBarNotification;
+  position: number;
+  total: number;
   onAction: (action: DesktopVoiceBarAction) => void;
   onOpenSession: (sessionId: string) => void;
 }>): React.ReactElement {
   const { theme } = useUnistyles();
-  const { attention, onAction } = props;
-  const options = attention.canAnswer ? attention.options : [];
+  const { notification, onAction } = props;
+  const options = notification.canAnswer ? notification.options : [];
   const primaryFill = theme.colors.text.primary;
   const primaryInk = theme.colors.surface.base;
 
-  const collapse = () => onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: true });
-
   return (
     <View style={[styles.card, { backgroundColor: theme.colors.surface.base, borderColor: theme.colors.border.default }]}>
-      <Pressable
-        testID="desktop-voice-bar-attention-toggle"
-        accessibilityRole="button"
-        accessibilityLabel={t('common.collapse')}
-        accessibilityState={{ expanded: true }}
-        onPress={collapse}
-        style={({ pressed }) => [styles.header, { opacity: pressed ? 0.72 : 1 }]}
-      >
-        <StatusDot color={theme.colors.status.connecting} size={7} />
-        <Text style={[styles.title, { color: theme.colors.text.primary }]} numberOfLines={1}>{attention.title}</Text>
-        {/* Folds the card into the bar's bell button. */}
-        <Icon name="caret-down" size={14} color={theme.colors.text.secondary} />
-      </Pressable>
-      {attention.message ? (
+      <View style={styles.header}>
+        <Pressable
+          testID="desktop-voice-bar-notification-back"
+          accessibilityRole="button"
+          accessibilityLabel={t('voiceAssistant.notificationsBack')}
+          hitSlop={6}
+          onPress={() => onAction({ kind: 'backToInbox' })}
+          style={({ pressed }) => [styles.back, { opacity: pressed ? 0.72 : 1 }]}
+        >
+          <Icon name="caret-left" size={12} color={theme.colors.text.link} />
+          <Text style={[styles.backText, { color: theme.colors.text.link }]}>{t('voiceAssistant.notificationsBack')}</Text>
+        </Pressable>
+        <StatusDot color={notification.state === 'error' ? theme.colors.status.error : theme.colors.status.connecting} size={7} />
+        <Text style={[styles.title, { color: theme.colors.text.primary }]} numberOfLines={1}>{notification.title}</Text>
+        {props.total > 1 ? (
+          <Text style={[styles.position, { color: theme.colors.text.secondary }]}>{`${props.position} / ${props.total}`}</Text>
+        ) : null}
+      </View>
+      {notification.message ? (
         <ScrollView style={styles.messageScroll}>
-          <MarkdownView markdown={attention.message} textStyle={styles.message} selectable />
+          <MarkdownView markdown={notification.message} textStyle={styles.message} selectable />
         </ScrollView>
       ) : null}
       <View style={styles.actions}>
@@ -56,7 +61,7 @@ export function DesktopVoiceBarAttentionCard(props: Readonly<{
             testID={`desktop-voice-bar-option-${index}`}
             accessibilityRole="button"
             accessibilityLabel={option}
-            onPress={() => onAction({ kind: 'answer', sessionId: attention.sessionId, option })}
+            onPress={() => onAction({ kind: 'answer', sessionId: notification.sessionId, option })}
             style={({ pressed }) => [
               styles.option,
               index === 0
@@ -75,7 +80,7 @@ export function DesktopVoiceBarAttentionCard(props: Readonly<{
           testID="desktop-voice-bar-attention-open"
           accessibilityRole="button"
           accessibilityLabel={t('common.open')}
-          onPress={() => props.onOpenSession(attention.sessionId)}
+          onPress={() => props.onOpenSession(notification.sessionId)}
           style={({ pressed }) => [styles.option, styles.openButton, { opacity: pressed ? 0.72 : 1 }]}
         >
           <Text style={[styles.optionText, { color: theme.colors.text.secondary }]}>{t('common.open')}</Text>
@@ -103,6 +108,21 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 14,
     lineHeight: 18,
+  },
+  back: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  backText: {
+    ...Typography.default(),
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  position: {
+    ...Typography.default(),
+    fontSize: 11,
+    lineHeight: 14,
   },
   messageScroll: {
     maxHeight: 130,

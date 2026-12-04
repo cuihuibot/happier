@@ -6965,6 +6965,12 @@ export const it: TranslationStructure = {
     waitingForReply: "In attesa di risposta…",
     speaking: "Riproduzione…",
     chatPlaceholder: "Scrivi all'assistente vocale…",
+    notificationsTitle: "In attesa di te",
+    notificationsMarkAllRead: "Segna tutto come letto",
+    notificationsBack: "Tutto",
+    notificationsNeedsYou: "Ti serve",
+    notificationsError: "Errore",
+    notificationsDismiss: "Ignora",
   },
 
   voiceSurface: {

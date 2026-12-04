@@ -6258,6 +6258,12 @@ deps: {
         waitingForReply: 'Esperant resposta…',
         speaking: 'Parlant…',
         chatPlaceholder: "Escriu a l'assistent de veu…",
+        notificationsTitle: "T'esperen",
+        notificationsMarkAllRead: "Marca-ho tot com a llegit",
+        notificationsBack: "Tot",
+        notificationsNeedsYou: "Et necessita",
+        notificationsError: "Amb error",
+        notificationsDismiss: "Descarta",
     },
 
       voiceSurface: {

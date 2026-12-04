@@ -235,10 +235,10 @@ export function listSessionsNeedingYouForDesktop(params: Readonly<{ nowMs: numbe
   for (const row of rows) {
     const session = sessions[row.id];
     if (!isListedSession(session) || !session.active) continue;
-    briefs.push(buildBriefForSession(session, row, params.nowMs, { shareFilePaths: true }));
+    const brief = buildBriefForSession(session, row, params.nowMs, { shareFilePaths: true });
+    if (brief.state === 'needs_you' || brief.state === 'error') briefs.push(brief);
   }
   return summarizeSessionsNeedingAttention(briefs, { limit: 10 }).items
-    .filter((brief) => brief.state === 'needs_you')
     .map((brief) => {
       const flags = derivePendingRequestFlagsFromSession(sessions[brief.sessionId]!);
       return { brief, hasPendingRequest: flags.hasPendingPermissionRequests || flags.hasPendingUserActionRequests };

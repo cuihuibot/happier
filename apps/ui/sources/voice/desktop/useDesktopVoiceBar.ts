@@ -16,7 +16,7 @@ import {
   resolveDesktopVoiceBarModel,
   resolveDesktopVoiceBarWindow,
   shouldShowDesktopVoiceBar,
-  type DesktopVoiceBarAttention,
+  type DesktopVoiceBarNotification,
   type DesktopVoiceBarModel,
 } from './desktopVoiceBarModel';
 import { useDesktopVoiceBarStore } from './desktopVoiceBarStore';
@@ -81,56 +81,80 @@ function useMainWindowFocused(): boolean {
   return focused;
 }
 
-const ATTENTION_REFRESH_MS = 2_000;
-const ATTENTION_MESSAGE_MAX_CHARS = 1_500;
-const ATTENTION_OPTION_LIMIT = 4;
+const NOTIFICATIONS_REFRESH_MS = 2_000;
+const NOTIFICATION_MESSAGE_MAX_CHARS = 1_500;
+const NOTIFICATION_PREVIEW_MAX_CHARS = 160;
+const NOTIFICATION_OPTION_LIMIT = 4;
 
-function readFirstAttention(collapsedKeys: readonly string[]): DesktopVoiceBarAttention | null {
-  for (const { brief, hasPendingRequest } of listSessionsNeedingYouForDesktop({ nowMs: Date.now() })) {
-    const key = `${brief.sessionId}:${brief.latestMessage?.createdAt ?? 0}`;
-    const message = (brief.latestMessage?.text ?? brief.pendingQuestion ?? brief.lastResult ?? '').trim();
-    const options = brief.options.map((option) => option.label).slice(0, ATTENTION_OPTION_LIMIT);
-    return {
-      key,
-      sessionId: brief.sessionId,
-      title: brief.title,
-      message: message.length > ATTENTION_MESSAGE_MAX_CHARS ? `${message.slice(0, ATTENTION_MESSAGE_MAX_CHARS - 1)}…` : message,
-      options,
-      canAnswer: options.length > 0 && !hasPendingRequest,
-      collapsed: collapsedKeys.includes(key),
-    };
-  }
-  return null;
+type NotificationSource = Omit<DesktopVoiceBarNotification, 'unread'>;
+
+function clip(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
 }
 
-function sameAttention(left: DesktopVoiceBarAttention | null, right: DesktopVoiceBarAttention | null): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  return left.key === right.key
-    && left.title === right.title
-    && left.message === right.message
-    && left.canAnswer === right.canAnswer
-    && left.collapsed === right.collapsed
-    && left.options.join('\n') === right.options.join('\n');
+function readWaitingSessions(): NotificationSource[] {
+  return listSessionsNeedingYouForDesktop({ nowMs: Date.now() }).map(({ brief, hasPendingRequest }) => {
+    const state = brief.state === 'error' ? 'error' : 'needs_you';
+    const message = (state === 'error'
+      ? (brief.lastError ?? brief.latestMessage?.text ?? '')
+      : (brief.latestMessage?.text ?? brief.pendingQuestion ?? brief.lastResult ?? '')).trim();
+    const options = state === 'error' ? [] : brief.options.map((option) => option.label).slice(0, NOTIFICATION_OPTION_LIMIT);
+    const createdAt = brief.latestMessage?.createdAt ?? null;
+    return {
+      key: `${brief.sessionId}:${createdAt ?? 0}`,
+      sessionId: brief.sessionId,
+      title: brief.title,
+      state,
+      preview: clip(message.replace(/\s+/g, ' ').trim(), NOTIFICATION_PREVIEW_MAX_CHARS),
+      message: clip(message, NOTIFICATION_MESSAGE_MAX_CHARS),
+      options,
+      canAnswer: options.length > 0 && !hasPendingRequest,
+      createdAt,
+    };
+  });
+}
+
+function sameSources(left: readonly NotificationSource[], right: readonly NotificationSource[]): boolean {
+  return left.length === right.length && left.every((item, index) => {
+    const other = right[index]!;
+    return item.key === other.key
+      && item.title === other.title
+      && item.state === other.state
+      && item.message === other.message
+      && item.canAnswer === other.canAnswer
+      && item.options.join('\n') === other.options.join('\n');
+  });
 }
 
 /** Reads loaded session state on a short timer while the bar is up, instead of on every store change. */
-function useWaitingSessionCard(enabled: boolean, collapsedKeys: readonly string[]): DesktopVoiceBarAttention | null {
-  const [attention, setAttention] = React.useState<DesktopVoiceBarAttention | null>(null);
+function useWaitingSessions(enabled: boolean): readonly NotificationSource[] {
+  const [sources, setSources] = React.useState<readonly NotificationSource[]>([]);
   React.useEffect(() => {
     if (!enabled) {
-      setAttention(null);
+      setSources([]);
       return;
     }
     const refresh = () => {
-      const next = readFirstAttention(collapsedKeys);
-      setAttention((current) => (sameAttention(current, next) ? current : next));
+      const next = readWaitingSessions();
+      setSources((current) => (sameSources(current, next) ? current : next));
     };
     refresh();
-    const timer = setInterval(refresh, ATTENTION_REFRESH_MS);
+    const timer = setInterval(refresh, NOTIFICATIONS_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [collapsedKeys, enabled]);
-  return attention;
+  }, [enabled]);
+  return sources;
+}
+
+function useNotifications(enabled: boolean): readonly DesktopVoiceBarNotification[] {
+  const sources = useWaitingSessions(enabled);
+  const seenKeys = useDesktopVoiceBarStore((state) => state.seenNotificationKeys);
+  const dismissedKeys = useDesktopVoiceBarStore((state) => state.dismissedNotificationKeys);
+  return React.useMemo(
+    () => sources
+      .filter((source) => !dismissedKeys.includes(source.key))
+      .map((source) => ({ ...source, unread: !seenKeys.includes(source.key) })),
+    [dismissedKeys, seenKeys, sources],
+  );
 }
 
 export function useDesktopVoiceBar(): Readonly<{
@@ -152,14 +176,16 @@ export function useDesktopVoiceBar(): Readonly<{
   const chatOpen = useDesktopVoiceBarStore((state) => state.chatOpen);
   const chatSending = useDesktopVoiceBarStore((state) => state.chatSending);
   const chatResult = useDesktopVoiceBarStore((state) => state.chatResult);
-  const collapsedKeys = useDesktopVoiceBarStore((state) => state.collapsedAttentionKeys);
+  const inbox = useDesktopVoiceBarStore((state) => state.inbox);
   const panelHeight = useDesktopVoiceBarStore((state) => state.panelHeight);
 
   const visible = shouldShowDesktopVoiceBar({ voiceOn, mainWindowFocused });
   React.useEffect(() => {
-    if (!visible) useDesktopVoiceBarStore.getState().setChatOpen(false);
+    if (visible) return;
+    useDesktopVoiceBarStore.getState().setChatOpen(false);
+    useDesktopVoiceBarStore.getState().setInboxOpen(false);
   }, [visible]);
-  const attention = useWaitingSessionCard(visible, collapsedKeys);
+  const notifications = useNotifications(visible);
 
   const model = React.useMemo(
     () => (visible
@@ -170,12 +196,13 @@ export function useDesktopVoiceBar(): Readonly<{
         shortcutLabel: formatDesktopVoiceShortcut(accelerator, isMacPlatform() ? 'mac' : 'other'),
         chatAvailable,
         chat: { open: chatOpen, sending: chatSending, result: chatResult },
-        attention,
+        notifications,
+        inbox,
         panelSide: typeof anchor === 'string' && anchor.startsWith('top') ? 'below' : 'above',
         showSystemNotices,
       })
       : null),
-    [accelerator, anchor, attention, chatAvailable, chatOpen, chatResult, chatSending, events, providerId, showSystemNotices, snapshot, visible],
+    [accelerator, anchor, chatAvailable, chatOpen, chatResult, chatSending, events, inbox, notifications, providerId, showSystemNotices, snapshot, visible],
   );
   const window = React.useMemo(
     () => resolveDesktopVoiceBarWindow({ hasPanel: Boolean(model?.panel), panelHeight }),

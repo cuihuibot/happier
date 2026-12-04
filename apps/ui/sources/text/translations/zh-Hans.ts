@@ -6417,6 +6417,12 @@ export const zhHans: TranslationStructure = {
     waitingForReply: "正在等待回复…",
     speaking: "正在朗读…",
     chatPlaceholder: '给语音助手发消息…',
+    notificationsTitle: '等待你处理',
+    notificationsMarkAllRead: '全部标为已读',
+    notificationsBack: '全部',
+    notificationsNeedsYou: '需要你',
+    notificationsError: '错误',
+    notificationsDismiss: '忽略',
   },
 
   voiceSurface: {

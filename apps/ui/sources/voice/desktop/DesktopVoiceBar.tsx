@@ -12,8 +12,9 @@ import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 
 import type { DesktopVoiceBarAction } from './desktopVoiceBarActions';
-import { DesktopVoiceBarAttentionCard } from './DesktopVoiceBarAttentionCard';
 import { DesktopVoiceBarChatPanel } from './DesktopVoiceBarChatPanel';
+import { DesktopVoiceBarInboxPanel } from './DesktopVoiceBarInboxPanel';
+import { DesktopVoiceBarNotificationCard } from './DesktopVoiceBarNotificationCard';
 import {
   DESKTOP_VOICE_BAR_WINDOW,
   type DesktopVoiceBarModel,
@@ -31,6 +32,22 @@ const dragRegionProps = {
 
 const PANEL_GAP = 8;
 const VOICE_GLYPH_STYLE = { width: 22, height: 22 } as const;
+const NOTIFICATION_PULSE_MS = 2_400;
+
+/** True for a short while after the unread count goes up, so a new notification is noticed without opening. */
+function useNewNotificationPulse(unreadCount: number): boolean {
+  const previous = React.useRef(unreadCount);
+  const [pulsing, setPulsing] = React.useState(false);
+  React.useEffect(() => {
+    const increased = unreadCount > previous.current;
+    previous.current = unreadCount;
+    if (!increased) return undefined;
+    setPulsing(true);
+    const timer = setTimeout(() => setPulsing(false), NOTIFICATION_PULSE_MS);
+    return () => clearTimeout(timer);
+  }, [unreadCount]);
+  return pulsing;
+}
 
 /** The voice panel's status labels. */
 function statusLabel(status: DesktopVoiceBarStatus): string {
@@ -81,18 +98,9 @@ export function DesktopVoiceBar(props: Readonly<{
   const dotColor = toneColor(theme, model.tone);
   const buttonTint = theme.colors.button?.primary?.tint ?? theme.colors.text.primary;
   const chatOpen = model.panel?.kind === 'chat';
-  const attention = model.attention;
-  const attentionOpen = model.panel?.kind === 'attention';
-  const toggleAttention = React.useCallback(() => {
-    if (!attention) return;
-    if (attentionOpen) {
-      onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: true });
-      return;
-    }
-    // The chat takes the panel space; close it so the card can show.
-    if (chatOpen) onAction({ kind: 'setChatOpen', open: false });
-    onAction({ kind: 'setAttentionCollapsed', key: attention.key, collapsed: false });
-  }, [attention, attentionOpen, chatOpen, onAction]);
+  const notifications = model.notifications;
+  const inboxOpen = model.panel?.kind === 'inbox' || model.panel?.kind === 'notification';
+  const bellPulsing = useNewNotificationPulse(notifications.unreadCount);
   const secondaryLine = model.line ?? model.shortcutLabel;
 
   const handleOpen = React.useCallback((event?: GestureResponderEvent) => {
@@ -149,14 +157,15 @@ export function DesktopVoiceBar(props: Readonly<{
         {model.canCancelTurn ? (
           <IconAction testID="desktop-voice-bar-cancel-turn" icon="x-circle" label={t('voiceSurface.a11y.cancelTurn')} onPress={() => onAction({ kind: 'cancelTurn' })} />
         ) : null}
-        {attention ? (
+        {notifications.items.length > 0 ? (
           <IconAction
-            testID="desktop-voice-bar-attention"
+            testID="desktop-voice-bar-notifications"
             icon="bell"
-            label={attention.title}
-            expanded={attentionOpen}
-            badgeColor={theme.colors.status.connecting}
-            onPress={toggleAttention}
+            label={t('voiceAssistant.notificationsTitle')}
+            expanded={inboxOpen}
+            count={notifications.unreadCount}
+            pulsing={bellPulsing}
+            onPress={() => onAction({ kind: 'setInboxOpen', open: !inboxOpen })}
           />
         ) : null}
         {model.chatAvailable ? (
@@ -195,8 +204,16 @@ export function DesktopVoiceBar(props: Readonly<{
     <View {...desktopVoiceBarNoDragProps} onLayout={handlePanelLayout}>
       {model.panel.kind === 'chat' ? (
         <DesktopVoiceBarChatPanel panel={model.panel} onAction={onAction} />
+      ) : model.panel.kind === 'inbox' ? (
+        <DesktopVoiceBarInboxPanel items={model.panel.items} onAction={onAction} />
       ) : (
-        <DesktopVoiceBarAttentionCard attention={model.panel.attention} onAction={onAction} onOpenSession={props.onOpenSession} />
+        <DesktopVoiceBarNotificationCard
+          notification={model.panel.notification}
+          position={model.panel.position}
+          total={model.panel.total}
+          onAction={onAction}
+          onOpenSession={props.onOpenSession}
+        />
       )}
     </View>
   ) : null;
@@ -230,7 +247,9 @@ function IconAction(props: Readonly<{
   active?: boolean;
   /** For buttons that open a panel; shown highlighted while it is open. */
   expanded?: boolean;
-  badgeColor?: string;
+  /** Unread count shown on the button; hidden at zero. */
+  count?: number;
+  pulsing?: boolean;
   onPress: () => void;
 }>): React.ReactElement {
   const { theme } = useUnistyles();
@@ -251,12 +270,17 @@ function IconAction(props: Readonly<{
       style={({ pressed }) => [
         styles.iconAction,
         highlighted ? { backgroundColor: theme.colors.surface.inset } : null,
+        props.pulsing ? { backgroundColor: theme.colors.surface.inset, borderColor: theme.colors.status.error, borderWidth: 2 } : null,
         { opacity: pressed ? 0.72 : 1 },
       ]}
     >
       <Icon name={props.icon} size={16} color={highlighted ? theme.colors.text.primary : theme.colors.text.secondary} />
-      {props.badgeColor ? (
-        <View style={[styles.badge, { backgroundColor: props.badgeColor, borderColor: theme.colors.surface.base }]} />
+      {props.count ? (
+        <View style={[styles.badge, { backgroundColor: theme.colors.status.error, borderColor: theme.colors.surface.base }]}>
+          <Text testID={`${props.testID}-count`} style={[styles.badgeText, { color: theme.colors.surface.base }]}>
+            {props.count > 99 ? '99+' : String(props.count)}
+          </Text>
+        </View>
       ) : null}
     </Pressable>
   );
@@ -352,11 +376,19 @@ const styles = StyleSheet.create({
   },
   badge: {
     position: 'absolute',
-    top: 4,
-    right: 4,
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    top: -2,
+    right: -4,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
     borderWidth: 1.5,
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeText: {
+    ...Typography.default('semiBold'),
+    fontSize: 9,
+    lineHeight: 11,
   },
 });

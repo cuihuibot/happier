@@ -6610,6 +6610,12 @@ export const es: TranslationStructure = {
     waitingForReply: "Esperando respuesta…",
     speaking: "Hablando…",
     chatPlaceholder: 'Escribe al asistente de voz…',
+    notificationsTitle: 'Esperándote',
+    notificationsMarkAllRead: 'Marcar todo como leído',
+    notificationsBack: 'Todo',
+    notificationsNeedsYou: 'Te necesita',
+    notificationsError: 'Con error',
+    notificationsDismiss: 'Descartar',
   },
 
   voiceSurface: {
