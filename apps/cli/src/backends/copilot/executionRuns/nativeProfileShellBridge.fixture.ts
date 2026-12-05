@@ -26,7 +26,7 @@ await handleToolsCommand(process.argv.slice(3), {
     settings, source: 'cache', settingsVersion: 1, loadedAtMs: Date.now(),
     settingsSecretsReadKeys: [], whenRefreshed: null,
   }),
-  resolveCustomHappierToolsContext: async () => ({ mcpServers: {}, warnings: [] }),
+  resolveCustomHappierToolsContext: async () => ({ mcpServers: {}, warnings: [], cleanup: () => undefined }),
   callBuiltInHappierTool: async ({ toolName, args }) => {
     const client = new Client({ name: 'h8-source-shell-fixture', version: '1' });
     try {

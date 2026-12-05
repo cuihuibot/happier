@@ -1,6 +1,6 @@
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 import { describe, expect, it } from 'vitest';
@@ -17,6 +17,11 @@ import {
 } from './resolveConnectedServiceAuthForSpawn';
 import { resolveConnectedServiceMaterializedRootDir } from './materialize/resolveConnectedServiceMaterializedRootDir';
 import { waitForCondition } from '@/testkit/async/waitFor';
+import { writeExecutableShim } from '@/testkit/fs/executableShim';
+import { resolveConnectedServiceHomeDir } from './homes/resolveConnectedServiceHomeDir';
+import { openSqliteDatabaseSync } from '@/utils/sqlite/sqliteSync';
+import { writeFakeCodexAppServerScript } from '@/backends/codex/appServer/testkit/fakeCodexAppServer';
+import { resolveSpawnChildEnvironment } from '@/daemon/spawn/resolveSpawnChildEnvironment';
 
 /**
  * K1 increment-3 — the §2 hard post-materialization reachability RE-VERIFY gate.
@@ -73,18 +78,18 @@ function makeCodexOauthRecord(now: number) {
   });
 }
 
-function makeLegacyCredentials(): Credentials {
-  const credentials: Credentials = {
+function makeLegacyCredentials() {
+  const credentials = {
     token: 'happy-token',
     encryption: { type: 'legacy', secret: new Uint8Array(32).fill(7) },
-  };
+  } satisfies Credentials;
   if (credentials.encryption.type !== 'legacy') {
     throw new Error('test fixture expected legacy encryption');
   }
   return credentials;
 }
 
-function makeCodexApi(now: number, credentials: Credentials): ApiClient {
+function makeCodexApi(now: number, credentials: ReturnType<typeof makeLegacyCredentials>): ApiClient {
   if (credentials.encryption.type !== 'legacy') {
     throw new Error('test fixture expected legacy encryption');
   }
@@ -106,7 +111,7 @@ function makeCodexApi(now: number, credentials: Credentials): ApiClient {
   } as unknown as ApiClient;
 }
 
-function makePiCodexApi(now: number, credentials: Credentials): ApiClient {
+function makePiCodexApi(now: number, credentials: ReturnType<typeof makeLegacyCredentials>): ApiClient {
   if (credentials.encryption.type !== 'legacy') {
     throw new Error('test fixture expected legacy encryption');
   }
@@ -166,7 +171,82 @@ async function expectPathRemoved(path: string): Promise<void> {
   expect(await pathExists(path)).toBe(false);
 }
 
+function writeCodexStoreProofFixture(dir: string) {
+  return writeFakeCodexAppServerScript({
+    dir,
+    bodyLines: [
+      'for await (const line of rl) {',
+      '  const { id, method } = JSON.parse(line);',
+      '  if (id == null) continue;',
+      '  const result = method === "configRequirements/read" ? { requirements: null }',
+      '    : method === "config/read" ? { config: { sqlite_home: process.env.CODEX_SQLITE_HOME } } : {};',
+      '  process.stdout.write(JSON.stringify({ id, result }) + "\\n");',
+      '}',
+    ],
+  });
+}
+
 describe('resolveConnectedServiceAuthForSpawn post-materialization resume reachability gate', () => {
+  it('existing-state resume refuses native-only state and preserves the stable indexed rollout when present', async () => {
+    const testRoot = await mkdtemp(join(tmpdir(), 'happier-existing-resume-'));
+    const activeServerDir = join(testRoot, 'server');
+    const sourceCodexHome = join(testRoot, 'native');
+    const stableRoot = resolveConnectedServiceHomeDir({ activeServerDir, serviceId: 'openai-codex', profileId: 'work', agentId: 'codex' });
+    const targetCodexHome = join(stableRoot, 'codex-home');
+    const vendorResumeId = '00000000-0000-4000-8000-000000000042';
+    const rolloutName = `rollout-2026-10-10T12-00-00-${vendorResumeId}.jsonl`;
+    const sourcePath = join(sourceCodexHome, 'sessions', rolloutName);
+    const targetPath = join(targetCodexHome, 'sessions', rolloutName);
+    const credentials = makeLegacyCredentials();
+    const now = 1_000_000;
+    try {
+      const codexExecutable = await writeCodexStoreProofFixture(testRoot);
+      const processEnv = {
+        PATH: dirname(process.execPath),
+        HAPPIER_CODEX_PATH: codexExecutable,
+        HAPPIER_CODEX_APP_SERVER_BIN: codexExecutable,
+        CODEX_HOME: sourceCodexHome,
+      };
+      await mkdir(join(sourceCodexHome, 'sessions'), { recursive: true });
+      await writeFile(sourcePath, 'native-only transcript\n');
+      const resolveLaunch = async () => {
+        const auth = await resolveConnectedServiceAuthForSpawn({
+          agentId: 'codex', sessionDirectory: testRoot, connectedServicesBindingsRaw: PI_CONNECTED_BINDINGS,
+          materializationKey: 'existing', activeServerDir, baseDir: join(testRoot, 'materialized'),
+          credentials, api: makeCodexApi(now, credentials), nowMs: () => now,
+          accountSettings: sharedStateAccountSettings(), processEnv,
+          vendorResumeId, resumeReachabilityRequired: true, sessionStateMode: 'existing',
+          candidatePersistedSessionFile: sourcePath,
+        });
+        const result = await resolveSpawnChildEnvironment({
+          options: { directory: testRoot, backendTarget: { kind: 'builtInAgent', agentId: 'codex' }, resume: vendorResumeId, handoffStateTransfer: 'existing', codexBackendMode: 'appServer' },
+          existingSessionMetadata: { machineId: 'source-machine', flavor: 'codex', codexSessionId: vendorResumeId, codexBackendMode: 'appServer', path: testRoot },
+          profileEnvironmentVariables: {}, daemonSpawnHooks: null, processEnv,
+          logDebug: () => {}, logInfo: () => {}, logWarn: () => {}, connectedServiceAuth: auth,
+        });
+        return { auth, result };
+      };
+      expect((await resolveLaunch()).result).toMatchObject({ ok: false, errorCode: 'existing_session_state_unavailable' });
+      expect(await pathExists(targetPath)).toBe(false);
+      await mkdir(join(targetCodexHome, 'sessions'), { recursive: true });
+      await writeFile(targetPath, 'already-synced transcript\n');
+      const database = openSqliteDatabaseSync(join(targetCodexHome, 'state_5.sqlite'));
+      try {
+        database.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)');
+        database.prepare('INSERT INTO threads (id, rollout_path) VALUES (?, ?)').run(vendorResumeId, targetPath);
+      } finally {
+        database.close();
+      }
+      const { auth, result } = await resolveLaunch();
+      expect(result.ok).toBe(true);
+      expect(auth?.env.CODEX_HOME).toBe(targetCodexHome);
+      expect(auth?.env.CODEX_SQLITE_HOME).toBe(targetCodexHome);
+      expect(await readFile(targetPath, 'utf8')).toBe('already-synced transcript\n');
+      expect(await readFile(sourcePath, 'utf8')).toBe('native-only transcript\n');
+    } finally {
+      await rm(testRoot, { recursive: true, force: true });
+    }
+  });
   it('recovers a rollout from the previous Codex materialization when the native sessions store was missing', async () => {
     const baseDir = await mkdtemp(join(tmpdir(), 'happier-reverify-codex-recovery-base-'));
     const activeServerDir = await mkdtemp(join(tmpdir(), 'happier-reverify-codex-recovery-server-'));
@@ -174,7 +254,7 @@ describe('resolveConnectedServiceAuthForSpawn post-materialization resume reacha
     const fakeHome = await mkdtemp(join(tmpdir(), 'happier-reverify-codex-recovery-home-'));
     const originalHome = process.env.HOME;
     const now = 1_000_000;
-    const cwd = '/tmp/reverify-codex-recovery-project';
+    const cwd = baseDir;
     const vendorResumeId = '00000000-0000-4000-8000-000000000002';
     const relativeRolloutPath = join(
       'sessions',
@@ -225,9 +305,11 @@ describe('resolveConnectedServiceAuthForSpawn post-materialization resume reacha
         nowMs: () => now,
         accountSettings: sharedStateAccountSettings(),
         processEnv: {
+          PATH: dirname(process.execPath),
           CODEX_HOME: sourceCodexHome,
           CODEX_SQLITE_HOME: sourceCodexHome,
           HOME: fakeHome,
+          HAPPIER_CODEX_APP_SERVER_BIN: await writeCodexStoreProofFixture(baseDir),
         } as NodeJS.ProcessEnv,
         vendorResumeId,
         resumeReachabilityRequired: true,

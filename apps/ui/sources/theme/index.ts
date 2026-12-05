@@ -137,6 +137,15 @@ export const lightTheme = {
                 controlBackgroundPressed: '#F2F2F7',
             },
         },
+        // The one supporter colour (plans program, Decided 10): Supporter pins, the avatar ring and
+        // the plan chip glyph. Glyphs and marks only; text beside it uses `text.*` for contrast.
+        supporter: {
+            accent: '#B07C1C',
+            // The gold chip (plan chip, "Kept a year"): a 14% wash of the lab's gold with ink that
+            // clears AA on it.
+            tint: 'rgba(212, 162, 58, 0.14)',
+            onTint: '#855A0B',
+        },
         /** Legacy tint helper (`Color(theme.colors.shadow.color)...`); prefer `shadowLevels` for cast shadows. */
         shadow: {
             color: '#000000',
@@ -161,6 +170,7 @@ export const lightTheme = {
             // Translucent tint behind the web `backdrop-filter` blur (GlassSurface webBlur
             // tier) — kept fairly transparent so the blurred content actually shows through
             // as frosted glass (too opaque reads as a flat panel over the light list).
+            // Also the unblurred Android glass tint (GlassSurface tint tier).
             webBlurTint: 'rgba(255, 255, 255, 0.5)',
         },
 
@@ -368,11 +378,13 @@ export const darkTheme = {
         accent: {
             blue: '#9EB9FF',
             green: '#66DC7E',
-            orange: '#E0B65A',
-            yellow: '#F1C96A',
+            // Seven distinct hues on dark surfaces (each >= 5.6:1 on surface.elevated): orange/yellow and
+            // blue/indigo/purple used to collapse into near-twins, which broke the session colour presets.
+            orange: '#F2955A',
+            yellow: '#F1D163',
             red: '#EE6E6C',
-            indigo: '#8EA3FF',
-            purple: '#C0A7FF',
+            indigo: '#8F8CFF',
+            purple: '#D99EFF',
         },
         // See `theme/tokens/stateColors.ts` for the `foreground` vs `onTint` split and the ratios.
         state: darkStateColors,
@@ -419,6 +431,13 @@ export const darkTheme = {
                 controlBackgroundPressed: '#2A2222',
             },
         },
+        // The one supporter colour (plans program, Decided 10): Supporter pins, the avatar ring and
+        // the plan chip glyph. Glyphs and marks only; text beside it uses `text.*` for contrast.
+        supporter: {
+            accent: '#E3B95E',
+            tint: 'rgba(212, 162, 58, 0.14)',
+            onTint: '#E6BE6A',
+        },
         shadow: {
             color: '#000000',
             opacity: 0.1,
@@ -439,6 +458,7 @@ export const darkTheme = {
             panelSurface: '#221C1C',
             // Translucent tint behind the web `backdrop-filter` blur — a frosted dark
             // (≈ `surface.base` #191717), kept transparent enough to read as glass.
+            // Also the unblurred Android glass tint (GlassSurface tint tier).
             webBlurTint: 'rgba(25, 23, 23, 0.5)',
         },
 
@@ -471,7 +491,7 @@ export const darkTheme = {
         radio: {
             active: '#9EB9FF',
             inactive: '#766C67',
-            dot: '#131111',
+            dot: '#9EB9FF',
         },
         button: {
             primary: {
@@ -590,7 +610,7 @@ export const darkTheme = {
         // Message View colors
         message: {
             user: {
-                background: '#221C1C',
+                background: '#292423',
                 foreground: '#EFEFEF',
             },
             agent: {

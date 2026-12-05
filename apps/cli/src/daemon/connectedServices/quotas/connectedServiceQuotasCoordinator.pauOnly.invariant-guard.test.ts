@@ -164,7 +164,7 @@ describe('ConnectedServiceQuotasCoordinator PAU-only invariant guard', () => {
     });
   });
 
-  it('allows soft-switch eligibility only after source-backed provider-account-usage exists', async () => {
+  it('requires usable target evidence as well as source-backed provider-account-usage', async () => {
     const now = 1_000_000;
     const accountUsageStore = createProviderAccountUsageStore();
     accountUsageStore.recordSnapshot(buildProviderAccountUsageSnapshot({
@@ -209,15 +209,88 @@ describe('ConnectedServiceQuotasCoordinator PAU-only invariant guard', () => {
     await expect(resolveGroupSwitchTargetEligibility({
       serviceId: 'openai-codex',
       groupId: 'team',
-    })).resolves.toEqual({
+    })).resolves.toMatchObject({ status: 'no_eligible_target' });
+  });
+
+  it('lets the canonical selector evaluate primary restoration while the active backup is above threshold', async () => {
+    const now = 1_000_000;
+    const accountUsageStore = createProviderAccountUsageStore();
+    for (const [profileId, remainingPct] of [['primary', 60], ['backup', 80]] as const) {
+      accountUsageStore.recordSnapshot(buildProviderAccountUsageSnapshot({
+        profileId,
+        now,
+        remainingPct,
+      }), {
+        sources: [{
+          serviceId: 'openai-codex',
+          profileId,
+          bindingKind: 'group_member',
+          groupId: 'team',
+          groupGeneration: 1,
+        }],
+      });
+    }
+    const group = buildGroup();
+    const coordinator = new ConnectedServiceQuotasCoordinator({
+      api: {
+        getConnectedServiceAuthGroup: vi.fn(async () => ({
+          ...group,
+          activeProfileId: 'backup',
+          policy: {
+            ...group.policy,
+            strategy: 'priority',
+            autoRestorePrimaryWhenReset: true,
+            softSwitchRemainingPercent: 2,
+          },
+          members: group.members.map((member) => member.profileId === 'active'
+            ? {
+                ...member,
+                profileId: 'primary',
+                state: {
+                  providerResetsAtMs: now - 1,
+                  lastFailureKind: 'usage_limit',
+                  lastObservedAtMs: now - group.policy.cooldownMs,
+                },
+              }
+            : member),
+        })),
+      } as unknown as QuotaApi,
+      credentials: {
+        token: 'happy-token',
+        encryption: { type: 'legacy', secret: randomBytes(32) },
+      },
+      quotaFetchers: [],
+      accountUsageStore,
+      now: () => now,
+      randomBytes,
+      discoveryEnabled: false,
+    });
+    const resolveGroupSwitchTargetEligibility = (coordinator as unknown as {
+      resolveGroupSwitchTargetEligibility(input: Readonly<{
+        serviceId: 'openai-codex';
+        groupId: string;
+      }>): Promise<Readonly<{
+        status: string;
+        sourceProfileId?: string;
+        sourceRemainingPercent?: number;
+        sourceThresholdPercent?: number;
+        decisionTrace?: unknown;
+      }>>;
+    }).resolveGroupSwitchTargetEligibility.bind(coordinator);
+
+    await expect(resolveGroupSwitchTargetEligibility({
+      serviceId: 'openai-codex',
+      groupId: 'team',
+    })).resolves.toMatchObject({
       status: 'eligible',
-      sourceProfileId: 'active',
-      sourceRemainingPercent: 0,
-      sourceThresholdPercent: 15,
+      sourceProfileId: 'backup',
+      sourceRemainingPercent: 80,
+      sourceThresholdPercent: 2,
       sourceProjected: false,
       decisionTrace: {
-        activeProfileId: 'active',
-        reason: 'source_at_or_below_threshold',
+        activeProfileId: 'backup',
+        reason: 'selected',
+        candidates: expect.arrayContaining([expect.objectContaining({ profileId: 'primary', decision: 'selected' })]),
       },
     });
   });

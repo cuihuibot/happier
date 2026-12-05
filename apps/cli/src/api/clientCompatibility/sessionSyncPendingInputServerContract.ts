@@ -4,7 +4,7 @@ import {
     SESSION_SYNC_PROTOCOL_VERSION_RUNTIME_ACTIVITY,
 } from '@happier-dev/protocol';
 
-import { normalizeBaseUrl } from '@/diagnostics/httpClient';
+import { observeServerFeaturesSnapshot } from '@/features/serverFeaturesClient';
 
 export type RuntimeActivityServerContract = 'v2' | 'legacy' | 'unsupported' | 'indeterminate';
 export type PendingInputServerContract = 'v1' | 'released_server_v0_2_1' | 'unsupported' | 'indeterminate';
@@ -19,6 +19,13 @@ export type SessionSyncPendingInputServerContractMode =
     | 'released_server_v0_2_1'
     | 'indeterminate'
     | 'auth_failed';
+
+const SESSION_SERVER_CAPABILITY_REQUEST_TIMEOUT_MS = 6_000;
+
+export async function supportsPendingTerminalHandoffOnServer(params: { serverUrl: string; token: string }): Promise<boolean> {
+    const snapshot = await observeServerFeaturesSnapshot({ ...params, timeoutMs: SESSION_SERVER_CAPABILITY_REQUEST_TIMEOUT_MS });
+    return snapshot.status === 'ready' && snapshot.features.capabilities.session.pendingTerminalHandoff === true;
+}
 
 type ProbeSocket = Readonly<{ connected?: boolean }>;
 
@@ -118,7 +125,7 @@ export function createSessionSyncPendingInputServerContractController(options: R
     timeoutMs?: number;
     fetchImpl?: typeof fetch;
 }>) {
-    const timeoutMs = options.timeoutMs ?? 6_000;
+    const timeoutMs = options.timeoutMs ?? SESSION_SERVER_CAPABILITY_REQUEST_TIMEOUT_MS;
     const fetchImpl = options.fetchImpl ?? fetch;
     let active: {
         readonly sessionConnectionEpoch: number;
@@ -146,32 +153,30 @@ export function createSessionSyncPendingInputServerContractController(options: R
             return result(probe, INDETERMINATE);
         }
 
-        const abortController = new AbortController();
-        const timer = setTimeout(() => abortController.abort(), timeoutMs);
-        timer.unref?.();
         try {
-            const response = await fetchImpl(`${normalizeBaseUrl(options.serverUrl)}/v1/features`, {
-                method: 'GET',
-                headers: { Authorization: `Bearer ${options.token}` },
-                redirect: 'manual',
-                signal: abortController.signal,
+            const snapshot = await observeServerFeaturesSnapshot({
+                serverUrl: options.serverUrl,
+                token: options.token,
+                timeoutMs,
+                fetchImpl,
             });
             if (!isCurrent(attempt) || probe.socket.connected !== true) {
                 return result(probe, INDETERMINATE);
             }
-            if (response.status === 401 || response.status === 403) {
+            if (
+                snapshot.status === 'error'
+                && (snapshot.httpStatus === 401 || snapshot.httpStatus === 403)
+            ) {
                 return result(probe, INDETERMINATE, 'auth_failed');
             }
-            if (!response.ok) return result(probe, INDETERMINATE);
-            const selection = resolveSessionServerCapabilities(await response.json());
+            if (snapshot.status !== 'ready') return result(probe, INDETERMINATE);
+            const selection = resolveSessionServerCapabilities(snapshot.features);
             if (!isCurrent(attempt) || probe.socket.connected !== true) {
                 return result(probe, INDETERMINATE);
             }
             return result(probe, selection);
         } catch {
             return result(probe, INDETERMINATE);
-        } finally {
-            clearTimeout(timer);
         }
     }
 

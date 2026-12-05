@@ -34,12 +34,14 @@ describe('keyboardShortcutsSettingsModel', () => {
 
         expect(model.commandRows.map((row) => row.commandId)).toEqual(expect.arrayContaining([
             'composer.sendPending',
+            'composer.sendInterrupt',
             'commandPalette.open',
             'shortcutsHelp.open',
             'session.new',
             'settings.open',
         ]));
-        expect(model.commandRows.find((row) => row.commandId === 'composer.sendPending')?.defaultLabel).toBe('Cmd+Shift+Enter');
+        expect(model.commandRows.find((row) => row.commandId === 'composer.sendInterrupt')?.defaultLabel).toBe('Cmd+Shift+Enter');
+        expect(model.commandRows.find((row) => row.commandId === 'composer.sendPending')?.defaultLabel).toBeNull();
         expect(model.commandRows.find((row) => row.commandId === 'commandPalette.open')?.defaultLabel).toBe('Cmd+K');
         expect(model.commandRows.find((row) => row.commandId === 'settings.open')?.defaultLabel).toBeNull();
     });
@@ -68,7 +70,7 @@ describe('keyboardShortcutsSettingsModel', () => {
         });
 
         expect(model.conflicts).toEqual([]);
-        expect(model.commandRows.find((row) => row.commandId === 'commandPalette.open')?.defaultLabel).toBe('Option+K');
+        expect(model.commandRows.find((row) => row.commandId === 'commandPalette.open')?.defaultLabel).toBe('Cmd+K');
         expect(model.commandRows.find((row) => row.commandId === 'session.new')?.defaultLabel).toBe('Option+N');
         expect(model.commandRows.find((row) => row.commandId === 'session.mru.next')?.defaultLabel).toBe('Option+PageDown');
         expect(model.commandRows.find((row) => row.commandId === 'mode.cycle')?.defaultLabel).toBe('Option+Shift+M');
@@ -133,7 +135,7 @@ describe('keyboardShortcutsSettingsModel', () => {
             settings: {
                 ...baseSettings,
                 keyboardShortcutOverridesV1: {
-                    'commandPalette.open': [{ binding: 'Mod+K' }],
+                    'commandPalette.open': [{ binding: 'Mod+T' }],
                     'session.new': [{ binding: 'Cmd+N' }],
                 },
             },

@@ -23,7 +23,7 @@ describe('reduced-motion mapping table', () => {
             expect(resolveMotionPresentation(animation, false)).toBe('animate');
             expect(typeof resolveMotionPresentation(animation, true)).toBe('string');
         }
-        expect(MOTION_ANIMATIONS).toHaveLength(9);
+        expect(MOTION_ANIMATIONS).toHaveLength(15);
     });
 
     it('derives every spring-backed row from the spring table instead of restating it', () => {
@@ -65,6 +65,17 @@ describe('reduced-motion mapping table', () => {
             // Slowed, never stopped: this is the only remaining evidence of liveness once the
             // spinner has been substituted out.
             elapsedTick: 'slowCadence',
+            // The travelling highlight inside the setup mark is replaced by a static tint on the
+            // ring track: the surface still says "working" without anything moving.
+            setupActivity: 'substitute',
+            // The blank pass cross-fades into the numbered one instead of turning over.
+            supporterPassJoin: 'substitute',
+            supporterCelebration: 'substitute',
+            selectionMark: 'settleInstantly',
+            // The star is simply filled and the count simply one higher.
+            starAcknowledge: 'settleInstantly',
+            // The fill jumps to the new value; the bar still reports every change.
+            progressFill: 'settleInstantly',
         });
     });
 

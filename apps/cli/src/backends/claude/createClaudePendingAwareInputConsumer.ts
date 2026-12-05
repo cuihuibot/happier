@@ -5,7 +5,6 @@ import type {
 } from '@/agent/runtime/sessionInput/types';
 import {
     resolveSessionPendingQueueDeliveryTiming,
-    resolveSessionPendingQueueMaxPopPerWake,
 } from '@/agent/runtime/sessionInput/pendingQueueDrainPolicy';
 
 import type { EnhancedMode } from './loop';
@@ -73,6 +72,9 @@ export function createClaudePendingAwareInputConsumer(
                 }
                 : {}),
             waitForPendingEligibilityUpdate: (signal) => session.client.waitForPendingEligibilityUpdate(signal),
+            ...(typeof session.client.waitForMetadataUpdate === 'function'
+                ? { waitForMetadataUpdate: (signal?: AbortSignal) => session.client.waitForMetadataUpdate(signal) }
+                : {}),
             ...(typeof session.client.readRuntimeActivitySnapshotTail === 'function'
                 ? {
                     readRuntimeActivitySnapshotTail: session.client.readRuntimeActivitySnapshotTail.bind(session.client),
@@ -85,7 +87,6 @@ export function createClaudePendingAwareInputConsumer(
                 }
                 : {}),
         },
-        pendingDrainMaxPopPerWake: resolveSessionPendingQueueMaxPopPerWake(session.accountSettings ?? null),
         resolvePendingQueueDeliveryTiming: () => resolveSessionPendingQueueDeliveryTiming(
             getActiveAccountSettingsSnapshot()?.settings ?? session.accountSettings ?? null,
         ),

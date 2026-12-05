@@ -1,24 +1,36 @@
 import {
     DirectSessionLinkEnsureRequestSchema,
     DirectSessionLinkEnsureResponseSchema,
+    DirectSessionRetentionRequestSchema,
+    DirectSessionRetentionResponseSchema,
+    DirectSessionCandidateDeleteRequestSchema,
+    DirectSessionCandidateDeleteResponseSchema,
     DirectSessionStatusGetRequestSchema,
     DirectSessionStatusGetResponseSchema,
+    DirectSessionTakeoverPersistStartResponseSchema,
     DirectSessionTakeoverPersistRequestSchema,
-    DirectSessionTakeoverPersistResponseSchema,
     DirectSessionTakeoverRequestSchema,
     DirectSessionTakeoverResponseSchema,
     DirectSessionsCandidatesListRequestSchema,
     DirectSessionsCandidatesListResponseSchema,
+    DirectSessionsAcpSessionListCapabilityRequestSchema,
+    DirectSessionsAcpSessionListCapabilityResponseSchema,
     DirectTranscriptPageRequestSchema,
     DirectTranscriptPageResponseSchema,
     DirectTranscriptReadAfterRequestSchema,
     DirectTranscriptReadAfterResponseSchema,
+    LocalHistoryRpcRequestSchema,
+    LocalHistoryRpcResponseSchema,
     type DirectSessionLinkEnsureRequest,
     type DirectSessionLinkEnsureResponse,
+    type DirectSessionRetentionRequest,
+    type DirectSessionRetentionResponse,
+    type DirectSessionCandidateDeleteRequest,
+    type DirectSessionCandidateDeleteResponse,
     type DirectSessionStatusGetRequest,
     type DirectSessionStatusGetResponse,
+    type DirectSessionTakeoverPersistStartResponse,
     type DirectSessionTakeoverPersistRequest,
-    type DirectSessionTakeoverPersistResponse,
     type DirectSessionTakeoverRequest,
     type DirectSessionTakeoverResponse,
     type DirectSessionsCandidatesListRequest,
@@ -27,11 +39,16 @@ import {
     type DirectTranscriptPageResponse,
     type DirectTranscriptReadAfterRequest,
     type DirectTranscriptReadAfterResponse,
+    type LocalHistoryRpcRequest,
+    type LocalHistoryRpcResponse,
 } from '@happier-dev/protocol';
 import { RPC_METHODS } from '@happier-dev/protocol/rpc';
 import type { ZodType } from 'zod';
 
 import { machineRpcWithServerScope } from '@/sync/runtime/orchestration/serverScopedRpc/serverScopedMachineRpc';
+import { isRpcMethodNotAvailableError, isRpcMethodNotFoundError } from '@/sync/runtime/rpcErrors';
+import { storage } from '@/sync/domains/state/storage';
+import { resolveTerminalSpawnOptions } from '@/sync/domains/settings/terminalSettings';
 import { readReplacementAwareMachineRpcTarget } from './machineRpcTarget';
 
 type MachineDirectSessionsOpts = Readonly<{
@@ -70,16 +87,95 @@ async function callDirectSessionMachineRpc<Request, Response>(params: Readonly<{
     return parsed.data;
 }
 
+export async function machineDirectSessionRetention(
+    machineId: string,
+    input: DirectSessionRetentionRequest,
+    opts?: MachineDirectSessionsOpts,
+): Promise<DirectSessionRetentionResponse> {
+    try {
+        return await callDirectSessionMachineRpc({
+            machineId,
+            method: RPC_METHODS.DAEMON_DIRECT_SESSION_RETENTION,
+            input,
+            requestSchema: DirectSessionRetentionRequestSchema,
+            responseSchema: DirectSessionRetentionResponseSchema,
+            opts,
+        });
+    } catch (error) {
+        if (isRpcMethodNotAvailableError(error) || isRpcMethodNotFoundError(error)) {
+            return { ok: false, errorCode: 'provider_unavailable' };
+        }
+        throw error;
+    }
+}
+
+export async function machineLocalHistory(
+    machineId: string,
+    input: LocalHistoryRpcRequest,
+    opts?: MachineDirectSessionsOpts,
+): Promise<LocalHistoryRpcResponse> {
+    try {
+        return await callDirectSessionMachineRpc({
+            machineId,
+            method: RPC_METHODS.DAEMON_LOCAL_HISTORY,
+            input,
+            requestSchema: LocalHistoryRpcRequestSchema,
+            responseSchema: LocalHistoryRpcResponseSchema,
+            opts,
+        });
+    } catch (error) {
+        if (isRpcMethodNotAvailableError(error) || isRpcMethodNotFoundError(error)) {
+            return { ok: false, errorCode: 'provider_unavailable' };
+        }
+        throw error;
+    }
+}
+
 export async function machineDirectSessionsCandidatesList(
     input: DirectSessionsCandidatesListRequest,
     opts?: MachineDirectSessionsOpts,
 ): Promise<DirectSessionsCandidatesListResponse> {
+    if (input.source.kind === 'acpSessionList') {
+        try {
+            await callDirectSessionMachineRpc({
+                machineId: input.machineId,
+                method: RPC_METHODS.DAEMON_DIRECT_SESSIONS_ACP_SESSION_LIST_CAPABILITY_GET,
+                input: {},
+                requestSchema: DirectSessionsAcpSessionListCapabilityRequestSchema,
+                responseSchema: DirectSessionsAcpSessionListCapabilityResponseSchema,
+                opts,
+            });
+        } catch (error) {
+            if (!isRpcMethodNotAvailableError(error) && !isRpcMethodNotFoundError(error)) {
+                throw error;
+            }
+            return {
+                ok: false,
+                errorCode: 'provider_unavailable',
+                error: 'acp_session_list_requires_daemon_upgrade',
+            };
+        }
+    }
     return callDirectSessionMachineRpc({
         machineId: input.machineId,
         method: RPC_METHODS.DAEMON_DIRECT_SESSIONS_CANDIDATES_LIST,
         input,
         requestSchema: DirectSessionsCandidatesListRequestSchema,
         responseSchema: DirectSessionsCandidatesListResponseSchema,
+        opts,
+    });
+}
+
+export async function machineDirectSessionCandidateDelete(
+    input: DirectSessionCandidateDeleteRequest,
+    opts?: MachineDirectSessionsOpts,
+): Promise<DirectSessionCandidateDeleteResponse> {
+    return callDirectSessionMachineRpc({
+        machineId: input.machineId,
+        method: RPC_METHODS.DAEMON_DIRECT_SESSION_CANDIDATE_DELETE,
+        input,
+        requestSchema: DirectSessionCandidateDeleteRequestSchema,
+        responseSchema: DirectSessionCandidateDeleteResponseSchema,
         opts,
     });
 }
@@ -140,6 +236,14 @@ export async function machineDirectSessionTranscriptReadAfter(
     });
 }
 
+function withTakeoverTerminalSettings(input: DirectSessionTakeoverRequest): DirectSessionTakeoverRequest {
+    const terminal = input.terminal ?? resolveTerminalSpawnOptions({
+        settings: storage.getState().settings,
+        machineId: readReplacementAwareMachineRpcTarget(input.machineId)?.machineId ?? input.machineId,
+    });
+    return terminal ? { ...input, terminal } : input;
+}
+
 export async function machineDirectSessionTakeover(
     input: DirectSessionTakeoverRequest,
     opts?: MachineDirectSessionsOpts,
@@ -147,23 +251,28 @@ export async function machineDirectSessionTakeover(
     return callDirectSessionMachineRpc({
         machineId: input.machineId,
         method: RPC_METHODS.DAEMON_DIRECT_SESSION_TAKEOVER,
-        input,
+        input: withTakeoverTerminalSettings(input),
         requestSchema: DirectSessionTakeoverRequestSchema,
         responseSchema: DirectSessionTakeoverResponseSchema,
         opts,
     });
 }
 
-export async function machineDirectSessionTakeoverPersist(
+export async function machineDirectSessionTakeoverPersistStart(
     input: DirectSessionTakeoverPersistRequest,
     opts?: MachineDirectSessionsOpts,
-): Promise<DirectSessionTakeoverPersistResponse> {
-    return callDirectSessionMachineRpc({
-        machineId: input.machineId,
-        method: RPC_METHODS.DAEMON_DIRECT_SESSION_TAKEOVER_PERSIST,
-        input,
-        requestSchema: DirectSessionTakeoverPersistRequestSchema,
-        responseSchema: DirectSessionTakeoverPersistResponseSchema,
-        opts,
-    });
+): Promise<DirectSessionTakeoverPersistStartResponse> {
+    try {
+        return await callDirectSessionMachineRpc({
+            machineId: input.machineId,
+            method: RPC_METHODS.DAEMON_DIRECT_SESSION_TAKEOVER_PERSIST_START,
+            input: withTakeoverTerminalSettings(input),
+            requestSchema: DirectSessionTakeoverPersistRequestSchema,
+            responseSchema: DirectSessionTakeoverPersistStartResponseSchema,
+            opts,
+        });
+    } catch (error) {
+        if (!isRpcMethodNotAvailableError(error) && !isRpcMethodNotFoundError(error)) throw error;
+        return { ok: false, errorCode: 'provider_unavailable', error: 'direct_session_import_requires_daemon_upgrade' };
+    }
 }

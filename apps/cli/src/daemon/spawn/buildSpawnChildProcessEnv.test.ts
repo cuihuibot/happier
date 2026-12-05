@@ -1,10 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP_ENV_KEY } from '@/daemon/platform/linux/daemonSpawnedSessionCgroupSelfMigration';
 import { resolveFileLogLevel } from '@/ui/logFileLevel';
 import { buildSpawnChildProcessEnv } from './buildSpawnChildProcessEnv';
 
 describe('buildSpawnChildProcessEnv', () => {
+  it('publishes the resolved daemon home even when the parent did not export it', () => {
+    for (const inheritedHome of [undefined, '/tmp/stale-home']) {
+      const params = {
+        processEnv: { HAPPIER_HOME_DIR: inheritedHome },
+        extraEnv: {},
+        homeDir: '/tmp/resolved-daemon-home',
+      };
+      expect(buildSpawnChildProcessEnv(params).HAPPIER_HOME_DIR).toBe('/tmp/resolved-daemon-home');
+    }
+  });
+
+  const buildOnLinux = (params: Parameters<typeof buildSpawnChildProcessEnv>[0]) => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+    try {
+      return buildSpawnChildProcessEnv(params);
+    } finally {
+      platform.mockRestore();
+    }
+  };
+
   it('merges process env with extra env and strips nested daemon/session bootstrap variables', () => {
     const env = buildSpawnChildProcessEnv({
       processEnv: {
@@ -102,40 +121,17 @@ describe('buildSpawnChildProcessEnv', () => {
     );
   });
 
-  it('enables self-migration for child runners spawned by a background-service daemon', () => {
-    const env = buildSpawnChildProcessEnv({
+  it('strips the legacy self-migration flag before launching a pinned runner', () => {
+    const env = buildOnLinux({
       processEnv: {
         PATH: '/bin',
         HAPPIER_DAEMON_STARTUP_SOURCE: 'background-service',
+        HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP: '1',
       },
-      extraEnv: {},
+      extraEnv: { HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP: 'true' },
     });
 
-    expect(env[HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP_ENV_KEY]).toBe('1');
-  });
-
-  it('keeps self-migration enabled across an authorized daemon self-restart', () => {
-    const env = buildSpawnChildProcessEnv({
-      processEnv: {
-        PATH: '/bin',
-        HAPPIER_DAEMON_STARTUP_SOURCE: 'self-restart',
-      },
-      extraEnv: {},
-    });
-
-    expect(env[HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP_ENV_KEY]).toBe('1');
-  });
-
-  it('does not enable self-migration for child runners spawned outside a background-service daemon', () => {
-    const env = buildSpawnChildProcessEnv({
-      processEnv: {
-        PATH: '/bin',
-        HAPPIER_DAEMON_STARTUP_SOURCE: 'manual',
-      },
-      extraEnv: {},
-    });
-
-    expect(env[HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP_ENV_KEY]).toBeUndefined();
+    expect(env.HAPPIER_DAEMON_SPAWN_SELF_MIGRATE_CGROUP).toBeUndefined();
   });
 
   it('does not leak daemon lifecycle ownership env into child runners', () => {
@@ -145,6 +141,8 @@ describe('buildSpawnChildProcessEnv', () => {
         HAPPIER_DAEMON_RUNTIME_ID: 'runtime-parent',
         HAPPIER_DAEMON_STARTUP_SOURCE: 'self-restart',
         HAPPIER_DAEMON_TAKEOVER: '1',
+        // Baked into a desktop-managed service definition; a session must not carry it into a service install.
+        HAPPIER_DAEMON_SERVICE_MANAGED_BY: 'desktop',
       },
       extraEnv: {},
     });
@@ -153,6 +151,7 @@ describe('buildSpawnChildProcessEnv', () => {
     expect(env.HAPPIER_DAEMON_RUNTIME_ID).toBeUndefined();
     expect(env.HAPPIER_DAEMON_STARTUP_SOURCE).toBeUndefined();
     expect(env.HAPPIER_DAEMON_TAKEOVER).toBeUndefined();
+    expect(env.HAPPIER_DAEMON_SERVICE_MANAGED_BY).toBeUndefined();
   });
 
   it('strips obsolete daemon-generation authority from parent and session overrides', () => {

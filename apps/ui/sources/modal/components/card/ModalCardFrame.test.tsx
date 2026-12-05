@@ -258,4 +258,46 @@ describe('ModalCardFrame', () => {
         }
         expect(bodyScrollView.type).toBe('ScrollView');
     });
+
+    it('keeps card footers divider-free and scopes their buttons to the compact size', async () => {
+        const { renderScreen } = await import('@/dev/testkit');
+        const { RoundButton } = await import('@/components/ui/buttons/RoundButton');
+        const { ModalCardFrame } = await import('./ModalCardFrame');
+        const screen = await renderScreen(React.createElement(ModalCardFrame, {
+            children: React.createElement('Child'),
+            footer: React.createElement(RoundButton, { title: 'Save' }),
+        }));
+
+        expect(flattenStyle(screen.findByTestId('modal-card-footer')?.props.style).borderTopWidth).toBeUndefined();
+        const saveLabel = screen.findAllByType('Text').find((node) => node.props.children === 'Save');
+        expect(flattenStyle(saveLabel?.props.style).fontSize).toBe(14);
+    });
+
+    it('floats only a close button over the body when the content carries its own headline', async () => {
+        const { renderScreen } = await import('@/dev/testkit');
+        const { ModalCardFrame } = await import('./ModalCardFrame');
+
+        const onClose = vi.fn();
+        const screen = await renderScreen(
+            React.createElement(
+                ModalCardFrame,
+                {
+                    children: React.createElement('Child'),
+                    title: 'Modal title',
+                    header: 'floatingClose',
+                    onClose,
+                    testID: 'modal-card-frame',
+                },
+            ),
+        );
+
+        expect(screen.findByTestId('modal-card-header')).toBeNull();
+        expect(screen.root.findAll((node) => node.props.children === 'Modal title')).toHaveLength(0);
+        const closeButton = screen.findByTestId('modal-card-close');
+        if (closeButton == null) {
+            throw new Error('expected the floating close button to exist');
+        }
+        await closeButton.props.onPress();
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
 });

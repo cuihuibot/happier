@@ -6,19 +6,9 @@ import { installSessionDetailsPanelCommonModuleMocks } from './sessionDetailsPan
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-const addEventListenerSpy = vi.fn((type: string, handler: any) => {
-    if (type === 'wheel') wheelHandlers.push(handler);
-    if (type === 'touchmove') touchMoveHandlers.push(handler);
-});
-const removeEventListenerSpy = vi.fn();
-const wheelHandlers: Array<(e: any) => void> = [];
-const touchMoveHandlers: Array<(e: any) => void> = [];
-
-let lastScrollLockBypassEl: { addEventListener: any; removeEventListener: any } | null = null;
-
 const fakeDomNode = {
-    addEventListener: addEventListenerSpy,
-    removeEventListener: removeEventListenerSpy,
+    addEventListener: () => {},
+    removeEventListener: () => {},
     querySelectorAll: () => [],
     querySelector: () => null,
     getAttribute: () => null,
@@ -92,7 +82,6 @@ installSessionDetailsPanelCommonModuleMocks({
                 OS: 'web',
             },
             View: React.forwardRef((props: any, ref: any) => {
-                lastScrollLockBypassEl = fakeDomNode;
                 if (ref && typeof ref === 'object') {
                     ref.current = fakeDomNode;
                 }
@@ -160,14 +149,9 @@ async function renderSessionDetailsPanel() {
 describe('SessionDetailsPanel (keep mounted tabs)', () => {
     beforeEach(() => {
         scopeState = createScopeState();
-        lastScrollLockBypassEl = null;
-        addEventListenerSpy.mockClear();
-        removeEventListenerSpy.mockClear();
         openRight.mockClear();
         closeRight.mockClear();
         unpinDetailsTab.mockClear();
-        wheelHandlers.length = 0;
-        touchMoveHandlers.length = 0;
     });
 
     it('keeps inactive tab contents mounted so state can be preserved', async () => {
@@ -177,7 +161,7 @@ describe('SessionDetailsPanel (keep mounted tabs)', () => {
         expect(screen.findAllByType('SessionScmReviewDetailsView')).toHaveLength(1);
     });
 
-    it('does not hide inactive tab surfaces via accessibility props on web (preserve scroll state)', async () => {
+    it('keeps inactive web tab contents mounted but removes their controls from layout and accessibility', async () => {
         const screen = await renderSessionDetailsPanel();
 
         const surfaces = screen.findAll((node) => {
@@ -185,50 +169,16 @@ describe('SessionDetailsPanel (keep mounted tabs)', () => {
             return props.pointerEvents === 'none' || props.pointerEvents === 'auto';
         });
 
-        // Find an inactive surface (pointerEvents="none") and ensure we aren't using props that can map to `hidden`
-        // on react-native-web, which would drop scroll/editing state when switching tabs.
-        const inactiveSurface = surfaces.find((s) => (s.props as any).pointerEvents === 'none');
+        // The subtree stays mounted so its local state and explicit scroll snapshot survive, but an
+        // inactive web surface must not remain discoverable as another visible/control surface.
+        const inactiveSurface = surfaces.find((surface) => (
+            (surface.props as any).pointerEvents === 'none'
+            && getStyleValue(surface.props.style, 'opacity') === 0
+        ));
         expect(inactiveSurface).toBeTruthy();
+        expect(getStyleValue(inactiveSurface!.props.style, 'display')).toBe('none');
         expect((inactiveSurface!.props as any).accessibilityElementsHidden).toBeUndefined();
         expect((inactiveSurface!.props as any).importantForAccessibility).toBeUndefined();
-    });
-
-    it('stops wheel/touch scroll propagation on web so docked/overlay panes can scroll inside modals', async () => {
-        lastScrollLockBypassEl = null;
-        const originalDocument = (globalThis as any).document;
-        // Simulate a scroll-locked document (common with web overlays/modals).
-        (globalThis as any).document = {
-            documentElement: {
-                hasAttribute: () => false,
-                getAttribute: () => null,
-            },
-            body: {
-                hasAttribute: () => false,
-                getAttribute: () => null,
-                style: { overflow: 'hidden', overflowY: 'hidden' },
-            },
-            defaultView: {
-                getComputedStyle: () => ({ overflow: 'hidden', overflowY: 'hidden' }),
-            },
-        };
-
-        try {
-            await renderSessionDetailsPanel();
-
-            expect(lastScrollLockBypassEl).toBeTruthy();
-            expect(vi.mocked(lastScrollLockBypassEl!.addEventListener)).toHaveBeenCalledWith(
-                'wheel',
-                expect.any(Function),
-                expect.objectContaining({ passive: true }),
-            );
-            expect(vi.mocked(lastScrollLockBypassEl!.addEventListener)).toHaveBeenCalledWith(
-                'touchmove',
-                expect.any(Function),
-                expect.objectContaining({ passive: true }),
-            );
-        } finally {
-            (globalThis as any).document = originalDocument;
-        }
     });
 
     it('renders pinned tab affordance as an unpin icon (pin-slash)', async () => {

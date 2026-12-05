@@ -1,4 +1,4 @@
-import type { AcpConfigOptionOverridesV1, BackendTargetRefV1, ConnectedServiceBindingsV1, ExecutionRunDisplay, ExecutionRunIntent, ExecutionRunLaunchOrigin, ExecutionRunResumeHandle } from '@happier-dev/protocol';
+import type { AcpConfigOptionOverridesV1, BackendTargetRefV1, ConnectedServiceBindingsV1, ExecutionRunDisplay, ExecutionRunIntent, ExecutionRunLaunchOrigin, ExecutionRunRequestedConfiguration, ExecutionRunResumeHandle } from '@happier-dev/protocol';
 
 import type { ExecutionRunStructuredMeta } from '@/agent/executionRuns/profiles/ExecutionRunIntentProfile';
 import type { ExecutionRunConnectedServiceRegistrationV1 } from '@/daemon/connectedServices/runsBridge/contract';
@@ -65,6 +65,7 @@ export type ExecutionRunManagerStartParams = Readonly<{
   initialContext?: string;
   initialContextMode?: 'bootstrap' | 'first_turn';
   verbosity?: 'short' | 'balanced';
+  role?: 'chief_of_staff' | 'direct_assistant';
   bootstrapMode?: 'ready_handshake' | 'none';
   bootstrapTimeoutMs?: number;
   disabledActionIds?: readonly string[];
@@ -75,6 +76,7 @@ export type ExecutionRunStartResult = Readonly<{
   runId: string;
   callId: string;
   sidechainId: string;
+  requestedConfiguration?: ExecutionRunRequestedConfiguration;
 }>;
 
 export type ExecutionRunState = Readonly<{
@@ -135,6 +137,7 @@ export type ExecutionRunState = Readonly<{
     initialContext: string;
     initialContextMode: 'bootstrap' | 'first_turn';
     verbosity: 'short' | 'balanced';
+    role?: 'chief_of_staff' | 'direct_assistant';
     bootstrapTimeoutMs?: number;
     disabledActionIds: readonly string[];
     transcript: Readonly<{ persistenceMode: 'ephemeral' | 'persistent'; epoch: number }>;

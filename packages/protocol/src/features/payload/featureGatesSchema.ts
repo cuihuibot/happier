@@ -1,17 +1,20 @@
 import { z } from 'zod';
 
 import { FeatureGateSchema, type FeatureGate } from './featureGate.js';
+import { lazySchema } from '../../lazySchema.js';
 
 const DEFAULT_GATE_DISABLED: FeatureGate = { enabled: false };
 const DEFAULT_GATE_ENABLED: FeatureGate = { enabled: true };
 
-const VoiceGateSchema = z.object({
+const VoiceGateSchema = lazySchema(() => z.object({
   enabled: z.boolean(),
   happierVoice: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
-});
+}));
 
-export const FeatureGatesSchema = z.object({
+export const FeatureGatesSchema = lazySchema(() => z.object({
   bugReports: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+  plans: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+  supporter: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
   e2ee: z
     .object({
       keylessAccounts: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
@@ -21,10 +24,11 @@ export const FeatureGatesSchema = z.object({
   encryption: z
     .object({
       plaintextStorage: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+      plaintextMachine: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
       accountOptOut: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
     })
     .optional()
-    .default({ plaintextStorage: DEFAULT_GATE_DISABLED, accountOptOut: DEFAULT_GATE_DISABLED }),
+    .default({ plaintextStorage: DEFAULT_GATE_DISABLED, plaintextMachine: DEFAULT_GATE_DISABLED, accountOptOut: DEFAULT_GATE_DISABLED }),
   attachments: z
     .object({
       uploads: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
@@ -60,18 +64,26 @@ export const FeatureGatesSchema = z.object({
       enabled: z.boolean(),
       quotas: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
       subscription: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+      quotaRecoveryCreditDetails: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
       accountGroups: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
       accountFallback: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
       autoQuotaReset: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+      autoDisablePlanInvalid: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+      poolQuotaLimitSelection: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
+      poolExpiryFirst: FeatureGateSchema.optional().default(DEFAULT_GATE_DISABLED),
     })
     .optional()
     .default({
       enabled: false,
       quotas: DEFAULT_GATE_DISABLED,
       subscription: DEFAULT_GATE_DISABLED,
+      quotaRecoveryCreditDetails: DEFAULT_GATE_DISABLED,
       accountGroups: DEFAULT_GATE_DISABLED,
       accountFallback: DEFAULT_GATE_DISABLED,
       autoQuotaReset: DEFAULT_GATE_DISABLED,
+      autoDisablePlanInvalid: DEFAULT_GATE_DISABLED,
+      poolQuotaLimitSelection: DEFAULT_GATE_DISABLED,
+      poolExpiryFirst: DEFAULT_GATE_DISABLED,
     }),
   channelBridges: z
     .object({
@@ -200,6 +212,6 @@ export const FeatureGatesSchema = z.object({
       pairing: { desktopQrMobileScan: DEFAULT_GATE_DISABLED },
       ui: { recoveryKeyReminder: DEFAULT_GATE_DISABLED },
     }),
-});
+}));
 
 export type FeatureGates = z.infer<typeof FeatureGatesSchema>;

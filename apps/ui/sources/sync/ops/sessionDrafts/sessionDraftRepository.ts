@@ -28,6 +28,11 @@ import { parseSerializedSessionDraftScope, serializeSessionDraftReplica, session
 
 export type SessionDraftRepositoryScope = ServerAccountScope;
 export type SessionDraftStatus = 'clean' | 'pending' | 'offline' | 'conflict' | 'error';
+/**
+ * Why a draft projects `error`: `storage` when this device could not persist the scope's drafts,
+ * `encryption` when the draft could not be sealed for sync or the synced copy could not be opened.
+ */
+export type SessionDraftErrorReason = 'storage' | 'encryption';
 export type SessionDraftMaterializationIntent = 'passiveHydration' | 'userEdit' | 'seeded' | 'launchInterrupted';
 
 type DraftFieldMutationV1 = Readonly<{
@@ -304,14 +309,24 @@ function isNonEmptyArray(value: StrictJsonValue): boolean {
     return Array.isArray(value) && value.length > 0;
 }
 
-function hasMeaningfulContent(document: SessionDraftDocumentV1): boolean {
+function hasComposerOrExtensionContent(document: SessionDraftDocumentV1): boolean {
     if (document.composer.text.value.trim().length > 0) return true;
     if (isNonEmptyArray(document.composer.mentions.value) || isNonEmptyArray(document.composer.attachments.value)) return true;
-    if (Object.keys(document.extensions).some((pluginId) => Object.keys(document.extensions[pluginId] ?? {}).length > 0)) return true;
+    return Object.keys(document.extensions).some((pluginId) => Object.keys(document.extensions[pluginId] ?? {}).length > 0);
+}
+
+function hasMeaningfulContent(document: SessionDraftDocumentV1): boolean {
+    if (hasComposerOrExtensionContent(document)) return true;
     if (document.target.kind === 'newSession') return Object.keys(document.target.authoring).length > 0;
     return isMeaningfulSessionDraftRecipientValueV1(document.target.routing.recipient.value)
         || document.target.routing.agentContinuation.value !== null
         || document.target.routing.executionRunDelivery.value !== null;
+}
+
+/** Content the person wrote, as opposed to launch configuration that resolves on its own. */
+function hasNewSessionAuthoredContent(document: SessionDraftDocumentV1): boolean {
+    if (hasComposerOrExtensionContent(document)) return true;
+    return document.target.kind === 'newSession' && (document.target.authoring.automation?.value ?? null) !== null;
 }
 
 function createEmptyDocument(address: SessionDraftAddressV1, randomUUID: () => string): SessionDraftDocumentV1 {
@@ -402,6 +417,11 @@ function isPersistedReplica(value: unknown): value is PersistedReplica {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const candidate = value as Partial<PersistedReplica>;
     return Boolean(candidate.address && candidate.localRawDocument && Array.isArray(candidate.pendingFieldMutations));
+}
+
+// The new-session list projection reads only newSession replicas; other kinds never change it.
+function isNewSessionListAddress(address: SessionDraftAddressV1): boolean {
+    return address.kind === 'newSession';
 }
 
 function normalizeNewSessionDraftId(value: unknown): string | null {
@@ -549,8 +569,9 @@ export class SessionDraftRepository {
         const state = this.scopeStates.get(scopeKey);
         if (!state || Boolean(state.persistenceError) === failed) return;
         state.persistenceError = failed;
-        this.newListProjectionCache.delete(scopeKey);
-        this.notifyBatch(scope, [...state.replicas.values()].map((replica) => replica.address));
+        const addresses = [...state.replicas.values()].map((replica) => replica.address);
+        if (addresses.some(isNewSessionListAddress)) this.newListProjectionCache.delete(scopeKey);
+        this.notifyBatch(scope, addresses);
     }
 
     private async flushStorage(scope: SessionDraftRepositoryScope): Promise<void> {
@@ -567,17 +588,23 @@ export class SessionDraftRepository {
         return this.getScopeState(scope).persistenceError ? 'error' : replica.status;
     }
 
+    getSessionDraftErrorReason(scope: SessionDraftRepositoryScope, address: SessionDraftAddressV1): SessionDraftErrorReason | null {
+        if (this.getScopeState(scope).persistenceError) return 'storage';
+        return this.readReplica(scope, address)?.status === 'error' ? 'encryption' : null;
+    }
+
     private notify(scope: SessionDraftRepositoryScope, address: SessionDraftAddressV1): void {
-        const listenerKey = this.replicaListenerKey(scope, address);
-        for (const listener of this.listeners.get(listenerKey) ?? []) listener();
-        for (const listener of this.listListeners.get(this.scopeKey(scope)) ?? []) listener();
+        this.notifyBatch(scope, [address]);
     }
 
     private notifyBatch(scope: SessionDraftRepositoryScope, addresses: Iterable<SessionDraftAddressV1>): void {
+        let newSessionListChanged = false;
         for (const address of addresses) {
             const listenerKey = this.replicaListenerKey(scope, address);
             for (const listener of this.listeners.get(listenerKey) ?? []) listener();
+            newSessionListChanged ||= isNewSessionListAddress(address);
         }
+        if (!newSessionListChanged) return;
         for (const listener of this.listListeners.get(this.scopeKey(scope)) ?? []) listener();
     }
 
@@ -615,7 +642,7 @@ export class SessionDraftRepository {
 
     private writeReplica(scope: SessionDraftRepositoryScope, replica: PersistedReplica): void {
         this.getScopeState(scope).replicas.set(canonicalSessionDraftAddressV1(replica.address), replica);
-        this.newListProjectionCache.delete(this.scopeKey(scope));
+        if (isNewSessionListAddress(replica.address)) this.newListProjectionCache.delete(this.scopeKey(scope));
         if (this.recordMutation(scope, replica.address)) return;
         this.persist(scope);
         this.notify(scope, replica.address);
@@ -637,7 +664,7 @@ export class SessionDraftRepository {
             && state.ordinaryEntryDraftId === address.draftId;
         if (clearedOrdinaryEntryPointer) state.ordinaryEntryDraftId = null;
         if (!deleted && !clearedOrdinaryEntryPointer) return;
-        this.newListProjectionCache.delete(this.scopeKey(scope));
+        if (deleted && isNewSessionListAddress(address)) this.newListProjectionCache.delete(this.scopeKey(scope));
         if (deleted && this.recordMutation(scope, address)) return;
         this.persist(scope);
         if (deleted) this.notify(scope, address);
@@ -750,7 +777,11 @@ export class SessionDraftRepository {
         const materialized = existing?.materialized === true
             || materializationIntent === 'seeded'
             || materializationIntent === 'launchInterrupted'
-            || (materializationIntent === 'userEdit' && (changed || hasMeaningfulContent(document)));
+            || (materializationIntent === 'userEdit' && (address.kind === 'newSession'
+                // Opening the composer autosaves resolved configuration (machine, profile,
+                // agent) as it settles; only authored content turns a New Session into a kept draft.
+                ? hasNewSessionAuthoredContent(document)
+                : changed || hasMeaningfulContent(document)));
         if (!materialized && address.kind === 'newSession') return;
         const meaningfulContent = hasMeaningfulContent(document);
         this.writeReplica(scope, {
@@ -956,29 +987,30 @@ export class SessionDraftRepository {
         return true;
     }
 
-    async deleteSessionDraft(params: Readonly<{ scope: SessionDraftRepositoryScope; address: SessionDraftAddressV1 }>): Promise<void> {
+    async deleteSessionDraft(params: Readonly<{ scope: SessionDraftRepositoryScope; address: SessionDraftAddressV1 }>): Promise<boolean> {
         if (this.storage.prepare) await this.storage.prepare();
         const replica = this.readReplica(params.scope, params.address);
-        if (!replica) return;
+        if (!replica) return false;
         const runtime = this.syncRuntime(params.scope);
         if (!runtime) {
-            if (this.runtime.syncEnabled) return;
+            if (this.runtime.syncEnabled) return false;
             this.deleteReplica(params.scope, params.address);
             if (this.storage.flush) await this.flushStorage(params.scope);
-            return;
+            return true;
         }
         const result = await runtime.transport.mutate({
             address: params.address,
             expectedRevision: replica.baseRevision,
             content: null,
         });
-        if (!this.isCurrentRuntime(runtime)) return;
+        if (!this.isCurrentRuntime(runtime)) return false;
         if (result.status === 'updated') {
             this.deleteReplica(params.scope, params.address);
         } else {
             await this.materializeExact(params.scope, params.address);
         }
         if (this.storage.flush) await this.flushStorage(params.scope);
+        return result.status === 'updated';
     }
 
     flushSessionDraft(params: Readonly<{ scope: SessionDraftRepositoryScope; address: SessionDraftAddressV1 }>): Promise<SessionDraftFlushResult> {
@@ -1243,6 +1275,7 @@ export class SessionDraftRepository {
                 remoteDocument = await this.openRequiredDocument(runtime, response.record);
             } catch (error) {
                 if (!this.isCurrentRuntime(runtime)) return;
+                if (isSessionDraftContextUnavailableError(error)) throw error;
                 this.writeLatestReplicaStatus(scope, address, 'error');
                 throw error;
             }
@@ -1583,6 +1616,7 @@ export function configureSessionDraftRepository(options: Readonly<{
 }
 
 export const getSessionDraftSnapshot = singleton.getSessionDraftSnapshot.bind(singleton);
+export const getSessionDraftErrorReason = singleton.getSessionDraftErrorReason.bind(singleton);
 export const readOrdinaryEntryDraftId = singleton.readOrdinaryEntryDraftId.bind(singleton);
 export const setOrdinaryEntryDraftId = singleton.setOrdinaryEntryDraftId.bind(singleton);
 export const clearOrdinaryEntryDraftIdExact = singleton.clearOrdinaryEntryDraftIdExact.bind(singleton);

@@ -71,10 +71,11 @@ describe("eventRouter (rooms)", () => {
         expect(emit).toHaveBeenCalledWith("ephemeral", expect.anything());
     });
 
-    it("routes all-interested-in-session to per-account session room + user-scoped rooms (excluding other users)", () => {
+    it("routes session deliveries to disjoint room audiences that still reach legacy workers", () => {
         const ioTo = vi.fn();
         const emit = vi.fn();
-        ioTo.mockReturnValue({ emit });
+        const except = vi.fn(() => ({ emit }));
+        ioTo.mockReturnValue({ emit, except });
         eventRouter.setIo({ to: ioTo } as any);
 
         eventRouter.emitUpdate({
@@ -84,7 +85,51 @@ describe("eventRouter (rooms)", () => {
         });
 
         expect(ioTo).toHaveBeenCalledWith(["session:s1:u1", "user-scoped:u1"]);
-        expect(emit).toHaveBeenCalledWith("update", expect.anything());
+        expect(except).toHaveBeenCalledWith("narrow-session-interest:u1");
+        expect(ioTo).toHaveBeenCalledWith(["account-socket-session-interest:s1:u1"]);
+        expect(emit).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps both session audiences for transcript streams and excludes passive sockets from each", () => {
+        const ioTo = vi.fn();
+        const emit = vi.fn();
+        const except = vi.fn(() => ({ emit }));
+        ioTo.mockReturnValue({ emit, except });
+        eventRouter.setIo({ to: ioTo } as any);
+
+        eventRouter.emitEphemeral({
+            userId: "u1",
+            payload: { type: "transcript-stream-segment-delta", sessionId: "s1" } as any,
+            recipientFilter: { type: "all-interested-in-session", sessionId: "s1" },
+        });
+
+        expect(ioTo).toHaveBeenCalledWith(["session:s1:u1", "user-scoped:u1"]);
+        expect(except).toHaveBeenCalledWith(["narrow-session-interest:u1", "live-transcript-disabled:u1"]);
+        expect(ioTo).toHaveBeenCalledWith(["account-socket-session-interest:s1:u1"]);
+        expect(except).toHaveBeenCalledWith("live-transcript-disabled:u1");
+        expect(emit).toHaveBeenCalledTimes(2);
+    });
+
+    it("preserves matching runner delivery and excludes passive sockets from in-memory transcript streams", () => {
+        const legacy = { emit: vi.fn() };
+        const narrow = { emit: vi.fn() };
+        const declared = { emit: vi.fn() };
+        const sessionScoped = { emit: vi.fn() };
+        eventRouter.addConnection("u1", { connectionType: "user-scoped", socket: legacy as any, userId: "u1" });
+        eventRouter.addConnection("u1", { connectionType: "user-scoped", socket: narrow as any, userId: "u1", sessionUpdateInterest: "s1" });
+        eventRouter.addConnection("u1", { connectionType: "user-scoped", socket: declared as any, userId: "u1", liveTranscriptDisabled: true });
+        eventRouter.addConnection("u1", { connectionType: "session-scoped", socket: sessionScoped as any, userId: "u1", sessionId: "s1" });
+
+        eventRouter.emitEphemeral({
+            userId: "u1",
+            payload: { type: "transcript-stream-segment-delta", sessionId: "s1" } as any,
+            recipientFilter: { type: "all-interested-in-session", sessionId: "s1" },
+        });
+
+        expect(legacy.emit).toHaveBeenCalledWith("ephemeral", expect.anything());
+        expect(sessionScoped.emit).toHaveBeenCalledWith("ephemeral", expect.anything());
+        expect(narrow.emit).toHaveBeenCalledWith("ephemeral", expect.anything());
+        expect(declared.emit).not.toHaveBeenCalled();
     });
 
     it("routes machine-scoped-only to machine + user-scoped rooms", () => {
@@ -138,7 +183,7 @@ describe("eventRouter (rooms)", () => {
     it("never emits per-account update containers to shared session/machine rooms", () => {
         const ioTo = vi.fn();
         const emit = vi.fn();
-        ioTo.mockReturnValue({ emit });
+        ioTo.mockReturnValue({ emit, except: () => ({ emit }) });
         eventRouter.setIo({ to: ioTo } as any);
 
         eventRouter.emitUpdate({
@@ -185,7 +230,7 @@ describe("eventRouter (rooms)", () => {
         vi.spyOn(Math, "random").mockReturnValue(0);
         const ioTo = vi.fn();
         const emit = vi.fn();
-        ioTo.mockReturnValue({ emit });
+        ioTo.mockReturnValue({ emit, except: () => ({ emit }) });
         eventRouter.setIo({ to: ioTo } as any);
 
         eventRouter.emitUpdate({
@@ -207,7 +252,7 @@ describe("eventRouter (rooms)", () => {
         vi.spyOn(Math, "random").mockReturnValue(0.99);
         const ioTo = vi.fn();
         const emit = vi.fn();
-        ioTo.mockReturnValue({ emit });
+        ioTo.mockReturnValue({ emit, except: () => ({ emit }) });
         eventRouter.setIo({ to: ioTo } as any);
 
         eventRouter.emitEphemeral({
@@ -218,5 +263,27 @@ describe("eventRouter (rooms)", () => {
 
         expect(socketEmissionsInc).toHaveBeenCalledTimes(1);
         expect(socketEmissionPayloadBytesObserve).not.toHaveBeenCalled();
+    });
+});
+
+
+describe('focused computer room query', () => {
+    afterEach(() => eventRouter.clearIo());
+    it('checks remote adapter socket data and excludes phone, daemon, legacy and blurred sockets', async () => {
+        const fetchSockets = vi.fn().mockResolvedValue([
+            { data: { clientType: 'user-scoped', clientPurpose: 'sync', uiFocus: { computer: false, focused: true } } },
+            { data: { clientType: 'machine-scoped', clientPurpose: 'sync', uiFocus: { computer: true, focused: true } } },
+            { data: { clientType: 'user-scoped', clientPurpose: 'sync' } },
+            { data: { clientType: 'user-scoped', clientPurpose: 'sync', uiFocus: { computer: true, focused: false } } },
+        ]);
+        const inRoom = vi.fn(() => ({ fetchSockets }));
+        // Boundary fixture: this query uses only the account-room socket-fetch API of Socket.IO.
+        eventRouter.setIo({ in: inRoom } as any);
+        expect(await eventRouter.hasFocusedComputerUi('account')).toBe(false);
+        expect(inRoom).toHaveBeenCalledWith('user-scoped:account');
+        fetchSockets.mockResolvedValue([{ data: { clientType: 'user-scoped', clientPurpose: 'sync', uiFocus: { computer: true, focused: true } } }]);
+        expect(await eventRouter.hasFocusedComputerUi('account')).toBe(true);
+        fetchSockets.mockRejectedValue(new Error('adapter unavailable'));
+        expect(await eventRouter.hasFocusedComputerUi('account')).toBe(false);
     });
 });

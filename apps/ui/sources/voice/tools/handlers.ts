@@ -1,3 +1,4 @@
+import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSystemSessionLookup';
 import type { ActionId } from '@happier-dev/protocol';
 import { getActionSpec, listActionSpecs } from '@happier-dev/protocol';
 
@@ -12,6 +13,10 @@ import { areServerProfileIdentifiersEquivalent } from '@/sync/domains/server/ser
 import { resolveAgentRequestKind, type AgentRequestKind } from '@/utils/sessions/permissions/permissionPromptPolicy';
 import { listPendingPermissionRequests, listPendingUserActionRequests } from '@/utils/sessions/sessionUtils';
 import { resolveAskUserQuestionDecisionAnswers } from '@/voice/requests/resolveAskUserQuestionDecisionAnswers';
+import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
+
+const NO_PENDING_QUESTION_HINT =
+  'no_permission_request: the session has no pending question or permission request. If its last reply ended with options, send the chosen option text to that session with sendSessionMessage.';
 
 function normalizeId(raw: unknown): string {
   return String(raw ?? '').trim();
@@ -373,10 +378,20 @@ export function createVoiceToolHandlers(
     if (!resolved.ok) return jsonError('session_not_selected', resolved.error);
 
     const sessionId = resolved.sessionId;
+    if (!storage.getState().sessions?.[sessionId]) {
+      try {
+        await sync.ensureSessionVisibleForMessageRoute(sessionId);
+      } catch {
+        // Falls through to the not-found error below.
+      }
+    }
     const session: any = storage.getState().sessions?.[sessionId] ?? null;
     if (!session) {
       voiceActivityController.appendError(sessionId, resolveAdapterId(), 'session_not_found', 'session_not_found');
       return jsonError('session_not_found', 'session_not_found', { sessionId });
+    }
+    if (isVoiceConversationSystemSessionMetadata(session.metadata ?? null)) {
+      return jsonError('session_not_selected', 'That is the voice conversation itself; ask the user which coding session to send to.');
     }
 
     const targetServerId = resolveSessionServerIdFromCaches(sessionId);
@@ -457,7 +472,7 @@ export function createVoiceToolHandlers(
 
     if (!res.ok) {
       voiceActivityController.appendError(sessionId, resolveAdapterId(), 'permission_update_failed', 'permission_update_failed');
-      return jsonError('permission_update_failed', 'permission_update_failed', { sessionId, requestId });
+      return jsonError(res.errorCode ?? 'permission_update_failed', res.error ?? 'permission_update_failed', { sessionId, requestId });
     }
     const nestedFailure = getNestedActionFailure((res as any).result);
     if (nestedFailure) {
@@ -473,6 +488,29 @@ export function createVoiceToolHandlers(
       `${decision === 'allow' ? 'Allowed' : 'Denied'} permission request: ${requestId}`,
     );
     return jsonOk({ status: 'done', sessionId, requestId });
+  };
+
+  /**
+   * Options at the end of a session's reply are not a question request: the session waits for the chosen option
+   * as its next message, like the transcript's option buttons. Answer them that way when the choice matches one.
+   */
+  const answerLatestReplyOption = async (sessionId: string, data: Record<string, unknown>): Promise<string | null> => {
+    const chosen = (Array.isArray(data.answers) ? data.answers : [])
+      .flatMap((entry) => {
+        const record = asPlainObject(entry);
+        if (!record) return [];
+        if (Array.isArray(record.values)) return record.values.filter((value): value is string => typeof value === 'string');
+        return typeof record.answer === 'string' ? [record.answer] : [];
+      })
+      .map((value) => value.trim())
+      .filter(Boolean);
+    if (chosen.length !== 1) return null;
+    const brief = await getSessionBriefForVoiceTool({ sessionId });
+    if (!brief.ok || brief.pendingPermission) return null;
+    const normalize = (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase();
+    const option = brief.options.find((candidate) => normalize(candidate.label) === normalize(chosen[0]!));
+    if (!option) return null;
+    return await sendSessionMessage({ sessionId, message: option.label });
   };
 
   const answerUserActionRequest = async (parameters: unknown): Promise<string> => {
@@ -495,7 +533,10 @@ export function createVoiceToolHandlers(
     });
     if (!selected.ok) {
       if (selected.errorCode === 'no_permission_request') {
+        const replyOptionAnswer = await answerLatestReplyOption(resolved.sessionId, data);
+        if (replyOptionAnswer) return replyOptionAnswer;
         voiceActivityController.appendError(resolved.sessionId, resolveAdapterId(), 'no_permission_request', 'no_permission_request');
+        return jsonError('no_permission_request', NO_PENDING_QUESTION_HINT, { sessionId: resolved.sessionId, ...(selected.payload ?? {}) });
       }
       return jsonError(selected.errorCode, selected.errorCode, { sessionId: resolved.sessionId, ...(selected.payload ?? {}) });
     }

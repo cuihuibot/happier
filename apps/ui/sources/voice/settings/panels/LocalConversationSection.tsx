@@ -18,6 +18,7 @@ import type { SecretString } from '@/sync/encryption/secretSettings';
 import { t } from '@/text';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { LocalVoiceSttGroup } from '@/voice/settings/panels/localStt/LocalVoiceSttGroup';
+import { LocalVoiceHandsFreeGroup } from '@/voice/settings/panels/localStt/LocalVoiceHandsFreeGroup';
 import { LocalVoiceTtsGroup } from '@/voice/settings/panels/localTts/LocalVoiceTtsGroup';
 import { resetGlobalVoiceAgentPersistence } from '@/voice/agent/resetGlobalVoiceAgentPersistence';
 import { canAgentResume } from '@/agents/runtime/resumeCapabilities';
@@ -62,6 +63,8 @@ export function LocalConversationSection(props: {
     | 'mediatorCommitModelSource'
     | 'mediatorCommitModelId'
     | 'mediatorVerbosity'
+    | 'mediatorRole'
+    | 'mediatorProactivity'
   >(null);
 
   const cfg = props.voice.adapters.local_conversation;
@@ -217,13 +220,6 @@ export function LocalConversationSection(props: {
   const setAgent = (patch: Partial<typeof cfg.agent>) => setCfg({ agent: { ...cfg.agent, ...patch } });
   const setStreaming = (patch: Partial<typeof cfg.streaming>) => setCfg({ streaming: { ...cfg.streaming, ...patch } });
 
-  const sttProvider =
-    typeof (cfg.stt as any)?.provider === 'string'
-      ? ((cfg.stt as any).provider as any)
-      : (cfg.stt as any)?.useDeviceStt === true
-        ? 'device'
-        : 'openai_compat';
-
   return (
     <>
       <ItemGroup title={t('settingsVoice.local.title')} footer={t('settingsVoice.local.footer')}>
@@ -268,67 +264,11 @@ export function LocalConversationSection(props: {
         popoverBoundaryRef={props.popoverBoundaryRef}
       />
 
-      {sttProvider === 'device' ? (
-        <ItemGroup title={t('settingsVoice.local.conversation.handsFree.title')}>
-          <Item
-            title={t('settingsVoice.local.conversation.handsFree.enableTitle')}
-            rightElement={
-              <Switch
-                value={cfg.handsFree.enabled}
-                onValueChange={(v) => setCfg({ handsFree: { ...cfg.handsFree, enabled: v } })}
-              />
-            }
-          />
-          <Item
-            title={t('settingsVoice.local.conversation.handsFree.silenceTitle')}
-            detail={String(cfg.handsFree.endpointing.silenceMs)}
-            onPress={() => {
-              fireAndForget((async () => {
-                const raw = await Modal.prompt(t('settingsVoice.local.conversation.handsFree.silenceTitle'), undefined, {
-                  inputType: 'numeric',
-                  placeholder: String(cfg.handsFree.endpointing.silenceMs),
-                });
-                if (raw === null) return;
-                const next = Number(String(raw).trim());
-                if (!Number.isFinite(next)) return;
-                setCfg({
-                  handsFree: {
-                    ...cfg.handsFree,
-                    endpointing: {
-                      ...cfg.handsFree.endpointing,
-                      silenceMs: Math.max(0, Math.min(5000, Math.floor(next))),
-                    },
-                  },
-                });
-              })(), { tag: 'LocalConversationSection.prompt.handsFree.silenceMs' });
-            }}
-          />
-          <Item
-            title={t('settingsVoice.local.conversation.handsFree.minSpeechTitle')}
-            detail={String(cfg.handsFree.endpointing.minSpeechMs)}
-            onPress={() => {
-              fireAndForget((async () => {
-                const raw = await Modal.prompt(t('settingsVoice.local.conversation.handsFree.minSpeechTitle'), undefined, {
-                  inputType: 'numeric',
-                  placeholder: String(cfg.handsFree.endpointing.minSpeechMs),
-                });
-                if (raw === null) return;
-                const next = Number(String(raw).trim());
-                if (!Number.isFinite(next)) return;
-                setCfg({
-                  handsFree: {
-                    ...cfg.handsFree,
-                    endpointing: {
-                      ...cfg.handsFree.endpointing,
-                      minSpeechMs: Math.max(0, Math.min(5000, Math.floor(next))),
-                    },
-                  },
-                });
-              })(), { tag: 'LocalConversationSection.prompt.handsFree.minSpeechMs' });
-            }}
-          />
-        </ItemGroup>
-      ) : null}
+      <LocalVoiceHandsFreeGroup
+        cfgStt={cfg.stt}
+        handsFree={cfg.handsFree}
+        setHandsFree={(next) => setCfg({ handsFree: next })}
+      />
 
       <LocalVoiceTtsGroup
         cfgTts={cfg.tts}
@@ -1085,6 +1025,63 @@ export function LocalConversationSection(props: {
           ]}
           onSelect={(id) => {
             setAgent({ verbosity: id as any });
+            setOpenMenu(null);
+          }}
+        />
+        <DropdownMenu
+          open={openMenu === 'mediatorRole'}
+          onOpenChange={(next) => setOpenMenu(next ? 'mediatorRole' : null)}
+          variant="selectable"
+          search={false}
+          selectedId={cfg.agent.role}
+          showCategoryTitles={false}
+          matchTriggerWidth={true}
+          connectToTrigger={true}
+          rowKind="item"
+          popoverBoundaryRef={props.popoverBoundaryRef}
+          itemTrigger={{
+            title: t('settingsVoice.local.mediatorRole'),
+          }}
+          items={[
+            {
+              id: 'chief_of_staff',
+              title: t('settingsVoice.local.mediatorRoleChiefOfStaff'),
+              subtitle: t('settingsVoice.local.mediatorRoleChiefOfStaffSubtitle'),
+              icon: <Icon name="users" size={20} color={theme.colors.text.secondary} />,
+            },
+            {
+              id: 'direct_assistant',
+              title: t('settingsVoice.local.mediatorRoleDirect'),
+              subtitle: t('settingsVoice.local.mediatorRoleDirectSubtitle'),
+              icon: <Icon name="person" size={20} color={theme.colors.text.secondary} />,
+            },
+          ]}
+          onSelect={(id) => {
+            if (id === 'chief_of_staff' || id === 'direct_assistant') setAgent({ role: id });
+            setOpenMenu(null);
+          }}
+        />
+        <DropdownMenu
+          open={openMenu === 'mediatorProactivity'}
+          onOpenChange={(next) => setOpenMenu(next ? 'mediatorProactivity' : null)}
+          variant="selectable"
+          search={false}
+          selectedId={cfg.agent.proactivity}
+          showCategoryTitles={false}
+          matchTriggerWidth={true}
+          connectToTrigger={true}
+          rowKind="item"
+          popoverBoundaryRef={props.popoverBoundaryRef}
+          itemTrigger={{
+            title: t('settingsVoice.local.mediatorProactivity'),
+          }}
+          items={[
+            { id: 'off', title: t('settingsVoice.local.mediatorProactivityOff') },
+            { id: 'needs_you_and_errors', title: t('settingsVoice.local.mediatorProactivityNeedsYou') },
+            { id: 'all', title: t('settingsVoice.local.mediatorProactivityAll') },
+          ]}
+          onSelect={(id) => {
+            if (id === 'off' || id === 'needs_you_and_errors' || id === 'all') setAgent({ proactivity: id });
             setOpenMenu(null);
           }}
         />

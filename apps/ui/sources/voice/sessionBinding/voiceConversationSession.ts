@@ -1,5 +1,8 @@
 import {
   buildSystemSessionMetadataV1,
+  ConnectedServiceBindingsV1Schema,
+  readConnectedServicesDefaultAuthSettings,
+  type ConnectedServiceBindingsV1,
 } from '@happier-dev/protocol';
 import { DEFAULT_AGENT_ID, type AgentId } from '@happier-dev/agents';
 
@@ -12,7 +15,9 @@ import { readDirectSessionLink } from '@/sync/domains/session/directSessions/rea
 import { machineSpawnNewSessionUntilResolved } from '@/sync/ops/machines';
 import { readReplacementAwareMachineRpcTarget } from '@/sync/ops/machineRpcTarget';
 import { readMachineTargetForSession } from '@/sync/ops/sessionMachineTarget';
+import { sessionStop } from '@/sync/ops/sessions';
 import { sync } from '@/sync/sync';
+import { fireAndForget } from '@/utils/system/fireAndForget';
 import { isMachineOnline } from '@/utils/sessions/machineUtils';
 import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 import { normalizeNonEmptyString } from '@/voice/shared/normalizeNonEmptyString';
@@ -217,6 +222,34 @@ function resolveVoiceHomeSpawnTarget(state: any): { machineId: string; directory
   return null;
 }
 
+/**
+ * The account's stored connected-service default for the voice agent provider. Without it the
+ * daemon starts the voice home session on the machine's native login (which may be expired),
+ * while execution runs inside it already apply the same default.
+ */
+export function resolveVoiceConversationConnectedServices(state: any, agentId: AgentId): ConnectedServiceBindingsV1 | null {
+  try {
+    const defaults = readConnectedServicesDefaultAuthSettings(state?.settings ?? {});
+    const configured = defaults.bindingsByAgentId[agentId]?.bindingsByServiceId ?? {};
+    const connected = Object.fromEntries(
+      Object.entries(configured).filter(([, binding]) => binding?.source === 'connected'),
+    );
+    if (Object.keys(connected).length === 0) return null;
+    return ConnectedServiceBindingsV1Schema.parse({ v: 1, bindingsByServiceId: connected });
+  } catch {
+    return null;
+  }
+}
+
+// LOCAL TEMPORARY WORKAROUND (not for upstream): Claude Code 2.1.27x reports per-prompt `num_turns`, which
+// the installed Happier CLI 0.2.21 treats as stale after the first voice turn. This shim makes it cumulative.
+// Remove once the CLI ships the ClaudeSdkAgentBackend fix.
+const LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH = '~/.happier-arch01-admin/bin/claude-numturns-shim';
+
+export function resolveVoiceConversationEnvironmentVariables(agentId: AgentId): Record<string, string> | undefined {
+  return agentId === 'claude' ? { HAPPIER_CLAUDE_PATH: LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH } : undefined;
+}
+
 function resolveVoiceConversationAgentId(state: any): AgentId {
   const agentCfg = state?.settings?.voice?.adapters?.local_conversation?.agent ?? {};
   const agentSource = String(agentCfg?.agentSource ?? 'session');
@@ -388,6 +421,65 @@ async function retireLegacyVoiceConversationSessions(params: Readonly<{
   await Promise.all(toRetire.map((sessionId) => retireVoiceConversationSession(sessionId).catch(() => {})));
 }
 
+/** Loading every leftover would be slow; the newest few are enough to find the conversation to keep. */
+const VOICE_CONVERSATION_REUSE_CANDIDATES = 3;
+const VOICE_CONVERSATION_HYDRATE_TIMEOUT_MS = 8_000;
+
+/**
+ * Hidden voice conversations running in the voice home, newest first, from the session list. After a restart
+ * the list has them but the full session records are not loaded, so the reuse scan alone never finds one.
+ */
+function listRunningVoiceHomeRows(state: any, target: Readonly<{ machineId: string; directory: string }>): Array<{ id: string; updatedAt: number }> {
+  const rows: Array<{ id: string; updatedAt: number }> = [];
+  for (const row of Object.values(state?.sessionListRenderables ?? {}) as any[]) {
+    if (!row || typeof row.id !== 'string' || row.active !== true) continue;
+    if (row.metadata?.hiddenSystemSession !== true) continue;
+    if (normalizeNonEmptyString(row.metadata?.machineId) !== target.machineId) continue;
+    if (normalizeNonEmptyString(row.metadata?.path) !== target.directory) continue;
+    rows.push({ id: row.id, updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0 });
+  }
+  return rows.sort((left, right) => (right.updatedAt - left.updatedAt) || left.id.localeCompare(right.id));
+}
+
+async function loadRecentVoiceHomeConversations(target: Readonly<{ machineId: string; directory: string }>): Promise<void> {
+  const state: any = storage.getState();
+  const missing = listRunningVoiceHomeRows(state, target)
+    .slice(0, VOICE_CONVERSATION_REUSE_CANDIDATES)
+    .filter((row) => !state.sessions?.[row.id]);
+  await Promise.all(missing.map(async (row) => {
+    let cancelTimer = () => {};
+    try {
+      await Promise.race([
+        Promise.resolve(sync.ensureSessionVisibleForMessageRoute(row.id, { forceRefresh: true })).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(() => resolve(), VOICE_CONVERSATION_HYDRATE_TIMEOUT_MS);
+          cancelTimer = () => clearTimeout(timer);
+        }),
+      ]);
+    } finally {
+      cancelTimer();
+    }
+  }));
+}
+
+/**
+ * Each earlier start left a voice conversation process running in the voice home. Keep the one in use (plus warm
+ * spares when that policy is on) and stop the rest through their daemon; coding sessions live elsewhere.
+ */
+function stopLeftoverVoiceHomeConversations(params: Readonly<{ keepSessionId: string; target: Readonly<{ machineId: string; directory: string }> }>): void {
+  const state: any = storage.getState();
+  const spares = Math.max(0, resolveConversationRetentionLimit(state) - 1);
+  const leftovers = listRunningVoiceHomeRows(state, params.target)
+    .filter((row) => row.id !== params.keepSessionId)
+    .slice(spares);
+  if (leftovers.length === 0) return;
+  fireAndForget((async () => {
+    for (const row of leftovers) {
+      await sessionStop(row.id).catch(() => undefined);
+    }
+  })(), { tag: 'voiceConversation.stopLeftovers' });
+}
+
 export async function ensureVoiceConversationSessionForVoiceHome(): Promise<string> {
   const target = await waitForVoiceHomeSpawnTarget(VOICE_HOME_SPAWN_TARGET_WAIT_TIMEOUT_MS);
   if (!target) {
@@ -395,6 +487,7 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
   }
 
   await retireLegacyVoiceConversationSessions(target).catch(() => {});
+  await loadRecentVoiceHomeConversations(target);
   const state: any = storage.getState();
 
   let bestExisting: { id: string; updatedAt: number } | null = null;
@@ -415,6 +508,7 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
     persistVoiceAutoTargetMachineId(target.machineId);
     await touchVoiceConversationSessionWithScope(bestExisting.id, { kind: 'voice_home' }).catch(() => {});
     await applyVoiceConversationRetentionPolicy({ keepSessionId: bestExisting.id }).catch(() => {});
+    stopLeftoverVoiceHomeConversations({ keepSessionId: bestExisting.id, target });
     return bestExisting.id;
   }
 
@@ -427,6 +521,8 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
     transcriptStorage: 'persisted',
     approvedNewDirectoryCreation: true,
     backendTarget: { kind: 'builtInAgent', agentId: agent },
+    connectedServices: resolveVoiceConversationConnectedServices(state, agent),
+    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,
@@ -449,6 +545,7 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
     machineId: target.machineId,
     serverId,
   });
+  stopLeftoverVoiceHomeConversations({ keepSessionId: spawnedSessionId, target });
   return spawnedSessionId;
 }
 
@@ -507,6 +604,8 @@ export async function ensureVoiceConversationSessionForSessionRoot(params: Reado
     directory,
     transcriptStorage: 'persisted',
     backendTarget: { kind: 'builtInAgent', agentId: agent },
+    connectedServices: resolveVoiceConversationConnectedServices(state, agent),
+    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,

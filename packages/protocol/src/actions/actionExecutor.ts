@@ -1,3 +1,4 @@
+import { LocalHistoryRpcRequestSchema, type LocalHistoryRpcRequest, type LocalHistoryRpcResponse } from '../directSessions/localHistoryRpc.js';
 import {
   findActionInputFieldHint,
   filterResolvedActionOptions,
@@ -13,12 +14,19 @@ import {
   getActionSpec,
   type ActionSpec,
   type ActionSurfaces,
+  type BillingCheckoutOpenInput,
+  type BillingManageOpenInput,
+  type SessionExportInput,
   type SessionForkActionInput,
+  type SessionOrganizationPinSetInput,
+  type SessionRetentionLeavingDismissInput,
   type SessionSpawnNewInput,
+  type SupporterCodeApplyInput,
 } from './actionSpecs.js';
 import { resolveActionSurfaceAvailability, type ActionSurfaceAvailability } from './actionSurfaceAvailability.js';
 import { resolveActionApprovalFlow } from './actionApprovalMetadata.js';
 import type { ActionId } from './actionIds.js';
+import { AccountPlanResponseV1Schema, type AccountPlanResponseV1 } from '../plans/accountPlanV1.js';
 import type { ActionUiPlacement } from './actionUiPlacements.js';
 import type { MemorySearchQueryV1, MemorySearchResultV1 } from '../memory/memorySearch.js';
 import type { MemoryWindowV1 } from '../memory/memoryWindow.js';
@@ -40,6 +48,8 @@ import {
   type PermissionEscalationDecision,
 } from './permissionPrivilege.js';
 import type { ActionsSettingsV1 } from './actionSettings.js';
+import { readPendingLocalId } from '../sessionMessages/pendingLocalId.js';
+import { SessionMessageProvenanceV1Schema, type SessionMessageProvenanceV1 } from '../sessionMessages/sessionMessageProvenance.js';
 import type { ReviewStartInput } from '../reviews/reviewStart.js';
 import type { AcpConfigOptionOverridesV1 } from '../sessionMetadata/metadataOverridesV1.js';
 import type { ConnectedServiceBindingsV1 } from '../connect/connectedServiceBindings.js';
@@ -56,6 +66,9 @@ import {
 import { EXECUTION_RUN_ACTION_PERMISSION_MODES } from './executionRunActionPermissionMode.js';
 import { resolveExecutionRunProfile } from '../profiles/resolveExecutionRunProfile.js';
 import type { AIBackendProfile } from '../profiles/backendProfileSchema.js';
+import { isRpcError, readRpcErrorCode } from '../rpcErrors.js';
+import type { GithubStarResult } from '../rpc.js';
+import { lazySchema } from '../lazySchema.js';
 
 /**
  * Resolve the canonical run-start model + config-option selection from an agent-facing action
@@ -86,7 +99,7 @@ function resolveRunStartModelAndConfig(input: Readonly<Record<string, unknown>>)
 
 export type ActionExecuteResult =
   | Readonly<{ ok: true; result: unknown }>
-  | Readonly<{ ok: false; errorCode: string; error: string; details?: unknown }>;
+  | Readonly<{ ok: false; errorCode: string; error: string; details?: unknown; candidates?: readonly string[] }>;
 
 export type ActionPreparedInvocation = Readonly<{
   run: (options?: Readonly<{ signal?: AbortSignal }>) => Promise<ActionExecuteResult>;
@@ -122,6 +135,9 @@ export type ActionExecutorContext = Readonly<{
    * wants to default to a current/active session.
    */
   defaultSessionId?: string | null;
+
+  /** Host-bound origin, separate from the mutable/default recipient. Never populated from action input. */
+  messageSource?: Pick<SessionMessageProvenanceV1, 'sourceSessionId' | 'via'>;
 
   /** Machine authoritatively bound to the current session, for explicitly declared contextual defaults. */
   defaultSessionMachineId?: string | null;
@@ -195,8 +211,31 @@ type SessionStopActionDependencyResult = Readonly<{
   [key: string]: unknown;
 }>;
 
+/**
+ * Typed refusals the Plans & Supporter account routes document. A runtime adapter maps the route's
+ * status to one of these instead of throwing, so callers can tell a refusal from a failure.
+ */
+export const PLAN_ACTION_REFUSAL_CODES = ['plans_unavailable', 'billing_refresh_cloud_only', 'not_a_supporter'] as const;
+export type PlanActionRefusalCode = (typeof PLAN_ACTION_REFUSAL_CODES)[number];
+export type PlanActionRefusal = Readonly<{ ok: false; errorCode: PlanActionRefusalCode }>;
+
+/** `app.icon.*` refusals (PROGRAM, Error codes): the Supporter perk, a host without icon support, an unknown icon. */
+export type AppIconActionRefusal = Readonly<{ ok: false; errorCode: 'supporter_required' | 'host_unsupported' | 'invalid_parameters' }>;
+export type AppIconListResult = Readonly<{
+  /** False on hosts that cannot change their icon (web, an older native binary); `icons` still lists the set. */
+  supported: boolean;
+  currentIconId: string | null;
+  icons: readonly Readonly<{ id: string; access: 'everyone' | 'supporter'; locked: boolean }>[];
+}>;
+
+function isPlanActionRefusal(value: unknown): value is PlanActionRefusal {
+  return Boolean(value) && typeof value === 'object' && (value as { ok?: unknown }).ok === false
+    && (PLAN_ACTION_REFUSAL_CODES as readonly unknown[]).includes((value as { errorCode?: unknown }).errorCode);
+}
+
 export type ActionExecutorDeps = Readonly<{
   executionRunProfilesRead?: () => Promise<readonly AIBackendProfile[]>;
+  localHistory?: (args: Readonly<{ machineId: string; serverId: string | null; request: LocalHistoryRpcRequest }>) => Promise<LocalHistoryRpcResponse>;
   // Execution runs (session-scoped RPC)
   executionRunStart: (sessionId: string, request: any, opts?: Readonly<{ serverId?: string | null }>) => Promise<unknown>;
   executionRunList: (sessionId: string, request: any, opts?: Readonly<{ serverId?: string | null }>) => Promise<unknown>;
@@ -224,6 +263,7 @@ export type ActionExecutorDeps = Readonly<{
     targetPath?: string;
     requestId?: string;
     targetSessionStorageMode?: 'direct' | 'persisted';
+    stateTransfer?: 'transfer' | 'existing';
     workspaceTransfer?: SessionHandoffWorkspaceTransfer;
     serverId?: string | null;
     signal?: AbortSignal;
@@ -269,6 +309,10 @@ export type ActionExecutorDeps = Readonly<{
   sessionSendMessage: (args: Readonly<{
     sessionId: string;
     message: string;
+    provenance?: SessionMessageProvenanceV1;
+    kind?: 'user' | 'notice';
+    from?: string;
+    localId?: string;
     requestedAction: PendingRequestedActionV1;
     permissionModeOverride?: string;
     modelOverride?: string | null;
@@ -279,7 +323,7 @@ export type ActionExecutorDeps = Readonly<{
     callerPermissionMode?: string | null;
   }>) => Promise<unknown>;
   sessionTitleSet?: (args: Readonly<{ sessionId: string; title: string; serverId?: string | null }>) => Promise<unknown>;
-  sessionStop?: (args: Readonly<{ sessionId: string; serverId?: string | null }>) => Promise<SessionStopActionDependencyResult>;
+  sessionStop?: (args: Readonly<{ sessionId: string; serverId?: string | null; context?: ActionExecutorContext }>) => Promise<SessionStopActionDependencyResult>;
   sessionPermissionModeSet?: (args: Readonly<{
     sessionId: string;
     permissionMode: string;
@@ -288,6 +332,7 @@ export type ActionExecutorDeps = Readonly<{
     callerPermissionMode?: string | null;
   }>) => Promise<unknown>;
   sessionModelSet?: (args: Readonly<{ sessionId: string; modelId: string; serverId?: string | null }>) => Promise<unknown>;
+  sessionConfigOptionSet?: (args: Readonly<{ sessionId: string; configId: string; valueId: string; serverId?: string | null }>) => Promise<unknown>;
   sessionArchiveSet?: (args: Readonly<{ sessionId: string; archived: boolean; serverId?: string | null }>) => Promise<unknown>;
   sessionStatusGet?: (args: Readonly<{ sessionId: string; live?: boolean; serverId?: string | null }>) => Promise<unknown>;
   sessionWorkStateGet?: (args: Readonly<{ sessionId: string; serverId?: string | null }>) => Promise<unknown>;
@@ -421,8 +466,13 @@ export type ActionExecutorDeps = Readonly<{
     includeSystem?: boolean;
     resumableOnly?: boolean;
     includeRows?: boolean;
+    query?: string | null;
   }>) => Promise<unknown>;
   sessionActivityGet: (args: Readonly<{ sessionId: string; windowSeconds?: number }>) => Promise<unknown>;
+  sessionBriefGet?: (args: Readonly<{ sessionId?: string; sessionTitle?: string; fresh?: boolean }>) => Promise<unknown>;
+  /** Desktop app only: screenshot for the caller (no sessionId) or attached to a message sent to sessionId. */
+  screenCapture?: (args: Readonly<{ sessionId?: string; message?: string }>) => Promise<unknown>;
+  sessionAttentionList?: (args: Readonly<{ includeWorking?: boolean; limit?: number }>) => Promise<unknown>;
   sessionRecentMessagesGet: (args: Readonly<{
     sessionId: string;
     defaultSessionId?: string | null;
@@ -447,6 +497,29 @@ export type ActionExecutorDeps = Readonly<{
     serverId?: string | null;
   }>) => Promise<MemoryWindowV1>;
   daemonMemoryEnsureUpToDate: (args: Readonly<{ machineId: string; sessionId?: string; serverId?: string | null }>) => Promise<unknown>;
+
+  // Plans & Supporter (optional per runtime)
+  accountPlanGet?: (args: Readonly<{ signal?: AbortSignal }>) => Promise<AccountPlanResponseV1 | PlanActionRefusal>;
+  billingCheckoutOpen?: (args: BillingCheckoutOpenInput) => Promise<'opened' | 'unavailable' | 'failed'>;
+  billingManageOpen?: (args: BillingManageOpenInput) => Promise<boolean>;
+  billingRefresh?: () => Promise<Readonly<{ ok: true }> | PlanActionRefusal>;
+  supporterCodeApply?: (args: SupporterCodeApplyInput) => Promise<'applied' | 'invalid' | 'not_found' | 'conflict' | 'failed'>;
+  supporterCreditsList?: (args: Readonly<{ signal?: AbortSignal }>) => Promise<unknown>;
+  supporterRingSet?: (args: Readonly<{ visible: boolean }>) => Promise<Readonly<{ visible: boolean }> | PlanActionRefusal>;
+  supporterAskClose?: (ask: 'star' | 'supporter_prompt') => Promise<void>;
+  appIconList?: () => Promise<AppIconListResult>;
+  appIconSet?: (args: Readonly<{ iconId: string }>) => Promise<Readonly<{ iconId: string }> | AppIconActionRefusal>;
+  supporterDiscordLink?: () => Promise<boolean>;
+  supporterGithubLink?: () => Promise<boolean>;
+  githubStarStatus?: (target: Readonly<{ machineId: string; serverId: string | null }>) => Promise<GithubStarResult>;
+  githubStar?: (target: Readonly<{ machineId: string; serverId: string | null }>) => Promise<GithubStarResult>;
+  sessionOrganizationPinSet?: (args: SessionOrganizationPinSetInput & Readonly<{ serverId: string | null }>) => Promise<
+    Readonly<{ ok: true }> | Readonly<{ ok: false; errorCode: 'server_unavailable' | 'session-pin-limit-exceeded' }>
+  >;
+  sessionRetentionLeavingDismiss?: (args: SessionRetentionLeavingDismissInput & Readonly<{ serverId: string | null }>) => Promise<Readonly<{ dismissed: true }>>;
+  sessionRetentionLeavingList?: (args: Readonly<{ serverId: string | null; signal?: AbortSignal }>) => Promise<unknown>;
+  sessionRetentionSummaryGet?: (args: Readonly<{ signal?: AbortSignal }>) => Promise<unknown>;
+  sessionExport?: (args: SessionExportInput & Readonly<{ serverId: string | null; signal?: AbortSignal }>) => Promise<unknown>;
 
   // Approval queue (optional)
   approvalsCreate?: (args: Readonly<{ request: ApprovalRequestV1; serverId?: string | null }>) => Promise<{ artifactId: string }>;
@@ -521,7 +594,7 @@ export type ActionExecutorDeps = Readonly<{
    *
    * When true, the executor will create an approval request instead of executing the action.
    */
-  isActionApprovalRequired?: (actionId: ActionId, ctx: ActionExecutorContext) => boolean;
+  isActionApprovalRequired?: (actionId: ActionId, ctx: ActionExecutorContext, defaultRequired?: boolean) => boolean;
 
   // Server routing resolver (optional)
   resolveServerIdForSessionId?: (sessionId: string) => string | null;
@@ -608,7 +681,7 @@ function hasOwn(input: any, key: string): boolean {
   return Boolean(input && Object.prototype.hasOwnProperty.call(input, key));
 }
 
-const ActionSurfaceKeySchema = ActionSurfaceSchema.keyof();
+const ActionSurfaceKeySchema = lazySchema(() => ActionSurfaceSchema.keyof());
 
 function parseActionSurfaceKey(value: unknown): keyof ActionSurfaces | null {
   const parsed = ActionSurfaceKeySchema.safeParse(value);
@@ -693,6 +766,27 @@ function buildApprovalMetadata(spec: ActionSpec): NonNullable<ApprovalRequestV1[
   };
 }
 
+function buildApprovedActionContext(args: Readonly<{
+  ctx: ActionExecutorContext;
+  request: ApprovalRequestV1;
+  serverId: string | null;
+  surface: keyof ActionSurfaces | null;
+}>): ActionExecutorContext {
+  const sessionId = typeof args.request.createdBy.sessionId === 'string'
+    ? args.request.createdBy.sessionId.trim()
+    : '';
+  return {
+    ...args.ctx,
+    messageSource: args.request.messageSource,
+    approvalOrigin: args.request.origin ?? null,
+    ...(args.serverId ? { serverId: args.serverId } : {}),
+    ...(sessionId ? { defaultSessionId: sessionId } : {}),
+    ...(args.surface ? { surface: args.surface } : {}),
+    placement: null,
+    bypassApprovals: true,
+  };
+}
+
 function isApprovalActionId(actionId: ActionId): boolean {
   return actionId === 'approval.request.create' || actionId === 'approval.request.decide';
 }
@@ -763,15 +857,15 @@ function resolveServerIdForSession(deps: ActionExecutorDeps, ctx: ActionExecutor
   return deps.resolveServerIdForSessionId ? deps.resolveServerIdForSessionId(sessionId) : null;
 }
 
-function normalizeResolvedOptions(value: unknown): readonly Readonly<{ value: string; label: string; description?: string; disabled?: boolean }>[] {
-  const items = Array.isArray((value as any)?.items)
-    ? ((value as any).items as readonly Record<string, unknown>[])
-    : Array.isArray(value)
-      ? (value as readonly Record<string, unknown>[])
-      : [];
+function normalizeResolvedOptions(value: unknown, options: Readonly<{ allowEmptyValue?: boolean }> = {}): readonly Readonly<{ value: string; label: string; description?: string; disabled?: boolean }>[] {
+  const inventory = typeof value === 'object' && value !== null && 'items' in value ? value.items : value;
+  const items: readonly unknown[] = Array.isArray(inventory) ? inventory : [];
 
   return items
-    .map((item) => {
+    .map((rawItem) => {
+      if (typeof rawItem !== 'object' || rawItem === null) return null;
+      // Action-service inventories are untyped transport input.
+      const item = rawItem as Record<string, unknown>;
       const valueCandidate =
         typeof item?.targetKey === 'string'
           ? item.targetKey
@@ -784,7 +878,7 @@ function normalizeResolvedOptions(value: unknown): readonly Readonly<{ value: st
                 : typeof item?.engineId === 'string'
                   ? item.engineId
                   : null;
-      if (!valueCandidate) return null;
+      if (valueCandidate === null || (valueCandidate === '' && options.allowEmptyValue !== true)) return null;
       const labelCandidate =
         typeof item?.label === 'string'
           ? item.label
@@ -801,7 +895,7 @@ function normalizeResolvedOptions(value: unknown): readonly Readonly<{ value: st
         ...(disabledCandidate ? { disabled: true as const } : {}),
       };
     })
-    .filter(Boolean) as readonly Readonly<{ value: string; label: string; description?: string; disabled?: boolean }>[];
+    .filter((option) => option !== null);
 }
 
 function normalizeExecutionBackendOptionValue(value: string): string {
@@ -986,7 +1080,7 @@ async function resolveDynamicActionOptions(params: Readonly<{
     const sessionId = resolveSessionIdFromInput(input, ctx);
     if (!sessionId) return { ok: false, errorCode: 'session_not_selected', error: 'session_not_selected' };
     const result = await deps.sessionModesList({ sessionId });
-    return { ok: true, result: normalizeResolvedOptions(result) };
+    return { ok: true, result: normalizeResolvedOptions(result, { allowEmptyValue: true }) };
   }
 
   if (route.kind === 'agentInventory') {
@@ -1230,6 +1324,15 @@ function normalizeActionExecutorThrownError(error: unknown): Readonly<{ errorCod
           ? String(anyErr.message)
         : '';
 
+  const rpcErrorCode = isRpcError(error) ? readRpcErrorCode(error)?.trim() : undefined;
+  if (rpcErrorCode) {
+    return {
+      errorCode: rpcErrorCode,
+      error: message || rpcErrorCode,
+      ...(details !== undefined ? { details } : {}),
+    };
+  }
+
   if (rawCode && SessionControlErrorCodeSchema.safeParse(rawCode).success) {
     return {
       errorCode: rawCode,
@@ -1254,7 +1357,7 @@ function normalizeActionExecutorThrownError(error: unknown): Readonly<{ errorCod
   };
 }
 
-function readActionExecuteFailure(result: unknown): Readonly<{ errorCode: string; error: string }> | null {
+function readActionExecuteFailure(result: unknown): Omit<Extract<ActionExecuteResult, { ok: false }>, 'ok'> | null {
   if (!result || typeof result !== 'object') return null;
   const record = result as Readonly<Record<string, unknown>>;
   if (record.ok !== false) return null;
@@ -1264,7 +1367,10 @@ function readActionExecuteFailure(result: unknown): Readonly<{ errorCode: string
   const error = typeof record.error === 'string' && record.error.trim().length > 0
     ? record.error
     : errorCode;
-  return { errorCode, error };
+  const candidates = errorCode === 'session_id_ambiguous' && Array.isArray(record.candidates)
+    ? record.candidates.filter((candidate): candidate is string => typeof candidate === 'string')
+    : [];
+  return { errorCode, error, ...(candidates.length > 0 ? { candidates } : {}) };
 }
 
 export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
@@ -1314,18 +1420,12 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
 
     const requestSurface = parseActionSurfaceKey((args.request as any).requestedSurface)
       ?? resolveApprovalRequestExecutionSurface(args.request.createdBy.surface);
-    const requestDefaultSessionId = typeof args.request.createdBy.sessionId === 'string' ? args.request.createdBy.sessionId.trim() : '';
     const exec = requestSurface
       ? args.runApprovedAction
         ? await args.runApprovedAction()
-        : await execute(args.request.actionId, args.request.actionArgs, {
-            ...args.ctx,
-            ...(args.effectiveServerId ? { serverId: args.effectiveServerId } : {}),
-            ...(requestDefaultSessionId ? { defaultSessionId: requestDefaultSessionId } : {}),
-            surface: requestSurface,
-            placement: null,
-            bypassApprovals: true,
-          })
+        : await execute(args.request.actionId, args.request.actionArgs, buildApprovedActionContext({
+            ctx: args.ctx, request: args.request, serverId: args.effectiveServerId, surface: requestSurface,
+          }))
       : { ok: false as const, errorCode: 'approval_execution_surface_invalid', error: 'approval_execution_surface_invalid' };
     const executedAtMs = Date.now();
     const nextExecuted: ApprovalRequestV1 = {
@@ -1391,14 +1491,6 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
       const availability = resolveAvailability(spec, ctx);
       if (!availability.available) return actionDisabled(availability);
     }
-    const approvalRouting = existingAdmission
-      ? null
-      : resolveActionApprovalRouting({
-          actionId,
-          spec,
-          context: ctx,
-          requiredByPolicy: ctx.bypassApprovals ? false : deps.isActionApprovalRequired?.(actionId, ctx) === true,
-        });
     const isApprovalAction = isApprovalActionId(actionId);
     if (!existingAdmission
       && (actionId === 'subagents.delegate.start' || actionId === 'subagents.plan.start' || actionId === 'execution.run.start')
@@ -1453,6 +1545,30 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
     });
 
     try {
+      const localHistoryOperation = actionId.startsWith('machines.localHistory.') ? actionId.slice('machines.localHistory.'.length) : null;
+      let approvedArgs = parsed.data;
+      let affectedCount: number | undefined;
+      if (localHistoryOperation === 'retention.set' && !existingAdmission && !ctx.bypassApprovals) {
+        if (!deps.localHistory) return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action' };
+        const { machineId, providerId, source, days } = parsed.data;
+        const preview = await deps.localHistory({
+          machineId, serverId: normalizeId(ctx.serverId) || null,
+          request: { operation: 'retention.preview', providerId, source, days },
+        });
+        if (!preview.ok) return { ok: false, errorCode: preview.errorCode, error: preview.errorCode };
+        if (!preview.preview) return { ok: false, errorCode: 'internal_error', error: 'internal_error' };
+        approvedArgs = { ...parsed.data, expectedCurrentDays: preview.preview.currentDays };
+        if (preview.preview.shortening) affectedCount = preview.preview.affectedCount;
+      }
+      const localHistoryAsk = (ctx.surface === 'session_agent' || ctx.surface === 'mcp')
+        && (localHistoryOperation === 'letGo' || affectedCount !== undefined);
+      const approvalRouting = existingAdmission ? null : resolveActionApprovalRouting({
+        actionId, spec, context: ctx,
+        requiredByPolicy: !ctx.bypassApprovals && ((deps.isActionApprovalRequired?.(actionId, ctx, localHistoryAsk) ?? localHistoryAsk)),
+      });
+      const messageSource = ctx.messageSource ? SessionMessageProvenanceV1Schema.parse({
+        v: 1, kind: 'happierSession', ...ctx.messageSource,
+      }) : undefined;
       if (approvalRouting?.required && !isApprovalAction) {
         if (!deps.approvalsCreate) {
           return { ok: false, errorCode: 'approvals_not_supported', error: 'approvals_not_supported' };
@@ -1480,16 +1596,19 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           createdAtMs: now,
           updatedAtMs: now,
           createdBy,
+          ...(messageSource ? { messageSource } : {}),
           ...(requestedSurface ? { requestedSurface } : {}),
           actionId,
-          actionArgs: parsed.data,
+          actionArgs: approvedArgs,
           approval: {
             flow: approvalFlow,
             result: approvalRouting.result,
           },
           ...(approvalOrigin ? { origin: approvalOrigin } : {}),
-          summary: buildApprovalSummary(spec, targetSessionId),
-          preview: { actionId, actionArgs: parsed.data },
+          summary: affectedCount === undefined
+            ? buildApprovalSummary(spec, targetSessionId)
+            : `Shorten local history retention (${affectedCount} sessions affected)`,
+          preview: { actionId, actionArgs: approvedArgs },
           ...(normalizeId(ctx.serverId) ? { serverId: normalizeId(ctx.serverId) } : {}),
         };
 
@@ -1547,20 +1666,12 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
               releaseBlockingOwnershipOnPrepareReturn = false;
               const requestSurface = parseActionSurfaceKey((approvedRequest as any).requestedSurface)
                 ?? resolveApprovalRequestExecutionSurface(approvedRequest.createdBy.surface);
-              const requestDefaultSessionId = typeof approvedRequest.createdBy.sessionId === 'string'
-                ? approvedRequest.createdBy.sessionId.trim()
-                : '';
               const approvedAdmission: PreparedAdmission = {
                 spec,
-                input: parsed.data,
-                context: {
-                  ...ctx,
-                  ...(effectiveServerId ? { serverId: effectiveServerId } : {}),
-                  ...(requestDefaultSessionId ? { defaultSessionId: requestDefaultSessionId } : {}),
-                  ...(requestSurface ? { surface: requestSurface } : {}),
-                  placement: null,
-                  bypassApprovals: true,
-                },
+                input: approvedArgs,
+                context: buildApprovedActionContext({
+                  ctx, request: approvedRequest, serverId: effectiveServerId, surface: requestSurface,
+                }),
               };
               return ready(approvedAdmission, async (runOptions) => {
                 try {
@@ -1601,7 +1712,17 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
         };
       }
 
-      if (options?.prepareOnly) return ready(admission);
+      if (options?.prepareOnly) return ready(approvedArgs === parsed.data ? admission : { ...admission, input: approvedArgs });
+
+      if (localHistoryOperation) {
+        if (!deps.localHistory) return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action' };
+        const { machineId, ...args } = approvedArgs;
+        const request = LocalHistoryRpcRequestSchema.safeParse({ ...args, operation: localHistoryOperation });
+        if (!request.success) return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
+        const result = await deps.localHistory({ machineId, serverId: normalizeId(ctx.serverId) || null, request: request.data });
+        if (!result.ok) return { ok: false, errorCode: result.errorCode, error: result.errorCode };
+        return { ok: true, result };
+      }
 
       // Switch by actionId; keep substrate generic.
       if (actionId === 'review.start') {
@@ -1718,7 +1839,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             : {};
         const connectedServicesByTarget = new Map<
           string,
-          Readonly<{ bindings: ConnectedServiceBindingsV1 | undefined; defaultServiceIds: readonly string[] }>
+          Readonly<{ bindings: ConnectedServiceBindingsV1 | null | undefined; defaultServiceIds: readonly string[] }>
         >();
         for (const backendTargetKey of backendTargetKeys) {
           const rawSelection = Object.prototype.hasOwnProperty.call(connectedServicesByBackendTargetKey, backendTargetKey)
@@ -1773,7 +1894,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
                   ? { notifyParentOnCompletion: parsed.data.notifyParentOnCompletion }
                   : {}),
                 launchOrigin: resolveExecutionRunLaunchOrigin(ctx),
-                ...(connectedServices ? { connectedServices } : {}),
+                ...(connectedServices !== undefined ? { connectedServices } : {}),
                 ...(connectedServicesDefaultServiceIds.length > 0
                   ? { connectedServicesDefaultServiceIds }
                   : {}),
@@ -1952,7 +2073,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             if (!normalized.ok) {
               return { ok: false, errorCode: 'invalid_parameters', error: normalized.error };
             }
-            if (normalized.bindings) {
+            if (normalized.bindings !== undefined) {
               request.connectedServices = normalized.bindings;
             } else {
               delete request.connectedServices;
@@ -2050,7 +2171,6 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           const res = await deps.executionRunWait(sessionId, {
             runId: (parsed.data as any).runId,
             ...(typeof (parsed.data as any).timeoutSeconds === 'number' ? { timeoutSeconds: (parsed.data as any).timeoutSeconds } : {}),
-            ...(typeof (parsed.data as any).pollIntervalMs === 'number' ? { pollIntervalMs: (parsed.data as any).pollIntervalMs } : {}),
           }, opts);
           return { ok: true, result: res };
         }
@@ -2112,6 +2232,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
               ? (parsed.data as any).targetSessionStorageMode
               : undefined;
           const targetPath = normalizeId((parsed.data as any).targetPath);
+          const stateTransfer = parsed.data.stateTransfer === 'existing' ? 'existing' : undefined;
           const workspaceTransferParsed = SessionHandoffWorkspaceTransferSchema.safeParse((parsed.data as any).workspaceTransfer);
           const workspaceTransfer = workspaceTransferParsed.success ? workspaceTransferParsed.data : undefined;
           const requestId = normalizeId(ctx.actionRequestId);
@@ -2121,10 +2242,18 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             ...(targetPath ? { targetPath } : {}),
             ...(requestId ? { requestId } : {}),
             ...(targetSessionStorageMode ? { targetSessionStorageMode } : {}),
+            ...(stateTransfer ? { stateTransfer } : {}),
             ...(workspaceTransfer ? { workspaceTransfer } : {}),
             ...(serverId ? { serverId } : {}),
             ...(ctx.signal ? { signal: ctx.signal } : {}),
           });
+          if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
+            const errorCode = 'errorCode' in res && typeof res.errorCode === 'string' ? res.errorCode : 'handoff_failed';
+            const error = 'errorMessage' in res && typeof res.errorMessage === 'string' && res.errorMessage.trim()
+              ? res.errorMessage
+              : 'error' in res && typeof res.error === 'string' && res.error.trim() ? res.error : 'Session handoff failed';
+            return { ok: false, errorCode, error };
+          }
           return { ok: true, result: res };
         }
 
@@ -2158,6 +2287,29 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             ...(((parsed.data as any).agentId) ? { agentId: String((parsed.data as any).agentId) } : {}),
             ...(((parsed.data as any).modelId) ? { modelId: String((parsed.data as any).modelId) } : {}),
             ...(((parsed.data as any).initialMessage) ? { initialMessage: String((parsed.data as any).initialMessage) } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'screen.capture') {
+          if (!deps.screenCapture) {
+            return { ok: false, errorCode: 'screen_capture_unavailable', error: 'screen_capture_unavailable' };
+          }
+          // Only an explicit target sends the screenshot; otherwise it is for the caller to look at.
+          const explicitSessionId = normalizeId((parsed.data as any).sessionId);
+          const rawTitle = (parsed.data as any).sessionTitle;
+          const titleResolution = explicitSessionId || !normalizeId(rawTitle) ? null : await resolveSessionIdByTitle(deps, rawTitle);
+          if (titleResolution?.kind === 'ambiguous') {
+            return { ok: false, errorCode: 'session_id_ambiguous', error: 'session_id_ambiguous' };
+          }
+          if (titleResolution?.kind === 'not_found') {
+            return { ok: false, errorCode: 'session_not_found', error: 'session_not_found' };
+          }
+          const sessionId = explicitSessionId || (titleResolution?.kind === 'resolved' ? titleResolution.sessionId : null);
+          const message = typeof (parsed.data as any).message === 'string' ? (parsed.data as any).message.trim() : '';
+          const res = await deps.screenCapture({
+            ...(sessionId ? { sessionId } : {}),
+            ...(sessionId && message ? { message } : {}),
           });
           return { ok: true, result: res };
         }
@@ -2250,19 +2402,30 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
         }
 
         if (actionId === 'session.message.send') {
+          const messageKind = parsed.data.kind === 'notice' ? 'notice' : parsed.data.kind === 'user' ? 'user' : undefined;
+          const from = typeof parsed.data.from === 'string' ? parsed.data.from : undefined;
+          // Only the CLI surface exposes display-only notice authoring in 0.2.
+          // Other surfaces must not silently reinterpret it as a prompt.
+          if ((messageKind === 'notice' || from !== undefined) && ctx.surface !== 'cli') {
+            return { ok: false, errorCode: 'unsupported_action', error: 'Notices are currently CLI-only' };
+          }
           const sessionId = resolveSessionIdFromInput(parsed.data, ctx);
           if (!sessionId) return { ok: false, errorCode: 'session_not_selected', error: 'session_not_selected' };
+          const localIdRaw = (parsed.data as Record<string, unknown>).localId;
+          const localId = readPendingLocalId(localIdRaw);
+          if (localIdRaw !== undefined && (
+            ctx.surface !== 'cli'
+            || localId === null
+          )) {
+            return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
+          }
           const serverId = resolveServerIdForSession(deps, ctx, sessionId);
           const modelOverrideRaw = Object.prototype.hasOwnProperty.call(parsed.data, 'modelOverride')
             ? (parsed.data as any).modelOverride
             : undefined;
           const permissionOverrideRaw = (parsed.data as any).permissionModeOverride;
-          const permissionModeForAgent = isSessionAgentCaller(ctx)
-            && !(typeof permissionOverrideRaw === 'string' && permissionOverrideRaw.trim().length > 0)
-              ? ctx.callerPermissionMode ?? 'default'
-              : permissionOverrideRaw;
-          const permissionDecision = typeof permissionModeForAgent === 'string' && permissionModeForAgent.trim().length > 0
-            ? assertSessionAgentPermission(ctx, permissionModeForAgent)
+          const permissionDecision = typeof permissionOverrideRaw === 'string' && permissionOverrideRaw.trim().length > 0
+            ? assertSessionAgentPermission(ctx, permissionOverrideRaw)
             : null;
           if (permissionDecision?.ok === false) {
             return createPermissionPolicyResult(ctx, permissionDecision);
@@ -2270,6 +2433,10 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           const res = await deps.sessionSendMessage({
             sessionId,
             message: (parsed.data as any).message,
+            ...(messageSource ? { provenance: messageSource } : {}),
+            ...(messageKind ? { kind: messageKind } : {}),
+            ...(from !== undefined ? { from } : {}),
+            ...(localId !== null ? { localId } : {}),
             requestedAction: PendingRequestedActionV1Schema.parse(
               parsed.data.requestedAction ?? { v: 1, kind: 'steer_if_active' },
             ),
@@ -2303,6 +2470,8 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           if (!title) return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
           const serverId = resolveServerIdForSession(deps, ctx, sessionId);
           const res = await deps.sessionTitleSet({ sessionId, title, ...(serverId ? { serverId } : {}) });
+          const failure = readActionExecuteFailure(res);
+          if (failure) return { ok: false, ...failure };
           return { ok: true, result: res };
         }
 
@@ -2313,7 +2482,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.stop' };
           }
           const serverId = resolveServerIdForSession(deps, ctx, sessionId);
-          const res = await deps.sessionStop({ sessionId, ...(serverId ? { serverId } : {}) });
+          const res = await deps.sessionStop({ sessionId, ...(serverId ? { serverId } : {}), context: ctx });
           const stopFailed = 'success' in res ? res.success === false : res.ok === false;
           if (stopFailed) {
             const errorCode = res.code?.trim()
@@ -2366,6 +2535,21 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           if (!modelId) return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
           const serverId = resolveServerIdForSession(deps, ctx, sessionId);
           const res = await deps.sessionModelSet({ sessionId, modelId, ...(serverId ? { serverId } : {}) });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.config_option.set') {
+          const sessionId = resolveSessionIdFromInput(parsed.data, ctx);
+          if (!sessionId) return { ok: false, errorCode: 'session_not_selected', error: 'session_not_selected' };
+          if (!deps.sessionConfigOptionSet) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.config_option.set' };
+          }
+          const data = parsed.data as Record<string, unknown>;
+          const configId = readOpaqueIdentifier(data.configId);
+          const valueId = readOpaqueIdentifier(data.valueId);
+          if (!configId || !valueId) return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
+          const serverId = resolveServerIdForSession(deps, ctx, sessionId);
+          const res = await deps.sessionConfigOptionSet({ sessionId, configId, valueId, ...(serverId ? { serverId } : {}) });
           return { ok: true, result: res };
         }
 
@@ -2783,6 +2967,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
             ...(typeof (parsed.data as any).includeSystem === 'boolean' ? { includeSystem: (parsed.data as any).includeSystem } : {}),
             ...(typeof (parsed.data as any).resumableOnly === 'boolean' ? { resumableOnly: (parsed.data as any).resumableOnly } : {}),
             ...(typeof (parsed.data as any).includeRows === 'boolean' ? { includeRows: (parsed.data as any).includeRows } : {}),
+            ...(typeof (parsed.data as any).query === 'string' ? { query: (parsed.data as any).query } : {}),
           });
           return { ok: true, result: res };
         }
@@ -2793,6 +2978,33 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           const res = await deps.sessionActivityGet({
             sessionId,
             ...(typeof (parsed.data as any).windowSeconds === 'number' ? { windowSeconds: (parsed.data as any).windowSeconds } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.brief.get') {
+          if (!deps.sessionBriefGet) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.brief.get' };
+          }
+          const sessionTitle = normalizeId((parsed.data as any).sessionTitle);
+          const sessionId = sessionTitle
+            ? normalizeId((parsed.data as any).sessionId)
+            : resolveSessionIdFromInput(parsed.data, ctx);
+          const res = await deps.sessionBriefGet({
+            ...(sessionId ? { sessionId } : {}),
+            ...(sessionTitle ? { sessionTitle } : {}),
+            ...((parsed.data as any).fresh === true ? { fresh: true } : {}),
+          });
+          return { ok: true, result: res };
+        }
+
+        if (actionId === 'session.attention.list') {
+          if (!deps.sessionAttentionList) {
+            return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:session.attention.list' };
+          }
+          const res = await deps.sessionAttentionList({
+            ...(typeof (parsed.data as any).includeWorking === 'boolean' ? { includeWorking: (parsed.data as any).includeWorking } : {}),
+            ...(typeof (parsed.data as any).limit === 'number' ? { limit: (parsed.data as any).limit } : {}),
           });
           return { ok: true, result: res };
         }
@@ -3000,6 +3212,122 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           return { ok: true, result: res };
         }
 
+        if (actionId === 'account.plan.get') {
+          if (!deps.accountPlanGet) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const res = await deps.accountPlanGet({ ...(ctx.signal ? { signal: ctx.signal } : {}) });
+          if (isPlanActionRefusal(res)) return { ok: false, errorCode: res.errorCode, error: res.errorCode };
+          return { ok: true, result: AccountPlanResponseV1Schema.parse(res) };
+        }
+
+        if (actionId === 'billing.checkout.open') {
+          if (!deps.billingCheckoutOpen) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const result = await deps.billingCheckoutOpen(parsed.data as BillingCheckoutOpenInput);
+          if (result === 'opened') return { ok: true, result: { opened: true } };
+          const code = result === 'unavailable' ? 'checkout_unavailable' : 'checkout_open_failed';
+          return { ok: false, errorCode: code, error: code };
+        }
+
+        if (actionId === 'billing.manage.open') {
+          if (!deps.billingManageOpen) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          if (await deps.billingManageOpen(parsed.data as BillingManageOpenInput)) return { ok: true, result: { opened: true } };
+          return { ok: false, errorCode: 'billing_manage_open_failed', error: 'billing_manage_open_failed' };
+        }
+
+        if (actionId === 'billing.refresh') {
+          if (!deps.billingRefresh) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const res = await deps.billingRefresh();
+          if (isPlanActionRefusal(res)) return { ok: false, errorCode: res.errorCode, error: res.errorCode };
+          return { ok: true, result: { ok: true } };
+        }
+
+        if (actionId === 'supporter.code.apply') {
+          if (!deps.supporterCodeApply) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const result = await deps.supporterCodeApply(parsed.data as SupporterCodeApplyInput);
+          if (result === 'applied') return { ok: true, result: { applied: true } };
+          const code = `supporter_code_${result}`;
+          return { ok: false, errorCode: code, error: code };
+        }
+
+        if (actionId === 'github.star' || actionId === 'github.star.status') {
+          if (actionId === 'github.star' && ctx.surface !== 'ui_button') {
+            return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          }
+          const run = actionId === 'github.star' ? deps.githubStar : deps.githubStarStatus;
+          if (!run) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const machineId = normalizeId(ctx.defaultSessionMachineId);
+          if (!machineId) return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
+          return { ok: true, result: await run({ machineId, serverId: normalizeId(ctx.serverId) || null }) };
+        }
+
+        if (actionId === 'supporter.ask.close') {
+          if (!deps.supporterAskClose) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          await deps.supporterAskClose((parsed.data as { ask: 'star' | 'supporter_prompt' }).ask);
+          return { ok: true, result: { ok: true } };
+        }
+
+        if (actionId === 'supporter.discord.link' || actionId === 'supporter.github.link') {
+          const link = actionId === 'supporter.discord.link' ? deps.supporterDiscordLink : deps.supporterGithubLink;
+          if (ctx.surface !== 'ui_button' || !link) {
+            return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          }
+          if (await link()) return { ok: true, result: { opened: true } };
+          const errorCode = actionId === 'supporter.discord.link' ? 'discord_link_unavailable' : 'github_link_unavailable';
+          return { ok: false, errorCode, error: errorCode };
+        }
+
+        if (actionId === 'supporter.ring.set') {
+          if (!deps.supporterRingSet) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const res = await deps.supporterRingSet({ visible: (parsed.data as { visible: boolean }).visible });
+          if (isPlanActionRefusal(res)) return { ok: false, errorCode: res.errorCode, error: res.errorCode };
+          return { ok: true, result: { visible: res.visible === true } };
+        }
+
+        if (actionId === 'app.icon.list') {
+          if (!deps.appIconList) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          return { ok: true, result: await deps.appIconList() };
+        }
+
+        if (actionId === 'app.icon.set') {
+          if (!deps.appIconSet) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const res = await deps.appIconSet({ iconId: (parsed.data as { iconId: string }).iconId });
+          if ('ok' in res && res.ok === false) return { ok: false, errorCode: res.errorCode, error: res.errorCode };
+          return { ok: true, result: { iconId: (res as { iconId: string }).iconId } };
+        }
+
+        if (actionId === 'supporter.credits.list' || actionId === 'session.retention.summary.get') {
+          const read = actionId === 'supporter.credits.list' ? deps.supporterCreditsList : deps.sessionRetentionSummaryGet;
+          if (!read) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          return { ok: true, result: await read({ ...(ctx.signal ? { signal: ctx.signal } : {}) }) };
+        }
+
+        if (actionId === 'session.organization.pin.set') {
+          if (!deps.sessionOrganizationPinSet) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const input = parsed.data as SessionOrganizationPinSetInput;
+          const res = await deps.sessionOrganizationPinSet({ ...input, serverId: resolveServerIdForSession(deps, ctx, input.sessionId) });
+          if (!res.ok) return { ok: false, errorCode: res.errorCode, error: res.errorCode };
+          return { ok: true, result: { pinned: input.pinned } };
+        }
+
+        if (actionId === 'session.retention.leaving.dismiss') {
+          if (!deps.sessionRetentionLeavingDismiss) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const input = parsed.data as SessionRetentionLeavingDismissInput;
+          return { ok: true, result: await deps.sessionRetentionLeavingDismiss({ ...input, serverId: normalizeId(ctx.serverId) || null }) };
+        }
+
+        if (actionId === 'session.retention.leaving.list') {
+          if (!deps.sessionRetentionLeavingList) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          return { ok: true, result: await deps.sessionRetentionLeavingList({ serverId: normalizeId(ctx.serverId) || null, signal: ctx.signal }) };
+        }
+
+        if (actionId === 'session.export') {
+          if (!deps.sessionExport) return { ok: false, errorCode: 'unsupported_action', error: `unsupported_action:${actionId}` };
+          const input = parsed.data as SessionExportInput;
+          const serverId = input.sessionId
+            ? resolveServerIdForSession(deps, ctx, input.sessionId)
+            : normalizeId(ctx.serverId) || null;
+          return { ok: true, result: await deps.sessionExport({ ...input, serverId, signal: ctx.signal }) };
+        }
+
       if (actionId === 'approval.request.create') {
         if (!deps.approvalsCreate) {
           return { ok: false, errorCode: 'unsupported_action', error: 'unsupported_action:approvals' };
@@ -3048,6 +3376,7 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
           createdBy,
           ...(requestedSurface ? { requestedSurface } : {}),
           actionId: targetActionId,
+          ...(messageSource ? { messageSource } : {}),
           actionArgs: parsedTargetArgs.data,
           approval: buildApprovalMetadata(targetSpec),
           ...(approvalOrigin ? { origin: approvalOrigin } : {}),

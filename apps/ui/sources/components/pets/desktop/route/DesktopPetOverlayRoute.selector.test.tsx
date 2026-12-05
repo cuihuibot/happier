@@ -80,6 +80,7 @@ type TestDesktopPetOverlayWindowStatePayload = Readonly<{
     lastPlacementRecoveryCode: string | null;
     layout?: unknown;
     activity?: unknown;
+    voiceBar?: unknown;
 }>;
 const serverFetchMock = vi.hoisted(() => vi.fn());
 const machineRpcWithServerScopeMock = vi.hoisted(() => vi.fn());
@@ -89,6 +90,7 @@ const releaseDesktopPetOverlayDragVelocityMock = vi.hoisted(() => vi.fn());
 const endDesktopPetOverlayDragSessionMock = vi.hoisted(() => vi.fn());
 const showMainWindowFromDesktopPetOverlayMock = vi.hoisted(() => vi.fn());
 const syncDesktopPetOverlayElementMetricsMock = vi.hoisted(() => vi.fn());
+const requestDesktopVoiceActionFromOverlayMock = vi.hoisted(() => vi.fn(async (_action: Record<string, unknown>) => {}));
 const getDesktopPetOverlayWindowStateMock = vi.hoisted(() => vi.fn(async () => null));
 const listenDesktopPetOverlayWindowStateMock = vi.hoisted(() =>
     vi.fn(async (_handler: (payload: TestDesktopPetOverlayWindowStatePayload) => void) => () => {}),
@@ -148,6 +150,10 @@ vi.mock('react-native', async (importOriginal) => {
     };
 });
 
+vi.mock('@/components/ui/status/VoiceBars', () => ({
+    VoiceBars: () => null,
+}));
+
 vi.mock('@/hooks/server/useFeatureDecision', () => ({
     useFeatureDecision: (featureId: string) => {
         if (featureId === 'pets.companion') return featureDecisionState.companion;
@@ -178,6 +184,7 @@ vi.mock('@/components/pets/desktop/bridge/desktopPetOverlayBridge', async (impor
         endDesktopPetOverlayDragSession: endDesktopPetOverlayDragSessionMock,
         showMainWindowFromDesktopPetOverlay: showMainWindowFromDesktopPetOverlayMock,
         syncDesktopPetOverlayElementMetrics: syncDesktopPetOverlayElementMetricsMock,
+        requestDesktopVoiceActionFromOverlay: requestDesktopVoiceActionFromOverlayMock,
         getDesktopPetOverlayWindowState: getDesktopPetOverlayWindowStateMock,
         listenDesktopPetOverlayWindowState: listenDesktopPetOverlayWindowStateMock,
         listenDesktopPetOverlayNativeMouse: listenDesktopPetOverlayNativeMouseMock,
@@ -387,6 +394,7 @@ describe('DesktopPetOverlayRoute selectors', () => {
         endDesktopPetOverlayDragSessionMock.mockReset();
         showMainWindowFromDesktopPetOverlayMock.mockReset();
         syncDesktopPetOverlayElementMetricsMock.mockReset();
+        requestDesktopVoiceActionFromOverlayMock.mockClear();
         getDesktopPetOverlayWindowStateMock.mockReset();
         getDesktopPetOverlayWindowStateMock.mockResolvedValue(null);
         listenDesktopPetOverlayWindowStateMock.mockReset();
@@ -459,6 +467,290 @@ describe('DesktopPetOverlayRoute selectors', () => {
 
         expect(screen.findByTestId('pet-companion-state')?.props['data-pet-state']).toBe('waiting');
         expect(screen.findByTestId('desktop-pet-overlay-tray-item-session-native')).not.toBeNull();
+    });
+
+    let pushVoiceBar: (voiceBar: unknown) => void = () => {};
+    function emitVoiceBarWindowState(voiceBar: unknown) {
+        listenDesktopPetOverlayWindowStateMock.mockImplementation(async (handler) => {
+            pushVoiceBar = (next) => handler({
+                visible: true,
+                inputLocked: false,
+                monitorId: null,
+                logicalPosition: { x: 100, y: 200 },
+                logicalSize: { width: 320, height: 56 },
+                scaleFactor: 2,
+                lastPlacementRecoveryCode: null,
+                activity: { state: 'idle', reason: 'idle', sessionId: null, trayItems: [] },
+                voiceBar: next,
+            });
+            handler({
+                visible: true,
+                inputLocked: false,
+                monitorId: null,
+                logicalPosition: { x: 100, y: 200 },
+                logicalSize: { width: 320, height: 56 },
+                scaleFactor: 2,
+                lastPlacementRecoveryCode: null,
+                activity: { state: 'idle', reason: 'idle', sessionId: null, trayItems: [] },
+                voiceBar,
+            });
+            return () => {};
+        });
+    }
+
+    function voiceBarModel(overrides: Record<string, unknown> = {}) {
+        return {
+            status: 'listening',
+            line: null,
+            shortcutLabel: '⌥ Space',
+            tone: 'connected',
+            pulsing: false,
+            listening: true,
+            speaking: false,
+            primaryAction: 'send_recording',
+            canDiscard: true,
+            canEndVoice: false,
+            canCancelTurn: false,
+            chatAvailable: true,
+            notifications: { items: [], unreadCount: 0 },
+            panel: null,
+            panelSide: 'above',
+            ...overrides,
+        };
+    }
+
+    async function renderVoiceBar(model: Record<string, unknown>) {
+        emitVoiceBarWindowState(model);
+        const { DesktopPetOverlayRoute } = await import('./DesktopPetOverlayRoute');
+        const screen = await renderScreen(<DesktopPetOverlayRoute activitySource="native" />);
+        await flushHookEffects();
+        return screen;
+    }
+
+    it('shows the voice bar instead of the pet, with the voice panel status and controls', async () => {
+        const screen = await renderVoiceBar(voiceBarModel({
+            status: 'speaking', line: 'The build passed.', listening: false, speaking: true,
+            primaryAction: 'stop', canDiscard: false, canCancelTurn: true,
+        }));
+
+        expect(screen.findByTestId('desktop-voice-bar')).not.toBeNull();
+        expect(screen.findByTestId('desktop-pet-overlay-sprite')).toBeNull();
+        const text = screen.getTextContent();
+        expect(text).toContain('The build passed.');
+        expect(screen.findByTestId('desktop-voice-bar-cancel-turn')).not.toBeNull();
+        expect(screen.findByTestId('desktop-voice-bar-discard')).toBeNull();
+        expect(syncDesktopPetOverlayElementMetricsMock).not.toHaveBeenCalled();
+    });
+
+    it('sends the voice controls to the main window and opens Happier from the bar', async () => {
+        const screen = await renderVoiceBar(voiceBarModel());
+
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-primary'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-discard'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-chat'); });
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'primary' },
+            { kind: 'discard' },
+            { kind: 'setChatOpen', open: true },
+        ]);
+        expect(showMainWindowFromDesktopPetOverlayMock).not.toHaveBeenCalled();
+
+        await act(async () => { screen.pressByTestId('desktop-voice-bar'); });
+        expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('drags the voice bar window from the bar body', async () => {
+        const screen = await renderVoiceBar(voiceBarModel());
+        const bar = screen.findByTestId('desktop-voice-bar');
+        expect(bar).not.toBeNull();
+        if (!bar) return;
+        // Match the drag hook's selectors against the attributes the bar really renders.
+        const attributes = { ...(bar.props as Record<string, unknown>) };
+        const dataSet = (attributes.dataSet ?? {}) as Record<string, unknown>;
+        const hasAttribute = (name: string) => attributes[name] !== undefined
+            || dataSet[name.replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] !== undefined;
+        const closest = (selector: string) => (
+            selector.split(',').some((part) => {
+                const name = part.trim().match(/^\[([a-z-]+)/)?.[1];
+                return name ? hasAttribute(name) && !part.includes('no-drag') : false;
+            }) ? {} : null
+        );
+
+        await act(async () => {
+            invokeTestInstanceHandler(bar, 'onPointerDown', {
+                button: 0,
+                pointerId: 7,
+                clientX: 100,
+                clientY: 20,
+                screenX: 1200,
+                screenY: 900,
+                currentTarget: { setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() },
+                target: { closest },
+                timeStamp: 0,
+                preventDefault: vi.fn(),
+                stopPropagation: vi.fn(),
+            });
+        });
+
+        expect(startDesktopPetOverlayDragSessionMock).toHaveBeenCalledWith(expect.objectContaining({ pointerId: 7 }));
+    });
+
+    it('stops the voice bar where you release it instead of throwing it', async () => {
+        class TestPointerEvent extends Event {
+            clientX: number;
+            clientY: number;
+            screenX: number;
+            screenY: number;
+            timeStamp: number;
+            constructor(type: string, init: { clientX: number; clientY: number; screenX: number; screenY: number; timeStamp: number }) {
+                super(type);
+                this.clientX = init.clientX;
+                this.clientY = init.clientY;
+                this.screenX = init.screenX;
+                this.screenY = init.screenY;
+                this.timeStamp = init.timeStamp;
+            }
+        }
+        const fakeWindow = Object.assign(new EventTarget(), { innerWidth: 380, innerHeight: 56 });
+        vi.stubGlobal('window', fakeWindow);
+        const screen = await renderVoiceBar(voiceBarModel());
+        const bar = screen.findByTestId('desktop-voice-bar');
+        if (!bar) throw new Error('bar missing');
+
+        await act(async () => {
+            invokeTestInstanceHandler(bar, 'onPointerDown', {
+                button: 0,
+                pointerId: 9,
+                clientX: 100, clientY: 20, screenX: 1200, screenY: 900,
+                currentTarget: { setPointerCapture: vi.fn(), releasePointerCapture: vi.fn() },
+                target: { closest: (selector: string) => (selector.includes('data-avatar-overlay-hit-region') ? {} : null) },
+                timeStamp: 0,
+                preventDefault: vi.fn(),
+                stopPropagation: vi.fn(),
+            });
+        });
+        for (const [index, x] of [1150, 1100, 1050].entries()) {
+            await act(async () => {
+                fakeWindow.dispatchEvent(new TestPointerEvent('pointermove', { clientX: 100, clientY: 20, screenX: x, screenY: 800, timeStamp: (index + 1) * 16 }));
+            });
+        }
+        await act(async () => {
+            fakeWindow.dispatchEvent(new TestPointerEvent('pointerup', { clientX: 100, clientY: 20, screenX: 1050, screenY: 800, timeStamp: 64 }));
+        });
+
+        expect(applyDesktopPetOverlayDragDeltaMock).toHaveBeenCalled();
+        expect(endDesktopPetOverlayDragSessionMock).toHaveBeenCalled();
+        expect(releaseDesktopPetOverlayDragVelocityMock).not.toHaveBeenCalled();
+    });
+
+    it('shows the conversation in the chat panel and sends what you type', async () => {
+        const screen = await renderVoiceBar(voiceBarModel({
+            panel: {
+                kind: 'chat',
+                messages: [
+                    { id: 'm1', role: 'user', text: 'Is the build green?' },
+                    { id: 'm2', role: 'assistant', text: 'Yes, all checks passed.' },
+                ],
+                sending: false,
+                result: null,
+            },
+        }));
+
+        expect(screen.getTextContent()).toContain('Yes, all checks passed.');
+        await act(async () => { screen.changeTextByTestId('desktop-voice-bar-chat-input', 'Deploy it'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-chat-send'); });
+
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenCalledWith({
+            kind: 'sendText', text: 'Deploy it', requestId: expect.any(String),
+        });
+    });
+
+    it('clears the chat box as soon as you send, and puts the text back if sending fails', async () => {
+        const chatPanel = (result: unknown) => voiceBarModel({ panel: { kind: 'chat', messages: [], sending: false, result } });
+        const screen = await renderVoiceBar(chatPanel(null));
+        const input = () => screen.findByTestId('desktop-voice-bar-chat-input');
+
+        await act(async () => { screen.changeTextByTestId('desktop-voice-bar-chat-input', 'Deploy it'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-chat-send'); });
+        expect(input()?.props.value).toBe('');
+
+        const sent = requestDesktopVoiceActionFromOverlayMock.mock.calls.at(-1)?.[0] as { requestId: string };
+        await act(async () => { pushVoiceBar(chatPanel({ requestId: sent.requestId, ok: false, error: 'Voice is unavailable' })); });
+        expect(input()?.props.value).toBe('Deploy it');
+        expect(screen.getTextContent()).toContain('Voice is unavailable');
+    });
+
+    function waitingNotification(sessionId: string, unread: boolean, overrides: Record<string, unknown> = {}) {
+        return {
+            key: `${sessionId}:7`, sessionId, title: `Session ${sessionId}`, state: 'needs_you',
+            preview: 'UBJN6NM is the last untested machine.', message: 'UBJN6NM is the last **untested** machine.',
+            options: ['Wait for the user', 'Start AutoCAD now'], canAnswer: true, createdAt: Date.now() - 120_000, unread,
+            ...overrides,
+        };
+    }
+
+    it('shows waiting sessions as a bell with the unread count, which opens and closes the list', async () => {
+        const items = [waitingNotification('s1', true), waitingNotification('s2', true), waitingNotification('s3', false)];
+        const closed = await renderVoiceBar(voiceBarModel({ notifications: { items, unreadCount: 2 } }));
+
+        const bell = closed.findByTestId('desktop-voice-bar-notifications');
+        expect(bell?.props.accessibilityState).toEqual({ expanded: false });
+        expect(closed.findByTestId('desktop-voice-bar-notifications-count')?.props.children).toBe('2');
+        expect(closed.findByTestId('desktop-voice-bar-inbox')).toBeNull();
+        await act(async () => { closed.pressByTestId('desktop-voice-bar-notifications'); });
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenLastCalledWith({ kind: 'setInboxOpen', open: true });
+        await closed.unmount();
+
+        const open = await renderVoiceBar(voiceBarModel({ notifications: { items, unreadCount: 2 }, panel: { kind: 'inbox', items } }));
+        expect(open.findByTestId('desktop-voice-bar-notifications')?.props.accessibilityState).toEqual({ expanded: true });
+        await act(async () => { open.pressByTestId('desktop-voice-bar-notifications'); });
+        expect(requestDesktopVoiceActionFromOverlayMock).toHaveBeenLastCalledWith({ kind: 'setInboxOpen', open: false });
+        await open.unmount();
+
+        const none = await renderVoiceBar(voiceBarModel({ notifications: { items: [], unreadCount: 0 } }));
+        expect(none.findByTestId('desktop-voice-bar-notifications')).toBeNull();
+    });
+
+    it('lists notifications to open, dismiss, or mark all read', async () => {
+        const items = [waitingNotification('s1', true), waitingNotification('s2', false, { state: 'error', preview: 'yarn test failed' })];
+        const screen = await renderVoiceBar(voiceBarModel({ notifications: { items, unreadCount: 1 }, panel: { kind: 'inbox', items } }));
+
+        const text = screen.getTextContent();
+        expect(text).toContain('Session s1');
+        expect(text).toContain('yarn test failed');
+        expect(text).toContain('2m');
+        expect(screen.findByTestId('desktop-voice-bar-notification-unread-s1:7')).not.toBeNull();
+        expect(screen.findByTestId('desktop-voice-bar-notification-unread-s2:7')).toBeNull();
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-notification-s2:7'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-notification-dismiss-s1:7'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-inbox-mark-all-read'); });
+
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'openNotification', key: 's2:7' },
+            { kind: 'dismissNotification', key: 's1:7' },
+            { kind: 'markAllRead', keys: ['s1:7'] },
+        ]);
+    });
+
+    it('shows one notification to answer, open its session, or go back to the list', async () => {
+        const notification = waitingNotification('s1', false);
+        const screen = await renderVoiceBar(voiceBarModel({
+            notifications: { items: [notification, waitingNotification('s2', true)], unreadCount: 1 },
+            panel: { kind: 'notification', notification, position: 1, total: 2 },
+        }));
+
+        const text = screen.getTextContent();
+        expect(text).toContain('Session s1');
+        expect(text).toContain('1 / 2');
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-option-1'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-notification-back'); });
+        await act(async () => { screen.pressByTestId('desktop-voice-bar-attention-open'); });
+
+        expect(requestDesktopVoiceActionFromOverlayMock.mock.calls.map(([action]) => action)).toEqual([
+            { kind: 'answer', sessionId: 's1', option: 'Start AutoCAD now' },
+            { kind: 'backToInbox' },
+        ]);
+        expect(showMainWindowFromDesktopPetOverlayMock).toHaveBeenCalledWith({ reason: 'tray-action', targetSessionId: 's1' });
     });
 
     it('keeps rendering the pet when the native window-state event bridge is not ready yet', async () => {

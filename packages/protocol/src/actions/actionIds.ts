@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lazySchema } from '../lazySchema.js';
 
 export const ACTION_IDS = [
   // Action discovery
@@ -12,6 +13,8 @@ export const ACTION_IDS = [
   'session.handoff',
   'session.spawn_new',
   'session.spawn_picker',
+  // Desktop screen capture (voice)
+  'screen.capture',
   // Local inventory + discovery (voice)
   'paths.list_recent',
   'machines.list',
@@ -30,6 +33,7 @@ export const ACTION_IDS = [
   'session.stop',
   'session.title.set',
   'session.model.set',
+  'session.config_option.set',
   'session.permission_mode.set',
   'session.archive',
   'session.unarchive',
@@ -68,6 +72,8 @@ export const ACTION_IDS = [
   'session.target.tracked.set',
   'session.list',
   'session.activity.get',
+  'session.brief.get',
+  'session.attention.list',
   'session.messages.recent.get',
   // Session permissions (voice)
   'session.permission.respond',
@@ -93,9 +99,38 @@ export const ACTION_IDS = [
   // Action approvals (approval queue)
   'approval.request.create',
   'approval.request.decide',
+
+  // Plans & Supporter (ids identical on 0.3)
+  'account.plan.get',
+  'billing.checkout.open',
+  'billing.manage.open',
+  'billing.restore',
+  'billing.refresh',
+  'supporter.code.apply',
+  'supporter.profile.get',
+  'supporter.profile.update',
+  'supporter.credits.list',
+  'supporter.ring.set',
+  'supporter.discord.link',
+  'supporter.github.link',
+  'supporter.ask.close',
+  'github.star.status',
+  'github.star',
+  'app.icon.list',
+  'app.icon.set',
+  'session.organization.pin.set',
+  'session.retention.leaving.list',
+  'session.retention.leaving.dismiss',
+  'session.retention.summary.get',
+  'session.export',
+  'machines.localHistory.status.get',
+  'machines.localHistory.due.list',
+  'machines.localHistory.retention.set',
+  'machines.localHistory.keep',
+  'machines.localHistory.letGo',
 ] as const;
 
-export const ActionIdSchema = z.enum(ACTION_IDS);
+export const ActionIdSchema = lazySchema(() => z.enum(ACTION_IDS));
 export type ActionId = z.infer<typeof ActionIdSchema>;
 
 const LEGACY_ACTION_ID_ALIASES: Readonly<Record<string, ActionId>> = Object.freeze({

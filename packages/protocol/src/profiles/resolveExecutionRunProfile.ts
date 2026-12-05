@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { lazySchema } from '../lazySchema.js';
+
 import { buildBackendTargetKey, BackendTargetRefSchema } from '../backendTargets/backendTargetRef.js';
 import { mergeSpawnConfigOptionAliases } from '../actions/sessionSpawnConfigOptions.js';
 import { EXECUTION_RUN_ACTION_PERMISSION_MODES } from '../actions/executionRunActionPermissionMode.js';
@@ -11,7 +13,7 @@ import { isProfileCompatibleWithBackendTarget } from './profileCompatibility.js'
 import { ExecutionRunDisplaySchema } from '../executionRunStartRequest.js';
 import { resolveExecutionRunDisplayTitle } from '../executionRunDisplay.js';
 
-const ExplicitConfigSchema = z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]));
+const ExplicitConfigSchema = lazySchema(() => z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])));
 
 /** Resolve before action defaults and permission admission; never re-default a retained run. */
 export function resolveExecutionRunProfile(

@@ -114,7 +114,7 @@
  * - Updated internal state for future processing
  */
 
-import { Message, ToolCall } from "../domains/messages/messageTypes";
+import { Message, ToolCall, type PeerMessageSender } from "../domains/messages/messageTypes";
 import { AgentEvent, NormalizedMessage, UsageData } from "../typesRaw";
 import { createTracer, traceMessages, TracerState } from "./reducerTracer";
 import { AgentState } from "../domains/state/storageTypes";
@@ -124,7 +124,7 @@ import { runMessageToEventConversion } from "./phases/messageToEventConversion";
 import { runAgentStatePermissionsPhase } from "./phases/agentStatePermissions";
 import { runUserAndTextPhase } from "./phases/userAndText";
 import { runToolCallsPhase } from "./phases/toolCalls";
-import { runToolResultsPhase } from "./phases/toolResults";
+import { runToolResultsPhase, resolveSidechainParentMessageId } from "./phases/toolResults";
 import { runSidechainsPhase } from "./phases/sidechains";
 import { runModeSwitchEventsPhase } from "./phases/modeSwitchEvents";
 import { equalOptionalStringArrays } from "./helpers/arrays";
@@ -189,6 +189,7 @@ export type ReducerMessage = {
     role: 'user' | 'agent';
     text: string | null;
     isThinking?: boolean;
+    peer?: PeerMessageSender;
     event: AgentEvent | null;
     tool: ToolCall | null;
     meta?: MessageMeta;
@@ -252,6 +253,7 @@ export type ReducerState = {
         cacheCreation: number;
         cacheRead: number;
         contextSize: number;
+        contextSizeIsReported: boolean;
         contextWindowTokens?: number;
         timestamp: number;
     };
@@ -291,6 +293,7 @@ export type ReducerResult = {
         cacheCreation: number;
         cacheRead: number;
         contextSize: number;
+        contextSizeIsReported: boolean;
         contextWindowTokens?: number;
     };
     hasReadyEvent?: boolean;
@@ -299,7 +302,9 @@ export type ReducerResult = {
     reducerStateChanged?: boolean;
 };
 
-export type ReducerSessionRuntimeOwnership = Readonly<{
+export type ReducerSessionContext = Readonly<{
+    /** Paging has reached the beginning, including a final page with no renderable rows. */
+    mainHistoryStartLoaded?: boolean;
     /**
      * Instant at which the CLI session process that owns this transcript was last observed
      * attached, when it is no longer attached. `null` while the process is attached (or while the
@@ -316,7 +321,7 @@ export function reducer(
     state: ReducerState,
     messages: NormalizedMessage[],
     agentState?: AgentState | null,
-    ownership?: ReducerSessionRuntimeOwnership,
+    context?: ReducerSessionContext,
 ): ReducerResult {
 	    const DEBUG_SIDECHAINS = isDebugFlagEnabled({
 	        // Enable in browser devtools via: `window.__HAPPIER_DEBUG_SIDECHAINS__ = true`
@@ -357,10 +362,14 @@ export function reducer(
     let lastMainMessageId: string | null = null;
     let lastMainMessageSeq: number | null = null;
     let lastMainMessageCreatedAt: number | null = null;
+    let completedRequestHistoryStartAt: number | null = null;
     for (const [mid, m] of state.messages) {
         if (sidechainMessageIds.has(mid)) continue;
 
         const nextSeq = normalizeTranscriptSeq(m.seq);
+        if ((nextSeq !== null || m.realID !== null) && Number.isFinite(m.createdAt)) {
+            completedRequestHistoryStartAt = Math.min(completedRequestHistoryStartAt ?? m.createdAt, m.createdAt);
+        }
 
         if (lastMainMessageId === null) {
             lastMainMessageId = mid;
@@ -450,6 +459,11 @@ export function reducer(
     // isn't resolved yet (otherwise subagent tool execution leaks into the main timeline).
     let nonSidechainMessages = tracedMessages.filter(msg => !msg.sidechainId && !msg.isSidechain);
     const sidechainMessages = tracedMessages.filter(msg => msg.sidechainId);
+    for (const message of nonSidechainMessages) {
+        if (Number.isFinite(message.createdAt)) {
+            completedRequestHistoryStartAt = Math.min(completedRequestHistoryStartAt ?? message.createdAt, message.createdAt);
+        }
+    }
 
     if (DEBUG_MESSAGE_DECRYPT) {
         const isSidechainCount = tracedMessages.filter((m) => m.isSidechain).length;
@@ -483,6 +497,9 @@ export function reducer(
 	        state,
 	        agentState,
 	        incomingToolIds,
+	        incomingToolResultIds: conversion.incomingToolResultIds,
+	        completedRequestHistoryStartAt,
+	        mainHistoryStartLoaded: context?.mainHistoryStartLoaded,
 	        changed,
 	        allocateId,
 	        enableLogging: ENABLE_LOGGING,
@@ -564,7 +581,7 @@ export function reducer(
     // The process that hosted every one of these tool calls is gone. Subagent sidechains have no
     // other closing path — nothing can ever write their result — so this is the sweep that stops
     // them presenting as work in progress. It changes presentation only; no record is written.
-    const ownerProcessGoneSinceMs = ownership?.ownerProcessGoneSinceMs;
+    const ownerProcessGoneSinceMs = context?.ownerProcessGoneSinceMs;
     if (typeof ownerProcessGoneSinceMs === 'number' && Number.isFinite(ownerProcessGoneSinceMs)) {
         markRunningToolsUnavailable({
             state,
@@ -581,11 +598,21 @@ export function reducer(
     // Sidechain children should never be emitted as top-level transcript updates. They belong to
     // sidechain state only and are rendered under the owning tool-call when that tool-call exists.
     const sidechainChildIds = new Set<string>();
-    for (const chain of state.sidechains.values()) {
+    const sidechainParentByChildId = new Map<string, string>();
+    for (const [sidechainId, chain] of state.sidechains) {
+        const parentId = resolveSidechainParentMessageId(state, sidechainId);
         for (const m of chain) {
             sidechainChildIds.add(m.id);
+            if (parentId) sidechainParentByChildId.set(m.id, parentId);
             if (changed.has(m.id)) applyIncomingObservationMetadata(m);
         }
+    }
+
+    // A descendant update must republish its root before child rows are filtered out.
+    // Iterating the Set also visits added parents, so this reaches every ancestor once.
+    for (const id of changed) {
+        const parentId = sidechainParentByChildId.get(id);
+        if (parentId) changed.add(parentId);
     }
 
     const filteredSidechainChildIds: string[] = [];
@@ -629,6 +656,7 @@ export function reducer(
             cacheCreation: state.latestUsage.cacheCreation,
             cacheRead: state.latestUsage.cacheRead,
             contextSize: state.latestUsage.contextSize,
+            contextSizeIsReported: state.latestUsage.contextSizeIsReported,
             ...(typeof state.latestUsage.contextWindowTokens === 'number'
                 ? { contextWindowTokens: state.latestUsage.contextWindowTokens }
                 : {})
@@ -666,10 +694,11 @@ function processUsageData(state: ReducerState, usage: UsageData, timestamp: numb
     // Only update if this is newer than the current latest usage
     if (!state.latestUsage || timestamp > state.latestUsage.timestamp) {
         const reportedContextWindowTokens = readContextWindowTokensFromUsage(usage);
+        const reportedContextUsedTokens = readContextUsedTokensFromUsage(usage);
         const contextWindowTokens = reportedContextWindowTokens ?? state.latestUsage?.contextWindowTokens ?? null;
         const derivedContextSize = (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0) + usage.input_tokens;
         const contextSize =
-            readContextUsedTokensFromUsage(usage) ??
+            reportedContextUsedTokens ??
             (reportedContextWindowTokens !== null ? state.latestUsage?.contextSize ?? 0 : derivedContextSize);
         state.latestUsage = {
             inputTokens: usage.input_tokens,
@@ -677,6 +706,7 @@ function processUsageData(state: ReducerState, usage: UsageData, timestamp: numb
             cacheCreation: usage.cache_creation_input_tokens || 0,
             cacheRead: usage.cache_read_input_tokens || 0,
             contextSize,
+            contextSizeIsReported: reportedContextUsedTokens !== null,
             ...(contextWindowTokens !== null ? { contextWindowTokens } : {}),
             timestamp: timestamp
         };
@@ -713,7 +743,11 @@ export function readReducerSidechainMessages(
     return messages;
 }
 
-function convertReducerMessageToMessage(reducerMsg: ReducerMessage, state: ReducerState): Message | null {
+function convertReducerMessageToMessage(
+    reducerMsg: ReducerMessage,
+    state: ReducerState,
+    ancestorMessageIds?: ReadonlySet<string>,
+): Message | null {
     const observationMetadata: TranscriptObservationMetadata = {
         ...(reducerMsg.sourceCreatedAt !== undefined ? { sourceCreatedAt: reducerMsg.sourceCreatedAt } : {}),
         ...(reducerMsg.sourceUpdatedAt !== undefined ? { sourceUpdatedAt: reducerMsg.sourceUpdatedAt } : {}),
@@ -750,10 +784,13 @@ function convertReducerMessageToMessage(reducerMsg: ReducerMessage, state: Reduc
             kind: 'agent-text',
             text: reducerMsg.text,
             ...(reducerMsg.isThinking && { isThinking: true }),
+            ...(reducerMsg.peer && { peer: reducerMsg.peer }),
             meta: reducerMsg.meta,
             ...observationMetadata,
         };
     } else if (reducerMsg.role === 'agent' && reducerMsg.tool !== null) {
+        if (ancestorMessageIds?.has(reducerMsg.id)) return null;
+
         // Convert children recursively
         let childMessages: Message[] = [];
         const toolId = typeof reducerMsg.tool.id === 'string' ? reducerMsg.tool.id.trim() : '';
@@ -762,10 +799,14 @@ function convertReducerMessageToMessage(reducerMsg: ReducerMessage, state: Reduc
                 ? (!state.sidechains.has(toolId) && reducerMsg.realID ? reducerMsg.realID : toolId)
                 : reducerMsg.realID ?? null;
         let children = sidechainKey ? state.sidechains.get(sidechainKey) || [] : [];
-        for (let child of children) {
-            let childMessage = convertReducerMessageToMessage(child, state);
-            if (childMessage) {
-                childMessages.push(childMessage);
+        if (children.length > 0) {
+            const childAncestorMessageIds = new Set(ancestorMessageIds);
+            childAncestorMessageIds.add(reducerMsg.id);
+            for (let child of children) {
+                let childMessage = convertReducerMessageToMessage(child, state, childAncestorMessageIds);
+                if (childMessage) {
+                    childMessages.push(childMessage);
+                }
             }
         }
 

@@ -1,12 +1,12 @@
 import * as React from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import renderer, { act } from 'react-test-renderer';
-import { renderScreen } from '@/dev/testkit';
-import {
-    createActivityNotificationTextModuleMock,
-    installActivityNotificationRuntimeCommonModuleMocks,
-} from './activityNotificationRuntimeTestHelpers';
-import type { LocalSettings } from '@/sync/domains/settings/localSettings';
+import { createSessionFixture, renderScreen, flushHookEffects } from '@/dev/testkit';
+import { TokenStorage } from '@/auth/storage/tokenStorage';
+import { installBrowserNotificationApiStub } from '@/dev/testkit/mocks/browserNotification';
+import { storage } from '@/sync/domains/state/storage';
+import * as profiles from '@/sync/domains/server/serverProfiles';
+import { setActiveViewingSessionId, clearActiveViewingSessionsForServerScopeReset } from '@/sync/domains/session/activeViewingSession';
 
 
 type ReactActEnvironmentGlobal = typeof globalThis & {
@@ -16,33 +16,17 @@ type ReactActEnvironmentGlobal = typeof globalThis & {
 
 const reactNativeRuntime = vi.hoisted(() => ({
     platformOs: 'ios' as 'web' | 'ios' | 'android',
+    isTauri: false,
 }));
 
-let isTauriDesktopValue = false;
-let activeViewingSessionIdValue: string | null = null;
-let localSettingsValue: Partial<LocalSettings> = {
-    localNotificationsEnabled: true,
-    localNotificationsShowReady: true,
-    localNotificationsShowReadyMessageText: true,
-    localNotificationsShowPendingPermissionRequests: true,
-    localNotificationsShowPendingUserActionRequests: true,
-};
-let sessionsByIdValue: Record<string, unknown> = {
-    'session-1': {
-        id: 'session-1',
-        metadata: {
-            summary: {
-                text: 'Ready session',
-            },
-        },
-    },
-};
+const initialState = storage.getState();
 
 const sendExpoLocalNotification = vi.hoisted(() => vi.fn(async () => 'notif-1'));
 const sendTauriLocalNotification = vi.hoisted(() => vi.fn(async () => true));
+const routerPush = vi.hoisted(() => vi.fn());
+const invokeTauri = vi.hoisted(() => vi.fn(async (_command: string, _args?: unknown) => false));
 
-installActivityNotificationRuntimeCommonModuleMocks({
-    reactNative: async () => {
+vi.mock('react-native', async () => {
         const { createReactNativeWebMock } = await import('@/dev/testkit/mocks/reactNative');
         return createReactNativeWebMock({
             Platform: {
@@ -51,72 +35,62 @@ installActivityNotificationRuntimeCommonModuleMocks({
                 },
             },
         });
-    },
-    text: async () => {
-        return createActivityNotificationTextModuleMock();
-    },
-    storage: async () => {
-        const { createStorageModuleStub } = await import('@/dev/testkit/mocks/storage');
-        const { localSettingsDefaults } = await import('@/sync/domains/settings/localSettings');
-        const useLocalSetting = <K extends keyof LocalSettings>(key: K): LocalSettings[K] => {
-            return (localSettingsValue[key] ?? localSettingsDefaults[key]) as LocalSettings[K];
-        };
-        return createStorageModuleStub({
-            useLocalSetting,
-            storage: {
-                getState: () => ({
-                    sessions: sessionsByIdValue,
-                    localSettings: localSettingsValue,
-                }),
-            },
-        });
-    },
+});
+vi.mock('@/text', async () => {
+    const { createTextModuleMock } = await import('@/dev/testkit/mocks/text');
+    const labels: Record<string, string> = {
+        'notifications.activity.defaultSessionTitle': 'Session',
+        'notifications.activity.readyFallbackBody': 'Turn finished. Open the session to continue.',
+        'notifications.activity.requestLabels.command': 'Command',
+    };
+    return createTextModuleMock({ translate: (key) => labels[key] ?? key });
 });
 
-vi.mock('@/sync/domains/server/serverProfiles', () => ({
-    getActiveServerUrl: () => 'https://stack.example.test',
-}));
-
-vi.mock('@/sync/domains/session/activeViewingSession', () => ({
-    getActiveViewingSessionId: () => activeViewingSessionIdValue,
-}));
-
 vi.mock('@/utils/platform/tauri', () => ({
-    isTauriDesktop: () => isTauriDesktopValue,
+    isTauriDesktop: () => reactNativeRuntime.isTauri,
+    invokeTauri,
+    listenTauriEvent: async () => () => undefined,
 }));
 
-vi.mock('../channels/sendExpoLocalNotification', () => ({
-    sendExpoLocalNotification,
+vi.mock('expo-notifications', () => ({
+    scheduleNotificationAsync: sendExpoLocalNotification,
+    getPresentedNotificationsAsync: async () => [],
+    addNotificationReceivedListener: () => ({ remove() {} }),
 }));
 
-vi.mock('../channels/sendTauriLocalNotification', () => ({
-    sendTauriLocalNotification,
+vi.mock('@tauri-apps/plugin-notification', () => ({
+    isPermissionGranted: async () => true,
+    requestPermission: async () => 'granted',
+    sendNotification: sendTauriLocalNotification,
 }));
+
+vi.mock('expo-router', async () => {
+    const { createExpoRouterMock } = await import('@/dev/testkit/mocks/router');
+    return createExpoRouterMock({ router: { push: routerPush } }).module;
+});
 
 describe('ActivityLocalNotificationRuntime', () => {
+    beforeEach(() => {
+        invokeTauri.mockReset().mockResolvedValue(false);
+        storage.setState(initialState, true);
+        const profile = profiles.upsertServerProfile({ serverUrl: 'https://stack.example.test', name: 'Test' });
+        profiles.setActiveServerId(profile.id, { scope: 'device' });
+        storage.setState({ profileScope: { serverId: profile.id, accountId: 'account-1' } });
+        storage.getState().applyLocalSettings({ localNotificationsEnabled: true, localNotificationsShowReady: true,
+            localNotificationsShowReadyMessageText: true, localNotificationsShowPendingPermissionRequests: true,
+            localNotificationsShowPendingUserActionRequests: true });
+        const session = createSessionFixture();
+        storage.getState().applySessions([{ ...session, metadata: { ...session.metadata!, summary: { text: 'Ready session', updatedAt: 1 } } }]);
+    });
     afterEach(async () => {
         reactNativeRuntime.platformOs = 'ios';
-        isTauriDesktopValue = false;
-        activeViewingSessionIdValue = null;
-        localSettingsValue = {
-            localNotificationsEnabled: true,
-            localNotificationsShowReady: true,
-            localNotificationsShowReadyMessageText: true,
-            localNotificationsShowPendingPermissionRequests: true,
-            localNotificationsShowPendingUserActionRequests: true,
-        };
-        sessionsByIdValue = {
-            'session-1': {
-                id: 'session-1',
-                metadata: {
-                    summary: {
-                        text: 'Ready session',
-                    },
-                },
-            },
-        };
+        reactNativeRuntime.isTauri = false;
+        clearActiveViewingSessionsForServerScopeReset();
+        await act(async () => { storage.setState(initialState, true); });
         sendExpoLocalNotification.mockClear();
         sendTauriLocalNotification.mockClear();
+        routerPush.mockClear();
+        vi.unstubAllGlobals();
 
         const { resetActivityLocalNotificationRuntimeForTests } = await import('./activityLocalNotificationBus');
         resetActivityLocalNotificationRuntimeForTests();
@@ -140,11 +114,11 @@ describe('ActivityLocalNotificationRuntime', () => {
             ]);
         });
 
-        expect(sendExpoLocalNotification).toHaveBeenCalledWith(expect.objectContaining({
+        expect(sendExpoLocalNotification).toHaveBeenCalledWith(expect.objectContaining({ content: expect.objectContaining({
             title: 'Ready session',
             body: 'Everything is ready.',
             data: expect.objectContaining({ sessionId: 'session-1' }),
-        }));
+        }) }));
         expect(sendTauriLocalNotification).not.toHaveBeenCalled();
 
         await act(async () => {
@@ -156,10 +130,7 @@ describe('ActivityLocalNotificationRuntime', () => {
         const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
         const { notifyActivityReady } = await import('./activityLocalNotificationBus');
 
-        localSettingsValue = {
-            ...localSettingsValue,
-            localNotificationsShowReadyMessageText: false,
-        };
+        storage.getState().applyLocalSettings({ localNotificationsShowReadyMessageText: false });
 
         let tree: renderer.ReactTestRenderer | null = null;
         tree = (await renderScreen(<ActivityLocalNotificationRuntime />)).tree;
@@ -175,10 +146,10 @@ describe('ActivityLocalNotificationRuntime', () => {
             ]);
         });
 
-        expect(sendExpoLocalNotification).toHaveBeenCalledWith(expect.objectContaining({
+        expect(sendExpoLocalNotification).toHaveBeenCalledWith(expect.objectContaining({ content: expect.objectContaining({
             title: 'Ready session',
             body: 'Turn finished. Open the session to continue.',
-        }));
+        }) }));
 
         await act(async () => {
             tree?.unmount();
@@ -186,7 +157,7 @@ describe('ActivityLocalNotificationRuntime', () => {
     });
 
     it('suppresses same-session notifications while the session is already open', async () => {
-        activeViewingSessionIdValue = 'session-1';
+        setActiveViewingSessionId('session-1');
 
         const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
         const { notifyActivityReady } = await import('./activityLocalNotificationBus');
@@ -214,8 +185,9 @@ describe('ActivityLocalNotificationRuntime', () => {
             hasFocus: () => false,
         };
         reactNativeRuntime.platformOs = 'web';
-        isTauriDesktopValue = true;
-        activeViewingSessionIdValue = 'session-1';
+        reactNativeRuntime.isTauri = true;
+        invokeTauri.mockImplementation(async command => command === 'desktop_show_clickable_notification');
+        setActiveViewingSessionId('session-1');
 
         try {
             const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
@@ -229,9 +201,11 @@ describe('ActivityLocalNotificationRuntime', () => {
             });
 
             expect(sendExpoLocalNotification).not.toHaveBeenCalled();
-            expect(sendTauriLocalNotification).toHaveBeenCalledWith(expect.objectContaining({
+            expect(invokeTauri).toHaveBeenCalledWith('desktop_show_clickable_notification', expect.objectContaining({
                 title: 'Ready session',
+                data: expect.objectContaining({ sessionId: 'session-1', serverUrl: 'https://stack.example.test', accountId: 'account-1' }),
             }));
+            expect(sendTauriLocalNotification).not.toHaveBeenCalled();
 
             await act(async () => {
                 tree?.unmount();
@@ -243,11 +217,9 @@ describe('ActivityLocalNotificationRuntime', () => {
 
     it('respects per-topic device-local toggles and routes tauri events to the desktop channel', async () => {
         reactNativeRuntime.platformOs = 'web';
-        isTauriDesktopValue = true;
-        localSettingsValue = {
-            ...localSettingsValue,
-            localNotificationsShowReady: false,
-        };
+        reactNativeRuntime.isTauri = true;
+        invokeTauri.mockImplementation(async command => command === 'desktop_show_clickable_notification');
+        storage.getState().applyLocalSettings({ localNotificationsShowReady: false });
 
         const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
         const { notifyActivityReady, notifyActivityAgentRequest } = await import('./activityLocalNotificationBus');
@@ -267,13 +239,221 @@ describe('ActivityLocalNotificationRuntime', () => {
         });
 
         expect(sendExpoLocalNotification).not.toHaveBeenCalled();
-        expect(sendTauriLocalNotification).toHaveBeenCalledWith(expect.objectContaining({
+        expect(invokeTauri).toHaveBeenCalledWith('desktop_show_clickable_notification', expect.objectContaining({
             title: 'Ready session',
             body: 'Command: pwd',
+            data: expect.objectContaining({ sessionId: 'session-1', serverUrl: 'https://stack.example.test', accountId: 'account-1', requestId: 'req-7' }),
         }));
+        expect(invokeTauri.mock.calls.filter(([command]) => command === 'desktop_show_clickable_notification')).toHaveLength(1);
+        expect(sendTauriLocalNotification).not.toHaveBeenCalled();
 
         await act(async () => {
             tree?.unmount();
+        });
+    });
+
+    it('shows browser notifications on the web and opens the session when one is clicked', async () => {
+        reactNativeRuntime.platformOs = 'web';
+        const persisted = new Map<string, string>();
+        vi.stubGlobal('localStorage', {
+            getItem: (key: string) => persisted.get(key) ?? null,
+            setItem: (key: string, value: string) => { persisted.set(key, value); },
+            removeItem: (key: string) => { persisted.delete(key); },
+            key: (index: number) => [...persisted.keys()][index] ?? null,
+            get length() { return persisted.size; },
+        });
+        const token = `e30.${btoa(JSON.stringify({ sub: 'account-1' }))}.signature`;
+        expect(await TokenStorage.setCredentials({ token })).toBe(true);
+        const browser = installBrowserNotificationApiStub('granted');
+        vi.stubGlobal('focus', vi.fn());
+
+        const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
+        const { notifyActivityReady, notifyActivityAgentRequest } = await import('./activityLocalNotificationBus');
+        const { tree } = await renderScreen(<ActivityLocalNotificationRuntime />);
+
+        await act(async () => {
+            notifyActivityReady('session-1', [
+                {
+                    kind: 'agent-text',
+                    id: 'message-1',
+                    createdAt: 1,
+                    text: 'Everything is ready.',
+                } as any,
+            ]);
+            notifyActivityAgentRequest({
+                sessionId: 'session-1',
+                requestId: 'req-7',
+                requestKind: 'permission',
+                toolName: 'Bash',
+                toolArgs: { command: 'pwd' },
+            });
+        });
+
+        expect(browser.shown.map(({ title, options }) => ({ title, body: options?.body }))).toEqual([
+            { title: 'Ready session', body: 'Everything is ready.' },
+            { title: 'Ready session', body: 'Command: pwd' },
+        ]);
+        expect(sendExpoLocalNotification).not.toHaveBeenCalled();
+        expect(sendTauriLocalNotification).not.toHaveBeenCalled();
+
+        await act(async () => { browser.shown[0].onclick?.(); });
+        await flushHookEffects();
+        await vi.waitFor(() => expect(routerPush).toHaveBeenCalledWith(expect.stringContaining('session-1')));
+
+        await act(async () => {
+            tree.unmount();
+        });
+    });
+
+    it('tags each event identically across browser tabs so the browser shows it once', async () => {
+        reactNativeRuntime.platformOs = 'web';
+        const browser = installBrowserNotificationApiStub('granted');
+
+        const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
+        const { notifyActivityReady, notifyActivityAgentRequest } = await import('./activityLocalNotificationBus');
+        const firstTab = await renderScreen(<ActivityLocalNotificationRuntime />);
+        const secondTab = await renderScreen(<ActivityLocalNotificationRuntime />);
+
+        await act(async () => {
+            notifyActivityReady('session-1', [
+                {
+                    kind: 'agent-text',
+                    id: 'message-1',
+                    createdAt: 1,
+                    text: 'Done.',
+                } as any,
+            ]);
+            notifyActivityAgentRequest({
+                sessionId: 'session-1',
+                requestId: 'req-7',
+                requestKind: 'permission',
+                toolName: 'Bash',
+                toolArgs: { command: 'pwd' },
+            });
+        });
+
+        const [readyInFirstTab, readyInSecondTab, requestInFirstTab, requestInSecondTab] =
+            browser.shown.map(({ options }) => options?.tag);
+        expect(browser.shown).toHaveLength(4);
+        expect(readyInFirstTab).toBeTruthy();
+        expect(readyInSecondTab).toBe(readyInFirstTab);
+        expect(requestInSecondTab).toBe(requestInFirstTab);
+        expect(requestInFirstTab).not.toBe(readyInFirstTab);
+
+        await act(async () => {
+            firstTab.tree.unmount();
+            secondTab.tree.unmount();
+        });
+    });
+
+    it('notifies about the open web session only while its tab is not actively viewed', async () => {
+        reactNativeRuntime.platformOs = 'web';
+        const browser = installBrowserNotificationApiStub('granted');
+        const hostDocument = { visibilityState: 'visible', hasFocus: () => true };
+        vi.stubGlobal('document', hostDocument);
+        setActiveViewingSessionId('session-1');
+
+        const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
+        const { notifyActivityReady } = await import('./activityLocalNotificationBus');
+        const { tree } = await renderScreen(<ActivityLocalNotificationRuntime />);
+
+        await act(async () => {
+            notifyActivityReady('session-1', []);
+        });
+        expect(browser.shown).toHaveLength(0);
+
+        hostDocument.hasFocus = () => false;
+        await act(async () => {
+            notifyActivityReady('session-1', []);
+        });
+        expect(browser.shown).toHaveLength(1);
+
+        await act(async () => {
+            tree.unmount();
+        });
+    });
+
+    it('gives a ready event without messages the same tag in every browser tab', async () => {
+        reactNativeRuntime.platformOs = 'web';
+        const browser = installBrowserNotificationApiStub('granted');
+
+        const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
+        const { notifyActivityReady } = await import('./activityLocalNotificationBus');
+        const firstTab = await renderScreen(<ActivityLocalNotificationRuntime />);
+        const secondTab = await renderScreen(<ActivityLocalNotificationRuntime />);
+
+        await act(async () => {
+            notifyActivityReady('session-1', [], 42);
+            notifyActivityReady('session-1', [], 43);
+        });
+
+        const tags = browser.shown.map(({ options }) => options?.tag);
+        expect(tags).toHaveLength(4);
+        expect(tags[0]).toBeTruthy();
+        expect(tags[1]).toBe(tags[0]);
+        expect(tags[3]).toBe(tags[2]);
+        expect(tags[2]).not.toBe(tags[0]);
+
+        await act(async () => {
+            firstTab.tree.unmount();
+            secondTab.tree.unmount();
+        });
+    });
+
+    it('applies the in-app notification choice while the web window is in use', async () => {
+        reactNativeRuntime.platformOs = 'web';
+        const browser = installBrowserNotificationApiStub('granted');
+        const hostDocument = { visibilityState: 'visible', hasFocus: () => true };
+        vi.stubGlobal('document', hostDocument);
+        setActiveViewingSessionId('session-1');
+
+        const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
+        const { notifyActivityReady } = await import('./activityLocalNotificationBus');
+        const { tree } = await renderScreen(<ActivityLocalNotificationRuntime />);
+
+        storage.getState().applyLocalSettings({ localNotificationsForegroundBehavior: 'off' });
+        await act(async () => {
+            notifyActivityReady('session-2', [], 1);
+        });
+        expect(browser.shown).toHaveLength(0);
+
+        hostDocument.hasFocus = () => false;
+        await act(async () => {
+            notifyActivityReady('session-2', [], 2);
+        });
+        expect(browser.shown).toHaveLength(1);
+        expect(browser.shown[0].options?.silent).toBeUndefined();
+
+        hostDocument.hasFocus = () => true;
+        storage.getState().applyLocalSettings({ localNotificationsForegroundBehavior: 'silent' });
+        await act(async () => {
+            notifyActivityReady('session-2', [], 3);
+        });
+        expect(browser.shown).toHaveLength(2);
+        expect(browser.shown[1].options?.silent).toBe(true);
+
+        await act(async () => {
+            tree.unmount();
+        });
+    });
+
+    it('applies the off in-app notification choice while the desktop window is in use', async () => {
+        reactNativeRuntime.platformOs = 'web';
+        reactNativeRuntime.isTauri = true;
+        vi.stubGlobal('document', { visibilityState: 'visible', hasFocus: () => true });
+        storage.getState().applyLocalSettings({ localNotificationsForegroundBehavior: 'off' });
+
+        const { ActivityLocalNotificationRuntime } = await import('./ActivityLocalNotificationRuntime');
+        const { notifyActivityReady } = await import('./activityLocalNotificationBus');
+        const { tree } = await renderScreen(<ActivityLocalNotificationRuntime />);
+
+        await act(async () => {
+            notifyActivityReady('session-2', [], 1);
+        });
+        expect(sendTauriLocalNotification).not.toHaveBeenCalled();
+
+        await act(async () => {
+            tree.unmount();
         });
     });
 });

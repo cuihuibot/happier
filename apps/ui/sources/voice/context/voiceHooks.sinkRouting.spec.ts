@@ -110,6 +110,33 @@ describe('voiceHooks sink routing', () => {
     );
   });
 
+  it('does not echo the hidden voice conversation session back to the voice agent as new messages', () => {
+    storage.setState((state: any) => ({
+      ...state,
+      sessions: {
+        ...state.sessions,
+        carrier: {
+          id: 'carrier',
+          metadata: {
+            path: '/tmp/voice-agent',
+            host: 'localhost',
+            systemSessionV1: { v: 1, key: 'voice_conversation', hidden: true },
+          },
+          presence: 'online',
+        },
+      },
+      sessionMessages: { ...state.sessionMessages, carrier: { messages: [] } },
+    }));
+    useVoiceTargetStore.getState().setTrackedSessionIds(['s1', 'carrier']);
+
+    voiceHooks.onMessages('carrier', [{ kind: 'agent-text', text: 'READY', createdAt: 1 } as any]);
+    voiceHooks.onSessionOnline('carrier', (storage.getState() as any).sessions.carrier.metadata);
+    voiceHooks.onReady('carrier');
+
+    expect(appendLocalVoiceAgentContextUpdate).not.toHaveBeenCalled();
+    expect(sendLocalVoiceAgentTextUpdate).not.toHaveBeenCalled();
+  });
+
   it('prefers active remote voice session over local agent routing', () => {
     const sendContextualUpdate = vi.fn();
     const sendTextMessage = vi.fn();

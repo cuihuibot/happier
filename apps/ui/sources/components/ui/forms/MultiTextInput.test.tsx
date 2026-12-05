@@ -134,6 +134,21 @@ describe('MultiTextInput', () => {
         expect(input.props.scrollEnabled).toBe(true);
     });
 
+    it('focuses on a tap but not when the finger scrolled the field', async () => {
+        // React Native's TextInput focuses itself on "press" at lift; a scroll inside the field must not count.
+        const { MultiTextInput } = await import('./MultiTextInput');
+        const screen = await renderScreen(<MultiTextInput testID="composer-input" value="long" maxHeight={144} onChangeText={() => {}} />);
+        const input = screen.tree.findByType('TextInput' as any);
+        const wrapper = screen.tree.root.findAll((node) => typeof node.props.onMoveShouldSetResponderCapture === 'function')[0]!;
+        const at = (pageX: number, pageY: number) => ({ nativeEvent: { pageX, pageY, touches: [{}] } });
+        expect(input.props.rejectResponderTermination).toBe(false);
+
+        wrapper.props.onTouchStart(at(100, 100));
+        expect(wrapper.props.onMoveShouldSetResponderCapture(at(102, 104))).toBe(false);
+        expect(wrapper.props.onMoveShouldSetResponderCapture(at(100, 160))).toBe(true);
+        expect(wrapper.props.onResponderTerminationRequest()).toBe(true);
+    });
+
     it('records native large-text changes with selection metadata only', async () => {
         const { MultiTextInput } = await import('./MultiTextInput');
         const screen = await renderScreen(<MultiTextInput
@@ -702,11 +717,154 @@ describe('MultiTextInput', () => {
         });
         expect(mockTextarea.scrollTop).toBe(250);
 
-        // The parent confirm of that same edit re-runs the measurement pass.
+        // The parent confirm of that same edit is deduped against the change
+        // handler's measurement of the same text/style/maxHeight, so no second
+        // collapse-to-measure pass runs and the scroll position stays put.
         await act(async () => {
             tree.update(renderInput(editedValue));
         });
         expect(mockTextarea.scrollTop).toBe(250);
+    });
+
+    it('runs one collapse-to-measure pass per self-edit keystroke cycle', async () => {
+        // A self-edit keystroke measures in the change handler; the parent's
+        // confirm render used to repeat the identical measurement — a pure
+        // duplicate collapse with its own forced layout flushes. One keystroke
+        // cycle (edit + parent confirm) must produce exactly one `height:
+        // auto` collapse write.
+        const { MultiTextInput } = await import('./MultiTextInput.web');
+        const initialValue = 'a'.repeat(600);
+        let backingValue = initialValue;
+        let autoWriteCount = 0;
+        const styleValues: Record<string, string> = {};
+        const style = {} as Record<string, string>;
+        const mockTextareaBase = {
+            selectionStart: 0,
+            selectionEnd: 0,
+            scrollTop: 0,
+            scrollHeight: 2000,
+            style,
+            setSelectionRange: vi.fn(),
+            dispatchEvent: vi.fn(),
+            focus: vi.fn(),
+            blur: vi.fn(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 40 }),
+        };
+        Object.defineProperty(style, 'height', {
+            get: () => styleValues.height ?? '',
+            set: (next: string) => {
+                styleValues.height = next;
+                if (next === 'auto') autoWriteCount += 1;
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        Object.defineProperty(mockTextareaBase, 'value', {
+            get: () => backingValue,
+            set: (next: string) => {
+                backingValue = next;
+            },
+        });
+        const mockTextarea = mockTextareaBase as typeof mockTextareaBase & { value: string };
+
+        const renderInput = (value: string) => (
+            <MultiTextInput
+                testID="composer-input"
+                value={value}
+                maxHeight={144}
+                onChangeText={() => {}}
+            />
+        );
+
+        let tree!: renderer.ReactTestRenderer;
+        await act(async () => {
+            tree = renderer.create(renderInput(initialValue), {
+                createNodeMock: (element) => {
+                    if (element.type === 'textarea') return mockTextarea;
+                    return null;
+                },
+            });
+        });
+        expect(autoWriteCount).toBe(1);
+        autoWriteCount = 0;
+
+        const input = tree.root.findByType('textarea' as any);
+        const editedValue = `${initialValue}x`;
+        await act(async () => {
+            backingValue = editedValue;
+            input.props.onChange({ target: mockTextarea, currentTarget: mockTextarea });
+        });
+        expect(autoWriteCount).toBe(1);
+
+        // The parent confirm of that same edit must not collapse again: the
+        // text, textarea style, and max height are all unchanged since the
+        // change handler measured them in the same task.
+        await act(async () => {
+            tree.update(renderInput(editedValue));
+        });
+        expect(autoWriteCount).toBe(1);
+    });
+
+    it('re-measures on a textarea style change even when the text is unchanged', async () => {
+        // Guards the measurement dedupe key's style dimension: a new
+        // textStyle prop identity with identical text must still collapse and
+        // re-measure (font metrics change the content height).
+        const { MultiTextInput } = await import('./MultiTextInput.web');
+        const value = 'a'.repeat(600);
+        let autoWriteCount = 0;
+        const styleValues: Record<string, string> = {};
+        const style = {} as Record<string, string>;
+        const mockTextareaBase = {
+            value,
+            selectionStart: 0,
+            selectionEnd: 0,
+            scrollTop: 0,
+            scrollHeight: 2000,
+            style,
+            setSelectionRange: vi.fn(),
+            dispatchEvent: vi.fn(),
+            focus: vi.fn(),
+            blur: vi.fn(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 40 }),
+        };
+        Object.defineProperty(style, 'height', {
+            get: () => styleValues.height ?? '',
+            set: (next: string) => {
+                styleValues.height = next;
+                if (next === 'auto') autoWriteCount += 1;
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        const mockTextarea = mockTextareaBase as typeof mockTextareaBase & { value: string };
+
+        const renderInput = (textStyle: { fontSize: number }) => (
+            <MultiTextInput
+                testID="composer-input"
+                value={value}
+                maxHeight={144}
+                textStyle={textStyle}
+                onChangeText={() => {}}
+            />
+        );
+
+        let tree!: renderer.ReactTestRenderer;
+        await act(async () => {
+            tree = renderer.create(renderInput({ fontSize: 14 }), {
+                createNodeMock: (element) => {
+                    if (element.type === 'textarea') return mockTextarea;
+                    return null;
+                },
+            });
+        });
+        expect(autoWriteCount).toBe(1);
+        autoWriteCount = 0;
+
+        await act(async () => {
+            tree.update(renderInput({ fontSize: 14 }));
+        });
+
+        expect(autoWriteCount).toBe(1);
     });
 
     it('re-applies a consumed web scroll restore after adopting an external value, but never after self-edit confirms', async () => {
@@ -1502,6 +1660,184 @@ describe('MultiTextInput', () => {
         expect(mockTextarea.scrollTop).toBe(0);
     });
 
+    describe('web autosize during IME composition', () => {
+        // The textarea's own box is the baseline a composition tick compares against, so the
+        // boundary fake derives clientHeight from the written height like a real fixed-height box.
+        const createTextareaMock = (initial: { value: string; scrollHeight: number }) => {
+            const heightWrites: string[] = [];
+            const style = new Proxy({} as Record<string, string>, {
+                set(target, key, next) {
+                    if (key === 'height') heightWrites.push(String(next));
+                    target[key as string] = next;
+                    return true;
+                },
+            });
+            return {
+                heightWrites,
+                textarea: {
+                    value: initial.value,
+                    selectionStart: initial.value.length,
+                    selectionEnd: initial.value.length,
+                    scrollTop: 0,
+                    scrollHeight: initial.scrollHeight,
+                    get clientHeight() {
+                        return Number.parseInt(style.height ?? '0', 10) || 0;
+                    },
+                    style,
+                    setSelectionRange: vi.fn(),
+                    dispatchEvent: vi.fn(),
+                },
+            };
+        };
+
+        const renderComposer = async (
+            mock: ReturnType<typeof createTextareaMock>,
+            props: { value: string; maxHeight?: number; onChangeText?: (text: string) => void; onContentHeightChange?: (height: number) => void; onBlur?: () => void },
+        ) => {
+            const { MultiTextInput } = await import('./MultiTextInput.web');
+            const Composer = MultiTextInput as unknown as React.ComponentType<Record<string, unknown>>;
+            const element = (value: string) => (
+                <Composer testID="composer-input" maxHeight={400} onChangeText={() => {}} {...props} value={value} />
+            );
+            let tree!: renderer.ReactTestRenderer;
+            await act(async () => {
+                tree = renderer.create(element(props.value), {
+                    createNodeMock: (node) => (node.type === 'textarea' ? mock.textarea : null),
+                });
+            });
+            const input = () => tree.root.findByType('textarea' as any);
+            const type = async (text: string, scrollHeight: number, isComposing: boolean) => {
+                mock.textarea.value = text;
+                mock.textarea.scrollHeight = scrollHeight;
+                await act(async () => {
+                    input().props.onChange({
+                        target: mock.textarea,
+                        currentTarget: mock.textarea,
+                        nativeEvent: { isComposing },
+                    });
+                });
+            };
+            return {
+                input,
+                type,
+                startComposition: () => act(async () => { input().props.onCompositionStart(); }),
+                rerender: (value: string) => act(async () => { tree.update(element(value)); }),
+            };
+        };
+
+        it('keeps the box and skips the collapse when a composition tick shrinks the text', async () => {
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 200 });
+            const composer = await renderComposer(mock, { value: 'hello' });
+            expect(mock.textarea.style.height).toBe('200px');
+            await composer.startComposition();
+            mock.heightWrites.length = 0;
+
+            // A real fixed-height box never reports a scrollHeight below its own height.
+            await composer.type('hi', 200, true);
+
+            expect(mock.heightWrites).toEqual([]);
+        });
+
+        it('grows the box without collapsing when composed text needs more room', async () => {
+            const onContentHeightChange = vi.fn();
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 200 });
+            const composer = await renderComposer(mock, { value: 'hello', onContentHeightChange });
+            await composer.startComposition();
+            mock.heightWrites.length = 0;
+
+            await composer.type('hello composed much longer text', 300, true);
+
+            expect(mock.heightWrites).toEqual(['300px']);
+            expect(onContentHeightChange).toHaveBeenLastCalledWith(300);
+        });
+
+        it('reports content growth past the height cap so the expand toggle can appear', async () => {
+            const onContentHeightChange = vi.fn();
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 400 });
+            const composer = await renderComposer(mock, { value: 'hello', onContentHeightChange });
+            expect(mock.textarea.style.height).toBe('400px');
+            await composer.startComposition();
+            mock.heightWrites.length = 0;
+
+            await composer.type('hello composed far past the cap', 640, true);
+
+            expect(onContentHeightChange).toHaveBeenLastCalledWith(640);
+            expect(mock.textarea.style.height).toBe('400px');
+            expect(mock.heightWrites).not.toContain('auto');
+        });
+
+        it('settles the exact height when composition ends', async () => {
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 200 });
+            const composer = await renderComposer(mock, { value: 'hello' });
+            await composer.startComposition();
+            await composer.type('hi', 200, true);
+
+            mock.textarea.scrollHeight = 120;
+            await act(async () => {
+                composer.input().props.onCompositionEnd({ target: mock.textarea, currentTarget: mock.textarea });
+            });
+
+            expect(mock.textarea.style.height).toBe('120px');
+        });
+
+        it('settles a composition whose compositionend never arrived when the first non-composing input lands', async () => {
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 200 });
+            const composer = await renderComposer(mock, { value: 'hello' });
+            await composer.startComposition();
+
+            await composer.type('hello', 120, false);
+
+            expect(mock.textarea.style.height).toBe('120px');
+        });
+
+        it('settles a composition whose compositionend never arrived on blur', async () => {
+            const onBlur = vi.fn();
+            const onChangeText = vi.fn();
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 200 });
+            const composer = await renderComposer(mock, { value: 'hello', onBlur, onChangeText });
+            await composer.startComposition();
+            await composer.type('hi', 200, true);
+
+            mock.textarea.scrollHeight = 120;
+            await act(async () => {
+                composer.input().props.onBlur();
+            });
+
+            expect(mock.textarea.style.height).toBe('120px');
+            expect(onChangeText).toHaveBeenLastCalledWith('hi');
+            expect(onBlur).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not re-measure on an ordinary blur', async () => {
+            const onBlur = vi.fn();
+            const mock = createTextareaMock({ value: 'hello', scrollHeight: 200 });
+            const composer = await renderComposer(mock, { value: 'hello', onBlur });
+            mock.heightWrites.length = 0;
+
+            await act(async () => {
+                composer.input().props.onBlur();
+            });
+
+            expect(mock.heightWrites).toEqual([]);
+            expect(onBlur).toHaveBeenCalledTimes(1);
+        });
+
+        it('still fully measures the confirm render of a composition crossing the emptiness edge', async () => {
+            // A grow-only tick must not record the confirm-render dedup key: that render would
+            // skip its measurement and leave the box stale until compositionend.
+            const mock = createTextareaMock({ value: '', scrollHeight: 30 });
+            const composer = await renderComposer(mock, { value: '' });
+            await composer.startComposition();
+            mock.heightWrites.length = 0;
+
+            await composer.type('hello', 200, true);
+            expect(mock.heightWrites).toEqual(['200px']);
+
+            await composer.rerender('hello');
+            expect(mock.heightWrites).toContain('auto');
+        });
+    });
+
     // "does not reapply web scroll restore on controlled value changes without
     // a new restore token" was consolidated into "re-applies a consumed web
     // scroll restore after adopting an external value, but never after
@@ -1684,6 +2020,223 @@ describe('MultiTextInput', () => {
         expect(mockTextarea.setSelectionRange).not.toHaveBeenCalled();
         expect(onSelectionChange).not.toHaveBeenCalled();
         expect(onStateChange).not.toHaveBeenCalled();
+    });
+
+    it('keeps uncommitted web IME composition local and emits the committed text once at compositionend', async () => {
+        const { MultiTextInput } = await import('./MultiTextInput.web');
+        const onChangeText = vi.fn();
+        const onStateChange = vi.fn();
+        const onSelectionChange = vi.fn();
+        const mockTextarea = {
+            value: 'hi ',
+            selectionStart: 3,
+            selectionEnd: 3,
+            scrollTop: 0,
+            scrollHeight: 30,
+            style: {} as Record<string, string>,
+            setSelectionRange: vi.fn(),
+            dispatchEvent: vi.fn(),
+            focus: vi.fn(),
+            blur: vi.fn(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 40 }),
+        };
+        const renderInput = (value: string) => (
+            <MultiTextInput
+                testID="composer-input"
+                value={value}
+                onChangeText={onChangeText}
+                onStateChange={onStateChange}
+                onSelectionChange={onSelectionChange}
+            />
+        );
+        const typeInto = async (input: renderer.ReactTestInstance, text: string, isComposing: boolean) => {
+            mockTextarea.value = text;
+            mockTextarea.selectionStart = text.length;
+            mockTextarea.selectionEnd = text.length;
+            await act(async () => {
+                input.props.onChange({ target: mockTextarea, currentTarget: mockTextarea, nativeEvent: { isComposing } });
+            });
+        };
+
+        let tree: renderer.ReactTestRenderer | null = null;
+        await act(async () => {
+            tree = renderer.create(renderInput('hi '), {
+                createNodeMock: (element) => (element.type === 'textarea' ? mockTextarea : null),
+            });
+        });
+        const input = tree!.root.findByType('textarea' as any);
+
+        // Pinyin composition: every update is uncommitted and must stay inside the textarea.
+        await act(async () => {
+            input.props.onCompositionStart();
+        });
+        await typeInto(input, 'hi n', true);
+        await typeInto(input, 'hi ni', true);
+        await act(async () => {
+            input.props.onSelect({ target: mockTextarea });
+        });
+        // Chromium delivers the committed text in a final composing input before compositionend.
+        await typeInto(input, 'hi 你', true);
+        // A parent re-render with its last confirmed value must not roll the live composition back.
+        await act(async () => {
+            tree!.update(renderInput('hi '));
+        });
+
+        expect(mockTextarea.value).toBe('hi 你');
+        expect(mockTextarea.style.height).toBe('30px');
+        expect(onChangeText).not.toHaveBeenCalled();
+        expect(onStateChange).not.toHaveBeenCalled();
+        expect(onSelectionChange).not.toHaveBeenCalled();
+
+        await act(async () => {
+            input.props.onCompositionEnd({ currentTarget: mockTextarea });
+        });
+
+        expect(onChangeText.mock.calls).toEqual([['hi 你']]);
+        expect(onStateChange.mock.calls).toEqual([[{ text: 'hi 你', selection: { start: 4, end: 4 } }]]);
+        expect(onSelectionChange.mock.calls).toEqual([[{ start: 4, end: 4 }]]);
+
+        // WebKit delivers the committed text in an input AFTER compositionend: it must not re-emit it.
+        await typeInto(input, 'hi 你', false);
+        expect(onChangeText).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            tree!.update(renderInput('hi 你'));
+        });
+        // Ordinary typing after the composition emits normally.
+        await typeInto(input, 'hi 你!', false);
+        expect(onChangeText.mock.calls).toEqual([['hi 你'], ['hi 你!']]);
+        expect(onStateChange).toHaveBeenLastCalledWith({ text: 'hi 你!', selection: { start: 5, end: 5 } });
+    });
+
+    it('emits a held web composition only when it crosses the field emptiness edge', async () => {
+        const { MultiTextInput } = await import('./MultiTextInput.web');
+        const onChangeText = vi.fn();
+        const onStateChange = vi.fn();
+        const mockTextarea = {
+            value: '',
+            selectionStart: 0,
+            selectionEnd: 0,
+            scrollTop: 0,
+            scrollHeight: 30,
+            style: {} as Record<string, string>,
+            setSelectionRange: vi.fn(),
+            dispatchEvent: vi.fn(),
+            focus: vi.fn(),
+            blur: vi.fn(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 40 }),
+        };
+        const renderInput = (value: string) => (
+            <MultiTextInput
+                testID="composer-input"
+                value={value}
+                onChangeText={onChangeText}
+                onStateChange={onStateChange}
+            />
+        );
+        const compose = async (input: renderer.ReactTestInstance, text: string) => {
+            mockTextarea.value = text;
+            mockTextarea.selectionStart = text.length;
+            mockTextarea.selectionEnd = text.length;
+            await act(async () => {
+                input.props.onChange({ target: mockTextarea, currentTarget: mockTextarea, nativeEvent: { isComposing: true } });
+            });
+        };
+
+        let tree: renderer.ReactTestRenderer | null = null;
+        await act(async () => {
+            tree = renderer.create(renderInput(''), {
+                createNodeMock: (element) => (element.type === 'textarea' ? mockTextarea : null),
+            });
+        });
+        const input = tree!.root.findByType('textarea' as any);
+
+        // Gboard composes every word: the first word into an empty field must enable send.
+        await act(async () => {
+            input.props.onCompositionStart();
+        });
+        await compose(input, 'h');
+        expect(onChangeText.mock.calls).toEqual([['h']]);
+        await act(async () => {
+            tree!.update(renderInput('h'));
+        });
+        await compose(input, 'he');
+        await compose(input, 'hel');
+        expect(onChangeText).toHaveBeenCalledTimes(1);
+        // Whitespace-only is empty to the send button, so it crosses the edge back.
+        await compose(input, ' ');
+        expect(onChangeText.mock.calls).toEqual([['h'], [' ']]);
+        await act(async () => {
+            tree!.update(renderInput(' '));
+        });
+        await compose(input, ' hello');
+        expect(onChangeText.mock.calls).toEqual([['h'], [' '], [' hello']]);
+        await act(async () => {
+            tree!.update(renderInput(' hello'));
+        });
+        await compose(input, ' hello w');
+
+        await act(async () => {
+            input.props.onCompositionEnd({ currentTarget: mockTextarea });
+        });
+
+        expect(onChangeText.mock.calls).toEqual([['h'], [' '], [' hello'], [' hello w']]);
+        expect(onStateChange).toHaveBeenLastCalledWith({ text: ' hello w', selection: { start: 8, end: 8 } });
+    });
+
+    it('does not emit a text change when an IME composition is cancelled back to the committed text', async () => {
+        const { MultiTextInput } = await import('./MultiTextInput.web');
+        const onChangeText = vi.fn();
+        const onStateChange = vi.fn();
+        const mockTextarea = {
+            value: 'hello',
+            selectionStart: 5,
+            selectionEnd: 5,
+            scrollTop: 0,
+            scrollHeight: 30,
+            style: {} as Record<string, string>,
+            setSelectionRange: vi.fn(),
+            dispatchEvent: vi.fn(),
+            focus: vi.fn(),
+            blur: vi.fn(),
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 40 }),
+        };
+
+        let tree: renderer.ReactTestRenderer | null = null;
+        await act(async () => {
+            tree = renderer.create(
+                <MultiTextInput
+                    testID="composer-input"
+                    value="hello"
+                    onChangeText={onChangeText}
+                    onStateChange={onStateChange}
+                />,
+                {
+                    createNodeMock: (element) => (element.type === 'textarea' ? mockTextarea : null),
+                },
+            );
+        });
+        const input = tree!.root.findByType('textarea' as any);
+
+        await act(async () => {
+            input.props.onCompositionStart();
+        });
+        mockTextarea.value = 'hellon';
+        mockTextarea.selectionStart = 6;
+        mockTextarea.selectionEnd = 6;
+        await act(async () => {
+            input.props.onChange({ target: mockTextarea, currentTarget: mockTextarea, nativeEvent: { isComposing: true } });
+        });
+        // Escape: the browser removes the uncommitted text and ends the composition.
+        mockTextarea.value = 'hello';
+        mockTextarea.selectionStart = 5;
+        mockTextarea.selectionEnd = 5;
+        await act(async () => {
+            input.props.onCompositionEnd({ currentTarget: mockTextarea });
+        });
+
+        expect(onChangeText).not.toHaveBeenCalled();
+        expect(onStateChange.mock.calls).toEqual([[{ text: 'hello', selection: { start: 5, end: 5 } }]]);
     });
 
     it('prevents the default paste behavior when web files are pasted and forwards the files', async () => {

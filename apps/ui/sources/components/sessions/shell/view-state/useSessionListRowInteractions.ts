@@ -5,6 +5,7 @@ import { useSharedValue } from 'react-native-reanimated';
 import type { SessionFoldersV1 } from '@/sync/domains/session/folders';
 import { setSessionFolderAssignment } from '@/sync/ops/sessionOrganization';
 import { useHappyAction } from '@/hooks/ui/useHappyAction';
+import type { DragHapticsOutcome } from '@/components/ui/treeDragDrop/createDragHapticsSession';
 import {
     measureWindowBounds,
     useTreeDropAutoscroll,
@@ -18,11 +19,13 @@ import {
     type TreeViewportMetrics,
 } from '@/components/ui/treeDragDrop';
 
-import type {
-    UseSessionInlineDragCancelEvent,
-    UseSessionInlineDragDropResultEvent,
-    UseSessionInlineDragResolveDropResultEvent,
-    UseSessionInlineDragResolvedDrop,
+import {
+    isUnchangedSessionDropResult,
+    writeOverlayGeometry,
+    type UseSessionInlineDragCancelEvent,
+    type UseSessionInlineDragDropResultEvent,
+    type UseSessionInlineDragResolveDropResultEvent,
+    type UseSessionInlineDragResolvedDrop,
 } from '../useSessionInlineDrag';
 import type {
     RegisterSessionListTreeRowBounds,
@@ -36,6 +39,7 @@ import type { SessionListDragSnapshot } from '../drag/_types';
 import { applySessionListTreeDropOperation } from '../commit/applySessionListTreeDropOperation';
 import { buildSessionListDragSource } from '../drop-resolution/buildSessionListDragSource';
 import { buildSessionListTreeRows } from '../drop-resolution/buildSessionListTreeRows';
+import { resolveSessionListDragEligibilityBlock } from '../drop-resolution/resolveSessionListInstruction';
 import type {
     SessionListFolderSortMode,
     SessionListTreeDropResult,
@@ -83,6 +87,7 @@ const IDLE_TREE_DROP_RESULT: SessionListTreeDropResult = Object.freeze({
 });
 
 const IDLE_RESOLVED_DROP: UseSessionInlineDragResolvedDrop = Object.freeze({
+    destinationKey: null,
     result: IDLE_TREE_DROP_RESULT,
     geometry: Object.freeze({ kind: 'none' }),
 });
@@ -94,6 +99,7 @@ const DATE_ORDERING_BLOCKED_TREE_DROP_RESULT: SessionListTreeDropResult = Object
 });
 
 const DATE_ORDERING_BLOCKED_RESOLVED_DROP: UseSessionInlineDragResolvedDrop = Object.freeze({
+    destinationKey: null,
     result: DATE_ORDERING_BLOCKED_TREE_DROP_RESULT,
     geometry: Object.freeze({ kind: 'none' }),
 });
@@ -202,6 +208,21 @@ export function useSessionListRowInteractions({
     // The active drag snapshot is held in a ref for the hot resolve path so the
     // resolver never depends on React state timing.
     const activeDragSnapshotRef = React.useRef<SessionListDragSnapshot | null>(null);
+    type GeometryRefresh = {
+        snapshot: SessionListDragSnapshot;
+        running: boolean;
+        pending: boolean;
+        includeSource: boolean;
+    };
+    const geometryRefreshRef = React.useRef<GeometryRefresh | null>(null);
+    const lastResolvedEventRef = React.useRef<UseSessionInlineDragResolveDropResultEvent | null>(null);
+    // Measurement replies and scroll events must use the latest resolver, just
+    // as pointer events do, without introducing list-wide React state.
+    const refreshDropOverlayRef = React.useRef<() => void>(() => {});
+    React.useEffect(() => () => {
+        activeDragSnapshotRef.current = null;
+        lastResolvedEventRef.current = null;
+    }, []);
 
     // Lane A's live content-coordinate geometry registry. Rows register content
     // bounds on layout; the resolver queries it live every pointer frame.
@@ -279,6 +300,7 @@ export function useSessionListRowInteractions({
 
     const clearDragState = React.useCallback(() => {
         activeDragSnapshotRef.current = null;
+        lastResolvedEventRef.current = null;
         setActiveDragSnapshot(null);
         setDraggingSessionKey(null);
         autoscrollActive.value = false;
@@ -305,29 +327,79 @@ export function useSessionListRowInteractions({
      * stored refs at drag start. This keeps the idle layout path free of any
      * tree build.
      */
-    const registerRowContentGeometry = React.useCallback((rowId: string, ref: TreeDropMeasurableRef | null) => {
+    const registerRowContentGeometry = React.useCallback(async (rowId: string, ref: TreeDropMeasurableRef | null) => {
         if (!ref) return;
         const snapshot = activeDragSnapshotRef.current;
         if (!snapshot) return;
-        const topologyRow = snapshot.topology.rows.find((row) => row.rowId === rowId);
+        const topologyRow = snapshot.topology.rowsById.get(rowId);
         if (!topologyRow) return;
-        void measureWindowBounds(ref).then((windowBounds) => {
-            if (!windowBounds) return;
-            const contentBounds = windowBoundsToContentBounds(windowBounds, readViewportMetrics());
-            if (!contentBounds) return;
-            // Resolve against the snapshot still active when measurement landed.
-            if (activeDragSnapshotRef.current !== snapshot) return;
-            const row: TreeContentRow = {
-                id: topologyRow.rowId,
-                parentId: topologyRow.parentRowId,
-                containerId: topologyRow.containerId,
-                depth: topologyRow.depth,
-                kind: topologyRow.kind === 'leaf' ? 'leaf' : 'container',
-                bounds: contentBounds,
-            };
-            dropGeometryRegistry.registerRow(row);
-        });
+        const windowBounds = await measureWindowBounds(ref);
+        if (!windowBounds) return;
+        const contentBounds = windowBoundsToContentBounds(windowBounds, readViewportMetrics());
+        if (!contentBounds) return;
+        // Resolve against the snapshot still active when measurement landed.
+        if (activeDragSnapshotRef.current !== snapshot) return;
+        if (measuredRowRefsRef.current.get(rowId) !== ref) return;
+        const row: TreeContentRow = {
+            id: topologyRow.rowId,
+            parentId: topologyRow.parentRowId,
+            containerId: topologyRow.containerId,
+            depth: topologyRow.depth,
+            kind: topologyRow.kind === 'leaf' ? 'leaf' : 'container',
+            bounds: contentBounds,
+        };
+        dropGeometryRegistry.registerRow(row);
     }, [dropGeometryRegistry, readViewportMetrics]);
+
+    // Re-measure every registered row's content geometry. A resized row can
+    // move its same-sized siblings without giving those siblings onLayout.
+    const remeasureAllRegisteredRows = React.useCallback(async (includeSource = false) => {
+        const snapshot = activeDragSnapshotRef.current;
+        if (!snapshot) return;
+        // The lifted source follows the pointer. Its initial bounds describe
+        // its slot in the frozen list; remeasuring its transform would make it
+        // cover the stationary targets we are trying to hit.
+        const rows = Array.from(measuredRowRefsRef.current).filter(([rowId]) => includeSource || rowId !== snapshot.source.sourceRowId);
+        await Promise.all(rows.map(([rowId, ref]) => registerRowContentGeometry(rowId, ref)));
+        if (activeDragSnapshotRef.current === snapshot) refreshDropOverlayRef.current();
+    }, [registerRowContentGeometry]);
+
+    // One re-measure pass runs at a time per drag. Notifications that arrive
+    // while it measures (native measurement is async; autoscroll recycles cells
+    // every few frames) collapse into a single trailing pass.
+    const runGeometryRefresh = React.useCallback(async (state: GeometryRefresh) => {
+        if (geometryRefreshRef.current !== state || activeDragSnapshotRef.current !== state.snapshot) return;
+        state.pending = false;
+        state.running = true;
+        const includeSource = state.includeSource;
+        state.includeSource = false;
+        try {
+            await remeasureAllRegisteredRows(includeSource);
+        } finally {
+            state.running = false;
+        }
+        if (state.pending && geometryRefreshRef.current === state && activeDragSnapshotRef.current === state.snapshot) {
+            queueMicrotask(() => void runGeometryRefresh(state));
+        }
+    }, [remeasureAllRegisteredRows]);
+    const scheduleGeometryRefresh = React.useCallback((includeSource = false) => {
+        const snapshot = activeDragSnapshotRef.current;
+        if (!snapshot) return;
+        // Each frozen snapshot owns its queue, including its initial pass.
+        // Pending work from an ended drag cannot reserve the next drag's slot.
+        if (geometryRefreshRef.current?.snapshot !== snapshot) {
+            geometryRefreshRef.current = { snapshot, running: false, pending: false, includeSource: false };
+        }
+        const state = geometryRefreshRef.current;
+        state.includeSource ||= includeSource;
+        if (state.pending) return;
+        state.pending = true;
+        // A pass for this drag is measuring; it schedules the trailing pass.
+        // A pass left over from an earlier drag never holds this one.
+        if (state.running) return;
+        // Coalesce the layout/ref notifications from a single React commit.
+        queueMicrotask(() => void runGeometryRefresh(state));
+    }, [runGeometryRefresh]);
 
     const registerTreeRowBounds = React.useCallback<RegisterSessionListTreeRowBounds>((rowId, ref) => {
         if (ref) {
@@ -335,21 +407,14 @@ export function useSessionListRowInteractions({
         } else {
             measuredRowRefsRef.current.delete(rowId);
         }
-        registerRowContentGeometry(rowId, ref);
-    }, [registerRowContentGeometry]);
+        scheduleGeometryRefresh();
+    }, [scheduleGeometryRefresh]);
 
     const unregisterTreeRowBounds = React.useCallback<UnregisterSessionListTreeRowBounds>((rowId) => {
         measuredRowRefsRef.current.delete(rowId);
         dropGeometryRegistry.unregisterRow(rowId);
-    }, [dropGeometryRegistry]);
-
-    // Re-measure every registered row's content geometry. Called at drag start
-    // so the frozen-surface registry has fresh, scroll-stable bounds.
-    const remeasureAllRegisteredRows = React.useCallback(() => {
-        for (const [rowId, ref] of measuredRowRefsRef.current) {
-            registerRowContentGeometry(rowId, ref);
-        }
-    }, [registerRowContentGeometry]);
+        scheduleGeometryRefresh();
+    }, [dropGeometryRegistry, scheduleGeometryRefresh]);
 
     const handleTreeScroll = React.useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
         const nextOffsetY = event.nativeEvent.contentOffset?.y;
@@ -358,12 +423,14 @@ export function useSessionListRowInteractions({
         // stable for the frozen surface. Only the live scroll offset is tracked.
         scrollOffsetYRef.current = nextOffsetY;
         autoscrollScrollOffsetY.value = nextOffsetY;
+        refreshDropOverlayRef.current();
     }, [autoscrollScrollOffsetY]);
 
     const handleTreeContentSizeChange = React.useCallback((_width: number, height: number) => {
         if (typeof height !== 'number' || !Number.isFinite(height)) return;
         autoscrollContentHeight.value = Math.max(0, height);
-    }, [autoscrollContentHeight]);
+        scheduleGeometryRefresh();
+    }, [autoscrollContentHeight, scheduleGeometryRefresh]);
 
     const handleTreeListLayout = React.useCallback((event: Readonly<{
         nativeEvent?: { layout?: { y?: number; height?: number } };
@@ -374,7 +441,8 @@ export function useSessionListRowInteractions({
             viewportHeightRef.current = Math.max(0, height);
             autoscrollViewportHeight.value = Math.max(0, height);
         }
-    }, [autoscrollViewportHeight]);
+        scheduleGeometryRefresh();
+    }, [autoscrollViewportHeight, scheduleGeometryRefresh]);
 
     const handleTreeViewportMeasure = React.useCallback((ref: TreeDropMeasurableRef | null) => {
         void measureWindowBounds(ref).then((bounds) => {
@@ -384,8 +452,9 @@ export function useSessionListRowInteractions({
             viewportHeightRef.current = bounds.height;
             autoscrollViewportTopY.value = bounds.y;
             autoscrollViewportHeight.value = bounds.height;
+            scheduleGeometryRefresh();
         });
-    }, [autoscrollViewportHeight, autoscrollViewportTopY]);
+    }, [autoscrollViewportHeight, autoscrollViewportTopY, scheduleGeometryRefresh]);
 
     // ----- Folder assignment persistence ------------------------------------
 
@@ -394,7 +463,7 @@ export function useSessionListRowInteractions({
         sessionId: string;
         folderId: string | null;
     }>) => {
-        if (!folderActionsEnabledRef.current) return;
+        if (!folderActionsEnabledRef.current) return false;
         const resolved = await resolveSessionOrganizationMutationScope(assignment.serverId);
         if (!resolved.ok) throw new Error(`Missing ${FOLDER_ASSIGNMENT_SCOPE_REQUIREMENT_BY_REASON[resolved.reason]} for session folder assignment`);
         await setSessionFolderAssignment({
@@ -404,6 +473,7 @@ export function useSessionListRowInteractions({
             sessionId: assignment.sessionId,
             folderId: assignment.folderId,
         });
+        return true;
     }, []);
 
     const persistSessionFolderAssignment = React.useCallback(async (
@@ -412,26 +482,28 @@ export function useSessionListRowInteractions({
     ) => {
         const serverId = typeof item.serverId === 'string' ? item.serverId.trim() : '';
         const sessionId = typeof item.session?.id === 'string' ? item.session.id.trim() : '';
-        if (!serverId || !sessionId) return;
-        await persistSessionFolderAssignmentByIds({ serverId, sessionId, folderId });
+        if (!serverId || !sessionId) return false;
+        return persistSessionFolderAssignmentByIds({ serverId, sessionId, folderId });
     }, [persistSessionFolderAssignmentByIds]);
 
     const pendingFolderAssignmentRef = React.useRef<Readonly<{
         item: SessionFolderAssignableSessionItem;
         folderId: string | null;
+        onAssigned?: () => void;
     }> | null>(null);
     const [, runPendingFolderAssignment] = useHappyAction(async () => {
         const pending = pendingFolderAssignmentRef.current;
         pendingFolderAssignmentRef.current = null;
         if (!pending) return;
-        await persistSessionFolderAssignment(pending.item, pending.folderId);
+        if (await persistSessionFolderAssignment(pending.item, pending.folderId)) pending.onAssigned?.();
     }, { mode: 'drop' });
 
     const scheduleSessionFolderAssignment = React.useCallback((
         item: SessionFolderAssignableSessionItem,
         folderId: string | null,
+        onAssigned?: () => void,
     ) => {
-        pendingFolderAssignmentRef.current = { item, folderId };
+        pendingFolderAssignmentRef.current = { item, folderId, onAssigned };
         runPendingFolderAssignment();
     }, [runPendingFolderAssignment]);
 
@@ -440,6 +512,7 @@ export function useSessionListRowInteractions({
     const resolveDropResult = React.useCallback((
         event: UseSessionInlineDragResolveDropResultEvent,
     ): UseSessionInlineDragResolvedDrop => {
+        lastResolvedEventRef.current = event;
         const snapshot = activeDragSnapshotRef.current;
         autoscrollPointerY.value = event.pointer?.y ?? null;
         if (!snapshot) return IDLE_RESOLVED_DROP;
@@ -458,20 +531,26 @@ export function useSessionListRowInteractions({
             })) {
                 return DATE_ORDERING_BLOCKED_RESOLVED_DROP;
             }
-            return { result: resolved.result, geometry: resolved.geometry };
+            return resolved;
         } catch {
             return IDLE_RESOLVED_DROP;
         }
     }, [autoscrollPointerY, dropGeometryRegistry, readViewportMetrics]);
 
+    refreshDropOverlayRef.current = () => {
+        const event = lastResolvedEventRef.current;
+        if (!activeDragSnapshotRef.current || !event?.pointer) return;
+        writeOverlayGeometry(dropOverlayShared, resolveDropResult(event).geometry);
+    };
+
     // ----- Pointer drag: commit the stable intent onto latest live state ----
 
     const pendingDragIntentRef = React.useRef<ReturnType<typeof buildSessionListDragIntent> | null>(null);
-    const [, runPendingDragCommit] = useHappyAction(async () => {
+    const [, runPendingDragCommit] = useHappyAction<DragHapticsOutcome>(async () => {
         const intent = pendingDragIntentRef.current;
         pendingDragIntentRef.current = null;
-        if (!intent) return;
-        await commitSessionListDragIntent({
+        if (!intent) return 'unchanged';
+        const committed = await commitSessionListDragIntent({
             intent,
             context: {
                 latestItems: sessionListIndexRef.current,
@@ -485,15 +564,19 @@ export function useSessionListRowInteractions({
                 setSessionFoldersV1: setSessionFoldersV1Ref.current,
                 setSessionListGroupOrderV1: setSessionListGroupOrderV1Ref.current,
                 setSessionWorkspaceOrderV1: setSessionWorkspaceOrderV1Ref.current,
-                setSessionFolderAssignment: persistSessionFolderAssignmentByIds,
+                setSessionFolderAssignment: async (assignment) => {
+                    if (!await persistSessionFolderAssignmentByIds(assignment)) throw new Error('Session folder assignment is disabled');
+                },
             },
         });
+        return committed.ok ? 'applied' : committed.reason === 'no-change' ? 'unchanged' : 'refused';
     }, { mode: 'drop' });
 
-    const commitDragResult = React.useCallback((event: UseSessionInlineDragDropResultEvent) => {
+    const commitDragResult = React.useCallback(async (event: UseSessionInlineDragDropResultEvent): Promise<DragHapticsOutcome> => {
         const snapshot = activeDragSnapshotRef.current;
         try {
-            if (!snapshot) return;
+            if (!snapshot) return 'unchanged';
+            if (isUnchangedSessionDropResult(event.result)) return 'unchanged';
             const intent = buildSessionListDragIntent({
                 result: event.result,
                 sourceRowId: snapshot.source.sourceRowId,
@@ -501,7 +584,7 @@ export function useSessionListRowInteractions({
                 snapshotSignature: snapshot.signature,
             });
             pendingDragIntentRef.current = intent;
-            runPendingDragCommit();
+            return Promise.resolve(runPendingDragCommit()).then((outcome) => outcome ?? 'unknown');
         } finally {
             clearDragState();
         }
@@ -533,7 +616,9 @@ export function useSessionListRowInteractions({
                 setSessionFoldersV1: setSessionFoldersV1Ref.current,
                 setSessionListGroupOrderV1: setSessionListGroupOrderV1Ref.current,
                 setSessionWorkspaceOrderV1: setSessionWorkspaceOrderV1Ref.current,
-                setSessionFolderAssignment: persistSessionFolderAssignmentByIds,
+                setSessionFolderAssignment: async (assignment) => {
+                    if (!await persistSessionFolderAssignmentByIds(assignment)) throw new Error('Session folder assignment is disabled');
+                },
             },
         });
     }, { mode: 'drop' });
@@ -547,13 +632,9 @@ export function useSessionListRowInteractions({
 
     const resolveMoveSheetTargets = React.useCallback((sourceRowId: string): readonly SessionListMoveSheetTarget[] => {
         if (!folderActionsEnabled) return [];
-        try {
-            const tree = buildLatestGeometryFreeTree();
-            const source = buildSessionListDragSource({ tree, sourceRowId });
-            return buildSessionListMoveSheetTargets({ tree, source });
-        } catch {
-            return [];
-        }
+        const tree = buildLatestGeometryFreeTree();
+        const source = buildSessionListDragSource({ tree, sourceRowId });
+        return buildSessionListMoveSheetTargets({ tree, source });
     }, [buildLatestGeometryFreeTree, folderActionsEnabled]);
 
     const applyMoveSheetTarget = React.useCallback((sourceRowId: string, target: SessionListMoveSheetTarget) => {
@@ -572,10 +653,10 @@ export function useSessionListRowInteractions({
         sourceRowId: string,
         direction: SessionListKeyboardMoveDirection,
     ): SessionListTreeDropResult | null => {
-        if (!folderActionsEnabled) return null;
         try {
             const tree = buildLatestGeometryFreeTree();
             const source = buildSessionListDragSource({ tree, sourceRowId });
+            if (resolveSessionListDragEligibilityBlock({ source, foldersFeatureEnabled: folderActionsEnabled })) return null;
             const result = buildSessionListKeyboardMoveResult({ tree, source, direction, folderSortMode });
             pendingTreeDropRef.current = { tree, source, result };
             runPendingTreeDrop();
@@ -590,11 +671,11 @@ export function useSessionListRowInteractions({
     // ----- Drag lifecycle callbacks -----------------------------------------
 
     const handleTreeDropResult = React.useCallback((event: UseSessionInlineDragDropResultEvent) => {
-        commitDragResult(event);
+        return commitDragResult(event);
     }, [commitDragResult]);
 
     const handleFolderHeaderTreeDropResult = React.useCallback((event: UseSessionInlineDragDropResultEvent) => {
-        commitDragResult(event);
+        return commitDragResult(event);
     }, [commitDragResult]);
 
     const handleDragCancel = React.useCallback((_event: UseSessionInlineDragCancelEvent) => {
@@ -603,6 +684,7 @@ export function useSessionListRowInteractions({
 
     const handleDragStart = React.useCallback((sessionKey: string) => {
         setNativeContextMenuSessionKey(null);
+        lastResolvedEventRef.current = null;
         // Freeze the visible surface: build the snapshot once at drag start from
         // the latest index + visible items. Tree topology only, no pixel
         // geometry — geometry stays live in the registry.
@@ -618,10 +700,10 @@ export function useSessionListRowInteractions({
         setDraggingSessionKey(sessionKey);
         // Re-measure every mounted row so the registry has fresh, scroll-stable
         // content bounds for the frozen surface.
-        remeasureAllRegisteredRows();
+        scheduleGeometryRefresh(true);
         autoscrollActive.value = true;
         autoscrollPointerY.value = null;
-    }, [autoscrollActive, autoscrollPointerY, folderActionsEnabled, folderSortMode, listItemsRef, remeasureAllRegisteredRows, sessionListIndexRef]);
+    }, [autoscrollActive, autoscrollPointerY, folderActionsEnabled, folderSortMode, listItemsRef, scheduleGeometryRefresh, sessionListIndexRef]);
 
     return {
         activeDragSnapshot,

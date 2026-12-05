@@ -314,8 +314,8 @@ describe('VoiceAgentSessionController (persistence)', () => {
     const controller = createVoiceAgentSessionController();
 
     await expect(controller.sendTurn('s1', 'hello')).rejects.toMatchObject({
-      message: expect.stringContaining('Experimental Features > Voice Agent'),
       code: 'VOICE_AGENT_RUNTIME_UNAVAILABLE',
+      localVoiceErrorCode: 'voice_agent_feature_disabled',
       featureDecision: expect.objectContaining({
         featureId: 'voice.agent',
         blockedBy: 'local_policy',
@@ -778,6 +778,38 @@ describe('VoiceAgentSessionController (persistence)', () => {
     expect(sendTurn).toHaveBeenCalledTimes(2);
   });
 
+  it('stops the stale run and starts fresh when sendTurn reports the adopted run has no live voice agent', async () => {
+    sessionExecutionRunList.mockResolvedValue({
+      runs: [{ runId: 'run_zombie', intent: 'voice_agent', status: 'running', backendId: 'claude', startedAtMs: 10 }],
+    });
+    sessionExecutionRunGet.mockResolvedValue({
+      run: {
+        runId: 'run_zombie',
+        backendId: 'claude',
+        transcript: { persistenceMode: 'persistent', epoch: 1 },
+        resumeHandle: { kind: 'vendor_session.v1', backendId: 'claude', vendorSessionId: 'vs_z' },
+      },
+    });
+    sendTurn
+      .mockRejectedValueOnce(Object.assign(new Error('Voice agent not found'), { rpcErrorCode: 'execution_run_not_found' }))
+      .mockResolvedValueOnce({ assistantText: 'recovered', actions: [] });
+    sessionExecutionRunStop.mockImplementation(async (_sid: any, args: any) => {
+      if (args?.runId === 'run_zombie') sessionExecutionRunList.mockResolvedValue({ runs: [] });
+      return { ok: true };
+    });
+
+    const { VOICE_AGENT_GLOBAL_SESSION_ID, createVoiceAgentSessionController } = await loadVoiceAgentPersistenceHarness();
+    const controller = createVoiceAgentSessionController();
+
+    await expect(controller.sendTurn(VOICE_AGENT_GLOBAL_SESSION_ID, 'hello')).resolves.toMatchObject({
+      assistantText: 'recovered',
+    });
+
+    expect(sessionExecutionRunStop).toHaveBeenCalledWith(expect.any(String), { runId: 'run_zombie' });
+    expect(start).toHaveBeenNthCalledWith(1, expect.objectContaining({ existingRunId: 'run_zombie' }));
+    expect(start).toHaveBeenNthCalledWith(2, expect.objectContaining({ existingRunId: null }));
+  });
+
   it('clears a stale cached handle when immediate welcome fails with the plain Voice agent not found message', async () => {
     state.settings.voice.adapters.local_conversation.agent.welcome = {
       enabled: true,
@@ -1050,13 +1082,13 @@ describe('VoiceAgentSessionController (persistence)', () => {
   });
 
   it('fails fast when a global hidden voice binding points at a target flavor without local control support', async () => {
-    state.sessions.s_kimi = {
-      id: 's_kimi',
+    state.sessions.s_gemini = {
+      id: 's_gemini',
       updatedAt: 1,
       active: true,
       presence: 'online',
       modelMode: 'default',
-      metadata: { flavor: 'kimi' },
+      metadata: { flavor: 'gemini' },
     };
 
     const { VOICE_AGENT_GLOBAL_SESSION_ID, createVoiceAgentSessionController, voiceSessionBindingStore } =
@@ -1066,7 +1098,7 @@ describe('VoiceAgentSessionController (persistence)', () => {
       controlSessionId: VOICE_AGENT_GLOBAL_SESSION_ID,
       conversationSessionId: 'sys_voice',
       transcriptMode: 'native_session',
-      targetSessionId: 's_kimi',
+      targetSessionId: 's_gemini',
       updatedAt: 1,
     });
     const controller = createVoiceAgentSessionController();

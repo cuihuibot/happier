@@ -1,4 +1,8 @@
 import type { ConnectedServiceAuthGroupV1, ConnectedServiceCredentialHealthStatusV1 } from '@happier-dev/protocol';
+import {
+  CONNECTED_SERVICE_MANUAL_OVERRIDABLE_RUNTIME_BLOCKER_KEYS,
+  ConnectedServiceAuthGroupMemberStateV1Schema,
+} from '@happier-dev/protocol';
 
 import { ConnectedServiceAuthGroupRuntimeQuotaSnapshotStore } from '../quotas/ConnectedServiceAuthGroupRuntimeQuotaSnapshotStore';
 import {
@@ -46,10 +50,23 @@ export function mergePersistedMemberRuntimeState(
 ): ConnectedServiceAuthGroupMemberRuntimeState {
   const record = readRecord(persistedState);
   if (!record) return runtimeState ?? {};
+  const parsed = ConnectedServiceAuthGroupMemberStateV1Schema.safeParse(record);
+  const persistedLastFailureKind = readString(record.lastFailureKind);
   const persistedProviderResetsAtMs = readNonNegativeNumber(record.providerResetsAtMs);
   const runtimeProviderResetsAtMs = readNonNegativeNumber(runtimeState?.providerResetsAtMs);
-  const providerResetsAtMs =
-    persistedProviderResetsAtMs !== null
+  const persistedResetDescribesLimiterFailure = persistedProviderResetsAtMs !== null && (
+    persistedLastFailureKind === 'usage_limit'
+    || persistedLastFailureKind === 'rate_limit'
+    || persistedLastFailureKind === 'capacity'
+    || readNonNegativeNumber(record.exhaustedUntilMs) !== null
+    || readNonNegativeNumber(record.quotaExhaustedUntilMs) !== null
+    || readNonNegativeNumber(record.rateLimitedUntilMs) !== null
+    || readNonNegativeNumber(record.capacityLimitedUntilMs) !== null
+    || readNonNegativeNumber(record.cooldownUntilMs) !== null
+  );
+  const providerResetsAtMs = persistedResetDescribesLimiterFailure
+    ? persistedProviderResetsAtMs
+    : persistedProviderResetsAtMs !== null
       && (runtimeProviderResetsAtMs === null || persistedProviderResetsAtMs > runtimeProviderResetsAtMs)
       ? persistedProviderResetsAtMs
       : runtimeProviderResetsAtMs;
@@ -63,10 +80,61 @@ export function mergePersistedMemberRuntimeState(
     capacityLimitedUntilMs: readNonNegativeNumber(record.capacityLimitedUntilMs),
     authInvalidUntilMs: readNonNegativeNumber(record.authInvalidUntilMs),
     planUnavailableUntilMs: readNonNegativeNumber(record.planUnavailableUntilMs),
+    ...(parsed.success && parsed.data.modelUnavailableUntilMsByModelId
+      ? { modelUnavailableUntilMsByModelId: parsed.data.modelUnavailableUntilMsByModelId } : {}),
+    ...(parsed.success && parsed.data.autoDisabledReason
+      ? { autoDisabledReason: parsed.data.autoDisabledReason } : {}),
+    lastFailureCode: readString(record.lastFailureCode),
+    lastFailureProviderLimitId: readString(record.lastFailureProviderLimitId),
     validationBlockedUntilMs: readNonNegativeNumber(record.validationBlockedUntilMs),
     providerResetsAtMs,
-    lastFailureKind: readString(record.lastFailureKind),
+    lastFailureKind: persistedLastFailureKind,
     lastObservedAtMs: readNonNegativeNumber(record.lastObservedAtMs),
+  };
+}
+
+const USER_OVERRIDABLE_LIMITER_FAILURE_KINDS: ReadonlySet<string> = new Set(['usage_limit', 'rate_limit']);
+
+/**
+ * The user's explicit selection of the active member (`lastSwitchReason: 'manual'`) wins over limiter
+ * cooldowns remembered before it, such as a provider "resets in" message preceding a plan upgrade.
+ * A limiter failure observed after the selection is newer evidence and applies again. Other members
+ * keep their cooldowns, so automatic rotation never moves onto a truly exhausted account.
+ */
+export function applyConnectedServiceAuthGroupUserSelectedActiveMember(
+  state: ConnectedServiceAuthGroupSwitchState,
+): ConnectedServiceAuthGroupSwitchState {
+  const profileId = readString(state.activeProfileId);
+  const selectedAtMs = readNonNegativeNumber(state.lastSwitchAt);
+  if (state.lastSwitchReason !== 'manual' || !profileId || selectedAtMs === null) return state;
+  const memberState = state.memberStatesByProfileId.get(profileId);
+  if (!memberState) return state;
+  const failureObservedAtMs = readNonNegativeNumber(memberState.lastObservedAtMs);
+  if (failureObservedAtMs !== null && failureObservedAtMs > selectedAtMs) return state;
+
+  const next: {
+    -readonly [Key in keyof ConnectedServiceAuthGroupMemberRuntimeState]: ConnectedServiceAuthGroupMemberRuntimeState[Key];
+  } = { ...memberState };
+  const overriddenRetryAtValues: number[] = [];
+  for (const key of [...CONNECTED_SERVICE_MANUAL_OVERRIDABLE_RUNTIME_BLOCKER_KEYS, 'cooldownStartedAtMs'] as const) {
+    const value = readNonNegativeNumber(next[key]);
+    if (value === null) continue;
+    if (key !== 'cooldownStartedAtMs') overriddenRetryAtValues.push(value);
+    delete next[key];
+  }
+  if (next.lastFailureKind && USER_OVERRIDABLE_LIMITER_FAILURE_KINDS.has(next.lastFailureKind)) {
+    delete next.lastFailureKind;
+    delete next.lastFailureProviderLimitId;
+  }
+  const memberStatesByProfileId = new Map(state.memberStatesByProfileId);
+  memberStatesByProfileId.set(profileId, next);
+  return {
+    ...state,
+    memberStatesByProfileId,
+    userSelectedActiveProfile: {
+      profileId,
+      overriddenRetryAtMs: overriddenRetryAtValues.length > 0 ? Math.max(...overriddenRetryAtValues) : null,
+    },
   };
 }
 
@@ -79,6 +147,7 @@ export function buildConnectedServiceAuthGroupSwitchState(input: Readonly<{
     serviceId: input.group.serviceId,
     groupId: input.group.groupId,
     capturedAtMs: input.nowMs,
+    quotaLimitSelection: input.group.policy.quotaLimitSelection,
   });
   return buildConnectedServiceAuthGroupSwitchStateFromMemberRuntimeStates({
     group: input.group,
@@ -107,10 +176,12 @@ function buildConnectedServiceAuthGroupSwitchStateFromMemberRuntimeStates(input:
     );
   }
 
-  return {
+  return applyConnectedServiceAuthGroupUserSelectedActiveMember({
     serviceId: input.group.serviceId,
     groupId: input.group.groupId,
     activeProfileId: input.group.activeProfileId,
+    lastSwitchReason: input.group.state.lastSwitchReason,
+    lastSwitchAt: input.group.state.lastSwitchAt,
     generation: input.group.generation,
     runtimeStateRevision: input.group.runtimeStateRevision,
     policy: normalizeConnectedServiceAuthGroupPolicy(input.group.policy),
@@ -121,5 +192,5 @@ function buildConnectedServiceAuthGroupSwitchStateFromMemberRuntimeStates(input:
       createdAtMs: member.createdAt,
     })),
     memberStatesByProfileId,
-  };
+  });
 }

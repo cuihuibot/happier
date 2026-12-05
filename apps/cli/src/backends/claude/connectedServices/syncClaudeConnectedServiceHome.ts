@@ -26,6 +26,7 @@ import { importConnectedServiceSessionFiles } from '@/daemon/connectedServices/s
 
 import { claudeConnectedServiceStateSharingDescriptor } from './claudeConnectedServiceStateSharingDescriptor';
 import { materializeClaudeWorkspaceTrust } from './materializeClaudeWorkspaceTrust';
+import { applyClaudeSessionRetentionSettings, readClaudeSessionRetentionPolicy } from '../settings/claudeSessionRetentionSettings';
 
 const CLAUDE_CREDENTIAL_HOME_ENTRIES = Object.freeze([
   '.claude.json',
@@ -72,10 +73,12 @@ function resolveVendorResumeIdFromImportedClaudeSession(
 
 async function removeClaudeCredentialEntries(
   targetDir: string,
-  opts?: Readonly<{ preserveNativeCredentialFile?: boolean }>,
+  opts?: Readonly<{ preserveNativeAuthFiles?: boolean }>,
 ): Promise<void> {
   for (const entry of CLAUDE_CREDENTIAL_HOME_ENTRIES) {
-    if (opts?.preserveNativeCredentialFile === true && entry === '.credentials.json') continue;
+    // The native-auth owner reconciles these target-owned files separately. Configuration
+    // refresh must neither delete them nor import their counterparts from the source home.
+    if (opts?.preserveNativeAuthFiles === true && (entry === '.credentials.json' || entry === '.claude.json')) continue;
     await rm(join(targetDir, entry), { recursive: true, force: true });
   }
 }
@@ -408,7 +411,7 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
   targetDir: string;
   accountSettings?: AccountSettings | Readonly<Record<string, unknown>> | null;
   sessionDirectory?: string | null;
-  preserveNativeCredentialFile?: boolean | undefined;
+  preserveNativeAuthFiles?: boolean | undefined;
   sharingPolicyOverride?: ConnectedServicesProviderStateSharingPolicyV1 | null | undefined;
   vendorResumeId?: string | null | undefined;
   candidatePersistedSessionFile?: string | null | undefined;
@@ -424,6 +427,17 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
     const settings = params.sharingPolicyOverride ?? resolveClaudeHomeSharingSettings(params.accountSettings ?? null);
     const sourceDir = resolveConfiguredClaudeConfigDir({ env: params.sourceEnv });
     await mkdir(params.targetDir, { recursive: true });
+
+    const applyRetention = async (): Promise<void> => {
+      const policy = readClaudeSessionRetentionPolicy(params.accountSettings);
+      if (!policy) return;
+      const result = await applyClaudeSessionRetentionSettings({
+        configDir: params.targetDir,
+        id: 'materialized',
+        policy,
+      });
+      if (result.status === 'error') throw new Error(`Claude session retention could not be configured: ${result.reason}`);
+    };
 
     const existingManifest = await readConnectedServiceStateSharingManifest(params.targetDir);
 
@@ -457,6 +471,7 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
           }),
         }),
       );
+      await applyRetention();
       return {
         providerId: 'claude',
         requestedStateMode: settings.stateMode,
@@ -466,7 +481,7 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
     }
 
     const removeCredentialEntriesOptions = {
-      preserveNativeCredentialFile: params.preserveNativeCredentialFile === true,
+      preserveNativeAuthFiles: params.preserveNativeAuthFiles === true,
     };
     await removeClaudeCredentialEntries(params.targetDir, removeCredentialEntriesOptions);
 
@@ -520,6 +535,7 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
       sourceEnv: params.sourceEnv,
       targetDir: params.targetDir,
       sessionDirectory: params.sessionDirectory ?? process.cwd(),
+      preserveExistingOauthAccountProjection: params.preserveNativeAuthFiles === true,
     });
     await writeConnectedServiceStateSharingManifest(params.targetDir, {
       ...applyResult.manifest,
@@ -528,6 +544,8 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
         nextMappings: applyResult.manifest.sessionFileMappings,
       }),
     });
+
+    await applyRetention();
 
     return {
       providerId: 'claude',
@@ -540,40 +558,4 @@ export async function syncClaudeConnectedServiceHome(params: Readonly<{
     return await sync();
   }
   return await withConnectedServiceStateSharingDestinationLock(params.targetDir, sync, { providerId: 'claude' });
-}
-
-/**
- * RD-CLD-2: a staged home rebuild (`replaceDirectoryAtomically`) used to destroy the previous
- * home's physical `projects` jsonl files — including SIBLING sessions of the one being resumed —
- * whenever provenance mismatched. Backfill them before the swap: into the shared store when the
- * staged home is shared (reachable through the link), or into the staged home's own `projects`
- * when isolated (self-preservation without importing ambient state).
- */
-export async function backfillPreviousClaudeHomeSessionFiles(params: Readonly<{
-  previousClaudeConfigDir: string;
-  stagedClaudeConfigDir: string;
-  effectiveStateMode: ClaudeStateMode;
-  sharedSourceProjectsRoot: string;
-}>): Promise<void> {
-  const previousProjectsRoot = join(params.previousClaudeConfigDir, 'projects');
-  if (await readClaudeProjectsEntryState(previousProjectsRoot) !== 'directory') {
-    // Missing or symlinked previous projects hold no physical files owned by this home; a symlink's
-    // contents live in the shared store already and must not be bulk-copied into an isolated home.
-    return;
-  }
-  const destinationRoot = params.effectiveStateMode === 'shared'
-    ? params.sharedSourceProjectsRoot
-    : join(params.stagedClaudeConfigDir, 'projects');
-  const [previousRealPath, destinationRealPath] = await Promise.all([
-    realpathOrNull(previousProjectsRoot),
-    realpathOrNull(destinationRoot),
-  ]);
-  if (previousRealPath && destinationRealPath && previousRealPath === destinationRealPath) return;
-  await importConnectedServiceSessionFiles({
-    roots: [{
-      sourceRoot: previousProjectsRoot,
-      destinationRoot,
-      includeFile: (relativePath: string) => relativePath.toLowerCase().endsWith('.jsonl'),
-    }],
-  });
 }

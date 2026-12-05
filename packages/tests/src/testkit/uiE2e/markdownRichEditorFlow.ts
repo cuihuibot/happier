@@ -3,21 +3,7 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { toTestIdSafeValue } from './testIdSafeValue';
 import { gotoDomContentLoadedWithPathFallback } from './pageNavigation';
 
-export function collectBrowserDiagnostics(params: Readonly<{ page: Page }>): () => string {
-  const browserErrors: string[] = [];
-  params.page.on('pageerror', (error) => browserErrors.push(`pageerror: ${error.message}`));
-  params.page.on('console', (message) => {
-    if (message.type() === 'error') {
-      browserErrors.push(`console.error: ${message.text()}`);
-    }
-  });
-
-  return () => (
-    browserErrors.length > 0
-      ? `Browser diagnostics:\n${browserErrors.slice(-20).join('\n')}`
-      : 'Browser diagnostics: none'
-  );
-}
+export { collectBrowserDiagnostics } from './browserDiagnostics';
 
 export function rightPaneLocator(page: Page): Locator {
   return page.getByTestId('multi-pane-right-docked').or(page.getByTestId('multi-pane-right-overlay'));
@@ -44,6 +30,9 @@ export async function saveOpenFileDetails(page: Page): Promise<void> {
   await expect(saveButton).toBeVisible({ timeout: 60_000 });
   await expect(saveButton).not.toHaveAttribute('aria-disabled', 'true', { timeout: 60_000 });
   await saveButton.click();
+  // The write can reach disk before refresh finishes and the editor exits.
+  // Reopening while the old editor is still visible races its pending unmount.
+  await expect(saveButton).toBeHidden({ timeout: 60_000 });
 }
 
 export async function visibleBoundingBox(locator: Locator, label: string): Promise<Readonly<{
@@ -217,8 +206,11 @@ export async function openFileInDetailsPane(params: Readonly<{
   await expect(params.page.getByTestId('session-composer-input')).toHaveCount(1, { timeout: 120_000 });
   await expect(rightPaneLocator(params.page)).toHaveCount(1, { timeout: 120_000 });
 
-  await params.page.getByTestId('session-rightpanel-tab:files').click();
-  await expect(rightPaneLocator(params.page).getByTestId('session-rightpanel-surface-files')).toHaveCount(1, {
+  const filesSurface = rightPaneLocator(params.page).getByTestId('session-rightpanel-surface-files');
+  if (!(await filesSurface.isVisible().catch(() => false))) {
+    await params.page.getByTestId('session-action-rail:files').click();
+  }
+  await expect(filesSurface).toHaveCount(1, {
     timeout: 120_000,
   });
 

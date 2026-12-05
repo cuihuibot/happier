@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import os from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 
 import {
   buildCodexAgentRuntimeDescriptor,
@@ -8,7 +9,10 @@ import {
   type CodexBackendMode,
 } from '@happier-dev/agents';
 import {
+  DIRECT_SESSION_LINK_TAG_PREFIX,
   readCanonicalAgentRuntimeDescriptorV1ForProvider,
+  readSessionRepositoryV1FromMetadata,
+  type SessionRepositoryV1,
   type AgentRuntimeDescriptorV1,
   type DirectSessionsProviderId,
   type DirectSessionsSource,
@@ -19,6 +23,7 @@ import { fetchSessionById, fetchSessionsPage, getOrCreateSessionByTag } from '@/
 import { tryDecryptSessionMetadata } from '@/session/transport/encryption/sessionEncryptionContext';
 import { updateSessionMetadataWithRetry } from '@/session/metadata/updateSessionMetadataWithRetry';
 import { normalizePathForComparison } from '@/utils/path/normalizePathForComparison';
+import { logger } from '@/ui/logger';
 import {
   hasConnectedServiceBindings,
   mergeConnectedServiceRuntimeSnapshots,
@@ -26,10 +31,14 @@ import {
   type ConnectedServiceRuntimeSnapshot,
 } from '@/daemon/connectedServices/connectedServiceRuntimeSnapshot';
 import { listSessionMarkers, type DaemonSessionMarker } from '@/daemon/sessionRegistry';
-import {
-  directSessionMarkerMatches,
-  readDirectSessionMarkerProviderId,
-} from '@/api/directSessions/markers/readDirectSessionMarkerIdentity';
+import { directSessionMarkerMatches } from '@/api/directSessions/markers/readDirectSessionMarkerIdentity';
+import { enrichSessionMetadataWithRepository } from '@/agent/runtime/enrichSessionMetadataWithRepository';
+
+type RepositoryObservation = Readonly<{
+  machineId: string;
+  path: string;
+  sessionRepositoryV1: SessionRepositoryV1 | null;
+}>;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -56,18 +65,6 @@ function resolveDirectRemoteSessionId(metadata: Readonly<Record<string, unknown>
   return normalizeNullableString(directSession?.remoteSessionId);
 }
 
-function resolveMarkerDirectoryKeys(marker: DaemonSessionMarker): ReadonlySet<string> {
-  const metadata = asMetadataRecord(marker.metadata);
-  const respawn = asMetadataRecord(marker.respawn);
-  return new Set(
-    [
-      normalizePathForComparison(marker.cwd),
-      normalizePathForComparison(metadata?.path),
-      normalizePathForComparison(respawn?.directory),
-    ].filter((value): value is string => Boolean(value)),
-  );
-}
-
 function resolveMarkerConnectedServiceRuntimeSnapshot(marker: DaemonSessionMarker): ConnectedServiceRuntimeSnapshot {
   return mergeConnectedServiceRuntimeSnapshots(
     readConnectedServiceRuntimeSnapshot(marker.respawn),
@@ -86,9 +83,11 @@ function uniqueSnapshotKey(snapshot: ConnectedServiceRuntimeSnapshot): string {
 async function resolveConnectedServiceRuntimeSnapshotForDirectLink(params: Readonly<{
   providerId: DirectSessionsProviderId;
   remoteSessionId: string;
-  directoryHint?: string | null;
 }>): Promise<ConnectedServiceRuntimeSnapshot> {
-  const markers = await listSessionMarkers().catch(() => [] as DaemonSessionMarker[]);
+  const markers = await listSessionMarkers().catch((): DaemonSessionMarker[] => {
+    logger.infoFile('[DirectSessions] Marker discovery failed; connected-service snapshot recovery is unavailable');
+    return [];
+  });
   const markersWithSnapshots = markers
     .map((marker) => ({
       marker,
@@ -96,28 +95,15 @@ async function resolveConnectedServiceRuntimeSnapshotForDirectLink(params: Reado
     }))
     .filter((entry) => hasConnectedServiceBindings(entry.snapshot));
 
-  const exactRemoteMatch = markersWithSnapshots
+  // A marker owns credentials for its native conversation. A shared working
+  // directory cannot establish that ownership for another conversation.
+  return markersWithSnapshots
     .filter((entry) => directSessionMarkerMatches({
       marker: entry.marker,
       providerId: params.providerId,
       remoteSessionId: params.remoteSessionId,
     }))
-    .sort((left, right) => right.marker.updatedAt - left.marker.updatedAt)[0];
-  if (exactRemoteMatch) return exactRemoteMatch.snapshot;
-
-  const directoryKey = normalizePathForComparison(params.directoryHint);
-  if (!directoryKey) return {};
-
-  const contextualMatches = markersWithSnapshots
-    .filter((entry) => readDirectSessionMarkerProviderId(entry.marker) === params.providerId)
-    .filter((entry) => resolveMarkerDirectoryKeys(entry.marker).has(directoryKey))
-    .sort((left, right) => right.marker.updatedAt - left.marker.updatedAt);
-
-  const uniqueSnapshots = new Map<string, ConnectedServiceRuntimeSnapshot>();
-  for (const match of contextualMatches) {
-    uniqueSnapshots.set(uniqueSnapshotKey(match.snapshot), match.snapshot);
-  }
-  return uniqueSnapshots.size === 1 ? [...uniqueSnapshots.values()][0] ?? {} : {};
+    .sort((left, right) => right.marker.updatedAt - left.marker.updatedAt)[0]?.snapshot ?? {};
 }
 
 function isMeaningfulSessionTitle(value: unknown, metadata?: Readonly<Record<string, unknown>>): boolean {
@@ -131,6 +117,7 @@ function isMeaningfulSessionTitle(value: unknown, metadata?: Readonly<Record<str
 
 function resolveRefreshedDirectSessionMetadata(params: Readonly<{
   currentMetadata: Readonly<Record<string, unknown>>;
+  repositoryObservation?: RepositoryObservation;
   directSessionIdentity?: Readonly<{
     tag: string;
     machineId: string;
@@ -228,12 +215,23 @@ function resolveRefreshedDirectSessionMetadata(params: Readonly<{
     }
   }
 
+  const observation = params.repositoryObservation;
+  if (observation && nextMetadata.machineId === observation.machineId && nextMetadata.path === observation.path) {
+    const observedRepository = observation.sessionRepositoryV1 ?? undefined;
+    if (!isDeepStrictEqual(nextMetadata.sessionRepositoryV1, observedRepository)) {
+      if (observedRepository) nextMetadata.sessionRepositoryV1 = observedRepository;
+      else delete nextMetadata.sessionRepositoryV1;
+      didChange = true;
+    }
+  }
+
   return didChange ? nextMetadata : null;
 }
 
 async function refreshExistingDirectSessionMetadataIfNeeded(params: Readonly<{
   credentials: Credentials;
   sessionId: string;
+  repositoryMachineId?: string;
   directSessionIdentity?: Readonly<{
     tag: string;
     machineId: string;
@@ -249,6 +247,7 @@ async function refreshExistingDirectSessionMetadataIfNeeded(params: Readonly<{
 }>): Promise<void> {
   if (
     !params.directSessionIdentity
+    && !params.repositoryMachineId
     && !normalizeNullableString(params.titleHint)
     && !normalizeNullableString(params.directoryHint)
     && !hasConnectedServiceBindings(params.connectedServiceRuntimeSnapshot ?? {})
@@ -259,7 +258,10 @@ async function refreshExistingDirectSessionMetadataIfNeeded(params: Readonly<{
   const rawSession = await fetchSessionById({
     token: params.credentials.token,
     sessionId: params.sessionId,
-  }).catch(() => null);
+  }).catch(() => {
+    logger.infoFile('[DirectSessions] Session read failed; existing link metadata was not refreshed');
+    return null;
+  });
   if (!rawSession) return;
 
   const initialMetadata = tryDecryptSessionMetadata({
@@ -269,13 +271,26 @@ async function refreshExistingDirectSessionMetadataIfNeeded(params: Readonly<{
   const initialMetadataRecord = asMetadataRecord(initialMetadata);
   if (!initialMetadataRecord) return;
 
-  const nextMetadata = resolveRefreshedDirectSessionMetadata({
+  const refreshParams = {
     currentMetadata: initialMetadataRecord,
     directSessionIdentity: params.directSessionIdentity,
     titleHint: params.titleHint,
     directoryHint: params.directoryHint,
     connectedServiceRuntimeSnapshot: params.connectedServiceRuntimeSnapshot,
-  });
+  };
+  const candidateMetadata = resolveRefreshedDirectSessionMetadata(refreshParams) ?? initialMetadataRecord;
+  let repositoryObservation: RepositoryObservation | undefined;
+  if (params.repositoryMachineId && candidateMetadata.machineId === params.repositoryMachineId
+    && typeof candidateMetadata.path === 'string' && candidateMetadata.path.trim()) {
+    const observedMetadata = { ...candidateMetadata };
+    await enrichSessionMetadataWithRepository(observedMetadata);
+    repositoryObservation = {
+      machineId: params.repositoryMachineId,
+      path: candidateMetadata.path,
+      sessionRepositoryV1: readSessionRepositoryV1FromMetadata(observedMetadata),
+    };
+  }
+  const nextMetadata = resolveRefreshedDirectSessionMetadata({ ...refreshParams, repositoryObservation });
   if (!nextMetadata) return;
 
   await updateSessionMetadataWithRetry({
@@ -286,12 +301,15 @@ async function refreshExistingDirectSessionMetadataIfNeeded(params: Readonly<{
     updater: (currentMetadata) =>
       resolveRefreshedDirectSessionMetadata({
         currentMetadata,
+        repositoryObservation,
         directSessionIdentity: params.directSessionIdentity,
         titleHint: params.titleHint,
         directoryHint: params.directoryHint,
         connectedServiceRuntimeSnapshot: params.connectedServiceRuntimeSnapshot,
       }) ?? currentMetadata,
-  }).catch(() => undefined);
+  }).catch(() => {
+    logger.infoFile('[DirectSessions] Metadata update failed; existing link metadata was not refreshed');
+  });
 }
 
 function resolveSourceKey(providerId: DirectSessionsProviderId, source: DirectSessionsSource): string {
@@ -474,6 +492,7 @@ function resolveOpenCodeDirectSessionLinkIdentity(params: Readonly<{
     runtimeDescriptor: buildOpenCodeAgentRuntimeDescriptor({
       backendMode,
       vendorSessionId: remoteSessionId,
+      managedServerLaunchFingerprint: canonicalRuntimeDescriptor?.managedServerLaunchFingerprint,
       ...(serverBaseUrl ? { serverBaseUrl } : {}),
       ...((canonicalRuntimeDescriptor?.serverBaseUrlExplicit ?? Boolean(serverBaseUrl)) ? { serverBaseUrlExplicit: true } : {}),
     }),
@@ -488,7 +507,7 @@ function computeDirectSessionTag(params: Readonly<{
 }>): string {
   const sourceKey = resolveSourceKey(params.providerId, params.source);
   const fingerprint = `${params.machineId}|${params.providerId}|${params.remoteSessionId}|${sourceKey}`;
-  return `direct:v1:${sha256Hex(fingerprint)}`;
+  return `${DIRECT_SESSION_LINK_TAG_PREFIX}${sha256Hex(fingerprint)}`;
 }
 
 function computeRemotePredecessorDirectSessionTag(params: Readonly<{
@@ -499,7 +518,7 @@ function computeRemotePredecessorDirectSessionTag(params: Readonly<{
 }>): string | null {
   const sourceKey = resolveRemotePredecessorSourceKey(params.providerId, params.source);
   if (!sourceKey) return null;
-  return `direct:v1:${sha256Hex(`${params.machineId}|${params.providerId}|${params.remoteSessionId}|${sourceKey}`)}`;
+  return `${DIRECT_SESSION_LINK_TAG_PREFIX}${sha256Hex(`${params.machineId}|${params.providerId}|${params.remoteSessionId}|${sourceKey}`)}`;
 }
 
 function resolveMaxScanPages(): number {
@@ -678,6 +697,8 @@ export async function ensureDirectSessionLink(params: Readonly<{
   titleHint?: string | null;
   directoryHint?: string | null;
   nowMs?: () => number;
+  sourceCreatedAtMs?: number;
+  sourceUpdatedAtMs?: number;
 }>): Promise<{ sessionId: string; created: boolean; tag: string }> {
   const nowMs = params.nowMs ?? (() => Date.now());
 
@@ -703,7 +724,6 @@ export async function ensureDirectSessionLink(params: Readonly<{
   const connectedServiceRuntimeSnapshot = await resolveConnectedServiceRuntimeSnapshotForDirectLink({
     providerId: params.providerId,
     remoteSessionId,
-    directoryHint: params.directoryHint,
   });
 
   const tag = computeDirectSessionTag({
@@ -743,6 +763,7 @@ export async function ensureDirectSessionLink(params: Readonly<{
     await refreshExistingDirectSessionMetadataIfNeeded({
       credentials: params.credentials,
       sessionId: existingSession.sessionId,
+      ...(source.kind !== 'opencodeServer' ? { repositoryMachineId: params.machineId } : {}),
       ...(isImportedPersistedSession
         ? {}
         : {
@@ -776,12 +797,15 @@ export async function ensureDirectSessionLink(params: Readonly<{
     directoryHint: params.directoryHint,
     nowMs: nowMs(),
   });
+  if (source.kind !== 'opencodeServer') await enrichSessionMetadataWithRepository(metadata);
 
   const { session } = await getOrCreateSessionByTag({
     credentials: params.credentials,
     tag,
     metadata,
     agentState: null,
+    sourceCreatedAtMs: params.sourceCreatedAtMs,
+    sourceUpdatedAtMs: params.sourceUpdatedAtMs,
   });
 
   return { sessionId: session.id, created: true, tag };

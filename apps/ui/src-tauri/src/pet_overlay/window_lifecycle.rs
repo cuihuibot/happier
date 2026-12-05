@@ -5,8 +5,8 @@ use crate::pet_overlay::placement::{
 };
 use tauri::utils::config::Color;
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Runtime,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,8 @@ pub(crate) struct DesktopPetOverlayWindowSpec {
     pub resizable: bool,
     pub skip_taskbar: bool,
     pub always_on_top: bool,
+    /// The overlay appears while you work in another app and must not take its focus.
+    pub focused: bool,
     pub background_color: Option<Color>,
 }
 
@@ -53,6 +55,7 @@ pub(crate) fn build_pet_overlay_window_spec(always_on_top: bool) -> DesktopPetOv
         resizable: false,
         skip_taskbar: true,
         always_on_top,
+        focused: false,
         background_color: Some(Color(0, 0, 0, 0)),
     }
 }
@@ -212,6 +215,43 @@ pub(crate) fn resolve_pet_overlay_monitor_rect<R: Runtime>(
         })
 }
 
+/// The logical usable area (without Dock, menu bar or taskbar) of the monitor with this id.
+pub(crate) fn resolve_pet_overlay_usable_area_for_monitor<R: Runtime>(
+    app: &AppHandle<R>,
+    overlay_window: &WebviewWindow<R>,
+    monitor_id: &str,
+) -> Option<Rect> {
+    let overlay_scale_factor = overlay_window.scale_factor().unwrap_or(1.0).max(0.000_1);
+    let monitors = overlay_window
+        .available_monitors()
+        .or_else(|_| app.available_monitors())
+        .unwrap_or_default();
+    let main_window = app.get_webview_window("main");
+    // Same order as `resolve_pet_overlay_monitor_rect`, which supplies the "current" placeholder id.
+    let monitor = monitors
+        .into_iter()
+        .find(|monitor| resolve_pet_overlay_monitor_id(monitor) == monitor_id)
+        .or_else(|| overlay_window.current_monitor().ok().flatten())
+        .or_else(|| {
+            main_window
+                .as_ref()
+                .and_then(|main| main.current_monitor().ok().flatten())
+        })
+        .or_else(|| overlay_window.primary_monitor().ok().flatten())?;
+    let scale_factor = if monitor.scale_factor().is_finite() && monitor.scale_factor() > 0.000_1 {
+        monitor.scale_factor()
+    } else {
+        overlay_scale_factor
+    };
+    let area = monitor.work_area();
+    Some(Rect {
+        x: area.position.x as f64 / scale_factor,
+        y: area.position.y as f64 / scale_factor,
+        width: area.size.width as f64 / scale_factor,
+        height: area.size.height as f64 / scale_factor,
+    })
+}
+
 pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
     app: &AppHandle<R>,
     always_on_top: bool,
@@ -230,6 +270,7 @@ pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
         .decorations(spec.decorations)
         .resizable(spec.resizable)
         .always_on_top(spec.always_on_top)
+        .focused(spec.focused)
         .visible_on_all_workspaces(true)
         .transparent(spec.transparent)
         .visible(spec.visible)
@@ -242,9 +283,8 @@ pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
         builder
     };
 
-    let window = builder
-        .build()
-        .map_err(|error| error.to_string())?;
+    let window = builder.build().map_err(|error| error.to_string())?;
+    return_focus_to_main_window_on_app_switch(app, &window);
 
     window
         .set_background_color(spec.background_color)
@@ -252,6 +292,54 @@ pub(crate) fn ensure_pet_overlay_window<R: Runtime>(
     apply_pet_overlay_macos_mouse_settings(&window)?;
     navigate_pet_overlay_window_to_route(&window)?;
     Ok(window)
+}
+
+/// The overlay gets focus from a click (the chat box needs it) or because the app was switched to and it
+/// was the last focused window. In the second case Happier should come forward, which hides the voice bar.
+/// A click always has the pointer on the overlay; the mouse button state can already be released by the
+/// time the focus event arrives, so it cannot tell the two apart.
+pub(crate) fn should_return_focus_to_main_window(
+    cursor: Option<PhysicalPosition<f64>>,
+    overlay: (PhysicalPosition<i32>, PhysicalSize<u32>),
+    main_visible: bool,
+    main_minimized: bool,
+) -> bool {
+    let Some(cursor) = cursor else {
+        return false;
+    };
+    let (position, size) = overlay;
+    let pointer_on_overlay = cursor.x >= f64::from(position.x)
+        && cursor.x <= f64::from(position.x) + f64::from(size.width)
+        && cursor.y >= f64::from(position.y)
+        && cursor.y <= f64::from(position.y) + f64::from(size.height);
+    !pointer_on_overlay && main_visible && !main_minimized
+}
+
+fn return_focus_to_main_window_on_app_switch<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+) {
+    let app = app.clone();
+    let overlay = window.clone();
+    window.on_window_event(move |event| {
+        if !matches!(event, tauri::WindowEvent::Focused(true)) {
+            return;
+        }
+        let Some(main) = app.get_webview_window(super::MAIN_WINDOW_LABEL) else {
+            return;
+        };
+        let (Ok(position), Ok(size)) = (overlay.outer_position(), overlay.outer_size()) else {
+            return;
+        };
+        if should_return_focus_to_main_window(
+            app.cursor_position().ok(),
+            (position, size),
+            main.is_visible().unwrap_or(false),
+            main.is_minimized().unwrap_or(false),
+        ) {
+            let _ = main.set_focus();
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -289,7 +377,51 @@ pub(crate) fn park_pet_overlay_window_offscreen<R: Runtime>(
         1.0,
         1.0,
     )?;
+    show_pet_overlay_window_if_hidden(window)
+}
+
+pub(crate) fn show_pet_overlay_window_if_hidden<R: Runtime>(
+    window: &WebviewWindow<R>,
+) -> Result<(), String> {
+    let is_visible = window.is_visible().map_err(|error| error.to_string())?;
+    if should_show_pet_overlay_window(is_visible) {
+        show_pet_overlay_window_without_focus(window)?;
+    }
+    Ok(())
+}
+
+/// `show()` makes the window key, which pulls Happier in front of the app you just switched to.
+#[cfg(target_os = "macos")]
+fn show_pet_overlay_window_without_focus<R: Runtime>(
+    window: &WebviewWindow<R>,
+) -> Result<(), String> {
+    let ns_window_ptr = window.ns_window().map_err(|error| error.to_string())?;
+    let ns_window = MainThreadSafeNsWindow(ns_window_ptr);
+    window
+        .run_on_main_thread(move || {
+            let holder = ns_window;
+            let ns_window: &objc2_app_kit::NSWindow = unsafe { &*holder.0.cast() };
+            ns_window.orderFrontRegardless();
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+struct MainThreadSafeNsWindow(*mut std::ffi::c_void);
+
+// The pointer is only dereferenced inside `run_on_main_thread`, where AppKit requires it.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MainThreadSafeNsWindow {}
+
+#[cfg(not(target_os = "macos"))]
+fn show_pet_overlay_window_without_focus<R: Runtime>(
+    window: &WebviewWindow<R>,
+) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())
+}
+
+fn should_show_pet_overlay_window(is_visible: bool) -> bool {
+    !is_visible
 }
 
 pub(crate) fn set_pet_overlay_window_frame<R: Runtime>(
@@ -337,7 +469,65 @@ mod tests {
         assert!(!spec.resizable);
         assert!(spec.skip_taskbar);
         assert!(spec.always_on_top);
+        assert!(!spec.focused);
         assert_eq!(spec.background_color, Some(Color(0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn switching_to_happier_focuses_the_main_window_instead_of_the_overlay() {
+        let overlay = (
+            PhysicalPosition::new(2264, 1252),
+            PhysicalSize::new(760, 112),
+        );
+        let away = PhysicalPosition::new(400.0, 300.0);
+        let on_bar = PhysicalPosition::new(2900.0, 1300.0);
+        // Cmd+Tab restores focus to the last focused window, which can be the overlay.
+        assert!(should_return_focus_to_main_window(
+            Some(away),
+            overlay,
+            true,
+            false
+        ));
+        // Clicking the overlay focuses it on purpose, for the chat box and its buttons.
+        assert!(!should_return_focus_to_main_window(
+            Some(on_bar),
+            overlay,
+            true,
+            false
+        ));
+        // Without a pointer reading, keep the overlay usable.
+        assert!(!should_return_focus_to_main_window(
+            None, overlay, true, false
+        ));
+        // Without a main window to show, the overlay keeps focus.
+        assert!(!should_return_focus_to_main_window(
+            Some(away),
+            overlay,
+            false,
+            false
+        ));
+        assert!(!should_return_focus_to_main_window(
+            Some(away),
+            overlay,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn showing_the_overlay_does_not_take_focus_from_the_active_app() {
+        let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("pet_overlay")
+            .join("window_lifecycle.rs");
+        let source = fs::read_to_string(&source_path).expect("lifecycle source");
+        let production_source = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production code");
+
+        assert!(production_source.contains(".focused(spec.focused)"));
+        assert!(production_source.contains("orderFrontRegardless()"));
     }
 
     #[test]
@@ -387,6 +577,12 @@ mod tests {
     fn input_locked_overlay_ignores_cursor_events_for_click_through() {
         assert!(resolve_pet_overlay_ignore_cursor_events(true));
         assert!(!resolve_pet_overlay_ignore_cursor_events(false));
+    }
+
+    #[test]
+    fn visible_pet_overlay_does_not_need_a_second_show_call() {
+        assert!(should_show_pet_overlay_window(false));
+        assert!(!should_show_pet_overlay_window(true));
     }
 
     #[test]

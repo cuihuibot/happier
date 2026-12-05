@@ -5,6 +5,7 @@ import { Modal } from '@/modal';
 import { sync } from '@/sync/sync';
 import { useApplySettings } from '@/sync/store/settingsWriters';
 import { storage } from '@/sync/domains/state/storage';
+import { hasUncommittedLocalOutboundProjection } from '@/sync/store/domains/pending';
 import {
     completeMachineSpawnAttemptCustody,
     machineBash,
@@ -17,7 +18,6 @@ import { normalizeSessionAuthoringConnectedServices } from '@/sync/domains/sessi
 import { getActiveServerSnapshot } from '@/sync/domains/server/serverRuntime';
 import { resolveNewSessionServerTarget } from '@/sync/domains/server/selection/serverSelectionResolver';
 import { getMissingRequiredConfigEnvVarNames } from '@/utils/profiles/profileConfigRequirements';
-import { getSecretSatisfaction } from '@/utils/secrets/secretSatisfaction';
 import type { SecretChoiceByProfileIdByEnvVarName } from '@/utils/secrets/secretRequirementApply';
 import { getBuiltInProfile } from '@/sync/domains/profiles/profileUtils';
 import { isProfileCompatibleWithBackendTarget, type AIBackendProfile } from '@/sync/domains/profiles/profileCompatibility';
@@ -27,7 +27,7 @@ import type { ServerAccountScope } from '@/sync/domains/scope/serverAccountScope
 import { resolveEffectiveWindowsRemoteSessionLaunchMode } from '@/sync/domains/session/spawn/windowsRemoteSessionLaunchMode';
 import { getAgentCore, type AgentId } from '@/agents/catalog/catalog';
 import { buildSpawnEnvironmentVariablesFromUiState, buildSpawnSessionExtrasFromUiState, getAgentResumeExperimentsFromSettings, getNewSessionPreflightIssues } from '@/agents/catalog/catalog';
-import { transformProfileToEnvironmentVars } from '@/components/sessions/new/modules/profileHelpers';
+import { buildProfileEnvironmentVariablesForSession } from '@/components/sessions/new/modules/profileHelpers';
 import type { NewSessionPromptStore } from '@/components/sessions/new/hooks/screenModel/newSessionPromptStore';
 import type { UseMachineEnvPresenceResult } from '@/hooks/machine/useMachineEnvPresence';
 import { getMachineCapabilitiesSnapshot } from '@/hooks/server/useMachineCapabilitiesCache';
@@ -45,13 +45,38 @@ import { executeSessionComposerResolution } from '@/sync/domains/input/slashComm
 import { resolvePromptInvocationComposerSendAction } from '@/sync/domains/input/slashCommands/promptInvocationBehavior';
 import { createDefaultActionExecutor } from '@/sync/ops/actions/defaultActionExecutor';
 import { resolveServerIdForSessionIdFromLocalCache } from '@/sync/runtime/orchestration/serverScopedRpc/resolveServerIdForSessionIdFromLocalCache';
-import { isSocketIoAckTimeoutError } from '@/sync/runtime/socketIoAckTimeout';
+import {
+    resolveCreatedSessionTargetFolder,
+    type NewSessionTargetFolderV1,
+} from '@/sync/domains/session/folders/newSessionTargetFolder';
+import { resolveSessionOrganizationMutationScope } from '@/sync/domains/session/organization/mutationScope';
+import { setSessionFolderAssignment } from '@/sync/ops/sessionOrganization/setSessionFolderAssignment';
+import { isSocketIoAckTimeoutError } from '@happier-dev/protocol/rpcErrors';
 import { readNonBlankSessionControlIdentifier } from '@/sync/domains/sessionControl/opaqueIdentifiers';
 import type { PreflightModelList } from '@/sync/domains/models/modelOptions';
+import type { LaunchModelAdvisoryTarget } from '@/sync/ops/modelDiscovery';
 import { getModelOptionsForAgentType } from '@/sync/domains/models/modelOptions';
 
 function getActiveNewSessionDraftScope() {
     return storage.getState().profileScope ?? null;
+}
+
+async function assignCreatedSessionToFolder(params: Readonly<{
+    sessionId: string;
+    serverId: string;
+    folderId: string;
+}>): Promise<void> {
+    const resolved = await resolveSessionOrganizationMutationScope(params.serverId);
+    if (!resolved.ok) {
+        throw new Error(`Missing ${resolved.reason} for session folder assignment`);
+    }
+    await setSessionFolderAssignment({
+        credentials: resolved.scope.credentials,
+        serverId: resolved.scope.serverId,
+        serverUrl: resolved.scope.serverUrl,
+        sessionId: params.sessionId,
+        folderId: params.folderId,
+    });
 }
 
 import {
@@ -69,6 +94,9 @@ import {
 import { captureExceptionIfEnabled } from '@/utils/system/sentry';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { useMountedRef } from '@/hooks/ui/useMountedRef';
+import { resolveNewSessionAfterSend } from '@/components/sessions/new/modules/newSessionAfterSend';
+import { publishNewSessionStartedNotice } from '@/components/sessions/new/modules/newSessionStartedNotice';
+import type { NewSessionAfterSendMode } from '@/sync/domains/settings/registry/account/accountSessionCreationSettingDefinitions';
 import { buildScopedSessionRouteHref } from '@/hooks/session/sessionRouteServerScope';
 import type { SessionMcpSelectionV1 } from '@happier-dev/protocol';
 import type { NewSessionCheckoutCreationDraft } from '@/sync/domains/state/newSessionCheckoutDraft';
@@ -135,6 +163,8 @@ export type CreatedSessionFollowUpContext = Readonly<{
 }>;
 
 export type HandleCreateSessionOptions = Readonly<{
+    /** What follows this Send, overriding the "After sending" setting. */
+    afterSend?: NewSessionAfterSendMode;
     initialMessage?: 'send' | 'skip';
     inputTextOverride?: string;
     /**
@@ -220,6 +250,13 @@ function readNewSessionConnectedServicesOption(
 
 export function useCreateNewSession(params: Readonly<{
     router: { push: (options: any) => void; replace: (path: any, options?: any) => void };
+    /** Opens a fresh draft in this surface; the launch already admitted keeps running. */
+    onStartAnother?: () => void;
+    /**
+     * 'New session in folder': file the created session into this folder when the launch really
+     * started in the folder's workspace scope.
+     */
+    targetFolder?: NewSessionTargetFolderV1 | null;
 
     selectedMachineId: string | null;
     selectedPath: string;
@@ -296,6 +333,7 @@ export function useCreateNewSession(params: Readonly<{
      * in-session picker would otherwise stay empty until the runtime publishes on first prompt.
      */
     preflightModels?: PreflightModelList | null;
+    readMissingConfiguredModel?: (target: LaunchModelAdvisoryTarget) => string | null;
 }>): Readonly<{
     handleCreateSession: (opts?: HandleCreateSessionOptions) => void;
     resumePersistedLaunchKey: string | null;
@@ -330,6 +368,12 @@ export function useCreateNewSession(params: Readonly<{
     launchUserAttemptIdForCurrentIntentRef.current = launchUserAttemptIdForCurrentIntent;
     const createInFlightRef = React.useRef(false);
     const handledTerminalReentryRevisionRef = React.useRef<string | null>(null);
+    // Setup retries re-enter the created-session branch; the folder write must run once per
+    // session/folder unless the previous attempt failed.
+    const folderAssignmentAttemptRef = React.useRef<string | null>(null);
+    // Directory a spawn actually used, kept per created session: a setup retry reuses the created
+    // session without materializing the checkout again, so the folder scope must survive it.
+    const createdSessionSpawnDirectoryRef = React.useRef(new Map<string, string>());
     // Keep the latest params available synchronously so event handlers can't observe
     // a stale snapshot in the window between rerender and effect flush.
     latestParamsRef.current = params;
@@ -379,6 +423,18 @@ export function useCreateNewSession(params: Readonly<{
         }
         createInFlightRef.current = true;
         current.setIsCreating(true);
+        // This launch owns everything it needs from here, so it outlives the screen. Only navigation
+        // below asks whether the screen is still there.
+        const afterSend = resolveNewSessionAfterSend({
+            configured: current.settings.newSessionAfterSendV1,
+            requested: opts?.afterSend,
+            automationEnabled: current.authoringDraft?.automation?.enabled === true,
+        });
+        const startAnother = afterSend === 'startAnother';
+        // An account change can turn a requested resume into a fresh launch.
+        const resumeId = opts?.startFreshUnderNewAccount || !current.resumeSessionId.trim()
+            ? undefined
+            : current.resumeSessionId.trim();
 
         try {
             const targetServerId = typeof current.targetServerId === 'string' ? current.targetServerId.trim() : '';
@@ -396,6 +452,15 @@ export function useCreateNewSession(params: Readonly<{
                 ? targetResolution.targetServerId
                 : snapshot.serverId;
             rollbackServerId = resolvedTargetServerId;
+            const modelAdvisoryTarget = {
+                cwd: effectiveSelectedPath,
+                machineId: current.selectedMachineId,
+                serverId: resolvedTargetServerId,
+            };
+            const missingConfiguredModelId = current.modelMode === 'default' && !resumeId
+                && !isRepoNativeWorktreeLaunch && !persistedOperationReentry && !current.authoringDraft?.automation?.enabled
+                ? current.readMissingConfiguredModel?.(modelAdvisoryTarget) : null;
+            if (startAnother && !missingConfiguredModelId) current.onStartAnother?.();
             const launchScopeKey = buildNewSessionLaunchScopeKey({
                 machineId: current.selectedMachineId,
                 serverId: resolvedTargetServerId,
@@ -494,8 +559,6 @@ export function useCreateNewSession(params: Readonly<{
                         return;
                     }
 
-                    environmentVariables = transformProfileToEnvironmentVars(selectedProfile);
-
                     const selectedSecretIdByEnvVarName = current.selectedSecretIdByProfileIdByEnvVarName[current.selectedProfileId] ?? {};
                     const sessionOnlySecretValueByEnvVarName = current.sessionOnlySecretValueByProfileIdByEnvVarName[current.selectedProfileId] ?? {};
                     const machineEnvReadyByName = Object.fromEntries(
@@ -514,44 +577,22 @@ export function useCreateNewSession(params: Readonly<{
                         }
                     }
 
-                    const satisfaction = getSecretSatisfaction({
+                    const profileEnvironment = buildProfileEnvironmentVariablesForSession({
                         profile: selectedProfile,
                         secrets: current.secrets,
                         defaultBindings: current.secretBindingsByProfileId[current.selectedProfileId] ?? null,
                         selectedSecretIds: selectedSecretIdByEnvVarName,
                         sessionOnlyValues: sessionOnlySecretValueByEnvVarName,
                         machineEnvReadyByName,
+                        decryptSecretValue: (value) => sync.decryptSecretValue(value),
                     });
-
-                    if (!satisfaction.isSatisfied) {
+                    if (!profileEnvironment.satisfaction.isSatisfied) {
                         Modal.alert(t('common.error'), t('profiles.requirements.modalBody'));
                         current.setIsCreating(false);
                         return;
                     }
 
-                    for (const item of satisfaction.items) {
-                        if (!item.isSatisfied) continue;
-                        let injected: string | null = null;
-
-                        if (item.satisfiedBy === 'sessionOnly') {
-                            injected = sessionOnlySecretValueByEnvVarName[item.envVarName] ?? null;
-                        } else if (
-                            item.satisfiedBy === 'selectedSaved' ||
-                            item.satisfiedBy === 'rememberedSaved' ||
-                            item.satisfiedBy === 'defaultSaved'
-                        ) {
-                            const id = item.savedSecretId;
-                            const secret = id ? (current.secrets.find((key) => key.id === id) ?? null) : null;
-                            injected = sync.decryptSecretValue(secret?.encryptedValue ?? null);
-                        }
-
-                        if (typeof injected === 'string' && injected.length > 0) {
-                            environmentVariables = {
-                                ...environmentVariables,
-                                [item.envVarName]: injected,
-                            };
-                        }
-                    }
+                    environmentVariables = profileEnvironment.environmentVariables;
                 }
             }
 
@@ -594,12 +635,6 @@ export function useCreateNewSession(params: Readonly<{
                 return;
             }
 
-            // D2: when "start fresh under the new account" was chosen, drop the resume reference so the
-            // relaunch creates a clean session bound to the now-active connected-service account.
-            const startFreshUnderNewAccount = opts?.startFreshUnderNewAccount === true;
-            const resumeId = !startFreshUnderNewAccount && current.resumeSessionId.trim().length > 0
-                ? current.resumeSessionId.trim()
-                : undefined;
             const spawnPermissionMode = parsePermissionIntentAlias(current.permissionMode) ?? 'default';
             const spawnPermissionModeUpdatedAt = nowServerMs();
             const normalizedAcpModeId = readNonBlankSessionControlIdentifier(current.acpSessionModeId) ?? '';
@@ -783,6 +818,26 @@ export function useCreateNewSession(params: Readonly<{
                     attachmentMessageLocalId: restoredOperationCustody.attachmentMessageLocalId,
                 });
             }
+            const shouldSpawn = shouldSpawnForNewSessionLaunchAttempt(launchAttempt);
+            if (missingConfiguredModelId) {
+                const isAdvisoryTargetCurrent = () => mountedRef.current && isLaunchScopeStillActive()
+                    && latestParamsRef.current.launchIntentSignature === current.launchIntentSignature;
+                // The picker did not probe per-launch environment overrides.
+                if (shouldSpawn && !spawnModelId && Object.keys(environmentVariables ?? {}).length === 0
+                    && isAdvisoryTargetCurrent()
+                    && latestParamsRef.current.readMissingConfiguredModel?.(modelAdvisoryTarget) === missingConfiguredModelId) {
+                    const confirmed = await Modal.confirm(
+                        t('newSession.modelMissingFromCatalogTitle'),
+                        t('newSession.modelMissingFromCatalogMessage', { model: missingConfiguredModelId }),
+                        { confirmText: t('common.continue'), cancelText: t('common.back') },
+                    );
+                    if (!confirmed || !isAdvisoryTargetCurrent()) {
+                        if (mountedRef.current) latestParamsRef.current.setIsCreating(false);
+                        return;
+                    }
+                }
+                if (startAnother) current.onStartAnother?.();
+            }
             if (!retryableLaunchAttempt && launchUserAttemptIdForCurrentIntentRef.current !== launchAttempt.attemptId) {
                 current.onLaunchUserAttemptIdChange?.(launchAttempt.attemptId);
             }
@@ -855,11 +910,15 @@ export function useCreateNewSession(params: Readonly<{
             let handedFirstTurnToDaemon = false;
 
             let actualPath = effectiveSelectedPath;
+            // A checkout (worktree) can move the launch away from the selected path; folder
+            // assignment must compare the directory the session really starts in. It stays null
+            // while resuming an existing attempt, where only the session metadata is trustworthy.
+            let spawnDirectoryForFolderAssignment: string | null = null;
             let result: Awaited<ReturnType<typeof machineSpawnNewSession>>;
             let operationCustody: MachineSpawnAttemptCustody | undefined;
             let shouldPreserveLaunchAttemptForSpawnRetry = false;
 
-            if (shouldSpawnForNewSessionLaunchAttempt(launchAttempt)) {
+            if (shouldSpawn) {
                 launchAttempt = markNewSessionLaunchAttemptSpawning(launchAttempt);
                 launchAttemptRef.current = launchAttempt;
 
@@ -881,6 +940,7 @@ export function useCreateNewSession(params: Readonly<{
                 }
                 actualPath = checkoutResult.path;
                 const sessionPath = checkoutResult.sessionPath.trim() || trimmedEffectiveSelectedPath;
+                spawnDirectoryForFolderAssignment = sessionPath;
                 rollbackActualPath = actualPath;
 
                 const spawnOptions = {
@@ -1023,6 +1083,47 @@ export function useCreateNewSession(params: Readonly<{
                 let postSpawnReplacementHref: string | null = null;
                 const createdSessionId = result.sessionId;
                 const shouldRunBuiltInPostSpawnFollowUp = !retryableLaunchAttempt?.phaseErrors.uploading_attachments;
+
+                // 'New session in folder' names the folder the session belongs to. File it there
+                // once the session exists; the session is already created, so a failed assignment
+                // is reported and the launch proceeds with the session at the workspace root.
+                if (spawnDirectoryForFolderAssignment) {
+                    createdSessionSpawnDirectoryRef.current.set(createdSessionId, spawnDirectoryForFolderAssignment);
+                }
+                const recordedSpawnDirectory = createdSessionSpawnDirectoryRef.current.get(createdSessionId) ?? null;
+                const createdSession = storage.getState().sessions[createdSessionId] ?? null;
+                const createdSessionDirectory = typeof createdSession?.metadata?.path === 'string'
+                    && createdSession.metadata.path.trim().length > 0
+                    ? createdSession.metadata.path
+                    : recordedSpawnDirectory;
+                const createdSessionTargetFolder = resolveCreatedSessionTargetFolder({
+                    targetFolder: current.targetFolder,
+                    serverId: resolvedTargetServerId,
+                    machineId: current.selectedMachineId,
+                    directory: createdSessionDirectory,
+                });
+                if (createdSessionTargetFolder) {
+                    const assignmentKey = `${createdSessionId}:${createdSessionTargetFolder.folderId}`;
+                    if (folderAssignmentAttemptRef.current !== assignmentKey) {
+                        folderAssignmentAttemptRef.current = assignmentKey;
+                        fireAndForget(assignCreatedSessionToFolder({
+                            sessionId: createdSessionId,
+                            serverId: resolvedTargetServerId,
+                            folderId: createdSessionTargetFolder.folderId,
+                        }).then(() => {
+                            createdSessionSpawnDirectoryRef.current.delete(createdSessionId);
+                        }), {
+                            tag: 'new-session-folder-assignment',
+                            onError: (error) => {
+                                // A later setup retry may try the write again.
+                                if (folderAssignmentAttemptRef.current === assignmentKey) {
+                                    folderAssignmentAttemptRef.current = null;
+                                }
+                                captureExceptionIfEnabled(error);
+                            },
+                        });
+                    }
+                }
 
                 const runAfterCreatedFollowUp = async (): Promise<void> => {
                     if (!opts?.afterCreated) {
@@ -1306,6 +1407,15 @@ export function useCreateNewSession(params: Readonly<{
                         }),
                         deliveryStatus: 'accepted',
                     });
+                    if (
+                        (afterSend === 'startAnother' || !isLaunchScopeStillActive())
+                        && hasUncommittedLocalOutboundProjection(storage.getState(), createdSessionId)
+                    ) {
+                        fireAndForget(sync.refreshSessionMessages(createdSessionId), {
+                            tag: 'new-session-background-transcript-reconciliation',
+                            onError: captureExceptionIfEnabled,
+                        });
+                    }
                 }
 
                 const sessionRoute = buildScopedSessionRouteHref({
@@ -1320,6 +1430,8 @@ export function useCreateNewSession(params: Readonly<{
                             return 'session';
                         },
                     });
+                } else if (isLaunchScopeStillActive()) {
+                    publishNewSessionStartedNotice({ href: postSpawnReplacementHref ?? sessionRoute });
                 }
 
                 if (!preserveLaunchAttemptForFirstTurnRetry) {
@@ -1440,6 +1552,16 @@ export function useCreateNewSession(params: Readonly<{
                     );
                     return;
                 }
+                if (result.errorDetail?.kind === 'terminal_host_unavailable') {
+                    current.setIsCreating(false);
+                    Modal.alert(
+                        t('newSession.terminalHostUnavailableTitle'),
+                        t('newSession.terminalHostUnavailableBody', {
+                            host: result.errorDetail.host === 'herdr' ? 'Herdr' : 'Zellij',
+                        }),
+                    );
+                    return;
+                }
                 if (result.errorCode === SPAWN_SESSION_ERROR_CODES.DAEMON_RPC_UNAVAILABLE) {
                     current.setIsCreating(false);
                     showDaemonUnavailableAlert({
@@ -1515,9 +1637,6 @@ export function useCreateNewSession(params: Readonly<{
                         },
                         extra: {
                             phase: 'rollback_artifacts',
-                            machineId: current.selectedMachineId,
-                            selectedPath: effectiveSelectedPath,
-                            actualPath: rollbackActualPath,
                         },
                     });
                 }
@@ -1529,8 +1648,6 @@ export function useCreateNewSession(params: Readonly<{
                 },
                 extra: {
                     phase: 'create_session',
-                    machineId: current.selectedMachineId,
-                    selectedPath: effectiveSelectedPath,
                     hadRollbackPath: rollbackActualPath !== null,
                 },
             });
@@ -1566,8 +1683,11 @@ export function useCreateNewSession(params: Readonly<{
         const reentry = params.persistedOperationReentry;
         const operation = reentry?.operation;
         if (!reentry || !operation) return;
-        if (operation.state === 'accepted' || operation.state === 'running') return;
-        if (operation.state === 'succeeded') return;
+        // Only a terminal launch that did not succeed reconciles custody here.
+        const terminalOutcome = operation.state === 'failed' || operation.state === 'cancelled'
+            ? operation.state
+            : null;
+        if (!terminalOutcome) return;
         const revisionKey = `${operation.operationId}:${operation.revision}`;
         if (handledTerminalReentryRevisionRef.current === revisionKey) return;
         if (createInFlightRef.current) return;
@@ -1585,7 +1705,7 @@ export function useCreateNewSession(params: Readonly<{
             machineId: reentry.custody.machineId,
             userAttemptId: reentry.custody.userAttemptId,
             requestId: operation.requestId ?? '',
-            outcome: { kind: operation.state },
+            outcome: { kind: terminalOutcome },
         }).finally(() => {
             latestParamsRef.current.setIsCreating(false);
             workflowClaim.release();

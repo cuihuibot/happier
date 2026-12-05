@@ -23,6 +23,7 @@ const sessionState = vi.hoisted(() => ({
     canApprovePermissions: true,
     agentState: { controlledByUser: true },
   } as any,
+  voiceSetting: null as { providerId: string } | null,
 }));
 
 const attachmentsTransferAvailableState = vi.hoisted(() => ({ value: true }));
@@ -108,12 +109,12 @@ installSessionShellCommonModuleMocks({
             sessionListViewDataByServerId: Record<string, unknown>;
           }) => unknown,
         ) => {
-          const snapshot = { sessions: { s1: sessionState.session }, settings: {}, sessionListViewDataByServerId: {} };
+          const snapshot = { sessions: { s1: sessionState.session }, settings: {}, sessionListRenderables: {}, sessionListViewDataByServerId: {} };
           return typeof selector === 'function' ? selector(snapshot) : snapshot;
         },
         {
-          getState: () => ({ sessions: { s1: sessionState.session }, settings: {}, sessionListViewDataByServerId: {} }),
-          getInitialState: () => ({ sessions: { s1: sessionState.session }, settings: {}, sessionListViewDataByServerId: {} }),
+          getState: () => ({ sessions: { s1: sessionState.session }, settings: {}, sessionListRenderables: {}, sessionListViewDataByServerId: {} }),
+          getInitialState: () => ({ sessions: { s1: sessionState.session }, settings: {}, sessionListRenderables: {}, sessionListViewDataByServerId: {} }),
           setState: () => undefined,
           subscribe: () => () => undefined,
           destroy: () => undefined,
@@ -135,7 +136,7 @@ installSessionShellCommonModuleMocks({
       useSessionUsage: () => null,
       useProfile: () => null,
       useActiveServerAccountScope: () => ({ serverId: 'server-1', accountId: 'account-1' }),
-      useSetting: () => null,
+      useSetting: (key: string) => (key === 'voice' ? sessionState.voiceSetting : null),
       useSettings: () => ({ experiments: true, featureToggles: {} }),
       useAutomations: () => [],
       useSessionAutomationsEnabledCount: () => 0,
@@ -210,14 +211,14 @@ vi.mock('@/utils/platform/responsive', () => ({
   useIsTablet: () => false,
 }));
 vi.mock('@/hooks/session/useDraft', () => ({
-  useDraft: (_sessionId: string, value: string, onChange: (next: string) => void) => ({
-    clearDraft: () => onChange(''),
+  useDraft: (_sessionId: string, textStore: { getPrompt: () => string; setPrompt: (next: string) => void }) => ({
+    clearDraft: () => textStore.setPrompt(''),
     setDraftValue: (nextValueOrUpdater: string | ((currentValue: string) => string)) => {
-      onChange(typeof nextValueOrUpdater === 'function' ? nextValueOrUpdater(value) : nextValueOrUpdater);
+      textStore.setPrompt(typeof nextValueOrUpdater === 'function' ? nextValueOrUpdater(textStore.getPrompt()) : nextValueOrUpdater);
     },
     clearDraftForSessionIfCurrentValueMatches: (snapshot: Readonly<{ text: string }>) => {
-      if (value !== snapshot.text) return false;
-      onChange('');
+      if (textStore.getPrompt() !== snapshot.text) return false;
+      textStore.setPrompt('');
       return true;
     },
   }),
@@ -348,13 +349,9 @@ vi.mock('@/sync/domains/input/slashCommands/resolveSessionComposerSend', () => (
 vi.mock('@/sync/domains/input/slashCommands/executeSessionComposerResolution', () => ({
   executeSessionComposerResolution: executeSessionComposerResolutionMock,
 }));
-vi.mock('@/sync/domains/session/control/submitMode', () => ({
-  chooseSubmitMode: () => 'direct',
-}));
-vi.mock('@/sync/domains/session/control/localControlSwitch', () => ({
+vi.mock('@/sync/domains/session/control/localControlSwitch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/sync/domains/session/control/localControlSwitch')>()),
   shouldRenderChatTimelineForSession: () => true,
-  shouldRequestRemoteControl: () => false,
-  shouldRequestRemoteControlAfterPendingEnqueue: () => false,
 }));
 vi.mock('@/sync/domains/sessionControl/sessionModeControl', () => ({
   supportsSessionModeOverrides: () => false,
@@ -411,6 +408,22 @@ describe('SessionView attachments gating', () => {
     resolveAbort();
     await expect(returnedAbort).resolves.toBeUndefined();
     expect(settled).toBe(true);
+  });
+
+  it('keeps voice in the voice panel and never hands the composer submit button to the microphone', async () => {
+    sessionState.voiceSetting = { providerId: 'local_conversation' };
+    featureEnabledState.voice = true;
+    try {
+      const tree = (await renderScreen(<AppPaneProvider>
+            <SessionView id="s1" />
+          </AppPaneProvider>)).tree;
+
+      const agentInput = tree.findByType('AgentInput' as any);
+      expect(agentInput.props.onMicPress).toBeUndefined();
+    } finally {
+      sessionState.voiceSetting = null;
+      featureEnabledState.voice = false;
+    }
   });
 
   it('does not wire drag/drop/paste attachments when attachments.uploads is disabled', async () => {

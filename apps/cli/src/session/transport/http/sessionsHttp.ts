@@ -1,5 +1,7 @@
 import axios, { type AxiosResponse } from 'axios';
 import {
+  projectSessionMetadataForWire,
+  withConnectedServiceReaderSupport,
   type SessionStoredMessageContent,
   type SessionMessageRole,
   type SessionMessageAttentionImpact,
@@ -8,13 +10,17 @@ import {
   V2SessionByIdResponseSchema,
   V2SessionListResponseSchema,
   V2SessionMessageResponseSchema,
+  SessionTurnsProjectionV1Schema,
+  type SessionTurnsProjectionV1,
 } from '@happier-dev/protocol';
 
 import type { Credentials } from '@/persistence';
 import { resolveSessionEncryptionContext } from '@/api/client/encryptionKey';
+import { resolveSessionStoredContentEncryptionMode } from '@/session/transport/encryption/sessionEncryptionContext';
 import { createHttpStatusError, isAuthenticationStatus } from '@/api/client/httpStatusError';
 import { encodeBase64, encrypt } from '@/api/encryption';
 import { resolveSessionCreateEncryptionMode } from '@/api/session/resolveSessionCreateEncryptionMode';
+import { assertSessionEncryptionModeAllowedByEffectiveClientRequirement } from '@/settings/accountSettings/resolveEffectiveClientEncryptionRequirement';
 import { configuration } from '@/configuration';
 import { resolveServerHttpBaseUrl } from './serverHttpBaseUrl';
 import {
@@ -25,6 +31,28 @@ import { throwIfCliClientUpgradeRequired } from '@/api/clientCompatibility/cliCl
 
 export type RawSessionRecord = V2SessionByIdResponse['session'];
 export type RawSessionListRow = V2SessionListResponse['sessions'][number];
+
+export async function fetchSessionTurnsProjection(params: Readonly<{
+  token: string;
+  sessionId: string;
+}>): Promise<SessionTurnsProjectionV1 | null> {
+  const path = `/v1/sessions/${encodeSessionIdPathSegment(params.sessionId)}/turns`;
+  const response = await axios.get(withConnectedServiceReaderSupport(`${resolveServerHttpBaseUrl()}${path}`), {
+    headers: {
+      Authorization: `Bearer ${params.token}`,
+      'Content-Type': 'application/json',
+    },
+    timeout: configuration.sessionControlHttpTimeoutMs,
+    validateStatus: () => true,
+  });
+  if (response.status === 404) return null;
+  if (isAuthenticationStatus(response.status)) throwAuthenticationStatusError(response.status);
+  if (response.status < 200 || response.status >= 300) {
+    throwUnexpectedHttpStatusError(response.status, `Unexpected status from ${path}: ${response.status}`);
+  }
+  const parsed = SessionTurnsProjectionV1Schema.safeParse(response.data);
+  return parsed.success && parsed.data.sessionId === params.sessionId ? parsed.data : null;
+}
 
 function parseOrThrow<T>(schema: { safeParse: (value: unknown) => { success: boolean; data?: T } }, payload: unknown, message: string): T {
   const parsed = schema.safeParse(payload);
@@ -71,7 +99,7 @@ async function getSessionByIdResponse(params: Readonly<{
   const serverUrl = resolveServerHttpBaseUrl();
   const encodedSessionId = encodeSessionIdPathSegment(params.sessionId);
   const requestPurpose = buildSessionDetailRequestPurpose(params.reason ?? 'legacy-compat-proof');
-  const request = () => axios.get(`${serverUrl}/v2/sessions/${encodedSessionId}`, {
+  const request = () => axios.get(withConnectedServiceReaderSupport(`${serverUrl}/v2/sessions/${encodedSessionId}`), {
     headers: {
       Authorization: `Bearer ${params.token}`,
       'Content-Type': 'application/json',
@@ -105,6 +133,12 @@ async function getSessionByIdResponse(params: Readonly<{
   }
 }
 
+function parseSessionByIdResponse(payload: unknown, expectedSessionId: string): RawSessionRecord {
+  const session = parseOrThrow<V2SessionByIdResponse>(V2SessionByIdResponseSchema, payload, 'Unexpected /v2/sessions response shape').session;
+  if (session.id !== expectedSessionId) throw new Error('Unexpected /v2/sessions response shape');
+  return session;
+}
+
 export async function fetchSessionById(params: Readonly<{ token: string; sessionId: string; reason?: SessionSnapshotRefreshReasonInput; signal?: AbortSignal }>): Promise<RawSessionRecord | null> {
   const response = await getSessionByIdResponse(params);
   enforceSessionCompatibilityResponse(response);
@@ -117,7 +151,7 @@ export async function fetchSessionById(params: Readonly<{ token: string; session
     throwUnexpectedHttpStatusError(response.status, `Unexpected status from /v2/sessions/${params.sessionId}: ${response.status}`);
   }
 
-  return parseOrThrow<V2SessionByIdResponse>(V2SessionByIdResponseSchema, response.data, 'Unexpected /v2/sessions response shape').session;
+  return parseSessionByIdResponse(response.data, params.sessionId);
 }
 
 function looksLikeMissingV2SessionRoute404(data: unknown, sessionId: string): boolean {
@@ -161,7 +195,7 @@ export async function fetchSessionByIdCompat(params: Readonly<{ token: string; s
     throwUnexpectedHttpStatusError(response.status, `Unexpected status from /v2/sessions/${params.sessionId}: ${response.status}`);
   }
 
-  return parseOrThrow<V2SessionByIdResponse>(V2SessionByIdResponseSchema, response.data, 'Unexpected /v2/sessions response shape').session;
+  return parseSessionByIdResponse(response.data, params.sessionId);
 }
 
 export async function patchSessionMetadata(params: Readonly<{
@@ -252,7 +286,7 @@ export async function fetchSessionsPage(params: Readonly<{
   }
 
   const path = params.activeOnly ? '/v2/sessions/active' : params.archivedOnly ? '/v2/sessions/archived' : '/v2/sessions';
-  const response = await axios.get(`${serverUrl}${path}`, {
+  const response = await axios.get(withConnectedServiceReaderSupport(`${serverUrl}${path}`), {
     headers: {
       Authorization: `Bearer ${params.token}`,
       'Content-Type': 'application/json',
@@ -359,6 +393,8 @@ export async function getOrCreateSessionByTag(params: Readonly<{
   tag: string;
   metadata: Record<string, unknown>;
   agentState: Record<string, unknown> | null;
+  sourceCreatedAtMs?: number;
+  sourceUpdatedAtMs?: number;
 }>): Promise<{ session: RawSessionRecord; created: boolean }> {
   const serverUrl = resolveServerHttpBaseUrl();
 
@@ -371,8 +407,8 @@ export async function getOrCreateSessionByTag(params: Readonly<{
 
   const metadataPayload =
     desiredSessionEncryptionMode === 'plain'
-      ? JSON.stringify(params.metadata)
-      : encodeBase64(encrypt(encryptionKey, encryptionVariant, params.metadata));
+      ? JSON.stringify(projectSessionMetadataForWire(params.metadata))
+      : encodeBase64(encrypt(encryptionKey, encryptionVariant, projectSessionMetadataForWire(params.metadata)));
   const agentStatePayload =
     desiredSessionEncryptionMode === 'plain'
       ? (params.agentState ? JSON.stringify(params.agentState) : null)
@@ -385,11 +421,13 @@ export async function getOrCreateSessionByTag(params: Readonly<{
         ? encodeBase64(dataEncryptionKey)
         : null;
 
-  const response = await axios.post(`${serverUrl}/v1/sessions`, {
+  const response = await axios.post(withConnectedServiceReaderSupport(`${serverUrl}/v1/sessions`), {
     tag: params.tag,
     metadata: metadataPayload,
     agentState: agentStatePayload,
     dataEncryptionKey: dataEncryptionKeyPayload,
+    ...(params.sourceCreatedAtMs !== undefined ? { sourceCreatedAtMs: params.sourceCreatedAtMs } : {}),
+    ...(params.sourceUpdatedAtMs !== undefined ? { sourceUpdatedAtMs: params.sourceUpdatedAtMs } : {}),
     ...(serverSupportsFeatureSnapshot ? { encryptionMode: desiredSessionEncryptionMode } : {}),
   }, {
     headers: {
@@ -415,6 +453,9 @@ export async function getOrCreateSessionByTag(params: Readonly<{
   if (!parsed || !parsed.session || typeof parsed.session !== 'object') {
     throw new Error('Unexpected /v1/sessions response shape');
   }
+  assertSessionEncryptionModeAllowedByEffectiveClientRequirement(
+    resolveSessionStoredContentEncryptionMode(parsed.session),
+  );
   // The current server marks whether this atomic create-or-load call created
   // the row. Older responses omit the additive field; treat that as unknown
   // rather than claiming ownership of a row that might predate this attempt.

@@ -28,6 +28,10 @@ show_help="0"
 docker_retry_attempts="${HAPPIER_RELEASE_ASSETS_DOCKER_RETRY_ATTEMPTS:-4}"
 docker_retry_sleep_seconds="${HAPPIER_RELEASE_ASSETS_DOCKER_RETRY_SLEEP_SECONDS:-5}"
 
+# Match installers-smoke: prefer the workflow token, then the runtime token.
+# Keep credentials in the environment, never in build args or generated env files.
+export HAPPIER_GITHUB_TOKEN="${GITHUB_TOKEN-${HAPPIER_GITHUB_TOKEN-}}"
+
 usage() {
   cat <<EOF
 Usage: $0 [--mode=npm|local] [--stack-spec <spec>] [--cli-spec <spec>] [--cli-install=global|npx] [--monorepo=github|local] [--timeout-s <seconds>] [--with-remote-daemon|--no-remote-daemon] [--with-remote-server|--no-remote-server] [--remote-server-db=postgres|sqlite] [--remote-installer=shim|official] [--remote-auth-mode=reuse-cli|bootstrap] [--with-docker-images|--no-docker-images] [--docker-channel=preview|stable] [--docker-images-db=sqlite|postgres|both] [--with-relay-upgrade|--no-relay-upgrade] [--relay-upgrade-from-channel=preview|stable] [--relay-upgrade-db=sqlite|postgres|both] [--relay-upgrade-to-server-tag=server-v<version>] [--relay-upgrade-to-server-version=<version>] [--keep]
@@ -652,7 +656,7 @@ run_dockerhub_images_smoke() {
 
       echo "[npm-e2e-smoke] running dockerhub dev-box happier-cli smoke (db=$db_case)..."
       set +e
-      "${compose_images[@]}" --env-file "$docker_env_file" run --rm --no-deps devbox-smoke
+      "${compose_images[@]}" --env-file "$docker_env_file" run --rm --no-deps -e HAPPIER_GITHUB_TOKEN devbox-smoke
       status=$?
       set -e
 
@@ -821,13 +825,15 @@ run_relay_upgrade_smoke() {
       done
 
       echo "[npm-e2e-smoke] relay upgrade ($db_case): bootstrapping auth and capturing token..." >&2
-      "${compose_upgrade[@]}" --env-file "$upgrade_env_from" exec -T relay node /opt/happier-npm-e2e/bin/terminal-auth-approve.cjs \
-        --server-url "http://127.0.0.1:3005" \
-        --home-dir "/tmp/relay-upgrade-home" \
-        --active-server-id "relay_upgrade_${db_case}" \
-        >/dev/null
-
-      token="$("${compose_upgrade[@]}" --env-file "$upgrade_env_from" exec -T relay node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(j.token||""))' /tmp/relay-upgrade-home/servers/relay_upgrade_"${db_case}"/access.key)"
+      token="$("${compose_upgrade[@]}" --env-file "$upgrade_env_from" run --rm -T --no-deps -e "RELAY_UPGRADE_DB_CASE=$db_case" auth-bootstrap sh -lc '
+        set -eu
+        node /opt/happier-npm-e2e/bin/terminal-auth-approve.cjs \
+          --server-url http://relay:3005 \
+          --home-dir /tmp/relay-upgrade-home \
+          --active-server-id "relay_upgrade_${RELAY_UPGRADE_DB_CASE}" >/dev/null
+        node -e "const fs=require(\"fs\");const j=JSON.parse(fs.readFileSync(process.argv[1],\"utf8\"));process.stdout.write(String(j.token||\"\"))" \
+          "/tmp/relay-upgrade-home/servers/relay_upgrade_${RELAY_UPGRADE_DB_CASE}/access.key"
+      ')"
       if [[ -z "${token:-}" ]]; then
         echo "[npm-e2e-smoke] relay upgrade ($db_case): failed to get token from bootstrap" >&2
         exit 1
@@ -1025,7 +1031,7 @@ echo "[npm-e2e-smoke] checking stack daemon connectivity (machine registration).
 
 echo "[npm-e2e-smoke] running happier-cli smoke..."
 set +e
-"${compose_run[@]}" --env-file "$env_file" run --rm --no-deps cli
+"${compose_run[@]}" --env-file "$env_file" run --rm --no-deps -e HAPPIER_GITHUB_TOKEN cli
 status=$?
 set -e
 
@@ -1061,14 +1067,19 @@ if [[ "$with_any_remote" == "1" ]]; then
     fi
 
     set +e
-    "${compose_remote[@]}" --env-file "$env_file" run --rm --no-deps remote-server-smoke
+    "${compose_remote[@]}" --env-file "$env_file" run --rm --no-deps -e HAPPIER_GITHUB_TOKEN remote-server-smoke
     status=$?
     set -e
 
     if [[ $status -ne 0 ]]; then
       echo "[npm-e2e-smoke] remote server smoke failed (exit $status)" >&2
+      echo "[npm-e2e-smoke] remote-server1 container state:" >&2
+      "${compose_remote[@]}" --env-file "$env_file" ps -a remote-server1 >&2 || true
       echo "[npm-e2e-smoke] remote-server1 logs:" >&2
       "${compose_remote[@]}" --env-file "$env_file" logs --no-color remote-server1 >&2 || true
+      echo "[npm-e2e-smoke] remote-server1 ssh diagnostics:" >&2
+      "${compose_remote[@]}" --env-file "$env_file" exec -T remote-server1 bash -lc \
+        'systemctl --no-pager status ssh.service sshd.service; journalctl --no-pager -u ssh.service -u sshd.service -n 60; /usr/sbin/sshd -t' >&2 || true
       if [[ "$remote_server_db" == "postgres" ]]; then
         echo "[npm-e2e-smoke] postgres logs:" >&2
         "${compose_remote[@]}" --env-file "$env_file" logs --no-color postgres >&2 || true
@@ -1106,7 +1117,7 @@ if [[ "$with_any_remote" == "1" ]]; then
     fi
 
     set +e
-    "${compose_remote[@]}" --env-file "$env_file" run --rm --no-deps "$remote_service"
+    "${compose_remote[@]}" --env-file "$env_file" run --rm --no-deps -e HAPPIER_GITHUB_TOKEN "$remote_service"
     status=$?
     set -e
 
@@ -1126,7 +1137,7 @@ fi
 
 echo "[npm-e2e-smoke] running second CLI machine smoke..."
 set +e
-"${compose_run[@]}" --env-file "$env_file" run --rm --no-deps cli2
+"${compose_run[@]}" --env-file "$env_file" run --rm --no-deps -e HAPPIER_GITHUB_TOKEN cli2
 status=$?
 set -e
 

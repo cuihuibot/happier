@@ -32,21 +32,30 @@ test('nightly-dev verifies exact immutable candidates before promoting rolling r
 
   assert.match(
     raw,
-    /release_verify:[\s\S]*?needs:\s*\[prepare_release_candidate, cli, hstack, server_runtime, ui_web, resolve_validation_risk\][\s\S]*?candidate_source_sha:\s*\$\{\{ needs\.prepare_release_candidate\.outputs\.source_sha \}\}[\s\S]*?candidate_cli_version:\s*\$\{\{ needs\.cli\.outputs\.version \}\}[\s\S]*?candidate_stack_version:\s*\$\{\{ needs\.hstack\.outputs\.version \}\}[\s\S]*?candidate_server_version:\s*\$\{\{ needs\.server_runtime\.outputs\.version \}\}[\s\S]*?candidate_ui_web_version:\s*\$\{\{ needs\.ui_web\.outputs\.version \}\}/,
+    /release_verify:[\s\S]*?needs:\s*\[prepare_release_candidate, cli, hstack, server_runtime, ui_web, resolve_validation_risk, verify_source_ci\][\s\S]*?source_binary_smoke_validated:\s*\$\{\{ needs\.verify_source_ci\.outputs\.binary_smoke_preview == 'success' \}\}[\s\S]*?candidate_source_sha:\s*\$\{\{ needs\.prepare_release_candidate\.outputs\.source_sha \}\}[\s\S]*?candidate_cli_version:\s*\$\{\{ needs\.cli\.outputs\.version \}\}[\s\S]*?candidate_stack_version:\s*\$\{\{ needs\.hstack\.outputs\.version \}\}[\s\S]*?candidate_server_version:\s*\$\{\{ needs\.server_runtime\.outputs\.version \}\}[\s\S]*?candidate_ui_web_version:\s*\$\{\{ needs\.ui_web\.outputs\.version \}\}/,
     'release verification should consume the exact SHA and immutable versions produced by candidate jobs',
   );
 
-  assert.match(raw, /promote_server:[\s\S]*?needs:\s*\[prepare_release_candidate, server_runtime, release_verify\]/);
-  assert.match(raw, /promote_hstack:[\s\S]*?needs:\s*\[prepare_release_candidate, hstack, release_verify\]/);
-  assert.match(raw, /promote_cli:[\s\S]*?needs:\s*\[prepare_release_candidate, cli, release_verify\]/);
-  assert.match(raw, /promote_ui_web:[\s\S]*?needs:\s*\[prepare_release_candidate, ui_web, release_verify\]/);
+  assert.match(raw, /promote_server:[\s\S]*?needs:\s*\[prepare_release_candidate, server_runtime, release_verify, verify_source_ci\]/);
+  assert.match(raw, /promote_hstack:[\s\S]*?needs:\s*\[prepare_release_candidate, hstack, release_verify, verify_source_ci\]/);
+  assert.match(raw, /promote_cli:[\s\S]*?needs:\s*\[prepare_release_candidate, cli, release_verify, verify_source_ci\]/);
+  assert.match(raw, /promote_ui_web:[\s\S]*?needs:\s*\[prepare_release_candidate, ui_web, release_verify, verify_source_ci\]/);
   assert.match(
     raw,
     /docker:[\s\S]*?needs:\s*\[prepare_release_candidate, cli, server_runtime, release_verify\][\s\S]*?server_version:\s*\$\{\{ needs\.server_runtime\.outputs\.version \}\}[\s\S]*?cli_version:\s*\$\{\{ needs\.cli\.outputs\.version \}\}/,
     'Docker should wait for grouped verification and consume the exact verified CLI and server candidate versions',
   );
-  assert.match(raw, /verify_promoted:[\s\S]*?needs:\s*\[prepare_release_candidate, promote_server, promote_hstack, promote_cli, promote_ui_web\][\s\S]*?for tag in server-dev stack-dev cli-dev ui-web-dev/);
+  assert.match(
+    raw,
+    /verify_promoted:[\s\S]*?needs:\s*\[prepare_release_candidate, promote_server, promote_hstack, promote_cli, promote_ui_web, ui_mobile, ui_desktop\][\s\S]*?for tag in server-dev stack-dev cli-dev ui-web-dev ui-mobile-dev ui-desktop-dev/,
+    'terminal promotion verification must wait for and inspect every user-facing rolling GitHub Release',
+  );
   assert.match(raw, /resolve_tag_commit\(\)/, 'rolling verification should dereference annotated as well as lightweight tags');
+  assert.match(
+    raw,
+    /releases\/tags\/\$\{tag\}[\s\S]*?--jq '\.target_commitish'[\s\S]*?test "\$release_target" = "\$EXPECTED_SHA"/,
+    'rolling verification must reject stale GitHub Release target metadata even when the git tag is current',
+  );
 
   assert.doesNotMatch(
     releaseVerifyBlock,
@@ -54,14 +63,10 @@ test('nightly-dev verifies exact immutable candidates before promoting rolling r
     'candidate verification must not depend on jobs that already publish user-consumed mobile, desktop, or Docker outputs',
   );
   const promotedVerificationBlock = raw.slice(raw.indexOf('\n  verify_promoted:'), raw.indexOf('\n  advance_source_issues_to_dev:'));
-  assert.doesNotMatch(
-    promotedVerificationBlock,
-    /needs:\s*\[[^\]]*(?:ui_mobile|ui_desktop|docker)/,
-    'optional downstream publication must not delay or prevent core rolling-reference verification',
-  );
+  assert.doesNotMatch(promotedVerificationBlock, /needs:\s*\[[^\]]*docker/, 'Docker publication has no GitHub rolling Release to verify');
 });
 
-test('nightly-dev admits exact-SHA CI before builds and safely skips an already completed scheduled SHA', async () => {
+test('nightly-dev publishes the newest forward-only CI-certified dev SHA and reports blocked newer heads', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'nightly-dev.yml'), 'utf8');
 
   assert.match(
@@ -71,12 +76,17 @@ test('nightly-dev admits exact-SHA CI before builds and safely skips an already 
   );
   assert.match(raw, /CI_RUN_ID:\s*\$\{\{ needs\.prepare_release_candidate\.outputs\.ci_run_id \}\}/, 'the bound CI run id must be passed through an environment variable');
   assert.match(raw, /--run-id "\$CI_RUN_ID"/, 'CI run id must be shell-quoted when forwarded to the verifier');
-  assert.match(raw, /EVENT_NAME[\s\S]*?actions\/workflows\/tests\.yml\/runs\?branch=dev&head_sha=\$\{SOURCE_SHA\}[\s\S]*?waiting_for_ci=true/);
+  assert.match(
+    raw,
+    /EVENT_NAME[\s\S]*?actions\/workflows\/tests\.yml\/runs\?branch=dev&event=push&status=success&per_page=100[\s\S]*?head_branch == "dev"[\s\S]*?source_sha=\$candidate_sha/,
+    'scheduled nightlies must bind the newest successful canonical dev CI instead of requiring current HEAD itself to be green',
+  );
+  assert.doesNotMatch(raw, /actions\/workflows\/tests\.yml\/runs\?[^\n]*head_sha=/);
   assert.doesNotMatch(raw, /format\(\x27--run-id \{0\}\x27/, 'CI run id must not be interpolated into an unquoted shell fragment');
   assert.match(
     raw,
-    /prepare_release_candidate:[\s\S]*?release_needed:\s*\$\{\{ steps\.release_need\.outputs\.release_needed \}\}[\s\S]*?EVENT_NAME:[\s\S]*?github\.event_name[\s\S]*?gh run list[\s\S]*?for tag in server-dev stack-dev cli-dev ui-web-dev[\s\S]*?release_needed=false/,
-    'scheduled no-op requires both a prior successful exact-SHA nightly and all core tags at that SHA',
+    /prepare_release_candidate:[\s\S]*?decision:\s*\$\{\{ steps\.release_need\.outputs\.decision \}\}[\s\S]*?for tag in server-dev stack-dev cli-dev ui-web-dev[\s\S]*?compare\/\$\{actual\}\.\.\.\$\{SOURCE_SHA\}[\s\S]*?blocked_ci[\s\S]*?already_current/,
+    'scheduled publication must reject rollback/divergence and distinguish a blocked newer head from an already-current green head',
   );
   for (const job of ['cli', 'hstack', 'server_runtime', 'ui_web', 'resolve_validation_risk']) {
     assert.match(
@@ -85,8 +95,10 @@ test('nightly-dev admits exact-SHA CI before builds and safely skips an already 
       `${job} must not run for a proven unchanged scheduled nightly`,
     );
   }
+  assert.match(raw, /nightly_waiting_for_ci:[\s\S]*?exit 1/);
   assert.match(raw, /nightly_noop:[\s\S]*?release_needed == 'false'[\s\S]*?already completed and promoted/);
-  assert.match(raw, /release_status:[\s\S]*?release_needed != 'false'/);
+  assert.match(raw, /release_status:[\s\S]*?if:\s*\$\{\{ always\(\) \}\}[\s\S]*?nightly_waiting_for_ci[\s\S]*?nightly_noop/);
+  assert.match(raw, /NIGHTLY_DECISION:\s*\$\{\{ needs\.prepare_release_candidate\.outputs\.decision \|\| 'blocked_ci' \}\}/);
 });
 
 test('nightly-dev propagates generic unattended copy and terminal status', async () => {
@@ -126,6 +138,24 @@ test('nightly-dev propagates generic unattended copy and terminal status', async
   );
 });
 
+test('nightly-dev publishes the promoted CLI candidate to npm dev after verification', async () => {
+  const raw = await readFile(join(repoRoot, '.github', 'workflows', 'nightly-dev.yml'), 'utf8');
+  const npmBlock = raw.slice(raw.indexOf('\n  publish_npm:'), raw.indexOf('\n  docker:'));
+  assert.match(
+    npmBlock,
+    /publish_npm:[\s\S]*?needs:\s*\[prepare_release_candidate, cli, promote_cli, release_verify\]/,
+    'npm publication must wait for candidate verification and CLI promotion',
+  );
+  assert.match(npmBlock, /uses:\s*\.\/\.github\/workflows\/release-npm\.yml/);
+  assert.match(npmBlock, /channel:\s*dev/);
+  assert.match(npmBlock, /npm_tag:\s*dev/);
+  assert.match(npmBlock, /publish_cli:\s*true/);
+  assert.match(npmBlock, /publish_stack:\s*false/);
+  assert.match(npmBlock, /publish_server:\s*false/);
+  assert.match(npmBlock, /cli_version:\s*\$\{\{ needs\.cli\.outputs\.version \}\}/);
+  assert.match(npmBlock, /authorized_sha:\s*\$\{\{ needs\.prepare_release_candidate\.outputs\.source_sha \}\}/);
+});
+
 test('ordinary nightlies advance the pre-bound source issue snapshot only after dev promotion is verified', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'nightly-dev.yml'), 'utf8');
 
@@ -133,7 +163,7 @@ test('ordinary nightlies advance the pre-bound source issue snapshot only after 
   assert.match(raw, /prepare_release_candidate:[\s\S]*?needs:\s*\[resolve_resume, snapshot_source_issues\]/);
   assert.match(
     raw,
-    /advance_source_issues_to_dev:[\s\S]*?needs:\s*\[snapshot_source_issues, verify_promoted\][\s\S]*?issues:\s*write[\s\S]*?reconcile-issue-stage\.mjs advance[\s\S]*?from-stage "stage:source"[\s\S]*?to-stage "stage:dev"/,
+    /advance_source_issues_to_dev:[\s\S]*?source_sha == needs\.prepare_release_candidate\.outputs\.head_sha[\s\S]*?needs:\s*\[snapshot_source_issues, prepare_release_candidate, verify_promoted\][\s\S]*?issues:\s*write[\s\S]*?reconcile-issue-stage\.mjs advance[\s\S]*?from-stage "stage:source"[\s\S]*?to-stage "stage:dev"/,
   );
   assert.match(raw, /SOURCE_ISSUES_JSON:\s*\$\{\{ needs\.snapshot_source_issues\.outputs\.issues_json \}\}/);
   assert.match(raw, /RESUME_RUN_ID:\s*\$\{\{ inputs\.resume_run_id \}\}[\s\S]*?SOURCE_REF:\s*\$\{\{ inputs\.source_ref \}\}/);
@@ -167,6 +197,7 @@ test('nightly status projector emits the strict summarizer contract', () => {
       MOBILE_RESULT: 'success',
       DESKTOP_RESULT: 'success',
       DOCKER_RESULT: 'success',
+      NPM_RESULT: 'success',
       POST_PROMOTION_RESULT: 'success',
       VERIFY_RESULT: 'success',
       PROMOTE_SERVER_RESULT: 'success',

@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { installPersistenceModuleMock } from '@/dev/testkit';
-import { purchasesDefaults } from '@/sync/domains/purchases/purchases';
 import { profileDefaults } from '@/sync/domains/profiles/profile';
 import { localSettingsDefaults } from '@/sync/domains/settings/localSettings';
 import { buildSessionListRenderableFromSession } from '../../domains/session/listing/sessionListRenderable';
@@ -38,7 +37,6 @@ function mockSessionPersistenceBoundaries(): void {
             version: null,
         })),
         loadLocalSettings: vi.fn(() => ({ ...localSettingsDefaults })),
-        loadPurchases: vi.fn(() => ({ ...purchasesDefaults })),
         saveSessionModelModeUpdatedAts: vi.fn(),
         saveSessionModelModes: vi.fn(),
         saveSessionPermissionModeUpdatedAts: vi.fn(),
@@ -47,7 +45,6 @@ function mockSessionPersistenceBoundaries(): void {
         saveSessionReviewCommentsDrafts: vi.fn(),
         saveWorkspaceReviewCommentsDrafts: vi.fn(),
         saveLocalSettings: vi.fn(),
-        savePurchases: vi.fn(),
         saveSettings: vi.fn(),
     }));
     vi.doMock('../../domains/state/warmCachePersistence', () => ({
@@ -95,9 +92,6 @@ function createHarness(createSessionsDomain: any, initialState: Record<string, a
         machineDisplayById: {},
         sessionMessages: {},
         profile: { id: 'account_a' },
-        // Warm-cache writes are owned by the active session-local scope, which the real
-        // boot order activates before any list rows are published.
-        sessionLocalStateScope: { serverId: 'server_1', accountId: 'account_a' },
         settings: { groupInactiveSessionsByProject: false },
         ...initialState,
     };
@@ -130,6 +124,92 @@ function readSessionListSessionById(data: readonly any[] | null, sessionId: stri
 }
 
 describe('sessions domain: sessionListViewData rebuild gating', () => {
+    it('does not let late whole-session applies regress versioned projections', async () => {
+        mockSessionPersistenceBoundaries();
+
+        const { syncPerformanceTelemetry } = await import('@/sync/runtime/syncPerformanceTelemetry');
+        const { createSessionsDomain } = await import('./sessions');
+        const { get, domain } = createHarness(createSessionsDomain, {
+            settings: {
+                groupInactiveSessionsByProject: false,
+                sessionListAttentionPromotionModeV1: 'global',
+            },
+        });
+        const current = {
+            id: 's1',
+            seq: 10,
+            createdAt: 1,
+            updatedAt: 1_000,
+            meaningfulActivityAt: 900,
+            active: true,
+            activeAt: 900,
+            archivedAt: null,
+            pendingVersion: 41,
+            pendingCount: 1,
+            pendingBlockedCount: 1,
+            metadata: { path: '/repo', name: 'Current' },
+            metadataVersion: 5,
+            agentState: { requests: { current: { id: 'current' } } },
+            agentStateVersion: 7,
+            thinking: false,
+            thinkingAt: 0,
+            presence: 'online' as const,
+            runtimeActivityState: 'idle' as const,
+            runtimeActivityActiveCount: 0,
+            runtimeActivityObservedAt: 800,
+            runtimeActivityRevision: 33,
+            latestTurnStatus: 'completed' as const,
+            latestTurnStatusObservedAt: 900,
+            latestReadyEventSeq: 10,
+            latestReadyEventAt: 900,
+        };
+
+        syncPerformanceTelemetry.configure({ enabled: true, slowThresholdMs: 1_000_000, flushIntervalMs: 60_000 });
+        try {
+            domain.applySessions([current]);
+            const initialList = get().sessionListViewData;
+            syncPerformanceTelemetry.reset();
+
+            domain.applySessions([{
+                ...current,
+                updatedAt: 1_100,
+                pendingVersion: 40,
+                pendingCount: 0,
+                pendingBlockedCount: 0,
+                metadata: { path: '/repo', name: 'Stale' },
+                metadataVersion: 4,
+                agentState: { requests: {} },
+                agentStateVersion: 6,
+                runtimeActivityState: 'active',
+                runtimeActivityActiveCount: 1,
+                runtimeActivityObservedAt: 700,
+                runtimeActivityRevision: 25,
+            }]);
+
+            expect(get().sessions.s1).toMatchObject({
+                pendingVersion: 41,
+                pendingCount: 1,
+                pendingBlockedCount: 1,
+                metadataVersion: 5,
+                metadata: { name: 'Current' },
+                agentStateVersion: 7,
+                agentState: { requests: { current: { id: 'current' } } },
+                runtimeActivityState: 'idle',
+                runtimeActivityActiveCount: 0,
+                runtimeActivityObservedAt: 800,
+                runtimeActivityRevision: 33,
+            });
+            expect(get().sessionListViewData).toBe(initialList);
+            const changed = syncPerformanceTelemetry.snapshot().events.find((event) =>
+                event.name === 'sync.store.sessions.apply.changed'
+            );
+            expect(changed?.fields.listRebuild).toBe(0);
+        } finally {
+            syncPerformanceTelemetry.configure({ enabled: false });
+            syncPerformanceTelemetry.reset();
+        }
+    });
+
     it('publishes changed renderable ids for incremental session-list consumers', async () => {
         mockSessionPersistenceBoundaries();
         const { createSessionsDomain } = await import('./sessions');
@@ -617,7 +697,7 @@ describe('sessions domain: sessionListViewData rebuild gating', () => {
         }
     });
 
-    it('refreshes the row without rebuilding placement for a higher-revision observation with unchanged runtime activity semantics', async () => {
+    it('keeps committed list placement stable for a higher-revision observation with unchanged background work', async () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-07-02T13:30:00.000Z'));
         vi.doMock('../../runtime/orchestration/projectManager', () => ({
@@ -644,6 +724,8 @@ describe('sessions domain: sessionListViewData rebuild gating', () => {
                 {
                     id: 's1',
                     seq: 1,
+                    // Isolate observation timing from read-cursor changes.
+                    lastViewedSessionSeq: 1,
                     createdAt: 1,
                     updatedAt: 1,
                     active: true,
@@ -675,19 +757,18 @@ describe('sessions domain: sessionListViewData rebuild gating', () => {
                 } as any,
             ]);
 
-            // A newer observation of the SAME semantics is no longer inert: background activity is
-            // now held only while something still witnesses it, so a fresher observation genuinely
-            // extends the working window. That is the working-signal refresh case below — no
-            // structural rebuild, one row refresh so placement is later evaluated against the fresh
-            // instant instead of demoting at the stale one.
+            // Observation age affects the subscribed row's freshness presentation, not placement.
+            // Keep the committed list stable; the canonical row-store overlay receives the update.
             const next = get().sessionListViewData;
+            expect(next).toBe(initial);
             expect(readSessionListRowIds(next)).toEqual(readSessionListRowIds(initial));
+            expect(get().sessionListRenderables.s1?.runtimeActivityObservedAt).toBe(now + 10_000);
 
             const changedEvent = syncPerformanceTelemetry
                 .snapshot()
                 .events.find((candidate) => candidate.name === 'sync.store.sessions.apply.changed');
             expect(changedEvent?.fields.listRebuild).toBe(0);
-            expect(changedEvent?.fields.listRowRefreshes).toBe(1);
+            expect(changedEvent?.fields.listRowRefreshes).toBe(0);
         } finally {
             syncPerformanceTelemetry.configure({ enabled: false });
             vi.useRealTimers();
@@ -796,6 +877,8 @@ describe('sessions domain: sessionListViewData rebuild gating', () => {
         const baseSession = {
             id: 's1',
             seq: 1,
+            // Read: an unread session would place as unread ahead of background working placement.
+            lastViewedSessionSeq: 1,
             createdAt: 1,
             updatedAt: 1,
             active: true,
@@ -812,7 +895,7 @@ describe('sessions domain: sessionListViewData rebuild gating', () => {
             runtimeActivityState: 'idle',
             runtimeActivityRevision: 1,
             runtimeActivityActiveCount: 0,
-            runtimeActivityObservedAt: null,
+            runtimeActivityObservedAt: now - 10_000,
         } as any;
 
         try {

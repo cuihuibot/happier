@@ -14,7 +14,7 @@ It is written for developers working on **tool reliability and UX** (not for his
 ## Goals
 
 - Provide stable, renderer-friendly tool shapes across providers and protocols.
-- Preserve raw provider payloads for debugging without leaking provider-specific shapes into the UI.
+- Preserve unique provider details for debugging without leaking provider-specific shapes into the UI.
 - Make provider drift visible and easy to update via trace + fixture-driven regression tests.
 - Keep tool rendering configurable (title/summary/full + optional debug/raw view) without branching per provider.
 
@@ -25,7 +25,7 @@ It is written for developers working on **tool reliability and UX** (not for his
 - **Tool call**: a request from the model to run a tool (e.g. `Read`, `Bash`, `Patch`).
 - **Tool result**: the output from running that tool.
 - **Canonical tool name**: the UI renderer key (e.g. `Read`, `Bash`, `Patch`, `TodoWrite`).
-- **V2 tool payload**: a normalized tool input/result that includes stable tool metadata under `_happier` (and `_raw`).
+- **V2 tool payload**: a normalized tool input/result with stable metadata under `_happier` and optional `_raw` details.
 - **Legacy session**: sessions created before V2 tool normalization was emitted by the CLI.
 - **Claude local-control**: sessions where the app mirrors a local terminal transcript and reconstructs tool events client-side.
 - **Codex local-control**: sessions where the CLI mirrors Codex rollout JSONL (`~/.codex/sessions`) into the session as V2-normalized tool calls/results.
@@ -61,7 +61,7 @@ At the **CLI boundary** (before events become “session messages”), tool call
 
 - tool name is canonicalized (`canonicalToolName`)
 - tool input/result is normalized into a stable shape suitable for rendering
-- `_raw` is preserved for debugging
+- `_raw` retains only provider details absent from the canonical fields, within its existing bounds
 
 This is the **preferred** normalization path.
 
@@ -95,6 +95,33 @@ Diffs and edits:
 - Incremental edits are shown as Patch tool cards (`apply_patch` → `Patch`).
 - Codex per-turn diffs (`turn_diff.unified_diff`) are emitted as a single `CodexDiff` per turn and normalized to canonical `Diff`.
   Multi-file unified diffs are rendered per-file in the app.
+
+### Claude tool-result images (development source)
+
+All Claude transcript write modes, including exact live writes and historical replay,
+pass through `ApiSessionClient.prepareClaudeSessionMessage`. Its Claude-owned media
+adapter reuses the existing content-block extractor and `createAgentSessionMediaPersister`
+before serialization. Image bytes become workspace media files; the tool result keeps
+its identity, text, permissions and sidechain, with the existing `session_media.v1`
+metadata. Recognized inline image payloads, including rejected encodings and duplicate
+native Read bytes, are redacted from the transcript copy only.
+Persistence failures use the shared unavailable-media result. The protocol envelope
+owns the per-row entry budget; overflow is reported in the normal file log.
+
+The default destination is `.happier/uploads/artifacts/...` under the session working
+directory on the Agent machine. The server retains transcript references, not an
+uploaded image blob. Previews read the file through the existing daemon transfer
+path, which can traverse the relay; they require the Agent machine to be reachable.
+
+The reducer splits media metadata when one transcript row contains several tool
+results, using the actual tool origins (and hashed failure origins) before updating
+each tool or buffering an orphan result. Single-result metadata stays on its owning
+row, including ACP sidechains with namespaced display ids. The shared tool row
+passes the selected metadata into the existing tool disclosure. Image previews and
+unavailable items mount only while that tool is expanded, inside the same body as
+its other details; collapsed summary text does not activate media loading. User
+message attachments retain their inline presentation. This requires both
+the corrected CLI writer and UI renderer; it introduces no new server wire format.
 
 ### 3) App rendering normalization (fallback)
 
@@ -145,7 +172,22 @@ Important design choices:
 Normalized tool input/results are wrapped with:
 
 - `_happier`: stable metadata used for routing/rendering and debugging
-- `_raw`: original provider payload (truncated for safety)
+- `_raw`: optional bounded provider details that are not already represented in the canonical input/result
+
+In current development source, normalization omits redundant `_raw` copies.
+Renderers consume canonical fields; the historical `_raw.output` fallback remains
+readable for retained Edit results. This changes new writes only and does not
+rewrite existing transcripts.
+
+Claude stores an exact repeated command/report body once when plain tool text
+matches native `stdout`, `stderr` or `content`: the full native result becomes
+the canonical tool content, including task/status/diff facts. Distinct text,
+annotations and ambiguous associations remain intact. Historical wrappers remain
+readable.
+
+Inline and native image bytes are removed only after the Session media owner
+persists that image. Unsupported images and failed members of a partially
+successful publication keep their inline bytes.
 
 The on-the-wire field name is `_happier`. Older *development* sessions may contain `_happy`; the app treats `_happy` as a legacy alias
 for routing and detail-level decisions.
@@ -328,6 +370,10 @@ Key files:
 
 These reconstructed tools then flow into the same UI pipeline and render via the same registry + views.
 
+The development UI reducer projects pending AgentState requests immediately. Completed requests without a transcript tool row are projected once their creation time falls within loaded main-transcript history, paging reaches the beginning, or a loaded tool result needs the missing tool placeholder. Completing an already displayed pending request updates that same row. The messages store publishes full-history coverage even when the final page has no renderable rows, preserving questions that exist only in AgentState. This keeps historical questions from bridging the unloaded gap before a recent transcript page while preserving submitted answers when their history is reached. Public-share responses in the development server report `hasMore` while preserving the existing message-page cap. Both plaintext and encrypted viewers forward full-history coverage only for an explicit `hasMore: false`; older responses without that field keep coverage unknown.
+
+Grouped tool rows use the same message identity as ungrouped rows (`msg:<messageId>`). Group headers and controls retain group identities; loading history that splits a group must not change the identities of the individual tools. Saved viewport anchors continue to recover by message identity or sequence when their former item identity is unavailable. In the development web list patch, geometry maintenance reads the physical scroll offset and refreshes its existing visible-row anchor before applying measurement changes, because a browser gesture can advance before its scroll event is delivered. The list remains the sole owner of that geometry compensation.
+
 ---
 
 ## Tools vs Tasks (why they differ)
@@ -346,7 +392,8 @@ In Happier, **tools** and **tasks** are related but not identical concepts:
 Current state:
 
 - Many “task-like” things are represented as **tool-ish structured events** (e.g. `EnterPlanMode`, `AskUserQuestion`).
-- The `Task` canonical tool name is used for provider/task APIs that are tool-call/tool-result shaped (when the provider exposes them that way).
+- Generic subagent launches, including OpenCode V2’s native `subagent` spelling, normalize to `SubAgent`; `Task` and `Agent` are legacy aliases. ACP result-time child replay import uses this same tool family when a launch result identifies a child session, so transport-resolved `SubAgent` calls retain their child transcript. Disposing the read-only replay attachment releases its transport while preserving the provider child session. The current development UI uses an explicit `input.sidechainId` or `result.sidechainId` as the exact child transcript identity, independently of the per-turn tool call id. Repeated launches sharing a child transcript identity use the newest occurrence for that roster row; per-turn transcript identities retain their separate history. Explicit interrupted, aborted, or cancelled results render as cancelled. A provider whose subagents stream their tool activity into the parent ACP session attributes it through the runtime hook `createToolCallSidechainResolver`: the ACP runtime forwards each attributed call, result, permission request and tool-start status into that sidechain with its provider call id unchanged, and never lets it close the main assistant segment. The main assistant segment still closes when the main agent streams reasoning after visible reply text (`isModelOutputSegmentBoundary` in `apps/cli/src/agent/core/reconcileModelOutput.ts`), so each reply the main agent writes as subagents finish is its own row; an authoritative reasoning snapshot restates the current message and does not split it. Antigravity (`apps/cli/src/backends/agy/acp/agySubagentSidechains.ts`) recognizes `<subagent uuid>:call_<n>` ids and links them to the `invoke_subagent` launch (named `SubAgent` by its transport) by the role agy records under `brain/<parent>/.system_generated/subagents/`, else the only waiting launch, else a sidechain keyed by the subagent id.
+- ACP turn-scoped permission requests belong to the exact provider session and prompt that admitted them. The backend withdraws requests without current ownership with the protocol `cancelled` outcome and a default-on bounded warning before changing tool state or invoking policy. It rechecks the captured prompt after asynchronous decisions, so old refusals or approvals cannot affect a successor or its reused tool id. Grok declares session-scoped permission requests because its native children share the root permission actor; those requests reach the existing session permission handler between turns and their answers settle the requesting native tool. They never seed, cache, count, terminalize or cancel foreground tools. A missing handler retains the active query's existing default, while an idle attachment cannot authorize a request. Replay attachments borrow no interactive handler, and disposal skips native session cancel/close while still closing their transport and process.
 
 This keeps the pipeline coherent (everything renders through one tool registry) while leaving room to introduce a future, universal Task model if needed.
 

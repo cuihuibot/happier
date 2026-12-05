@@ -26,9 +26,16 @@ import {
     buildBackendTargetKey,
     ConnectedServicesProviderStateSharingSettingsV1Schema,
     type ConnectedServicesDefaultAuthByAgentIdV1,
+    buildConnectedServicesDefaultAuthSettingsPatch,
     type ConnectedServicesProviderStateSharingSettingsV1,
 } from '@happier-dev/protocol';
-import { getAgentSessionModeDescriptor, getAgentStaticModels, getProviderCliRuntimeSpec, isAgentAuthProbeSafeForBackgroundChecks } from '@happier-dev/agents';
+import {
+    getAgentSessionModeDescriptor,
+    getAgentStaticModels,
+    getProviderCliRuntimeSpec,
+    isAgentAuthProbeSafeForBackgroundChecks,
+    resolveAgentAccountUsageReadServices,
+} from '@happier-dev/agents';
 import {
     buildCatalogModelList,
     classifySessionModeDescriptor,
@@ -37,6 +44,7 @@ import {
 import { useCLIDetection } from '@/hooks/auth/useCLIDetection';
 import { useCapabilityInstallability } from '@/hooks/machine/useCapabilityInstallability';
 import { ProviderCliInstallItem } from '@/components/settings/providers/ProviderCliInstallItem';
+import { ConnectedServiceAccountStatusSettings } from '@/components/settings/connectedServices/consent/ConnectedServiceAccountStatusSettings';
 import { buildAgentCliCapabilityId } from '@/capabilities/agentCliCapabilityId';
 import { getPermissionModeLabelForAgentType, getPermissionModeOptionsForAgentType } from '@/sync/domains/permissions/permissionModeOptions';
 import type { PermissionMode } from '@/sync/domains/permissions/permissionTypes';
@@ -171,9 +179,7 @@ const ProviderSettingsScreenInner = React.memo(function ProviderSettingsScreenIn
         });
     };
     const setDefaultAuthSettings = React.useCallback((next: ConnectedServicesDefaultAuthByAgentIdV1) => {
-        applySettings({
-            connectedServicesDefaultAuthByAgentIdV1: next,
-        } as Partial<typeof settings>);
+        applySettings(buildConnectedServicesDefaultAuthSettingsPatch(next));
     }, [applySettings]);
     const dismissPoolAdoptionSuggestion = React.useCallback((key: string) => {
         applySettings({
@@ -536,6 +542,7 @@ const ProviderSettingsScreenInner = React.memo(function ProviderSettingsScreenIn
                                 connectedServicesProfileLabelByKey: settings.connectedServicesProfileLabelByKey ?? {},
                                 connectedServicesDefaultProfileByServiceId: settings.connectedServicesDefaultProfileByServiceId ?? {},
                                 connectedServicesDefaultAuthByAgentIdV1: settings.connectedServicesDefaultAuthByAgentIdV1,
+                                connectedServicesAdditionalDefaultAuthByAgentIdV1: settings.connectedServicesAdditionalDefaultAuthByAgentIdV1,
                             }}
                             setDefaultAuthSettings={setDefaultAuthSettings}
                             onOpenConnectedServiceSettings={(serviceId) => router.push({
@@ -594,6 +601,10 @@ const ProviderSettingsScreenInner = React.memo(function ProviderSettingsScreenIn
                 />
 
                 {ExtraSectionsComponent ? <ExtraSectionsComponent providerId={providerId} /> : null}
+
+                {resolveAgentAccountUsageReadServices(providerId).map((entry) => (
+                    <ConnectedServiceAccountStatusSettings key={entry.serviceId} serviceId={entry.serviceId} />
+                ))}
 
                 <ItemGroup title={t('settingsProviders.cliConnection')}>
                     <Item

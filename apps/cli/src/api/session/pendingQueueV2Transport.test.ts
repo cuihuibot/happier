@@ -1314,6 +1314,26 @@ describe('pendingQueueV2Transport', () => {
         expect(mockPost).not.toHaveBeenCalled();
     });
 
+    it.each([true, false])('settles native handoff with no transcript row (didResolve=%s)', async (didResolve) => {
+        const socket = {
+            connected: true,
+            emitWithAck: vi.fn().mockResolvedValue({
+                ok: true, didResolve, pendingCount: 0, pendingBlockedCount: 0, pendingVersion: 10,
+            }),
+            timeout: vi.fn().mockReturnThis(),
+        };
+
+        await expect(resolveAcceptedPendingQueueV2Delivery({
+            socket: socket as any,
+            sessionId: 'session-1',
+            localId: 'handed-off',
+            delivery: 'terminal_handoff',
+        })).resolves.toMatchObject({ didResolve, message: null });
+        expect(socket.emitWithAck).toHaveBeenCalledWith('pending-delivery-accepted-v1', {
+            v: 2, sessionId: 'session-1', localId: 'handed-off', outcome: 'handed_off',
+        });
+    });
+
     it('preserves didResolve false for a successful no-op accepted delivery', async () => {
         const socket = {
             connected: true,
@@ -1551,7 +1571,7 @@ describe('pendingQueueV2Transport', () => {
         );
     });
 
-    it('requires the exact queued user send-now row for inactive-session activation', async () => {
+    it('requires the exact queued user row with a valid requested action for authorized activation', async () => {
         mockGet.mockResolvedValueOnce({
             data: {
                 pending: [
@@ -1577,7 +1597,7 @@ describe('pendingQueueV2Transport', () => {
         mockGet.mockResolvedValueOnce({
             data: {
                 pending: [{
-                    localId: 'wrong-action',
+                    localId: 'authorized-enqueue',
                     messageRole: 'user',
                     requestedAction: { v: 1, kind: 'enqueue' },
                     deliveryStatus: { status: 'queued' },
@@ -1585,7 +1605,20 @@ describe('pendingQueueV2Transport', () => {
             },
         });
         await expect(readPendingQueueV2ActivationEligibilityFromServer({
-            token: 'token', sessionId: 'session-1', requestId: 'wrong-action',
+            token: 'token', sessionId: 'session-1', requestId: 'authorized-enqueue',
+        })).resolves.toBe('eligible');
+
+        mockGet.mockResolvedValueOnce({
+            data: {
+                pending: [{
+                    localId: 'missing-action',
+                    messageRole: 'user',
+                    deliveryStatus: { status: 'queued' },
+                }],
+            },
+        });
+        await expect(readPendingQueueV2ActivationEligibilityFromServer({
+            token: 'token', sessionId: 'session-1', requestId: 'missing-action',
         })).resolves.toBe('ineligible');
 
         mockGet.mockResolvedValueOnce({ data: { pending: [] } });

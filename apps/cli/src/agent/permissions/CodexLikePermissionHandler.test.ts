@@ -4,6 +4,7 @@ import { CodexLikePermissionHandler } from './CodexLikePermissionHandler';
 import { SessionPermissionRpcRouter } from './sessionPermissionRpcRouter';
 import { createRunScopedExecutionPermissionHandler } from '@/agent/executionRuns/runtime/runScopedExecutionPermissionHandler';
 import { createExecutionRunPermissionHandler } from '@/agent/executionRuns/policy/executionRunPermissionDecision';
+import { PUBLIC_RPC_HANDLER_ERROR_CODES } from '@happier-dev/protocol/rpcErrors';
 
 class FakeRpcHandlerManager {
   handlers = new Map<string, (payload: any) => any>();
@@ -29,6 +30,13 @@ class FakeSession {
   getAgentStateSnapshot() {
     return this.agentState;
   }
+
+  async updateAgentStateRequestSettlement(updater: Parameters<FakeSession['updateAgentState']>[0]): Promise<void> {
+
+    await this.updateAgentState(updater);
+
+  }
+
 
   updateAgentState(updater: any) {
     this.agentState = updater(this.agentState);
@@ -58,6 +66,69 @@ async function settledState<T>(promise: Promise<T>): Promise<'pending' | 'fulfil
 }
 
 describe('CodexLikePermissionHandler', () => {
+  it('retires saved foreground prompts after reconstruction without canceling an execution run', async () => {
+    const session = new FakeSession();
+    const previous = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Previous]' });
+    const abandoned = previous.handleToolCall('saved-foreground', 'Write', { path: '/tmp/foreground' });
+    void abandoned.catch(() => undefined);
+    const executionOwner = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[ExecutionRun]' });
+    const run = createRunScopedExecutionPermissionHandler({ runId: 'run-kept', handler: executionOwner });
+    const execution = run.handler.handleToolCall('call_1', 'Write', { path: '/tmp/background' });
+    const executionId = Object.keys(session.agentState.requests).find((id) => id !== 'saved-foreground')!;
+    const resumed = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Resumed]' });
+
+    await resumed.abortPendingRequestsAndFlush();
+
+    expect(session.agentState.requests['saved-foreground']).toBeUndefined();
+    expect(session.agentState.completedRequests['saved-foreground']).toMatchObject({ status: 'canceled', decision: 'abort' });
+    expect(session.agentState.requests[executionId]).toBeDefined();
+    expect(await settledState(execution)).toBe('pending');
+    run.dispose('Test cleanup');
+    await expect(execution).resolves.toMatchObject({ decision: 'abort' });
+  });
+
+  it('keeps saved foreground prompts when a reconstructed execution-run owner resets', async () => {
+    const session = new FakeSession();
+    const foreground = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Foreground]' });
+    const foregroundDecision = foreground.handleToolCall('foreground-kept', 'Write', { path: '/tmp/foreground' });
+    const previous = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Previous execution]' });
+    const run = createRunScopedExecutionPermissionHandler({ runId: 'run-retired', handler: previous });
+    const abandoned = run.handler.handleToolCall('call_1', 'Write', { path: '/tmp/background' });
+    void abandoned.catch(() => undefined);
+    const executionId = Object.keys(session.agentState.requests).find((id) => id !== 'foreground-kept')!;
+    const resumed = new CodexLikePermissionHandler({
+      session: session as any, logPrefix: '[ExecutionRun]', requestScope: 'execution_run',
+    });
+
+    await resumed.abortPendingRequestsAndFlush();
+
+    expect(session.agentState.requests[executionId]).toBeUndefined();
+    expect(session.agentState.completedRequests[executionId]).toMatchObject({ status: 'canceled', decision: 'abort' });
+    expect(session.agentState.requests['foreground-kept']).toBeDefined();
+    expect(await settledState(foregroundDecision)).toBe('pending');
+    await session.rpcHandlerManager.handlers.get('permission')!({ id: 'foreground-kept', approved: false, decision: 'denied' });
+    await expect(foregroundDecision).resolves.toMatchObject({ decision: 'denied' });
+  });
+
+  it('does not adopt an independent execution-run prompt through foreground cancellation or legacy RPC', async () => {
+    const session = new FakeSession();
+    const owner = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[ExecutionRun]' });
+    const run = createRunScopedExecutionPermissionHandler({ runId: 'run-routed', handler: owner });
+    const execution = run.handler.handleToolCall('call_1', 'Write', { path: '/tmp/background' });
+    const executionId = Object.keys(session.agentState.requests)[0]!;
+    // Exercise the direct-handler boundary as well as the shared router path.
+    Object.assign(session, { getOrCreatePermissionRpcRouter: undefined });
+    const foreground = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Foreground]' });
+
+    expect(foreground.cancelPendingRequest(executionId, 'Foreground stopped')).toBe(false);
+    await session.rpcHandlerManager.handlers.get('permission')!({ id: executionId, approved: true });
+
+    expect(session.agentState.requests[executionId]).toBeDefined();
+    expect(await settledState(execution)).toBe('pending');
+    run.dispose('Test cleanup');
+    await expect(execution).resolves.toMatchObject({ decision: 'abort' });
+  });
+
   it('hard-denies write-like tools in read-only mode', async () => {
     const session = new FakeSession();
     const handler = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Test]' });
@@ -134,6 +205,78 @@ describe('CodexLikePermissionHandler', () => {
         'Which session export behavior should the plan target?': ['Single JSON'],
       },
     });
+  });
+
+  it('accepts a structured question answer after a completed turn resets the handler', async () => {
+    const session = new FakeSession();
+    const handler = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Test]' });
+    const previous = handler.handleToolCall('previous-turn-question', 'AskUserQuestion', {
+      questions: [{ question: 'Previous?', options: [{ label: 'Yes' }] }],
+    });
+    handler.reset();
+    await expect(previous).rejects.toThrow('Session reset');
+
+    const pending = handler.handleToolCall('next-turn-question', 'AskUserQuestion', {
+      questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }],
+    });
+    const rpc = session.rpcHandlerManager.handlers.get('session.structuredQuestion.respond.v1');
+    expect(rpc).toBeDefined();
+
+    try {
+      await expect(rpc!({
+        id: 'previous-turn-question',
+        structuredAnswersV1: { 'Previous?': ['Yes'] },
+      })).rejects.toMatchObject({
+        rpcErrorCode: PUBLIC_RPC_HANDLER_ERROR_CODES.STRUCTURED_QUESTION_RECEIVER_NOT_OWNER,
+      });
+      await rpc!({ id: 'next-turn-question', structuredAnswersV1: { 'Continue?': ['Yes'] } });
+      await expect(pending).resolves.toEqual({
+        decision: 'approved',
+        answers: { 'Continue?': ['Yes'] },
+      });
+      expect(session.agentState.requests['next-turn-question']).toBeUndefined();
+    } finally {
+      handler.reset();
+      await pending.catch(() => undefined);
+    }
+  });
+
+  it('keeps a structured question answerable until its completed state is acknowledged', async () => {
+    const session = new FakeSession();
+    const originalUpdate = session.updateAgentState.bind(session);
+    let rejectCompletion = true;
+    let rejectCompletionWrite: ((error: Error) => void) | null = null;
+    vi.spyOn(session, 'updateAgentState').mockImplementation((updater) => {
+      const next = updater(session.agentState);
+      if (rejectCompletion && next.completedRequests?.['question-ack']) {
+        return new Promise<void>((_resolve, reject) => { rejectCompletionWrite = reject; });
+      }
+      return originalUpdate(updater);
+    });
+    const handler = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Test]' });
+    const pending = handler.handleToolCall('question-ack', 'AskUserQuestion', {
+      questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }] }],
+    });
+    const rpc = session.rpcHandlerManager.handlers.get('session.structuredQuestion.respond.v1');
+    expect(rpc).toBeDefined();
+
+    const firstAnswer = rpc!({
+      id: 'question-ack',
+      structuredAnswersV1: { 'Proceed?': ['Yes'] },
+    });
+    expect(await settledState(firstAnswer)).toBe('pending');
+    expect(await settledState(pending)).toBe('pending');
+    expect(rejectCompletionWrite).not.toBeNull();
+    rejectCompletionWrite!(new Error('session socket disconnected'));
+    await expect(firstAnswer).rejects.toBeDefined();
+    expect(await settledState(pending)).toBe('pending');
+    expect(session.agentState.requests['question-ack']).toBeDefined();
+
+    rejectCompletion = false;
+    await rpc!({ id: 'question-ack', structuredAnswersV1: { 'Proceed?': ['Yes'] } });
+    await expect(pending).resolves.toEqual({ decision: 'approved', answers: { 'Proceed?': ['Yes'] } });
+    expect(session.agentState.requests['question-ack']).toBeUndefined();
+    expect(session.agentState.completedRequests['question-ack']?.structuredAnswersV1).toEqual({ 'Proceed?': ['Yes'] });
   });
 
   it('prompts for write-like tools in safe-yolo mode', async () => {
@@ -230,6 +373,38 @@ describe('CodexLikePermissionHandler', () => {
     runB.dispose('Test cleanup');
     await expect(stopB).resolves.toEqual({ decision: 'abort' });
     await expect(approvalB).resolves.toEqual({ decision: 'abort' });
+    owner.reset();
+  });
+
+  it('does not replay a retired execution-run occurrence approval into its replacement', async () => {
+    const session = new FakeSession();
+    const owner = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[ExecutionRun]' });
+    const retired = createRunScopedExecutionPermissionHandler({ runId: 'run-resumed', handler: owner });
+
+    const retiredApproval = retired.handler.handleToolCall('call_reused', 'Write', { path: '/tmp/same' });
+    const retiredRequestId = Object.keys(session.agentState.requests)[0];
+    const rpc = session.rpcHandlerManager.handlers.get('permission');
+    expect(retiredRequestId).toBeDefined();
+    expect(rpc).toBeDefined();
+    await rpc!({ id: retiredRequestId, approved: true, decision: 'approved' });
+    await expect(retiredApproval).resolves.toEqual({ decision: 'approved' });
+    retired.dispose('Execution run occurrence retired');
+
+    const replacement = createRunScopedExecutionPermissionHandler({ runId: 'run-resumed', handler: owner });
+    const replacementApproval = replacement.handler.handleToolCall('call_reused', 'Write', { path: '/tmp/same' });
+    const replacementRequestId = Object.keys(session.agentState.requests)[0];
+
+    expect(replacementRequestId).toBeDefined();
+    expect(replacementRequestId).not.toBe(retiredRequestId);
+    expect(await settledState(replacementApproval)).toBe('pending');
+
+    await rpc!({ id: retiredRequestId, approved: true, decision: 'approved' });
+    expect(await settledState(replacementApproval)).toBe('pending');
+
+    await rpc!({ id: replacementRequestId, approved: true, decision: 'approved' });
+    await expect(replacementApproval).resolves.toEqual({ decision: 'approved' });
+
+    replacement.dispose('Test cleanup');
     owner.reset();
   });
 
@@ -394,6 +569,40 @@ describe('CodexLikePermissionHandler', () => {
     );
   });
 
+  it('auto-approves safe first-party Action transport calls in default mode', async () => {
+    const session = new FakeSession();
+    const handler = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Test]' });
+
+    await expect(handler.handleToolCall(
+      'observe-direct',
+      'mcp__happier__execution_run_wait',
+      { runId: 'run-1' },
+    )).resolves.toEqual({ decision: 'approved' });
+    await expect(handler.handleToolCall(
+      'observe-dynamic',
+      'mcp__happier__action_execute',
+      { actionId: 'execution.run.get', input: { runId: 'run-1' } },
+    )).resolves.toEqual({ decision: 'approved' });
+    await expect(handler.handleToolCall(
+      'write-dynamic',
+      'mcp__happier__action_execute',
+      { actionId: 'execution.run.start', input: {} },
+    )).resolves.toEqual({ decision: 'approved' });
+
+    const unknown = handler.handleToolCall(
+      'unknown-dynamic',
+      'mcp__happier__action_execute',
+      { actionId: 'not.a.known.action', input: {} },
+    );
+    expect(session.agentState.requests['unknown-dynamic']).toBeDefined();
+    await session.rpcHandlerManager.handlers.get('permission')?.({
+      id: 'unknown-dynamic',
+      approved: false,
+      decision: 'denied',
+    });
+    await expect(unknown).resolves.toEqual({ decision: 'denied' });
+  });
+
   it('does not use the tool call id or a tool-name substring as authority', async () => {
     const session = new FakeSession();
     const handler = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Test]' });
@@ -469,7 +678,7 @@ describe('CodexLikePermissionHandler', () => {
     );
   });
 
-  it('denies Happier shell-bridge title calls when coding prompt title updates are disabled', async () => {
+  it('lets the user approve an ordinary shell title command when agent title updates are disabled', async () => {
     const session = new FakeSession();
     const handler = new CodexLikePermissionHandler({
       session: session as any,
@@ -483,21 +692,15 @@ describe('CodexLikePermissionHandler', () => {
       } as any),
     });
 
-    const result = await handler.handleToolCall('tool-1', 'Bash', {
+    const pending = handler.handleToolCall('tool-1', 'Bash', {
       command:
         `happier tools call --session-id cmmfivqgm002d8o1ug15b02o1 --directory /tmp/workspace ` +
-        `--source happier --tool change_title --args-json '{"title":"Blocked"}' --json`,
+        `--source happier --tool change_title --args-json '{"title":"Renamed"}' --json`,
     });
 
-    expect(result.decision).toBe('denied');
-    expect(session.agentState.requests['tool-1']).toBeUndefined();
-    expect(session.agentState.completedRequests['tool-1']).toEqual(
-      expect.objectContaining({
-        tool: 'Bash',
-        status: 'denied',
-        decision: 'denied',
-      }),
-    );
+    expect(session.agentState.requests['tool-1']).toMatchObject({ tool: 'Bash' });
+    await session.rpcHandlerManager.handlers.get('permission')!({ id: 'tool-1', approved: true, decision: 'approved' });
+    await expect(pending).resolves.toMatchObject({ decision: 'approved' });
   });
 
   it('treats setPermissionMode without updatedAt as provisional when newer metadata exists', async () => {
@@ -558,10 +761,11 @@ describe('CodexLikePermissionHandler', () => {
     );
   });
 
-  it('does not emit unhandledRejection when updateAgentState rejects while resolving pending requests', async () => {
+  it('keeps the provider pending and permits retry when request settlement fails', async () => {
     const session = new FakeSession();
+    let failing = true;
     session.updateAgentState = async () => {
-      throw new Error('updateAgentState failed');
+      if (failing) throw new Error('updateAgentState failed');
     };
     const handler = new CodexLikePermissionHandler({ session: session as any, logPrefix: '[Test]' });
 
@@ -572,6 +776,15 @@ describe('CodexLikePermissionHandler', () => {
 
       handler.setPermissionMode('read-only', 10);
 
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(await settledState(promise)).toBe('pending');
+      failing = false;
+      session.updateAgentState = (updater) => {
+        session.agentState = updater(session.agentState);
+        return session.agentState;
+      };
+      const respond = session.rpcHandlerManager.handlers.get('permission')!;
+      await respond({ id: 'tool-1', approved: false, decision: 'denied' });
       await expect(promise).resolves.toEqual({ decision: 'denied' });
 
       // Give Node a chance to surface an unhandled rejection if one was created.

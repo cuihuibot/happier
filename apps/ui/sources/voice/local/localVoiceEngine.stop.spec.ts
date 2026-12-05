@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   emitSpeechRecEvent,
   getStorage,
+  openRecorders,
   registerLocalVoiceEngineHarnessHooks,
+  setNextRecorderPrepareGate,
   submitMessage,
   speechRecStart,
   speechRecStop,
@@ -22,6 +24,28 @@ describe('local voice engine stop', () => {
     expect(getLocalVoiceState().status).toBe('idle');
     expect(submitMessage).not.toHaveBeenCalled();
     expect((globalThis.fetch as any).mock.calls.length).toBe(0);
+  });
+
+  it('releases a recorder that was still starting when the session stopped', async () => {
+    const { toggleLocalVoiceTurn, getLocalVoiceState, stopLocalVoiceSession } = await import('./localVoiceEngine');
+    let openMic!: () => void;
+    let micRequested = false;
+    const micGranted = new Promise<void>((resolve) => { openMic = resolve; });
+    setNextRecorderPrepareGate({
+      then: (onGranted, onFailed) => {
+        micRequested = true;
+        return micGranted.then(onGranted, onFailed);
+      },
+    });
+
+    const starting = toggleLocalVoiceTurn('s1');
+    await vi.waitFor(() => expect(micRequested).toBe(true));
+    const stopping = stopLocalVoiceSession();
+    openMic();
+    await Promise.all([starting, stopping]);
+
+    expect(openRecorders.size).toBe(0);
+    expect(getLocalVoiceState().status).toBe('idle');
   });
 
   it('stops device STT recording without sending', async () => {

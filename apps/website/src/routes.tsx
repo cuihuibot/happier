@@ -12,8 +12,15 @@ import { SERVICE_SUPPORT } from './data/usageLimits';
 import { AgentDetail } from './pages/AgentDetail';
 import { AgentsIndex } from './pages/AgentsIndex';
 import { CodexRemotePage } from './pages/CodexRemotePage';
+import { DownloadPage } from './pages/DownloadPage';
 import { EnterprisePage } from './pages/EnterprisePage';
 import { Home } from './pages/Home';
+import { OpenPage } from './pages/OpenPage';
+import { PlansPage } from './pages/PlansPage';
+import { ContributorsPage } from './pages/ContributorsPage';
+import { SupportersPage } from './pages/SupportersPage';
+import { ThanksPage } from './pages/ThanksPage';
+import { PLANS_TITLE } from './data/plans';
 import { SecurityPage } from './pages/SecurityPage';
 import { TerminalPage } from './pages/TerminalPage';
 import { UsageLimitsPage } from './pages/UsageLimitsPage';
@@ -47,6 +54,7 @@ export const SITE = 'https://happier.dev';
 export type Route = {
     /** Origin-relative path. Always starts with `/`; only `/` ends with one. */
     path: string;
+    noindex?: true;
     /**
      * The languages THIS PAGE exists in. Omitted means all of them — see the
      * default applied where ROUTES is assembled, and the note there for why it
@@ -123,7 +131,7 @@ const HOME: Route = {
         'Claude Code, Codex, OpenCode, Cursor and 9 more — in one end-to-end encrypted app, on every device, on your own subscriptions. Open-source and self-hostable.',
     ogImage: '/images/og.png',
     ogImageAlt:
-        'The Happier wordmark over the words: One client for every AI coding agent. Claude Code, Codex, OpenCode, Cursor, Gemini, Copilot and 7 more.',
+        'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/', 'webpage', 'Happier — open-source app for Claude Code, Codex & 11 more', {
             primaryImageOfPage: `${SITE}/images/og.png`,
@@ -141,7 +149,7 @@ const AGENTS_INDEX: Route = {
     ogDescription:
         'Thirteen command-line coding agents, one app on your phone, browser and desktop. Each runs on your own computer, under your own subscription or API key.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/agents', 'webpage', 'Every AI coding agent Happier runs'),
         {
@@ -174,7 +182,7 @@ const AGENT_ROUTES: Route[] = AGENTS.map((agent) => {
         ogTitle: agent.h1,
         ogDescription: agent.standfirst,
         ogImage: '/images/og.png',
-        ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+        ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
         // One WebPage node and nothing else. The capability ItemList that used
         // to be here was generated from the nine-column matrix and went with it.
         //
@@ -226,7 +234,7 @@ const VS_REMOTE_CONTROL: Route = {
     ogDescription:
         'What Anthropic’s own remote does well, the five situations it turns itself off in, and what one client for thirteen agents does instead.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/vs/claude-code-remote-control', 'webpage', 'Claude Code Remote Control vs Happier'),
         {
@@ -284,7 +292,7 @@ const VS_CODEX_REMOTE: Route = {
     ogDescription:
         'What OpenAI’s own remote does well, the five conditions it runs under, and what one client for every coding agent does instead.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/vs/codex-remote', 'webpage', 'Codex Remote compared with Happier'),
         {
@@ -351,7 +359,7 @@ const USAGE_LIMITS: Route = {
     ogDescription:
         'The session holds its place through a usage limit, waits out the reset and picks the work back up — on one account, or across the accounts you pool.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/features/usage-limits', 'webpage', 'Usage limits and account pooling in Happier'),
         {
@@ -384,7 +392,7 @@ const TERMINAL: Route = {
     ogDescription:
         'One session, two front ends: the provider’s own TUI in your shell and Happier on your phone. Same session id, same transcript, same queue on both sides of the switch.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/features/terminal', 'webpage', 'Terminal and TUI control in Happier'),
         {
@@ -421,7 +429,7 @@ const ENTERPRISE: Route = {
     ogDescription:
         'A relay you host, locked to your GitHub org or OIDC groups, with client certificates, offboarding re-checks and a storage policy you choose. MIT-licensed, all of it.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/enterprise', 'webpage', 'Self-hosting Happier for an organisation'),
         {
@@ -473,7 +481,7 @@ const SECURITY: Route = {
     ogDescription:
         'Your session is encrypted under a per-session key on the device that made it, and the relay is handed a sealed copy it has nothing to open. Here is what it can still see — named, not glossed.',
     ogImage: '/images/og.png',
-    ogImageAlt: 'The Happier wordmark over the words: One client for every AI coding agent.',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
     jsonLd: [
         webPage('/security', 'webpage', 'Encryption and the Happier relay'),
         {
@@ -511,6 +519,76 @@ const SECURITY: Route = {
 };
 
 /**
+ * /download is the URL that gets said out loud and printed on things — the QR
+ * codes on the DMG and marketing assets resolve through /appstore and
+ * /playstore (public/_redirects), and this page is the one address that covers
+ * "…and everything else". It auto-starts the right desktop download when the
+ * platform is certain; src/components/DownloadHub.tsx holds that reasoning.
+ *
+ * It follows the same all-locale contract as every other public route. The
+ * footer switcher assumes those files exist, and the prerender manifest is the
+ * owner that turns the route's locale list into real output files.
+ */
+const DOWNLOAD: Route = {
+    path: '/download',
+    title: 'Download Happier — desktop, mobile and the CLI',
+    description:
+        'Get Happier for macOS on Apple Silicon or Intel, Windows and Linux, the iOS and Android apps, the APK, or the one-line CLI installer — in one place.',
+    ogTitle: 'Download Happier for every device',
+    ogDescription:
+        'The desktop app for macOS, Windows and Linux, the mobile apps for iOS and Android, and the CLI that runs the agents on your own computer. One page, every build.',
+    ogImage: '/images/og.png',
+    ogImageAlt: 'Happier: Start coding anywhere. Continue everywhere. The Happier desktop app with three phones showing the same coding sessions.',
+    i18n: ROUTE_META_I18N['/download'],
+    jsonLd: [webPage('/download', 'webpage', 'Download Happier')],
+    render: () => <DownloadPage />,
+};
+
+const PLAN_ROUTES: Route[] = [
+    {
+        path: '/open',
+        title: 'How Happier stays free',
+        description: 'Read what Happier promises, what it charges for and how it funds development, with monthly costs and income.',
+        render: () => <OpenPage />,
+    },
+    {
+        path: '/plans',
+        title: PLANS_TITLE,
+        description: 'Compare free self-hosting and Happier Cloud history limits, Lite and Plus monthly plans, and the Supporter Pack.',
+        render: () => <PlansPage />,
+    },
+    {
+        path: '/supporters',
+        locales: [DEFAULT_LOCALE],
+        title: 'Happier supporters',
+        description: 'Meet the people who help fund Happier. Supporters appear here when they choose to share their names publicly.',
+        render: () => <SupportersPage />,
+    },
+    {
+        path: '/contributors',
+        locales: [DEFAULT_LOCALE],
+        title: 'Happier contributors',
+        description: 'Meet the people whose code is in Happier. Anyone with a merged pull request can claim a permanent Contributor pass in the app.',
+        render: () => <ContributorsPage />,
+    },
+    {
+        path: '/thanks',
+        locales: [DEFAULT_LOCALE],
+        title: 'Thank you for supporting Happier',
+        description: 'Return to Happier after checkout to find your Supporter Pack and choose how to display your supporter badge.',
+        noindex: true as const,
+        render: () => <ThanksPage />,
+    },
+].map((route) => ({
+    ...route,
+    ogTitle: route.title,
+    ogDescription: route.description,
+    ogImage: '/images/og.png',
+    ogImageAlt: 'Happier running on desktop and mobile',
+    jsonLd: [webPage(route.path, 'webpage', route.title)],
+}));
+
+/**
  * Every page below ships in every language the site has.
  *
  * Applied here rather than repeated on 21 route objects, and applied as a
@@ -536,6 +614,8 @@ export const ROUTES: ReadonlyArray<Route> = [
     TERMINAL,
     SECURITY,
     ENTERPRISE,
+    DOWNLOAD,
+    ...PLAN_ROUTES,
 ].map((route) => ({ locales: LOCALES, ...route }));
 
 export function findRoute(pathname: string): Route | undefined {
@@ -549,7 +629,7 @@ export function findRoute(pathname: string): Route | undefined {
     // Cloudflare Pages serves /agents and /agents/ from the same file, so the
     // client has to accept both or a trailing slash breaks hydration.
     const normalised = bare !== '/' && bare.endsWith('/') ? bare.slice(0, -1) : bare;
-    return ROUTES.find((route) => route.path === normalised);
+    return ROUTES.find((route) => route.path === normalised && localesFor(route).includes(locale));
 }
 
 function escapeAttr(value: string): string {
@@ -665,7 +745,9 @@ export function headTagsFor(route: Route, locale: Locale = DEFAULT_LOCALE): stri
         ...locales
             .filter((l) => l !== locale)
             .map((l) => `<meta property="og:locale:alternate" content="${escapeAttr(LOCALE_META[l].ogLocale)}" />`),
-        `<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1" />`,
+        route.noindex
+            ? '<meta name="robots" content="noindex" />'
+            : '<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1" />',
         `<meta property="og:url" content="${escapeAttr(url)}" />`,
         `<meta property="og:title" content="${escapeAttr(meta.ogTitle)}" />`,
         `<meta property="og:description" content="${escapeAttr(meta.ogDescription)}" />`,
@@ -712,6 +794,7 @@ export type RouteManifestEntry = {
     title: string;
     description: string;
     head: string;
+    noindex?: true;
     /** dist-relative file the route must be written to. */
     file: string;
 };
@@ -747,6 +830,7 @@ export function routeManifest(): RouteManifestEntry[] {
                 title: meta.title,
                 description: meta.description,
                 head: headTagsFor(route, locale),
+                noindex: route.noindex,
                 file: fileForRoute(path),
             };
         }),

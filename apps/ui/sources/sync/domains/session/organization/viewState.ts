@@ -1,23 +1,75 @@
 import type { SessionFolderWorkspaceRefV1, SessionFoldersV1 } from '@/sync/domains/session/folders';
+import { buildSessionListViewItemNodeId } from '@/sync/domains/session/listing/sessionListIndex';
 import { PINNED_GROUP_KEY_V1 } from '@/sync/domains/session/listing/sessionListOrderingStateV1';
 import {
     buildSessionWorkspaceOrderScopeKey,
     type SessionWorkspaceOrderV1,
 } from '@/sync/domains/session/listing/sessionWorkspaceOrderStateV1';
 import type { ReorderSessionOrganizationRequest } from '@happier-dev/protocol';
+import type { SessionAttentionStanding } from '@happier-dev/protocol';
 
 import type { SessionOrganizationProjection } from './types';
 import { buildSessionOrganizationTagLabelById } from './tagLabels';
+import { readWorkspaceDisplay, resolveServerWorkspaceDisplay } from './workspaceDisplay';
+import { areSessionAppearanceColorsEqual, type SessionAppearanceColor } from './appearanceColor';
+import type { SessionListViewItem } from '@/sync/domains/session/listing/sessionListViewData';
+import type { SessionOrganizationLabel } from '@happier-dev/protocol';
+
+type Header = Extract<SessionListViewItem, { type: 'header' }>;
+const decoratedProjectHeaderBySource = new WeakMap<Header, Header>();
+const coloredProjectHeaders = new WeakMap<SessionListViewItem[], SessionListViewItem[]>();
+
+/** Joins exact-Home display data before the list runs folder, collapse and search projections. */
+export function applyWorkspaceDisplayToSessionListViewData(items: SessionListViewItem[] | null, labelsByLabelKey: Readonly<Record<string, SessionOrganizationLabel>>): SessionListViewItem[] | null {
+    if (!items) return null;
+    const previous = coloredProjectHeaders.get(items);
+    const next: SessionListViewItem[] = [];
+    const seenCandidates = new Set<string>();
+
+    const decorate = (item: Header, pathless: boolean): Header | null => {
+        const { label, color } = resolveServerWorkspaceDisplay(labelsByLabelKey, item.workspaceScopeHint?.serverId ?? item.serverId, item.workspaceKey);
+        if (pathless && !label) return null;
+        if ((item.workspaceLabel ?? null) === label && areSessionAppearanceColorsEqual(item.appearanceColor, color)) return item;
+        const cached = decoratedProjectHeaderBySource.get(item);
+        if (cached?.workspaceLabel === label && areSessionAppearanceColorsEqual(cached.appearanceColor, color)) return cached;
+        const header = { ...item, title: pathless && label ? label : item.title, workspaceLabel: label, appearanceColor: color };
+        decoratedProjectHeaderBySource.set(item, header);
+        return header;
+    };
+
+    for (const item of items) {
+        if (item.type === 'header' && item.headerKind === 'project') {
+            next.push(decorate(item, false)!);
+            continue;
+        }
+        if (item.type === 'session' && item.groupKind === 'project' && item.pathlessProjectHeader) {
+            const candidate = item.pathlessProjectHeader;
+            const nodeId = buildSessionListViewItemNodeId(candidate);
+            if (!seenCandidates.has(nodeId)) {
+                seenCandidates.add(nodeId);
+                const header = decorate(candidate, true);
+                if (header) next.push(header);
+            }
+        }
+        next.push(item);
+    }
+
+    const result = previous && next.length === previous.length && next.every((item, index) => item === previous[index]) ? previous
+        : next.length === items.length && next.every((item, index) => item === items[index]) ? items : next;
+    coloredProjectHeaders.set(items, result);
+    return result;
+}
 
 export type SessionOrganizationListViewState = Readonly<{
     pinnedSessionKeysV1: readonly string[];
     sessionFoldersV1: SessionFoldersV1;
     sessionFolderAssignmentsBySessionKey: Record<string, string | null>;
     sessionTagsV1: Record<string, readonly string[]>;
-    attentionStandingOverridesBySessionKey: Record<string, boolean>;
+    attentionStandingOverridesBySessionKey: Record<string, SessionAttentionStanding>;
     sessionListGroupOrderV1: Record<string, readonly string[]>;
     sessionWorkspaceOrderV1: SessionWorkspaceOrderV1;
     workspaceLabelsV1: Record<string, string>;
+    workspaceColorsV1: Record<string, SessionAppearanceColor>;
 }>;
 
 function buildServerSessionKey(serverId: string, sessionId: string): string {
@@ -38,12 +90,6 @@ function readFolderName(display: unknown): string | null {
     const record = readPlainDisplayRecord(display);
     const name = typeof record?.name === 'string' ? record.name.trim() : '';
     return name || null;
-}
-
-function readLabel(display: unknown): string | null {
-    const record = readPlainDisplayRecord(display);
-    const label = typeof record?.label === 'string' ? record.label.trim() : '';
-    return label || null;
 }
 
 function readWorkspaceRef(display: unknown): SessionFolderWorkspaceRefV1 | null {
@@ -181,6 +227,7 @@ export function buildSessionOrganizationListViewState(params: Readonly<{
             sessionListGroupOrderV1: {},
             sessionWorkspaceOrderV1: {},
             workspaceLabelsV1: {},
+            workspaceColorsV1: {},
         };
     }
 
@@ -195,7 +242,7 @@ export function buildSessionOrganizationListViewState(params: Readonly<{
     const attentionStandingOverridesBySessionKey = Object.fromEntries(
         Object.entries(projection.attentionStandingsBySessionId).map(([sessionId, standing]) => [
             buildServerSessionKey(serverId, sessionId),
-            standing.standing,
+            standing,
         ]),
     );
     const sessionFolderAssignmentsBySessionKey = Object.fromEntries(
@@ -227,6 +274,7 @@ export function buildSessionOrganizationListViewState(params: Readonly<{
     const sessionListGroupOrderV1: Record<string, string[]> = {};
     const sessionWorkspaceOrderV1: Record<string, string[]> = {};
     const workspaceLabelsV1: Record<string, string> = {};
+    const workspaceColorsV1: Record<string, SessionAppearanceColor> = {};
     for (const entries of Object.values(projection.orderEntriesByScopeKey)) {
         const orderedEntries = [...entries].sort((a, b) => compareBySortKey(a, b) || a.itemKey.localeCompare(b.itemKey));
         for (const entry of orderedEntries) {
@@ -249,11 +297,11 @@ export function buildSessionOrganizationListViewState(params: Readonly<{
     }
     for (const label of Object.values(projection.labelsByLabelKey)) {
         if (label.labelKind !== 'workspace' || label.archivedAt != null) continue;
-        const displayLabel = readLabel(label.display);
-        if (!displayLabel) continue;
+        const display = readWorkspaceDisplay(label.display);
         const scopeKey = label.scopeKey.trim();
         if (scopeKey) {
-            workspaceLabelsV1[scopeKey] = displayLabel;
+            if (display.label) workspaceLabelsV1[scopeKey] = display.label;
+            if (display.color) workspaceColorsV1[scopeKey] = display.color;
         }
     }
 
@@ -266,5 +314,6 @@ export function buildSessionOrganizationListViewState(params: Readonly<{
         sessionListGroupOrderV1,
         sessionWorkspaceOrderV1,
         workspaceLabelsV1,
+        workspaceColorsV1,
     };
 }

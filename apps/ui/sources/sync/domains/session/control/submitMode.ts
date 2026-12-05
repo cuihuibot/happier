@@ -4,16 +4,48 @@ import type { Session } from '@/sync/domains/state/storageTypes';
 import { getVersionSupportState, MINIMUM_CLI_PENDING_QUEUE_V2_VERSION } from '@/utils/system/versionUtils';
 import { getSessionLocalControlState } from '@/sync/domains/session/control/sessionLocalControl';
 import { deriveSessionInputReadinessState } from '@/sync/domains/session/control/deriveSessionInputReadinessState';
-import {
-    DEFAULT_SESSION_INACTIVE_RESUME_POLICY,
-    type SessionInactiveResumePolicy,
-} from '@/sync/domains/session/control/inactiveResumePolicy';
 
 export type MessageSendMode = 'agent_queue' | 'interrupt' | 'server_pending';
 
 export type BusySteerSendPolicy = 'steer_immediately' | 'server_pending';
 
 export const DEFAULT_BUSY_STEER_SEND_POLICY: BusySteerSendPolicy = 'steer_immediately';
+
+/**
+ * The one user-facing answer to "when you send while the agent is working". It is a view over the
+ * two persisted keys `decideSessionMessageDelivery` consumes, so older clients sharing the Account
+ * keep reading values they understand.
+ *
+ * With a Pending-capable CLI, `agent_queue` and `server_pending` take the same durable Pending path
+ * with the same requested action; only the busy policy and `interrupt` change what happens to a
+ * mid-turn send. Both therefore map onto the same answer.
+ */
+export type SessionBusySendBehavior = 'add_to_turn' | 'wait_for_turn' | 'interrupt';
+
+export const SESSION_BUSY_SEND_BEHAVIORS = ['add_to_turn', 'wait_for_turn', 'interrupt'] as const satisfies readonly SessionBusySendBehavior[];
+
+export function resolveSessionBusySendBehavior(settings: Readonly<{
+    messageSendMode: MessageSendMode;
+    busySteerSendPolicy: BusySteerSendPolicy;
+}>): SessionBusySendBehavior {
+    if (settings.messageSendMode === 'interrupt') return 'interrupt';
+    return settings.busySteerSendPolicy === 'server_pending' ? 'wait_for_turn' : 'add_to_turn';
+}
+
+/** Persisted writes for a chosen answer; `interrupt` leaves the irrelevant busy policy untouched. */
+export function getSessionBusySendBehaviorSettings(behavior: SessionBusySendBehavior): Readonly<{
+    sessionMessageSendMode: MessageSendMode;
+    sessionBusySteerSendPolicy?: BusySteerSendPolicy;
+}> {
+    switch (behavior) {
+        case 'add_to_turn':
+            return { sessionMessageSendMode: 'server_pending', sessionBusySteerSendPolicy: 'steer_immediately' };
+        case 'wait_for_turn':
+            return { sessionMessageSendMode: 'server_pending', sessionBusySteerSendPolicy: 'server_pending' };
+        case 'interrupt':
+            return { sessionMessageSendMode: 'interrupt' };
+    }
+}
 
 export type SessionMessageDeliveryIntent =
     | 'default'
@@ -110,8 +142,6 @@ export function selectSessionPendingRequestedAction(opts: {
     nowMs?: number;
     firstTurn?: boolean;
     preferSteer?: boolean;
-    /** How ordinary input may resume an inactive/offline runtime. */
-    sessionInactiveResumePolicy?: SessionInactiveResumePolicy;
     /** Explicit user override of the pending delivery timing preference; control serviceability still applies. */
     timingOverride?: 'send_now';
 }): PendingRequestedActionV1 {
@@ -122,7 +152,6 @@ export function selectSessionPendingRequestedAction(opts: {
             v: 1,
             kind: opts.firstTurn === true
                 || opts.timingOverride === 'send_now'
-                || (opts.sessionInactiveResumePolicy ?? DEFAULT_SESSION_INACTIVE_RESUME_POLICY) === 'when_available'
                 ? 'send_now'
                 : 'enqueue',
         };
@@ -135,10 +164,7 @@ export function selectSessionPendingRequestedAction(opts: {
     if (!runtimeState.isOnline) {
         return {
             v: 1,
-            kind: opts.timingOverride === 'send_now'
-                || (opts.sessionInactiveResumePolicy ?? DEFAULT_SESSION_INACTIVE_RESUME_POLICY) === 'when_available'
-                ? 'send_now'
-                : 'enqueue',
+            kind: opts.timingOverride === 'send_now' ? 'send_now' : 'enqueue',
         };
     }
 
@@ -258,8 +284,8 @@ export function canSteerUserMessageNow(opts: {
     session: Session | null;
     nowMs?: number;
 }): boolean {
-    const action = selectSessionPendingRequestedAction({ ...opts, preferSteer: true });
-    return action.kind === 'steer_if_active' || action.kind === 'steer_now';
+    return supportsInFlightSteerUserMessage(opts)
+        && deriveSubmitRuntimeState(opts.session, opts.nowMs ?? Date.now()).inputReadinessDisposition === 'steer_available';
 }
 
 export function canDirectSubmitUserMessageNow(opts: {
@@ -331,8 +357,6 @@ export function decideSessionMessageDelivery(opts: {
     session: Session | null;
     nowMs?: number;
     forceImmediate?: boolean;
-    /** Account preference controlling resume behavior for ordinary inactive/offline sends. */
-    sessionInactiveResumePolicy?: SessionInactiveResumePolicy;
     /** Outgoing message text — enables the payload-aware steer gate (lane P). */
     text?: string;
     /** `sessionPermissionModeApplyTiming` setting; `next_prompt` skips the mode-change gate. */
@@ -362,14 +386,14 @@ export function decideSessionMessageDelivery(opts: {
     const pendingSupportState = getPendingQueueSubmitSupportState(opts.session);
 
     const session = opts.session;
-    const requestedAction = selectSessionPendingRequestedAction({
+    const requestedAction = opts.explicitMode === 'agent_queue'
+        ? { v: 1, kind: 'steer_now' } as const
+        : selectSessionPendingRequestedAction({
         session,
         nowMs: opts.nowMs,
         preferSteer: opts.explicitMode !== 'server_pending'
-            && configuredMode !== 'server_pending'
             && (opts.busySteerSendPolicy ?? DEFAULT_BUSY_STEER_SEND_POLICY) === 'steer_immediately',
         ...(opts.forceImmediate === true ? { timingOverride: 'send_now' as const } : {}),
-        sessionInactiveResumePolicy: opts.sessionInactiveResumePolicy,
     });
     if (
         opts.forceImmediate === true
@@ -497,8 +521,8 @@ export function decideSessionMessageDelivery(opts: {
         : null;
 
     if (
-        requestedAction.kind === 'steer_if_active'
-        && busySteerSendPolicy === 'steer_immediately'
+        requestedAction.kind === 'steer_now'
+        || (requestedAction.kind === 'steer_if_active' && busySteerSendPolicy === 'steer_immediately')
     ) {
         if (nonSteerablePayloadReason !== null) {
             if (
@@ -544,7 +568,7 @@ export function decideSessionMessageDelivery(opts: {
         return {
             mode: 'server_pending',
             intent,
-            reason: 'busy_steer_immediate',
+            reason: opts.explicitMode === 'agent_queue' ? 'explicit_steer' : 'busy_steer_immediate',
             pendingSupportState,
             requestedAction,
         };
@@ -631,4 +655,27 @@ export function chooseForceImmediateSubmitMode(opts: {
     nowMs?: number;
 }): MessageSendMode {
     return decideSessionMessageDelivery({ ...opts, forceImmediate: true }).mode;
+}
+
+const COMPOSER_SEND_MODES = ['agent_queue', 'server_pending', 'interrupt'] as const;
+const COMPOSER_SEND_MODES_WITHOUT_STEER = ['server_pending', 'interrupt'] as const;
+const COMPOSER_STEER_ONLY = ['agent_queue'] as const;
+const NO_COMPOSER_SEND_MODES = [] as const;
+
+/** Labels and keyboard alternatives consume the same default delivery decision as submission. */
+export function resolveSessionComposerSendActions(opts: {
+    configuredMode: MessageSendMode;
+    busySteerSendPolicy?: BusySteerSendPolicy;
+    session: Session | null;
+    nowMs?: number;
+}): Readonly<{ alternateMode: MessageSendMode; modes: readonly MessageSendMode[] }> {
+    const decision = decideSessionMessageDelivery(opts);
+    const queueAvailable = getPendingQueueSubmitSupportState(opts.session) === 'supported';
+    const steerAvailable = canSteerUserMessageNow(opts);
+    return {
+        alternateMode: queueAvailable && (decision.requestedAction.kind === 'steer_if_active' || decision.requestedAction.kind === 'steer_now')
+            ? 'server_pending' : 'agent_queue',
+        modes: queueAvailable ? (steerAvailable ? COMPOSER_SEND_MODES : COMPOSER_SEND_MODES_WITHOUT_STEER)
+            : steerAvailable ? COMPOSER_STEER_ONLY : NO_COMPOSER_SEND_MODES,
+    };
 }

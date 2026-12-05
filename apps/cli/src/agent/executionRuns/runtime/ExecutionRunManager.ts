@@ -2,7 +2,11 @@ import type { AgentBackend } from '@/agent/core/AgentBackend';
 import type { ACPProvider } from '@/api/session/sessionMessageTypes';
 import type { AcpSendFn } from '@/agent/acp/bridge/acpSessionForwarding';
 import type { StreamedTranscriptWriterSession } from '@/api/session/streamedTranscriptWriter';
-import { buildExecutionRunCompletionInputV1, type ExecutionRunUserTranscriptDirective } from '@happier-dev/protocol';
+import {
+  buildExecutionRunCompletionInputV1,
+  projectExecutionRunRequestedConfiguration,
+  type ExecutionRunUserTranscriptDirective,
+} from '@happier-dev/protocol';
 import type { ExecutionBudgetRegistry } from '@/daemon/executionBudget/ExecutionBudgetRegistry';
 import {
   type AcpConfigOptionOverridesV1,
@@ -42,7 +46,7 @@ import { getExecutionRunAvailableActionIds } from '@/agent/executionRuns/runtime
 import { executeBoundedBackendRun } from '@/agent/executionRuns/runtime/boundedBackendRun';
 import { ensureExecutionRun } from '@/agent/executionRuns/runtime/executionRunManager/ensureExecutionRun';
 import { finishExecutionRun } from '@/agent/executionRuns/runtime/executionRunManager/finishExecutionRun';
-import { startExecutionRun, settleExecutionRunControllerOccurrence } from '@/agent/executionRuns/runtime/executionRunManager/startExecutionRun';
+import { startExecutionRun } from '@/agent/executionRuns/runtime/executionRunManager/startExecutionRun';
 import {
   resolveExecutionRunResumeBackendOptions,
   type PrepareExecutionRunConnectedServicesForResume,
@@ -51,9 +55,12 @@ import {
   enqueueExecutionRunMarkerWrite,
   writeExecutionRunActivityMarker,
 } from '@/agent/executionRuns/runtime/executionRunManager/activityMarkers';
-import { deriveExecutionRunRuntimeActivityContribution } from '@/agent/executionRuns/runtime/executionRunRuntimeActivity';
+import { deriveExecutionRunRuntimeActivityContribution, readExecutionRunTurnInFlight } from '@/agent/executionRuns/runtime/executionRunRuntimeActivity';
+import { readExecutionRunErrorCode } from '@/agent/executionRuns/runtime/executionRunErrors';
 import { logger } from '@/ui/logger';
 import { buildExecutionRunToolDeliveryPrompt } from './buildExecutionRunToolDeliveryPrompt';
+import { disposeExecutionRunBackendController } from './settleExecutionRunControllerOccurrence';
+import type { ResumedExecutionRunBackend } from './resumeBackendController';
 
 function readBoundedExternalSendAckTimeoutMs(): number {
   const raw = process.env.HAPPIER_EXECUTION_RUN_BOUNDED_SEND_ACK_TIMEOUT_MS;
@@ -63,9 +70,32 @@ function readBoundedExternalSendAckTimeoutMs(): number {
   return Math.min(parsed, 120_000);
 }
 
+function requestedConfigurationForRun(run: ExecutionRunState) {
+  return projectExecutionRunRequestedConfiguration({
+    modelId: run.launch?.modelId,
+    sessionConfigOptionOverrides: run.launch?.sessionConfigOptionOverrides,
+  });
+}
+
+async function awaitExecutionRunObservation<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return await promise;
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error('Execution run wait cancelled'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    return await Promise.race([promise, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export class ExecutionRunManager {
   private readonly parentProvider: ACPProvider;
-  private readonly cwd: string;
+  private readonly resolveCwd: () => string;
   private readonly createBackend: (opts: {
     runId?: string;
     backendId: string;
@@ -104,11 +134,33 @@ export class ExecutionRunManager {
   private readonly markerWriteChains = new Map<string, Promise<void>>();
   private readonly terminalMarkerWritePromises = new Map<string, Promise<void>>();
   private readonly terminalRuntimeActivityPromises = new Map<string, Promise<void>>();
+  private readonly terminalStateWaiters = new Map<string, Set<Readonly<{ resolve: () => void }>>>();
   private readonly runLifecycleTails = new Map<string, Promise<void>>();
+  private disposalPromise: Promise<void> | null = null;
+  private controllerDisposalTail: Promise<void> = Promise.resolve();
   private readonly voiceAgentManager: VoiceAgentManager;
   private readonly onPublicStateUpdated: ((run: ExecutionRunPublicState) => void) | null;
 
+  private deriveRuntimeActivityContribution() {
+    return deriveExecutionRunRuntimeActivityContribution(
+      this.runs,
+      this.controllers,
+      (voiceAgentId) => this.voiceAgentManager.isTurnInFlight(voiceAgentId),
+    );
+  }
+
   private emitPublicStateUpdated(runId: string): void {
+    // Work and public-state observers consume the same controller transition. A projection failure
+    // must remain observable without blocking completion, cancellation, or a subsequent turn.
+    void this.runtimeActivityContributionHandle?.report(
+      this.deriveRuntimeActivityContribution(),
+      'execution-run-state-updated',
+    ).catch((error: unknown) => {
+      logger.infoFile('[EXECUTION RUN] Failed to publish work runtime activity', {
+        runId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
     const callback = this.onPublicStateUpdated;
     if (!callback) return;
     const run = (() => {
@@ -147,6 +199,9 @@ export class ExecutionRunManager {
       runId: existing.runId,
       callId: existing.callId,
       sidechainId: existing.sidechainId,
+      ...(requestedConfigurationForRun(existing)
+        ? { requestedConfiguration: requestedConfigurationForRun(existing) }
+        : {}),
     };
   }
 
@@ -154,7 +209,7 @@ export class ExecutionRunManager {
     return enqueueExecutionRunMarkerWrite({ markerWriteChains: this.markerWriteChains, runId, write });
   }
 
-  private async writeActivityMarker(runId: string, nowMs: number, opts?: Readonly<{ force?: boolean }>): Promise<void> {
+  private async writeActivityMarker(runId: string, nowMs: number, opts?: Readonly<{ force?: boolean; resumed?: boolean }>): Promise<void> {
     await writeExecutionRunActivityMarker({
       runId,
       nowMs,
@@ -170,7 +225,7 @@ export class ExecutionRunManager {
     if (!normalizedRunId) return;
     if (this.runtimeActivityContributionHandle) {
       await this.runtimeActivityContributionHandle.report(
-        deriveExecutionRunRuntimeActivityContribution(this.runs),
+        this.deriveRuntimeActivityContribution(),
         'execution-run-admitted',
       );
       return;
@@ -186,7 +241,7 @@ export class ExecutionRunManager {
     if (!normalizedRunId) return Promise.resolve();
     if (this.runtimeActivityContributionHandle) {
       return this.runtimeActivityContributionHandle.report(
-        deriveExecutionRunRuntimeActivityContribution(this.runs),
+        this.deriveRuntimeActivityContribution(),
         reason,
       );
     }
@@ -196,7 +251,7 @@ export class ExecutionRunManager {
   private async rollbackRunRuntimeActivityAfterFailedAdmission(reason: string): Promise<void> {
     if (!this.runtimeActivityContributionHandle) return;
     await this.runtimeActivityContributionHandle.report(
-      deriveExecutionRunRuntimeActivityContribution(this.runs),
+      this.deriveRuntimeActivityContribution(),
       reason,
     );
   }
@@ -208,9 +263,15 @@ export class ExecutionRunManager {
   ): Promise<void> {
     const terminal = this.publishRunRuntimeActivityTerminal(runId, reason, terminalStateOverride);
     this.terminalRuntimeActivityPromises.set(runId, terminal);
-    // The completion/drain APIs observe the original promise. This handler only prevents an
-    // unhandled rejection if a caller never waits; it does not convert failure into success.
-    void terminal.catch(() => {});
+    // Runtime activity is a derived projection, not execution-run terminal truth. Keep failures
+    // observable without making stop acknowledgements or terminal observers wait on the publisher.
+    void terminal.catch((error) => {
+      logger.warn('[EXECUTION RUN] Failed to publish terminal runtime activity', {
+        runId,
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
     return terminal;
   }
 
@@ -237,6 +298,7 @@ export class ExecutionRunManager {
   constructor(opts: Readonly<{
     parentProvider: ACPProvider;
     cwd: string;
+    resolveCwd?: () => string;
     createBackend: (opts: {
       runId?: string;
       backendId: string;
@@ -282,8 +344,13 @@ export class ExecutionRunManager {
     }>) => Promise<readonly string[]>;
   }>) {
     this.parentProvider = opts.parentProvider;
-    this.cwd = opts.cwd;
-    this.createBackend = opts.createBackend;
+    this.resolveCwd = opts.resolveCwd ?? (() => opts.cwd);
+    this.createBackend = (backendOptions) => {
+      if (this.disposalPromise) {
+        throw Object.assign(new Error('Execution run manager is disposed'), { code: 'execution_run_not_allowed' });
+      }
+      return opts.createBackend(backendOptions);
+    };
     this.sendAcp = opts.sendAcp;
     this.streamedTranscriptSession = opts.streamedTranscriptSession ?? null;
     this.transcriptWriter = opts.transcriptWriter ?? null;
@@ -315,6 +382,14 @@ export class ExecutionRunManager {
       }>) => await resolveCliVoicePromptStackBlocks({ settings, profileId }));
 
     this.voiceAgentManager = new VoiceAgentManager({
+      onActivityChanged: (voiceAgentId) => {
+        for (const [runId, controller] of this.controllers) {
+          if (controller.kind === 'voice_agent' && controller.voiceAgentId === voiceAgentId) {
+            this.emitPublicStateUpdated(runId);
+            break;
+          }
+        }
+      },
       createBackend: ({ agentId, modelId, permissionPolicy, start, connectedServicesEnv }) => {
         try {
           return this.createBackend({ backendId: agentId, backendTarget: { kind: 'builtInAgent', agentId }, modelId, permissionMode: permissionPolicy, ...(start ? { start } : {}), ...(connectedServicesEnv ? { connectedServicesEnv } : {}) });
@@ -332,7 +407,7 @@ export class ExecutionRunManager {
           settings,
           profileId,
           sessionId,
-          workingDirectory: workingDirectory ?? this.cwd,
+          workingDirectory: workingDirectory ?? this.resolveCwd(),
         });
       },
       responseTimeoutMs: configuration.voiceAgentResponseTimeoutMs,
@@ -362,17 +437,43 @@ export class ExecutionRunManager {
     return this.runs.get(runId)?.latestToolResult ?? null;
   }
 
-  async waitForTerminal(runId: string): Promise<void> {
+  async waitForTerminal(
+    runId: string,
+    options?: Readonly<{ signal?: AbortSignal }>,
+  ): Promise<void> {
+    if (this.runs.get(runId)?.status === 'running') {
+      options?.signal?.throwIfAborted();
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<void>((settle, fail) => {
+        resolve = settle;
+        reject = fail;
+      });
+      const waiter = { resolve };
+      const waiters = this.terminalStateWaiters.get(runId) ?? new Set();
+      waiters.add(waiter);
+      this.terminalStateWaiters.set(runId, waiters);
+      const onAbort = () => reject(options?.signal?.reason ?? new Error('Execution run wait cancelled'));
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      if (options?.signal?.aborted) onAbort();
+      if (this.runs.get(runId)?.status !== 'running') resolve();
+      try {
+        await promise;
+      } finally {
+        options?.signal?.removeEventListener('abort', onAbort);
+        const currentWaiters = this.terminalStateWaiters.get(runId);
+        currentWaiters?.delete(waiter);
+        if (currentWaiters?.size === 0) this.terminalStateWaiters.delete(runId);
+      }
+    }
     const ctrl = this.controllers.get(runId);
     if (ctrl) {
-      await ctrl.terminalPromise;
-      await ctrl.terminalMarkerWritePromise?.catch(() => {});
-      await this.terminalMarkerWritePromises.get(runId)?.catch(() => {});
-      await this.terminalRuntimeActivityPromises.get(runId);
+      await awaitExecutionRunObservation(ctrl.terminalPromise, options?.signal);
+      await awaitExecutionRunObservation(ctrl.terminalMarkerWritePromise?.catch(() => {}) ?? Promise.resolve(), options?.signal);
+      await awaitExecutionRunObservation(this.terminalMarkerWritePromises.get(runId)?.catch(() => {}) ?? Promise.resolve(), options?.signal);
       return;
     }
-    await this.terminalMarkerWritePromises.get(runId)?.catch(() => {});
-    await this.terminalRuntimeActivityPromises.get(runId);
+    await awaitExecutionRunObservation(this.terminalMarkerWritePromises.get(runId)?.catch(() => {}) ?? Promise.resolve(), options?.signal);
     // If there's no controller, the run is either unknown or already terminal.
     return;
   }
@@ -382,6 +483,8 @@ export class ExecutionRunManager {
     if (!run) return null;
     const ctrl = this.controllers.get(runId) ?? null;
     const availableActionIds = getExecutionRunAvailableActionIds(run, ctrl);
+    const requestedConfiguration = requestedConfigurationForRun(run);
+    const turnInFlight = readExecutionRunTurnInFlight(ctrl ?? undefined, (id) => this.voiceAgentManager.isTurnInFlight(id));
     return ExecutionRunPublicStateSchema.parse({
       runId: run.runId,
       ...(run.launch?.profileId ? { profileId: run.launch.profileId } : {}),
@@ -393,6 +496,7 @@ export class ExecutionRunManager {
       backendTarget: run.backendTarget,
       ...(run.display ? { display: run.display } : {}),
       ...(run.launch?.launchOrigin ? { launchOrigin: run.launch.launchOrigin } : {}),
+      ...(requestedConfiguration ? { requestedConfiguration } : {}),
       permissionMode: run.permissionMode,
       retentionPolicy: run.retentionPolicy,
       runClass: run.runClass,
@@ -401,7 +505,7 @@ export class ExecutionRunManager {
         ? { notifyParentOnCompletion: run.notifyParentOnCompletion }
         : {}),
       status: run.status,
-      ...(ctrl?.kind === 'backend' ? { turnInFlight: ctrl.turnInFlight } : {}),
+      ...(turnInFlight !== undefined ? { turnInFlight } : {}),
       ...(availableActionIds.length > 0 ? { availableActionIds } : {}),
       ...(run.voiceAgentConfig?.transcript ? { transcript: run.voiceAgentConfig.transcript } : {}),
       startedAtMs: run.startedAtMs,
@@ -414,36 +518,8 @@ export class ExecutionRunManager {
   listPublic(): readonly ExecutionRunPublicState[] {
     const out: ExecutionRunPublicState[] = [];
     for (const run of this.runs.values()) {
-      const ctrl = this.controllers.get(run.runId) ?? null;
-      const availableActionIds = getExecutionRunAvailableActionIds(run, ctrl);
-      const parsed = ExecutionRunPublicStateSchema.parse({
-        runId: run.runId,
-        ...(run.launch?.profileId ? { profileId: run.launch.profileId } : {}),
-        ...(run.launch?.modelId ? { requestedModelId: run.launch.modelId } : {}),
-        ...(run.nativeSelection ? { nativeSelection: run.nativeSelection } : {}),
-        callId: run.callId,
-        sidechainId: run.sidechainId,
-        intent: run.intent,
-        backendTarget: run.backendTarget,
-        ...(run.display ? { display: run.display } : {}),
-        ...(run.launch?.launchOrigin ? { launchOrigin: run.launch.launchOrigin } : {}),
-        permissionMode: run.permissionMode,
-        retentionPolicy: run.retentionPolicy,
-        runClass: run.runClass,
-        ioMode: run.ioMode,
-        ...(typeof run.notifyParentOnCompletion === 'boolean'
-          ? { notifyParentOnCompletion: run.notifyParentOnCompletion }
-          : {}),
-        status: run.status,
-        ...(ctrl?.kind === 'backend' ? { turnInFlight: ctrl.turnInFlight } : {}),
-        ...(availableActionIds.length > 0 ? { availableActionIds } : {}),
-        ...(run.voiceAgentConfig?.transcript ? { transcript: run.voiceAgentConfig.transcript } : {}),
-        startedAtMs: run.startedAtMs,
-        ...(run.resumeHandle ? { resumeHandle: run.resumeHandle } : {}),
-        ...(typeof run.finishedAtMs === 'number' ? { finishedAtMs: run.finishedAtMs } : {}),
-        ...(run.error ? { error: run.error } : {}),
-      });
-      out.push(parsed);
+      const state = this.getPublic(run.runId);
+      if (state) out.push(state);
     }
     return out;
   }
@@ -501,6 +577,13 @@ export class ExecutionRunManager {
       terminalMarkerWritePromises: this.terminalMarkerWritePromises,
     });
     const current = this.runs.get(runId);
+    if (!current || current.status !== 'running') {
+      const waiters = this.terminalStateWaiters.get(runId);
+      if (waiters) {
+        this.terminalStateWaiters.delete(runId);
+        for (const waiter of waiters) waiter.resolve();
+      }
+    }
     if (wasRunning && current && current.status !== 'running') {
       this.trackRunRuntimeActivityTerminal(runId, `execution_run_${current.status}`);
       if (current.notifyParentOnCompletion === true && this.enqueueParentSessionInput) {
@@ -512,13 +595,18 @@ export class ExecutionRunManager {
           canInspect: current.retentionPolicy === 'resumable',
           ...(current.summary ? { summary: current.summary.slice(0, 8_000) } : {}),
         });
-        try {
-          await this.enqueueParentSessionInput(input);
-        } catch (error) {
+        const reportEnqueueFailure = (error: unknown) => {
           logger.warn('[EXECUTION RUN] Failed to enqueue parent completion input', {
             runId: current.runId,
             error: error instanceof Error ? error.message : String(error),
           });
+        };
+        try {
+          // Parent input delivery is independent of the child's terminal lifecycle.
+          // Keep its persistence and handoff running while the child's backend is released.
+          void this.enqueueParentSessionInput(input).catch(reportEnqueueFailure);
+        } catch (error) {
+          reportEnqueueFailure(error);
         }
       }
     }
@@ -526,6 +614,9 @@ export class ExecutionRunManager {
   }
 
   async start(params: ExecutionRunManagerStartParams): Promise<ExecutionRunStartResult> {
+    if (this.disposalPromise) {
+      throw Object.assign(new Error('Execution run manager is disposed'), { code: 'execution_run_not_allowed' });
+    }
     const existing = this.resolveStartRequest(params);
     if (existing) return existing;
     const started = await startExecutionRun({
@@ -547,6 +638,7 @@ export class ExecutionRunManager {
       writeActivityMarker: this.writeActivityMarker.bind(this),
       finishRun: this.finishRun.bind(this),
       executeBoundedRun: this.executeBoundedRun.bind(this),
+      isSessionClosing: () => this.disposalPromise !== null,
       send: this.send.bind(this),
       voiceAgentManager: this.voiceAgentManager,
       getDepthByCallId: this.getDepthByCallId.bind(this),
@@ -572,13 +664,17 @@ export class ExecutionRunManager {
   }): Promise<void> {
     return executeBoundedBackendRun({
       ...args,
-      cwd: this.cwd,
+      cwd: this.resolveCwd(),
       controllers: this.controllers,
       sendAcp: this.sendAcp,
       parentProvider: this.parentProvider,
       getNowMs: this.getNowMs,
       boundedTimeoutMs: this.resolveBoundedTimeoutMs(args.params),
       finishRun: this.finishRun.bind(this),
+      runs: this.runs,
+      resolveAccountSettings: this.resolveAccountSettings,
+      onPublicStateUpdated: (runId) => this.emitPublicStateUpdated(runId),
+      writeActivityMarker: this.writeActivityMarker.bind(this),
     });
   }
 
@@ -588,7 +684,7 @@ export class ExecutionRunManager {
    * fail-closed) and construct the backend with the run's runId isolation, model, and config
    * overrides. This is the single owner that keeps resume symmetric with start.
    */
-  private buildResumeBackendFactory(run: ExecutionRunState): () => Promise<AgentBackend> {
+  private buildResumeBackendFactory(run: ExecutionRunState): () => Promise<ResumedExecutionRunBackend> {
     return async () => {
       const resumeOptions = await resolveExecutionRunResumeBackendOptions({
         run,
@@ -596,7 +692,7 @@ export class ExecutionRunManager {
         ...(this.prepareConnectedServices ? { prepareConnectedServices: this.prepareConnectedServices } : {}),
       });
       try {
-        return this.createBackend({
+        const backend = this.createBackend({
           runId: run.runId,
           backendId: run.backendId,
           backendTarget: run.backendTarget,
@@ -612,6 +708,9 @@ export class ExecutionRunManager {
             ? { connectedServicesCleanup: resumeOptions.connectedServicesCleanup }
             : {}),
         });
+        return { backend, ...(resumeOptions.connectedServicesRegistration
+          ? { connectedServicesRegistration: resumeOptions.connectedServicesRegistration }
+          : {}) };
       } catch (error) {
         // Re-materialization and backend construction form one acquisition boundary. Cleanup is a
         // shared idempotent promise, so this awaits an already-started factory cleanup when present.
@@ -625,6 +724,7 @@ export class ExecutionRunManager {
     runId: string,
     params: Readonly<{ message: string; resume?: boolean; delivery?: unknown }>,
   ): Promise<{ ok: boolean; errorCode?: string; error?: string }> {
+    if (this.disposalPromise) return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Session is closing' };
     const run = this.runs.get(runId) ?? null;
     if (!run) return { ok: false, errorCode: 'execution_run_not_found', error: 'Not found' };
 
@@ -634,7 +734,7 @@ export class ExecutionRunManager {
           message: buildExecutionRunToolDeliveryPrompt({
             backendTarget: run.backendTarget,
             sessionId: run.sessionId,
-            directory: this.cwd,
+            directory: this.resolveCwd(),
             prompt: params.message,
           }),
         }
@@ -644,10 +744,12 @@ export class ExecutionRunManager {
       const sendArgs = {
         runId,
         params: sendParams,
+        resolveAccountSettings: this.resolveAccountSettings,
         runs: this.runs,
         controllers: this.controllers,
         budgetRegistry: this.budgetRegistry,
         createBackend: this.buildResumeBackendFactory(run),
+        isSessionClosing: () => this.disposalPromise !== null,
         maxTurns: this.maxTurns,
         getNowMs: this.getNowMs,
         finishRun: this.finishRun.bind(this),
@@ -678,17 +780,17 @@ export class ExecutionRunManager {
         },
       );
       if (!prepared.ok) return prepared;
+      if (this.disposalPromise) return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Session is closing' };
       if (run.runClass === 'bounded') {
         const ctrl = prepared.controller;
-        if (this.controllers.get(runId) !== ctrl || ctrl.cancelled) {
-          return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Not running' };
+        if (this.controllers.get(runId) !== ctrl || ctrl.cancelled
+          || ctrl.disposalPromise || !ctrl.childSessionId) {
+          return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Resume was retired' };
         }
-        if (ctrl.turnInFlight) {
-          return this.send(runId, { message: params.message, delivery: params.delivery });
-        }
-        // Provider completion precedes parsing and disposal; that occurrence still owns the run.
+        // Resume recreates the provider occurrence, not the run's completion semantics.
+        // An existing bounded turn still owns steering and outcome processing.
         if (ctrl.turnEpoch > 0) {
-          return { ok: false, errorCode: 'execution_run_busy', error: 'Run is busy' };
+          return this.send(runId, { ...params, resume: false });
         }
         const current = this.runs.get(runId)!;
         this.runs.set(runId, {
@@ -697,7 +799,8 @@ export class ExecutionRunManager {
           latestToolResult: undefined,
           structuredMeta: undefined,
         });
-        // A resumed bounded turn needs the same parsing, completion, and cleanup as its first turn.
+        // A resumed bounded turn keeps its original launch (native worker profile, display and
+        // notification policy) and needs the same parsing and completion as its first turn.
         void this.executeBoundedRun({
           runId,
           callId: run.callId,
@@ -706,8 +809,6 @@ export class ExecutionRunManager {
           params: { ...run, instructions: params.message },
         }).catch((error) => {
           logger.warn('[EXECUTION RUN] Resumed bounded completion failed', { runId, error });
-        }).finally(() => {
-          settleExecutionRunControllerOccurrence(this.controllers, runId, ctrl);
         });
         this.emitPublicStateUpdated(runId);
         return { ok: true };
@@ -722,6 +823,9 @@ export class ExecutionRunManager {
       }
       if (ctrl.cancelled) return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Not running' };
       if (!ctrl.turnInFlight) return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Not in flight' };
+      if (ctrl.turnCancelReason === 'outcome_unknown') {
+        return { ok: false, errorCode: 'execution_run_busy', error: 'Run is busy' };
+      }
 
       const delivery = params.delivery;
       const normalized = delivery === undefined ? 'prompt' : delivery;
@@ -747,7 +851,11 @@ export class ExecutionRunManager {
             ? normalized
             : 'prompt',
           resolve: () => finish({ ok: true }),
-          reject: (e: Error) => finish({ ok: false, errorCode: 'execution_run_failed', error: e.message }),
+          reject: (e: Error) => finish({
+            ok: false,
+            errorCode: readExecutionRunErrorCode(e) ?? 'execution_run_failed',
+            error: e.message,
+          }),
         } as const;
         ctrl.pendingExternalMessages.push(queuedMessage);
         if (ctrl.pendingExternalMessagesSignal) {
@@ -756,10 +864,13 @@ export class ExecutionRunManager {
         }
         const timeoutMs = readBoundedExternalSendAckTimeoutMs();
         timeoutHandle = setTimeout(() => {
+          timeoutHandle = null;
           const index = ctrl.pendingExternalMessages.indexOf(queuedMessage);
-          if (index >= 0) {
-            ctrl.pendingExternalMessages.splice(index, 1);
-          }
+          // This deadline bounds only time spent waiting for the bounded runner to adopt the
+          // message. Once shifted, the runner owns provider admission and its typed outcome;
+          // reporting busy after that point would invite a duplicate effect.
+          if (index < 0) return;
+          ctrl.pendingExternalMessages.splice(index, 1);
           finish({
             ok: false,
             errorCode: 'execution_run_busy',
@@ -772,6 +883,7 @@ export class ExecutionRunManager {
     return sendBackendLongLivedRun({
       runId,
       params: sendParams,
+      resolveAccountSettings: this.resolveAccountSettings,
       runs: this.runs,
       controllers: this.controllers,
       budgetRegistry: this.budgetRegistry,
@@ -793,6 +905,7 @@ export class ExecutionRunManager {
   }
 
   async ensure(runId: string, params: Readonly<{ resume?: boolean }>): Promise<{ ok: boolean; errorCode?: string; error?: string }> {
+    if (this.disposalPromise) return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Session is closing' };
     const run = this.runs.get(runId) ?? null;
     const ensure = async () => await ensureExecutionRun({
       runId,
@@ -805,6 +918,7 @@ export class ExecutionRunManager {
         : async () => {
             throw new Error('Execution run not found');
           },
+      isSessionClosing: () => this.disposalPromise !== null,
       sendAcp: this.sendAcp,
       parentProvider: this.parentProvider,
       streamedTranscriptSession: this.streamedTranscriptSession,
@@ -938,26 +1052,51 @@ export class ExecutionRunManager {
 
   async stop(runId: string): Promise<{ ok: boolean; errorCode?: string; error?: string }> {
     return this.withRunLifecycleLock(runId, async () => {
-      const result = await stopExecutionRun({
-      runId,
-      runs: this.runs,
-      controllers: this.controllers,
-      voiceAgentManager: this.voiceAgentManager,
-      getNowMs: this.getNowMs,
-      finishRun: this.finishRun.bind(this),
-      });
-      if (!result.ok) return result;
+      const controller = this.controllers.get(runId);
       try {
-        await this.terminalRuntimeActivityPromises.get(runId);
-        return result;
-      } catch (error) {
-        return {
-          ok: false,
-          errorCode: 'execution_run_runtime_activity_unavailable',
-          error: error instanceof Error ? error.message : 'Runtime activity terminal publication failed',
-        };
+        return await stopExecutionRun({
+          runId,
+          runs: this.runs,
+          controllers: this.controllers,
+          voiceAgentManager: this.voiceAgentManager,
+          getNowMs: this.getNowMs,
+          finishRun: this.finishRun.bind(this),
+        });
+      } finally {
+        if (controller?.disposalPromise) {
+          // Stop acknowledgements stay independent of provider teardown. Session disposal
+          // joins that same work even after the stopped occurrence leaves the controller map.
+          this.controllerDisposalTail = Promise.all([
+            this.controllerDisposalTail,
+            Promise.allSettled([controller.disposalPromise, controller.cancellationPromise]).then(() => {}),
+          ]).then(() => {});
+        }
       }
     });
+  }
+
+  dispose(): Promise<void> {
+    this.disposalPromise ??= Promise.resolve().then(async () => {
+      const controllers = [...this.controllers.entries()];
+      await Promise.all(controllers.map(async ([runId, controller]) => {
+        const stopped = this.stop(runId);
+        // Begin native teardown even when another lifecycle operation is waiting on the provider.
+        const disposal = controller.kind === 'backend'
+          ? disposeExecutionRunBackendController(controller)
+          : Promise.resolve();
+        const outcomes = await Promise.allSettled([stopped, disposal]);
+        for (const outcome of outcomes) {
+          if (outcome.status !== 'rejected') continue;
+          logger.infoFile('[EXECUTION RUN] Session cleanup failed', {
+            runId,
+            error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+          });
+        }
+      }));
+      await this.controllerDisposalTail;
+      await this.voiceAgentManager.dispose();
+    });
+    return this.disposalPromise;
   }
 
   async applyAction(runId: string, params: ExecutionRunActionParams): Promise<ExecutionRunActionResult> {

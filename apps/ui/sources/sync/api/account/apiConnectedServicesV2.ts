@@ -1,8 +1,9 @@
 import type { AuthCredentials } from '@/auth/storage/tokenStorage';
-import { serverFetch } from '@/sync/http/client';
+import { connectedServiceFetch } from './connectedServiceNetworkError';
 import { HappyError } from '@/utils/errors/errors';
 import { backoff } from '@/utils/timing/time';
 import { createConnectedServiceApiError } from './connectedServiceApiError';
+import { assertConnectedServiceOperationSupported } from './connectedServiceOperationSupport';
 import { z } from 'zod';
 
 import {
@@ -19,6 +20,7 @@ const ConnectedServiceCredentialMetadataResponseSchema = z.object({
   kind: z.enum(['oauth', 'token']),
   providerEmail: z.string().nullable().optional(),
   providerAccountId: z.string().nullable().optional(),
+  providerOrganizationId: z.string().nullable().optional(),
   expiresAt: z.number().finite().nullable().optional(),
 });
 
@@ -31,6 +33,7 @@ type ConnectedServiceCredentialMetadataInput = Readonly<{
   kind: 'oauth' | 'token';
   providerEmail?: string | null;
   providerAccountId?: string | null;
+    providerOrganizationId?: string | null;
   expiresAt?: number | null;
 }>;
 
@@ -51,7 +54,9 @@ export async function registerConnectedServiceCredentialSealed(
     expectedCredentialRevision: ConnectedServiceCredentialRevisionV1 | null;
   }>,
 ): Promise<ConnectedServiceCredentialRevisionBoundaryV1> {
-    const response = await serverFetch(
+    await assertConnectedServiceOperationSupported(params.serviceId);
+    const response = await connectedServiceFetch(
+      'registerConnectedServiceCredentialSealed',
       `/v2/connect/${encodeURIComponent(params.serviceId)}/profiles/${encodeURIComponent(params.profileId)}/credential`,
       {
         method: 'POST',
@@ -101,7 +106,8 @@ export async function deleteConnectedServiceCredential(
     if (params.cleanupGroupReferences) query.set('cleanupGroupReferences', 'true');
     query.set('expectedCredentialRevision', params.expectedCredentialRevision);
     const path = `/v2/connect/${encodeURIComponent(params.serviceId)}/profiles/${encodeURIComponent(params.profileId)}/credential?${query.toString()}`;
-    const response = await serverFetch(
+    const response = await connectedServiceFetch(
+      'deleteConnectedServiceCredential',
       path,
       {
         method: 'DELETE',
@@ -143,7 +149,8 @@ export async function getConnectedServiceCredentialSealed(
   metadata: ConnectedServiceCredentialMetadataInput;
 }> & ConnectedServiceCredentialRevisionBoundaryV1> {
   return await backoff(async () => {
-    const response = await serverFetch(
+    const response = await connectedServiceFetch(
+      'getConnectedServiceCredentialSealed',
       `/v2/connect/${encodeURIComponent(params.serviceId)}/profiles/${encodeURIComponent(params.profileId)}/credential`,
       {
         method: 'GET',
@@ -196,45 +203,48 @@ export async function exchangeConnectedServiceOauthViaProxy(
     state?: string | null;
   }>,
 ): Promise<Readonly<{ bundle: string }>> {
-  return await backoff(async () => {
-    const response = await serverFetch(
-      `/v2/connect/${encodeURIComponent(params.serviceId)}/oauth/exchange`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${credentials.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          publicKey: params.publicKey,
-          code: params.code,
-          verifier: params.verifier,
-          redirectUri: params.redirectUri,
-          ...(params.state ? { state: params.state } : {}),
-        }),
+  await assertConnectedServiceOperationSupported(params.serviceId);
+  // A one-use code may already have been consumed after an inconclusive failure.
+  const response = await connectedServiceFetch(
+    'exchangeConnectedServiceOauthViaProxy',
+    `/v2/connect/${encodeURIComponent(params.serviceId)}/oauth/exchange`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${credentials.token}`,
+        'Content-Type': 'application/json',
       },
-      { includeAuth: false },
-    );
+      body: JSON.stringify({
+        publicKey: params.publicKey,
+        code: params.code,
+        verifier: params.verifier,
+        redirectUri: params.redirectUri,
+        ...(params.state ? { state: params.state } : {}),
+      }),
+    },
+    { includeAuth: false, retry: 'none', waitForReachability: true },
+  );
 
-    if (!response.ok) {
-      if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
-        const json = await response.json().catch(() => null);
-        throw createConnectedServiceApiError(json, {
-          status: response.status,
-          fallbackCode: 'connect_oauth_exchange_failed',
-        });
-      }
-      throw new Error(`Failed to exchange ${params.serviceId}: ${response.status}`);
-    }
+  if (!response.ok) {
+    // Keep the status on every failure so the caller can tell a server error from a rejected code.
+    // Only a rejected request carries a body worth reading; a 5xx/408/429 may stall its body.
+    const rejected = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+    const json = rejected ? await response.json().catch(() => null) : null;
+    throw createConnectedServiceApiError(json, {
+      status: response.status,
+      fallbackCode: 'connect_oauth_exchange_failed',
+    });
+  }
 
-    const json = await response.json().catch(() => null);
-    const bundle = json && typeof (json as any).bundle === 'string' ? String((json as any).bundle) : '';
-    if (!bundle) {
-      throw new HappyError('invalid response', false, { status: response.status, kind: 'server' });
-    }
+  const json = await response.json().catch(() => null);
+  const bundle = json && typeof (json as any).bundle === 'string' ? String((json as any).bundle) : '';
+  if (!bundle) {
+    throw createConnectedServiceApiError(null, {
+      status: response.status, fallbackCode: 'connect_oauth_exchange_outcome_unknown',
+    });
+  }
 
-    return { bundle };
-  });
+  return { bundle };
 }
 
 type OpenAiCodexDeviceAuthStartCommon = Readonly<{
@@ -278,7 +288,8 @@ export async function startOpenAiCodexDeviceAuthViaProxy(
   params: Readonly<{ publicKey: string }>,
 ): Promise<OpenAiCodexDeviceAuthStartResponse> {
   return await backoff(async () => {
-    const response = await serverFetch(
+    const response = await connectedServiceFetch(
+      'startOpenAiCodexDeviceAuthViaProxy',
       `/v2/connect/openai-codex/oauth/device/start`,
       {
         method: 'POST',
@@ -336,7 +347,8 @@ export async function pollOpenAiCodexDeviceAuthViaProxy(
   }>,
 ): Promise<OpenAiCodexDeviceAuthPollResponse> {
   return await backoff(async () => {
-    const response = await serverFetch(
+    const response = await connectedServiceFetch(
+      'pollOpenAiCodexDeviceAuthViaProxy',
       `/v2/connect/openai-codex/oauth/device/poll`,
       {
         method: 'POST',

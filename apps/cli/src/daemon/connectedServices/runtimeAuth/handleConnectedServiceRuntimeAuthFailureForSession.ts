@@ -12,6 +12,7 @@ import type { AcceptedConnectedServiceAccountVerificationByServiceId } from '../
 
 import {
   SESSION_SWITCH_LIMIT_WINDOW_MS,
+  type ConnectedServiceAuthGroupSwitchCoordinator,
   type ConnectedServiceAuthGroupSwitchResult,
 } from '../accountGroups/switching/ConnectedServiceAuthGroupSwitchCoordinator';
 import { handleConnectedServiceRuntimeAuthFailure } from './handleConnectedServiceRuntimeAuthFailure';
@@ -22,16 +23,21 @@ import {
   type ConnectedServiceSessionAuthSwitchReason,
   type ConnectedServiceSessionAuthSwitchCore,
 } from './connectedServiceSessionAuthSwitchCore';
+import { resolveTrackedConnectedServiceBindingsRaw } from '../trackedSessionConnectedServiceBindings';
 import { buildConnectedServiceSwitchContinuationAttemptId } from '../sessionAuthSwitch/buildConnectedServiceSwitchContinuationAttemptId';
 import {
   isGroupRuntimeRecoverySelection,
   resolveConnectedServiceRuntimeAuthRecoverySelection,
+  resolveRuntimeRecoverySelectionThroughBoundPool,
   type RuntimeRecoverySelection,
 } from './resolveConnectedServiceRuntimeAuthRecoverySelection';
 import type { ConnectedServiceRuntimeAuthApplyCapability } from '../credentials/lifecycleTypes';
 import { resolveSwitchAttemptEventOutcomeForFailure } from '../sessionAuthSwitch/events/resolveSwitchAttemptEventOutcome';
+import { isTemporaryRetryOwnedConnectedServiceRuntimeFailure } from './ConnectedServiceRecoveryPolicy';
+import type { ConnectedServiceProviderAdoptedGenerationTarget } from '../sessionAuthSwitch/connectedServiceAuthSwitchOutcome';
 
-type SwitchCoordinatorLike = Parameters<typeof handleConnectedServiceRuntimeAuthFailure>[0]['switchCoordinator'];
+type SwitchCoordinatorLike = Parameters<typeof handleConnectedServiceRuntimeAuthFailure>[0]['switchCoordinator']
+  & Partial<Pick<ConnectedServiceAuthGroupSwitchCoordinator, 'observeCurrentGenerationForRecovery'>>;
 type SwitchAfterClassifiedFailureInput = Parameters<SwitchCoordinatorLike['switchAfterClassifiedFailure']>[0];
 type TemporaryThrottleRecoveryLike = NonNullable<
   Parameters<typeof handleConnectedServiceRuntimeAuthFailure>[0]['temporaryThrottleRecovery']
@@ -79,8 +85,8 @@ type RuntimeAuthSupersedingGenerationSettlement = (input: Readonly<{
   serviceId: ConnectedServiceId;
   groupId: string;
   fromProfileId: string | null;
-  result: Extract<ConnectedServiceAuthGroupSwitchResult, Readonly<{ status: 'superseded_after_apply' }>>;
-}>) => Promise<void>;
+  result: Extract<ConnectedServiceAuthGroupSwitchResult, Readonly<{ status: 'superseded_after_apply' | 'observed_generation' }>>;
+}>) => Promise<ConnectedServiceProviderAdoptedGenerationTarget>;
 
 type RuntimeAuthRecoverySuccessObserver = (input: Readonly<{
   sessionId: string;
@@ -152,17 +158,31 @@ type RuntimeAuthRecoveryActionRequired = Readonly<{
 type RuntimeAuthRecoveryInvocationSource = 'daemon_report' | 'scheduler_retry';
 
 export type RuntimeAuthFailureSourceAuthorization =
+  | Readonly<{ status: 'not_applicable'; reason: 'no_connected_service_binding' }>
   | Readonly<{
       status: 'authorized';
       tracked: TrackedSession | null;
       /** Exact live binding, when source authorization had to re-read the runtime. */
       sourceBinding?: RuntimeAuthFailureSourceBinding;
+      /** The binding authorizes recovery routing, not which member failed the provider turn. */
+      sourceAttribution?: 'unattributed';
     }>
   | Readonly<{
       status: 'current_credential_revision';
       tracked: TrackedSession;
       sourceBinding: RuntimeAuthFailureSourceBinding;
     }>
+  | (Extract<RuntimeAuthRecoverySuperseded, Readonly<{
+      reason: 'source_tuple_unavailable' | 'source_tuple_mismatch';
+    }>> & Readonly<{
+      adoptedTarget: Readonly<{
+        tracked: TrackedSession;
+        sourceBinding: RuntimeAuthFailureSourceBinding & Readonly<{
+          groupId: string;
+          generation: number;
+        }>;
+      }>;
+    }>)
   | RuntimeAuthRecoverySuperseded;
 
 export function applyAuthorizedRuntimeAuthFailureSourceBinding(
@@ -171,6 +191,19 @@ export function applyAuthorizedRuntimeAuthFailureSourceBinding(
 ): ConnectedServiceRuntimeFailureClassification {
   if (authorization?.status !== 'authorized' || !authorization.sourceBinding) return classification;
   const binding = authorization.sourceBinding;
+  if (authorization.sourceAttribution === 'unattributed') {
+    return { ...classification, serviceId: binding.serviceId, groupId: binding.groupId,
+      profileId: null, groupGeneration: null, credentialRevision: null };
+  }
+  if (
+    classification.profileId === binding.profileId
+    && classification.groupId === binding.groupId
+    && (classification.credentialRevision || classification.providerReportedOrganizationId !== undefined)
+  ) {
+    // A current binding routes recovery. It cannot replace the generation or token revision
+    // captured for the failed request, even when the same member has refreshed since issuance.
+    return classification;
+  }
   return {
     ...classification,
     serviceId: binding.serviceId,
@@ -182,10 +215,8 @@ export function applyAuthorizedRuntimeAuthFailureSourceBinding(
   };
 }
 
-// A scheduler replay of a persisted recovery intent whose failing profile the live
-// session no longer runs. The group already moved off the failing profile, so there
-// is nothing left to recover for this intent: the scheduler removes it so the same
-// recovery key can re-arm on a genuine future failure.
+// An authorization verdict for reports that no longer describe the current source.
+// Moving to another member alone does not prove a stopped turn has continued.
 export type RuntimeAuthRecoverySuperseded = Readonly<{
   status: 'recovery_superseded';
   reason: 'failing_profile_inactive';
@@ -256,13 +287,27 @@ export async function authorizeConnectedServiceRuntimeAuthFailureSource(input: R
   let classification = input.classification;
   if (
     classification
-    && classification.sourceProviderAccountId
+    && (classification.sourceProviderAccountId || classification.providerReportedOrganizationId !== undefined)
     && input.resolveProviderQualifiedRuntimeAuthFailureSource
   ) {
     const resolvedClassification = await input.resolveProviderQualifiedRuntimeAuthFailureSource({
       sessionId: input.sessionId,
       classification,
     });
+    if (
+      resolvedClassification.serviceId === classification.serviceId
+      && resolvedClassification.groupId === classification.groupId
+      && !resolvedClassification.profileId
+      && classification.providerReportedOrganizationId === undefined
+    ) {
+      return {
+        status: 'recovery_superseded',
+        reason: 'source_tuple_unavailable',
+        serviceId: classification.serviceId,
+        groupId: classification.groupId,
+        profileId: null,
+      };
+    }
     if (
       resolvedClassification.serviceId === classification.serviceId
       && resolvedClassification.groupId === classification.groupId
@@ -297,18 +342,54 @@ export async function authorizeConnectedServiceRuntimeAuthFailureSource(input: R
         && (classification.groupGeneration === null || classification.groupGeneration === undefined)
       )
     );
+  const inputHasNoMemberAttribution = classification !== null
+    && !isTemporaryRetryOwnedConnectedServiceRuntimeFailure(classification)
+    && !classification.profileId?.trim();
+  if (inputHasNoMemberAttribution && classification && !tracked) {
+    return { status: 'recovery_superseded', reason: 'source_tuple_unavailable',
+      serviceId: classification.serviceId, groupId: classification.groupId, profileId: null };
+  }
   if (
-    brokerOwnedSourceResolverApplicable
+    (brokerOwnedSourceResolverApplicable || inputHasNoMemberAttribution)
     && tracked
     && classification
     && !inputHasExactSourceIdentity
-    && input.resolveCurrentRuntimeAuthFailureSource
   ) {
-    const resolvedBinding = await input.resolveCurrentRuntimeAuthFailureSource({
+    const resolverInput = {
       sessionId: input.sessionId,
       tracked,
       classification,
-    });
+    };
+    const resolvedBinding = inputHasNoMemberAttribution && !brokerOwnedSourceResolverApplicable
+      ? input.resolveRegisteredRuntimeAuthFailureSource?.(resolverInput) ?? null
+      : await input.resolveCurrentRuntimeAuthFailureSource?.(resolverInput) ?? null;
+    if (inputHasNoMemberAttribution && !brokerOwnedSourceResolverApplicable) {
+      // The settled session binding is sufficient to select a recovery pool, but
+      // cannot prove which credential launched provider-originated work. Retain
+      // the missing member attribution through persistence and scheduler replay.
+      if (resolvedBinding?.serviceId === classification.serviceId && resolvedBinding.groupId) {
+        return { status: 'authorized', tracked, sourceBinding: resolvedBinding, sourceAttribution: 'unattributed' };
+      }
+      const selection = resolveConnectedServiceRuntimeAuthRecoverySelection({
+        classification,
+        environmentVariables: tracked.spawnOptions?.environmentVariables ?? {},
+        trackedConnectedServices: tracked.spawnOptions?.connectedServices,
+        sessionMetadataConnectedServices: tracked.happySessionMetadataFromLocalWebhook?.connectedServices,
+      }).selection;
+      if (!resolvedBinding && selection?.kind === 'group') {
+        const profileId = selection.activeProfileId ?? selection.fallbackProfileId;
+        if (profileId) return {
+          status: 'authorized', tracked, sourceAttribution: 'unattributed',
+          sourceBinding: { serviceId: classification.serviceId as ConnectedServiceId,
+            groupId: selection.groupId, profileId, generation: null, credentialRevision: null },
+        };
+      }
+      if (!resolvedBinding && !selection && !classification.groupId) {
+        return { status: 'not_applicable', reason: 'no_connected_service_binding' };
+      }
+      return { status: 'recovery_superseded', reason: 'source_tuple_unavailable',
+        serviceId: classification.serviceId, groupId: classification.groupId, profileId: null };
+    }
     if (resolvedBinding?.serviceId === classification.serviceId) {
       brokerOwnedSourceBinding = resolvedBinding;
       classification = applyAuthorizedRuntimeAuthFailureSourceBinding(classification, {
@@ -387,6 +468,22 @@ export async function authorizeConnectedServiceRuntimeAuthFailureSource(input: R
     if (registeredBindingMatchesReport) {
       return { status: 'authorized', tracked, sourceBinding: exactRegisteredBinding };
     }
+    const freshQuotaReportTargetsSameLogicalMember =
+      input.recoveryInvocationSource !== 'scheduler_retry'
+      && !exactLiveSourceResolverApplicable
+      && classification.recoveryAction?.kind === 'quota_recovery_required'
+      && exactRegisteredBinding.serviceId === classification.serviceId
+      && registeredGroupId === (reportedGroupId || null)
+      && registeredProfileId === reportedProfileId
+      && registeredGeneration !== null
+      && reportedGeneration !== null
+      && registeredGeneration >= reportedGeneration;
+    if (freshQuotaReportTargetsSameLogicalMember) {
+      // Quota is scoped to the logical account, not to the opaque token revision. A running
+      // provider may observe a same-account credential refresh before its next quota rejection;
+      // keep that fresh in-band rejection actionable and rebind it to current daemon truth.
+      return { status: 'authorized', tracked, sourceBinding: exactRegisteredBinding };
+    }
     const scheduledRecoveryTargetsCurrentCredential =
       input.recoveryInvocationSource === 'scheduler_retry'
       && exactRegisteredBinding.serviceId === classification.serviceId
@@ -432,12 +529,23 @@ export async function authorizeConnectedServiceRuntimeAuthFailureSource(input: R
       // registry itself authoritatively supersedes the report without an additional live probe.
       // A generation-only advance retains the failure because it still describes the exact
       // current credential.
-      return {
+      const supersededResult = {
         status: 'recovery_superseded',
         reason: 'source_tuple_mismatch',
         serviceId: classification.serviceId,
         groupId: classification.groupId,
         profileId: classification.profileId,
+      } as const;
+      return {
+        ...supersededResult,
+        adoptedTarget: {
+          tracked,
+          sourceBinding: {
+            ...exactRegisteredBinding,
+            groupId: registeredGroupId,
+            generation: registeredGeneration,
+          },
+        },
       };
     }
     const reportClaimsUnsettledNewerGroupGeneration =
@@ -541,6 +649,27 @@ export async function authorizeConnectedServiceRuntimeAuthFailureSource(input: R
       serviceId: classification.serviceId,
       groupId: classification.groupId,
       profileId: classification.profileId,
+    };
+  }
+  if (
+    activeTuple.serviceId === classification.serviceId
+    && activeTuple.groupId === reportedGroupId
+    && activeTuple.groupId !== null
+    && activeTuple.generation !== null
+    && activeTuple.generation > reportedGeneration
+    && activeTuple.profileId !== reportedProfileId
+  ) {
+    // Predecessor reports can lack an opaque revision. A proven newer live
+    // member in the same pool still owns the stopped turn, just as an exact
+    // registered successor does; eligibility is checked by the recovery owner.
+    return {
+      status: 'recovery_superseded', reason: 'source_tuple_mismatch',
+      serviceId: classification.serviceId, groupId: classification.groupId,
+      profileId: classification.profileId,
+      adoptedTarget: {
+        tracked,
+        sourceBinding: { ...activeTuple, groupId: activeTuple.groupId, generation: activeTuple.generation },
+      },
     };
   }
   if (
@@ -714,6 +843,7 @@ async function runRuntimeGroupSwitchRecovery(input: Readonly<{
   switchAttemptTracker?: SwitchAttemptTrackerLike | null;
   temporaryThrottleRecovery?: TemporaryThrottleRecoveryLike | null;
   applyLiveSession?: boolean;
+  recoveryInvocationSource?: RuntimeAuthRecoveryInvocationSource;
 }>): Promise<Awaited<ReturnType<typeof handleConnectedServiceRuntimeAuthFailure>>> {
   const effectiveSwitchesThisTurn = input.switchAttemptTracker?.resolveSwitchesThisTurn({
     sessionId: input.sessionId,
@@ -729,6 +859,11 @@ async function runRuntimeGroupSwitchRecovery(input: Readonly<{
     groupId: input.selection.groupId,
     windowMs: SESSION_SWITCH_LIMIT_WINDOW_MS,
   });
+  const recoveryProfileId = resolveAuthoritativeRecoveryProfileId({
+    selection: input.selection,
+    classifiedProfileId: input.classification.profileId,
+    providerQualified: Boolean(input.classification.sourceProviderAccountId || input.classification.providerReportedOrganizationId),
+  });
 
   return await handleConnectedServiceRuntimeAuthFailure({
     sessionId: input.sessionId,
@@ -736,20 +871,12 @@ async function runRuntimeGroupSwitchRecovery(input: Readonly<{
       kind: 'group',
       serviceId: input.selection.serviceId,
       groupId: input.selection.groupId,
-      activeProfileId: resolveAuthoritativeRecoveryProfileId({
-        selection: input.selection,
-        classifiedProfileId: input.classification.profileId,
-        providerQualified: Boolean(input.classification.sourceProviderAccountId),
-      }),
+      activeProfileId: recoveryProfileId,
     },
     classification: {
       ...input.classification,
       groupId: input.classification.groupId ?? input.selection.groupId,
-      profileId: normalizeNullableProfileId(resolveAuthoritativeRecoveryProfileId({
-        selection: input.selection,
-        classifiedProfileId: input.classification.profileId,
-        providerQualified: Boolean(input.classification.sourceProviderAccountId),
-      })),
+      profileId: input.classification.profileId === null ? null : normalizeNullableProfileId(recoveryProfileId),
     },
     switchesThisTurn: effectiveSwitchesThisTurn,
     sessionSwitchesThisHour,
@@ -757,6 +884,10 @@ async function runRuntimeGroupSwitchRecovery(input: Readonly<{
       ? createCommitOnlySwitchCoordinator(input.switchCoordinator)
       : input.switchCoordinator,
     temporaryThrottleRecovery: input.temporaryThrottleRecovery ?? null,
+    ...((input.recoveryInvocationSource === 'scheduler_retry' || input.classification.profileId === null)
+      && (input.classification.kind === 'usage_limit' || input.classification.kind === 'rate_limit')
+      ? { allowCurrentProfileRetry: true }
+      : {}),
   });
 }
 
@@ -807,6 +938,15 @@ function emitRuntimeGroupSwitchApplyFailureEvent(input: Readonly<{
   });
 }
 
+// `spawn_next_turn` is this session's own application of the group generation: its runtime
+// cannot adopt the account live, so only the binding moved and the running predecessor still
+// holds the failed account. This holds whether this session committed the generation (`switched`)
+// or joined one a sibling committed (`observed_generation`).
+function doesRuntimeGroupSwitchRequirePredecessorRestart(result: ConnectedServiceAuthGroupSwitchResult): boolean {
+  return (result.status === 'switched' || result.status === 'observed_generation')
+    && result.mode === 'spawn_next_turn';
+}
+
 function maybeRestartAfterRuntimeGroupSwitch(input: Readonly<{
   sessionId: string;
   tracked: TrackedSession;
@@ -814,8 +954,7 @@ function maybeRestartAfterRuntimeGroupSwitch(input: Readonly<{
   restartSession?: ((tracked: TrackedSession) => Promise<void> | void) | null;
   onRestartFailure?: RuntimeAuthRestartFailureObserver | null;
 }>): Promise<RuntimeAuthRestartCompletion> | null {
-  if (input.result.status !== 'switched') return null;
-  if (input.result.mode !== 'spawn_next_turn') return null;
+  if (!doesRuntimeGroupSwitchRequirePredecessorRestart(input.result)) return null;
   return requestRuntimeAuthRestart({
     sessionId: input.sessionId,
     tracked: input.tracked,
@@ -826,14 +965,14 @@ function maybeRestartAfterRuntimeGroupSwitch(input: Readonly<{
   });
 }
 
-function readQuotaRecoveryIdempotencyKey(result: ConnectedServiceAuthGroupSwitchResult): string | null {
-  if (result.status !== 'observed_generation') return null;
+function hasUsableQuotaRecoveryEvidence(result: ConnectedServiceAuthGroupSwitchResult): boolean {
+  if (result.status !== 'observed_generation') return false;
   const recovery = result.quotaRecovery;
-  if (!recovery || recovery.receipt?.status === 'unknown_after_timeout') return null;
+  if (!recovery || recovery.receipt?.status === 'unknown_after_timeout') return false;
   const remainingPercent = recovery.quotaSnapshot.effectiveRemainingPercent;
   if (typeof remainingPercent !== 'number' || !Number.isFinite(remainingPercent) || remainingPercent <= 0
-    || !Number.isFinite(recovery.quotaSnapshot.capturedAtMs)) return null;
-  return recovery.receipt?.idempotencyKey ?? `quota-snapshot:${recovery.quotaSnapshot.capturedAtMs}`;
+    || !Number.isFinite(recovery.quotaSnapshot.capturedAtMs)) return false;
+  return true;
 }
 
 function doesRuntimeGroupSwitchProveUsableReplacement(
@@ -843,7 +982,7 @@ function doesRuntimeGroupSwitchProveUsableReplacement(
 ): boolean {
   if (result.status === 'switched' || result.status === 'superseded_after_apply') return true;
   if (result.status !== 'observed_generation') return false;
-  if (readQuotaRecoveryIdempotencyKey(result) !== null) return true;
+  if (hasUsableQuotaRecoveryEvidence(result)) return true;
   const observedProfileId = normalizeNullableProfileId(result.activeProfileId);
   if (observedProfileId !== null && failedProfileId !== null && observedProfileId !== failedProfileId) {
     return true;
@@ -858,16 +997,11 @@ function resolveRuntimeGroupSwitchContinuationContext(
   result: ConnectedServiceAuthGroupSwitchResult,
   failedProfileId: string | null,
   failedCredentialRevision: string | null,
-  supersedingGenerationSettled = false,
 ): Readonly<{
   action: 'hot_applied' | 'restart_requested';
   activeProfileId: string | null;
   generation: number;
-  quotaRecoveryIdempotencyKey?: string;
 }> | null {
-  if (result.status === 'superseded_after_apply' && supersedingGenerationSettled) {
-    return { action: 'hot_applied', activeProfileId: result.activeProfileId, generation: result.generation };
-  }
   if (
     result.status === 'observed_generation'
     && doesRuntimeGroupSwitchProveUsableReplacement(
@@ -876,10 +1010,12 @@ function resolveRuntimeGroupSwitchContinuationContext(
       failedCredentialRevision,
     )
   ) {
-    const quotaRecoveryIdempotencyKey = readQuotaRecoveryIdempotencyKey(result);
+    // A usable pool replacement is not this runtime's adoption: a joined generation that still
+    // needs a restart continues as a restart-delivered continuation, like a committed one.
     return {
-      action: 'hot_applied', activeProfileId: result.activeProfileId, generation: result.generation,
-      ...(quotaRecoveryIdempotencyKey === null ? {} : { quotaRecoveryIdempotencyKey }),
+      action: doesRuntimeGroupSwitchRequirePredecessorRestart(result) ? 'restart_requested' : 'hot_applied',
+      activeProfileId: result.activeProfileId,
+      generation: result.generation,
     };
   }
   if (result.status !== 'switched') return null;
@@ -903,7 +1039,6 @@ async function maybeContinueAfterRuntimeGroupSwitch(input: Readonly<{
   result: ConnectedServiceAuthGroupSwitchResult;
   failedProfileId: string | null;
   failedCredentialRevision: string | null;
-  supersedingGenerationSettled?: boolean;
   continueAfterRuntimeAuthSwitch?: RuntimeAuthSwitchContinuation | null;
 }>): Promise<void> {
   if (!input.continueAfterRuntimeAuthSwitch) return;
@@ -911,7 +1046,6 @@ async function maybeContinueAfterRuntimeGroupSwitch(input: Readonly<{
     input.result,
     input.failedProfileId,
     input.failedCredentialRevision,
-    input.supersedingGenerationSettled === true,
   );
   if (!continuationContext) return;
   const { action } = continuationContext;
@@ -936,15 +1070,14 @@ async function maybeContinueAfterRuntimeGroupSwitch(input: Readonly<{
     tracked: input.tracked,
     sessionId: input.sessionId,
     attemptId: buildConnectedServiceSwitchContinuationAttemptId({
-      action,
+      // Restart is a delivery phase, not a second interrupted recovery. Replay
+      // after replacement observes hot application of the same committed tuple.
+      action: 'hot_applied',
       serviceIds,
       normalizedBindings,
       expectedGroupGenerationByServiceId: {
         [serviceId]: continuationContext.generation,
       },
-      ...(continuationContext.quotaRecoveryIdempotencyKey === undefined
-        ? {}
-        : { quotaRecoveryIdempotencyKey: continuationContext.quotaRecoveryIdempotencyKey }),
     }),
     normalizedBindings,
     serviceIds,
@@ -959,12 +1092,88 @@ async function maybeContinueAfterRuntimeGroupSwitch(input: Readonly<{
   });
 }
 
-// A recovery driven by a failure attributed to a profile the live session is NOT
-// running (e.g. a persisted stale rate-limit intent replayed by the scheduler) must
-// never restart or steer the live session: the session is healthy on another group
-// member, and the committed switch applies on the next natural spawn. Incident
-// 2026-06-12 (cmq8y3nlx): a stale intent for an inactive profile restarted a healthy
-// mid-work session on every scheduler retry, churning accounts for ~30 minutes.
+function settledRuntimeGroupRecoveryResult(
+  result: Parameters<RuntimeAuthSupersedingGenerationSettlement>[0]['result'],
+  adopted: ConnectedServiceProviderAdoptedGenerationTarget,
+): Extract<ConnectedServiceAuthGroupSwitchResult, { status: 'observed_generation' }> {
+  // Recipient adoption is a local completion; actual provider activity still owns recovery proof.
+  return {
+    status: 'observed_generation',
+    activeProfileId: adopted.profileId,
+    generation: adopted.generation,
+    credentialRevision: adopted.credentialRevision,
+    ...(result.status === 'observed_generation'
+      && adopted.profileId === result.activeProfileId && adopted.generation === result.generation
+      && adopted.credentialRevision === (result.credentialRevision ?? null) && result.quotaRecovery
+      ? { quotaRecovery: result.quotaRecovery } : {}),
+  };
+}
+
+async function continueRuntimeAuthRecoveryOnCurrentGroup(input: Readonly<{
+  tracked: TrackedSession;
+  sessionId: string;
+  selection: Extract<RuntimeRecoverySelection, Readonly<{ kind: 'group' }>>;
+  classification: ConnectedServiceRuntimeFailureClassification;
+  switchCoordinator: SwitchCoordinatorLike | null;
+  authorizedSource?: RuntimeAuthFailureSourceBinding | null;
+  settleSupersedingRuntimeGroupGeneration?: RuntimeAuthSupersedingGenerationSettlement | null;
+  continueAfterRuntimeAuthSwitch?: RuntimeAuthSwitchContinuation | null;
+}>): Promise<Readonly<{ status: 'switch_attempted'; result: ConnectedServiceAuthGroupSwitchResult }> | null> {
+  const observed = await input.switchCoordinator?.observeCurrentGenerationForRecovery?.({
+    serviceId: input.selection.serviceId,
+    groupId: input.selection.groupId,
+    observedProfileId: normalizeNullableProfileId(input.classification.profileId),
+    ...(!isTemporaryRetryOwnedConnectedServiceRuntimeFailure(input.classification) ? {
+      failure: {
+        reason: input.classification.kind,
+        limitCategory: input.classification.limitCategory,
+        quotaScope: input.classification.quotaScope,
+        providerLimitId: input.classification.providerLimitId,
+        retryAfterMs: input.classification.retryAfterMs,
+        resetsAtMs: input.classification.resetsAtMs,
+        planType: input.classification.planType,
+      },
+    } : {}),
+  });
+  // The pool can have changed since source authorization. Its owner decides whether
+  // this is a fresh replacement or the failed current member needing normal selection.
+  if (observed === null) return null;
+  let result = observed ?? {
+    status: 'quota_proof_unavailable' as const, generation: 0,
+    activeProfileId: input.selection.activeProfileId ?? null,
+  };
+  if (result.status === 'observed_generation') {
+    const source = input.authorizedSource;
+    const alreadyAdopted = source?.serviceId === input.selection.serviceId
+      && source.groupId === input.selection.groupId
+      && source.profileId === result.activeProfileId
+      && source.generation === result.generation
+      && source.credentialRevision === (result.credentialRevision ?? null);
+    if (!alreadyAdopted) {
+      if (!input.settleSupersedingRuntimeGroupGeneration) {
+        throw Object.assign(new Error('connected_service_runtime_auth_current_generation_not_settled'), {
+          code: 'connected_service_runtime_auth_current_generation_not_settled', retryable: true,
+        });
+      }
+      const adopted = await input.settleSupersedingRuntimeGroupGeneration({
+        sessionId: input.sessionId, serviceId: input.selection.serviceId as ConnectedServiceId,
+        groupId: input.selection.groupId,
+        fromProfileId: source?.profileId ?? input.selection.activeProfileId ?? null,
+        result,
+      });
+      result = settledRuntimeGroupRecoveryResult(result, adopted);
+    }
+  }
+  await maybeContinueAfterRuntimeGroupSwitch({
+    ...input, result,
+    failedProfileId: normalizeNullableProfileId(input.classification.profileId),
+    failedCredentialRevision: input.classification.credentialRevision ?? null,
+  });
+  return { status: 'switch_attempted', result };
+}
+
+// A persisted failure for an inactive member must not replay selection/application
+// (cmq8y3nlx). It may still own a stopped turn's continuation on the current member.
 function isRuntimeFailureForInactiveProfile(input: Readonly<{
   selection: Extract<RuntimeRecoverySelection, Readonly<{ kind: 'group' }>>;
   classification: ConnectedServiceRuntimeFailureClassification;
@@ -991,11 +1200,12 @@ function requestCredentialRefreshRelaunch(input: Readonly<{
   return true;
 }
 
-async function maybeContinueAfterCredentialRefresh(input: Readonly<{
+async function maybeContinueAfterRuntimeAuthTargetAdoption(input: Readonly<{
   tracked: TrackedSession;
   sessionId: string;
   selection: RuntimeRecoverySelection;
   profileId: string;
+  generation?: number | null;
   continueAfterRuntimeAuthSwitch?: RuntimeAuthSwitchContinuation | null;
 }>): Promise<void> {
   if (!input.continueAfterRuntimeAuthSwitch) return;
@@ -1026,11 +1236,24 @@ async function maybeContinueAfterCredentialRefresh(input: Readonly<{
       action: 'hot_applied',
       serviceIds,
       normalizedBindings,
+      ...(input.selection.kind === 'group' && typeof input.generation === 'number'
+        ? { expectedGroupGenerationByServiceId: { [serviceId]: input.generation } }
+        : {}),
     }),
     normalizedBindings,
     serviceIds,
     action: 'hot_applied',
     switchReason: 'automatic_runtime_failure',
+    ...(input.selection.kind === 'group' && typeof input.generation === 'number'
+      ? {
+          target: {
+            serviceId,
+            groupId: input.selection.groupId,
+            profileId: input.profileId,
+            generation: input.generation,
+          },
+        }
+      : {}),
   });
 }
 
@@ -1055,7 +1278,8 @@ async function maybeRefreshCredentialBeforeRuntimeRecovery(input: Readonly<{
   | RuntimeAuthRecoveryActionRequired
   | RuntimeAuthCredentialRefreshProviderOutcomeWaiting
 > {
-  if (!input.credentialRefreshService || !isRuntimeCredentialFailure(input.classification)) return null;
+  if (!input.credentialRefreshService || !isRuntimeCredentialFailure(input.classification)
+    || input.classification.profileId === null) return null;
   const profileId = resolveAuthoritativeRecoveryProfileId({
     selection: input.selection,
     classifiedProfileId: input.classification.profileId,
@@ -1120,11 +1344,12 @@ async function maybeRefreshCredentialBeforeRuntimeRecovery(input: Readonly<{
         restartRequested: true,
       };
     }
-    await maybeContinueAfterCredentialRefresh({
+    await maybeContinueAfterRuntimeAuthTargetAdoption({
       tracked: input.tracked,
       sessionId: input.sessionId,
       selection: input.selection,
       profileId,
+      generation: input.classification.groupGeneration,
       continueAfterRuntimeAuthSwitch: input.continueAfterRuntimeAuthSwitch ?? null,
     });
     return {
@@ -1198,13 +1423,45 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
     }>
   | RuntimeAuthCredentialRefreshProviderOutcomeWaiting
   | RuntimeAuthRecoverySuperseded
+  | Readonly<{ status: 'not_applicable'; reason: 'no_connected_service_binding' }>
   | Readonly<{ status: 'session_not_found' }>
   | Readonly<{
       status: 'switch_coordinator_unavailable';
       blocker: 'CLI has no connected-service auth-group load/commit API in this branch.';
     }>
 > {
-  const sourceAuthorization = input.sourceAuthorization ?? await authorizeConnectedServiceRuntimeAuthFailureSource(input);
+  let sourceAuthorization = input.sourceAuthorization ?? await authorizeConnectedServiceRuntimeAuthFailureSource(input);
+  let failedCurrentProfileId: string | null = null;
+  if (sourceAuthorization.status === 'recovery_superseded' && 'adoptedTarget' in sourceAuthorization) {
+    const sourceBinding = sourceAuthorization.adoptedTarget.sourceBinding;
+    if (input.recoveryInvocationSource === 'scheduler_retry' && input.classification) {
+      const continued = await continueRuntimeAuthRecoveryOnCurrentGroup({
+        tracked: sourceAuthorization.adoptedTarget.tracked,
+        sessionId: input.sessionId,
+        selection: {
+          kind: 'group', serviceId: sourceBinding.serviceId, groupId: sourceBinding.groupId,
+          activeProfileId: sourceBinding.profileId, fallbackProfileId: sourceBinding.profileId,
+        },
+        classification: input.classification,
+        switchCoordinator: input.switchCoordinator,
+        authorizedSource: sourceBinding,
+        settleSupersedingRuntimeGroupGeneration: input.settleSupersedingRuntimeGroupGeneration,
+        continueAfterRuntimeAuthSwitch: input.continueAfterRuntimeAuthSwitch,
+      });
+      if (continued) return continued;
+      // Observation just proved the pool still runs the failing request's member.
+      // The adopted runtime tuple routes recovery, but must not rename that failure.
+      failedCurrentProfileId = normalizeNullableProfileId(input.classification.profileId);
+      sourceAuthorization = {
+        status: 'authorized', tracked: sourceAuthorization.adoptedTarget.tracked, sourceBinding,
+      };
+    } else {
+      // A late report has not established custody of an interrupted recovery.
+      // Only the durable scheduler path above may continue that stopped work.
+      const { adoptedTarget: _adoptedTarget, ...supersededResult } = sourceAuthorization;
+      return supersededResult;
+    }
+  }
   if (sourceAuthorization.status === 'current_credential_revision') {
     const sourceBinding = sourceAuthorization.sourceBinding;
     const selection: RuntimeRecoverySelection = sourceBinding.groupId
@@ -1220,11 +1477,12 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
           serviceId: sourceBinding.serviceId,
           profileId: sourceBinding.profileId,
         };
-    await maybeContinueAfterCredentialRefresh({
+    await maybeContinueAfterRuntimeAuthTargetAdoption({
       tracked: sourceAuthorization.tracked,
       sessionId: input.sessionId,
       selection,
       profileId: sourceBinding.profileId,
+      generation: sourceBinding.generation,
       continueAfterRuntimeAuthSwitch: input.continueAfterRuntimeAuthSwitch ?? null,
     });
     return {
@@ -1241,7 +1499,9 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
   if (sourceAuthorization.status !== 'authorized') return sourceAuthorization;
   const tracked = sourceAuthorization.tracked;
   const classification = input.classification
-    ? applyAuthorizedRuntimeAuthFailureSourceBinding(input.classification, sourceAuthorization)
+    ? failedCurrentProfileId
+      ? input.classification
+      : applyAuthorizedRuntimeAuthFailureSourceBinding(input.classification, sourceAuthorization)
     : null;
   if (!tracked) {
     const { selection } = classification
@@ -1271,6 +1531,7 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
           switchAttemptTracker: input.switchAttemptTracker ?? null,
           temporaryThrottleRecovery: input.temporaryThrottleRecovery ?? null,
           applyLiveSession: false,
+          recoveryInvocationSource: input.recoveryInvocationSource,
         }),
       });
       finalizeRuntimeGroupSwitchAttempt({
@@ -1312,7 +1573,7 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
   // Exact source authorization is the single owner of a reattached runtime's current
   // binding. Do not let its stale launch descriptor win again while constructing the
   // recovery selection.
-  const selection: RuntimeRecoverySelection | null = sourceAuthorization.sourceBinding
+  let selection: RuntimeRecoverySelection | null = sourceAuthorization.sourceBinding
     ? sourceAuthorization.sourceBinding.groupId
       ? {
           kind: 'group',
@@ -1327,6 +1588,15 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
           profileId: sourceAuthorization.sourceBinding.profileId,
         }
     : resolvedRecoverySelection;
+  if (selection) {
+    selection = resolveRuntimeRecoverySelectionThroughBoundPool({
+      selection,
+      trackedConnectedServices: resolveTrackedConnectedServiceBindingsRaw(tracked),
+    });
+  }
+  if (failedCurrentProfileId && selection && isGroupRuntimeRecoverySelection(selection)) {
+    selection = { ...selection, activeProfileId: failedCurrentProfileId };
+  }
   if (!selection) {
     return await handleConnectedServiceRuntimeAuthFailure({
       sessionId: input.sessionId,
@@ -1339,29 +1609,31 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
   }
 
   // Incident 2026-06-12 (cmq8y3nlx): a scheduler replay of a persisted intent whose failing
-  // profile the live session no longer runs must be SUPERSEDED before any recovery work runs
-  // (no credential refresh, no switch pipeline). Replaying the pipeline burned the per-session
+  // profile the live session no longer runs must not replay the switch pipeline.
+  // Replaying the pipeline burned the per-session
   // switch budget and thrashed the shared group generation on every retry even after the live
-  // restart was suppressed. In-band reports (daemon_report) are fresh evidence and unaffected;
+  // restart was suppressed. A stopped session can still continue on an eligible current
+  // member; otherwise preserve the scheduler's durable wait. In-band reports are fresh evidence;
   // a session still running the failing profile (spawned active == failing) is unaffected.
   if (
     input.recoveryInvocationSource === 'scheduler_retry'
     && isGroupRuntimeRecoverySelection(selection)
     && isRuntimeFailureForInactiveProfile({ selection, classification })
   ) {
-    return {
-      status: 'recovery_superseded',
-      reason: 'failing_profile_inactive',
-      serviceId: selection.serviceId,
-      groupId: selection.groupId,
-      failingProfileId: normalizeNullableProfileId(classification.profileId),
-      activeProfileId: normalizeNullableProfileId(selection.activeProfileId),
-    };
+    const continued = await continueRuntimeAuthRecoveryOnCurrentGroup({
+      tracked, sessionId: input.sessionId, selection, classification,
+      switchCoordinator: input.switchCoordinator,
+      authorizedSource: sourceAuthorization.status === 'authorized' ? sourceAuthorization.sourceBinding : null,
+      settleSupersedingRuntimeGroupGeneration: input.settleSupersedingRuntimeGroupGeneration,
+      continueAfterRuntimeAuthSwitch: input.continueAfterRuntimeAuthSwitch,
+    });
+    if (continued) return continued;
+    selection = { ...selection, activeProfileId: normalizeNullableProfileId(classification.profileId) ?? undefined };
   }
 
   let groupRefreshReconnectAction: RuntimeAuthRecoveryActionRequired | null = null;
   const switchCore = input.switchCore ?? defaultSwitchCore;
-  const result = await switchCore.run({
+  let result = await switchCore.run({
     sessionId: input.sessionId,
     reason: 'automatic_runtime_failure',
     execute: async () => {
@@ -1428,6 +1700,7 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
         switchCoordinator,
         switchAttemptTracker: input.switchAttemptTracker ?? null,
         temporaryThrottleRecovery: input.temporaryThrottleRecovery ?? null,
+        recoveryInvocationSource: input.recoveryInvocationSource,
       });
     },
   });
@@ -1457,19 +1730,18 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
       reason: classification.kind,
       result: result.result,
     });
-    let supersedingGenerationSettled = false;
     if (
       result.result.status === 'superseded_after_apply'
       && input.settleSupersedingRuntimeGroupGeneration
     ) {
-      await input.settleSupersedingRuntimeGroupGeneration({
+      const adopted = await input.settleSupersedingRuntimeGroupGeneration({
         sessionId: input.sessionId,
         serviceId: selection.serviceId as ConnectedServiceId,
         groupId: selection.groupId,
         fromProfileId: normalizeNullableProfileId(classification.profileId),
         result: result.result,
       });
-      supersedingGenerationSettled = true;
+      result = { ...result, result: settledRuntimeGroupRecoveryResult(result.result, adopted) };
     }
     await notifyRuntimeGroupSwitchRecoverySuccess({
       onRuntimeAuthRecoverySuccess: input.onRuntimeAuthRecoverySuccess ?? null,
@@ -1479,8 +1751,7 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
     });
     const runtimeFailureForInactiveProfile = isRuntimeFailureForInactiveProfile({ selection, classification });
     const restartRequired = !runtimeFailureForInactiveProfile
-      && result.result.status === 'switched'
-      && result.result.mode === 'spawn_next_turn';
+      && doesRuntimeGroupSwitchRequirePredecessorRestart(result.result);
     const restartCompletion = restartRequired
       ? maybeRestartAfterRuntimeGroupSwitch({
         sessionId: input.sessionId,
@@ -1506,8 +1777,8 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
       }
     }
     // The inactive-profile veto above is a lifecycle safety rule for restart.
-    // Scheduler retries for an inactive failing profile already returned as
-    // `failing_profile_inactive` before entering the switch pipeline. A fresh
+    // Scheduler retries for an inactive failing profile already use read-only
+    // observation and exact settlement before entering the switch pipeline. A fresh
     // in-band origin that joins an already-applied generation still owns its
     // ordinary continuation and must not be suppressed by that restart guard.
     await maybeContinueAfterRuntimeGroupSwitch({
@@ -1517,7 +1788,6 @@ export async function handleConnectedServiceRuntimeAuthFailureForSession(input: 
       result: result.result,
       failedProfileId: normalizeNullableProfileId(classification.profileId),
       failedCredentialRevision: classification.credentialRevision ?? null,
-      supersedingGenerationSettled,
       continueAfterRuntimeAuthSwitch: input.continueAfterRuntimeAuthSwitch ?? null,
     });
   }

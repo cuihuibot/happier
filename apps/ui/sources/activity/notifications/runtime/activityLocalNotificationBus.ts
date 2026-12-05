@@ -6,11 +6,14 @@ export type ActivityLocalNotificationEvent =
         kind: 'ready';
         sessionId: string;
         messages?: Message[];
+        /** The ready event's transcript sequence: the identity every client shares for this turn end. */
+        readyEventSeq?: number;
     }>
     | Readonly<{
         kind: 'agent-request';
         sessionId: string;
         requestId: string;
+        occurrenceId?: string;
         requestKind: AgentRequestKind;
         toolName: string;
         toolArgs: unknown;
@@ -27,7 +30,7 @@ export function subscribeActivityLocalNotifications(listener: Listener): () => v
     };
 }
 
-export function notifyActivityReady(sessionId: string, messages?: Message[]): void {
+export function notifyActivityReady(sessionId: string, messages?: Message[], readyEventSeq?: number | null): void {
     const normalizedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!normalizedSessionId) return;
 
@@ -35,6 +38,7 @@ export function notifyActivityReady(sessionId: string, messages?: Message[]): vo
         kind: 'ready',
         sessionId: normalizedSessionId,
         messages,
+        ...(typeof readyEventSeq === 'number' && Number.isFinite(readyEventSeq) ? { readyEventSeq } : {}),
     };
 
     for (const listener of Array.from(listeners)) {
@@ -49,6 +53,7 @@ export function notifyActivityReady(sessionId: string, messages?: Message[]): vo
 export function notifyActivityAgentRequest(params: Readonly<{
     sessionId: string;
     requestId: string;
+    occurrenceId?: string;
     requestKind: AgentRequestKind;
     toolName: string;
     toolArgs: unknown;
@@ -62,6 +67,7 @@ export function notifyActivityAgentRequest(params: Readonly<{
         kind: 'agent-request',
         sessionId,
         requestId,
+        ...(typeof params.occurrenceId === 'string' ? { occurrenceId: params.occurrenceId } : {}),
         requestKind: params.requestKind,
         toolName,
         toolArgs: params.toolArgs,

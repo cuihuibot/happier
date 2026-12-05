@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { PermissionMode, ModelMode } from "@/sync/domains/permissions/permissionTypes";
 import { 
+    CliUpdateFactsSchema,
     createAgentRuntimeDescriptorV1Schema,
     createAcpConfigOptionOverridesV1Schema,
     createAcpSessionModeOverrideV1Schema,
@@ -11,6 +12,7 @@ import {
     createProviderSessionInfoV1Schema,
     createSessionSystemSessionV1Schema,
     createSessionWorkspaceLocationV1Schema,
+    createSessionRepositoryV1Schema,
     SessionMcpSelectionRestartRequiredV1Schema,
     SessionMcpSelectionV1Schema,
     type PendingDeliveryBlockedReason,
@@ -24,6 +26,7 @@ import {
     type ScmDefaultBranchPushPolicy,
     type ScmHostingProvider,
     type ScmPullRequestSummary,
+    type ScmWorkingSnapshot as ProtocolScmWorkingSnapshot,
 } from "@happier-dev/protocol";
 
 //
@@ -44,6 +47,7 @@ const MetadataObjectSchema = z.object({
     }).optional(),
     machineId: z.string().optional(),
     sessionWorkspaceLocationV1: createSessionWorkspaceLocationV1Schema(z).optional(),
+    sessionRepositoryV1: createSessionRepositoryV1Schema(z).optional().catch(undefined),
     handoffV1: z.object({
         v: z.literal(1),
         sourceMachineId: z.string(),
@@ -237,6 +241,7 @@ const MetadataObjectSchema = z.object({
     sessionLogPath: z.string().optional(), // Session-specific CLI log file path
     terminal: createSessionTerminalMetadataSchema(z).optional(),
     flavor: z.string().nullish(), // Session flavor/variant identifier
+    directTranscriptPendingV1: z.literal(true).optional().catch(undefined),
     // Published by happy-cli so the app can seed permission state even before there are messages.
     permissionMode: createSessionPermissionModeSchema(z).optional(),
     permissionModeUpdatedAt: z.number().optional(),
@@ -338,6 +343,7 @@ const AgentStateObjectSchema = z.object({
         canDetach: z.boolean().nullish(),
     }).nullish(),
     requests: z.record(z.string(), z.object({
+        occurrenceId: z.string().optional(),
         tool: z.string(),
         kind: z.string().optional(),
         source: z.string().optional(),
@@ -443,6 +449,7 @@ export interface Session {
      * Optional for mixed-version safety with older servers.
      */
     archivedAt?: number | null,
+    cloudCopyLeftAt?: number | null,
     /**
      * Server-side pending queue (V2) summary fields.
      * Optional for mixed-version safety with older servers.
@@ -496,6 +503,7 @@ export interface Session {
         cacheCreation: number;
         cacheRead: number;
         contextSize: number;
+        contextSizeIsReported?: boolean;
         contextWindowTokens?: number;
         timestamp: number;
     } | null;
@@ -527,6 +535,8 @@ export interface PendingMessage {
     updatedAt: number;
     source?: 'local_outbound' | 'server_pending';
     deliveryStatus?: 'queued' | 'accepted';
+    /** Runtime RPC confirmed this direct projection was durably admitted to server Pending. */
+    runtimePendingAdmissionScope?: import('@/sync/domains/scope/serverAccountScope').ServerAccountScope;
     /** Exact durable-outbox authority for local outbound rows; never inferred from the active server. */
     pendingOutboxScope?: import('@/sync/domains/scope/serverAccountScope').ServerAccountScope;
     /** Durable local outbox operation; `cancel` must never be presented or retried as a send. */
@@ -598,7 +608,10 @@ export const MachineMetadataSchema = z.object({
     daemonLastKnownStatus: z.enum(['running', 'shutting-down']).optional(),
     daemonLastKnownPid: z.number().optional(),
     shutdownRequestedAt: z.number().optional(),
-    shutdownSource: z.enum(['happy-app', 'happy-cli', 'os-signal', 'unknown']).optional()
+    shutdownSource: z.enum(['happy-app', 'happy-cli', 'os-signal', 'unknown']).optional(),
+    // K5 — this machine's Happier CLI update facts. Absent from daemons that predate them; a
+    // malformed value degrades to absent rather than failing the whole metadata record.
+    cliUpdate: CliUpdateFactsSchema.optional().catch(undefined),
 });
 
 export type MachineMetadata = z.infer<typeof MachineMetadataSchema>;
@@ -785,6 +798,8 @@ export interface ScmWorkingSnapshot {
     pullRequest?: ScmPullRequestSummary | null;
     hasConflicts: boolean;
     entries: ScmWorkingEntry[];
+    /** Absent = complete. Read through `scmSnapshotEntriesAreComplete`. */
+    entriesPresentation?: ProtocolScmWorkingSnapshot['entriesPresentation'];
     totals: {
         isComplete?: boolean;
         includedFiles: number;
@@ -794,5 +809,7 @@ export interface ScmWorkingSnapshot {
         includedRemoved: number;
         pendingAdded: number;
         pendingRemoved: number;
+        /** Full-set changed-file count; read through `readScmSnapshotChangedFileCount`. */
+        changedFiles?: number;
     };
 }

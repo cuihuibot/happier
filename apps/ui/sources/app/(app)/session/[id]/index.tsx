@@ -3,6 +3,7 @@ import { useLocalSearchParams } from 'expo-router';
 import { Platform, View } from 'react-native';
 import { SessionView } from '@/components/sessions/shell/SessionView';
 import { SessionInvalidLinkFallback } from '@/components/sessions/shell/SessionInvalidLinkFallback';
+import { SessionRouteEntryGate } from '@/components/sessions/shell/surface/sessionRouteEntryPresentation';
 import { TranscriptSameSessionHandoffProvider } from '@/components/sessions/transcript/viewport/lifecycle/transcriptSameSessionHandoff';
 import type { AttachmentDraft } from '@/components/sessions/attachments/attachmentDraftModel';
 import { parseSessionPaneUrlState } from '@/components/sessions/panes/url/sessionPaneUrlState';
@@ -20,17 +21,13 @@ import { useHydrateSessionForRoute } from '@/hooks/session/useHydrateSessionForR
 import { useActiveServerSnapshot } from '@/hooks/server/useActiveServerSnapshot';
 import { markSessionRouteEnteredForSessionUiTelemetry } from '@/sync/runtime/performance/sessionUiTelemetry';
 import {
-    isSessionRouteHydrationAvailable,
-    isSessionRouteHydrationPending,
-} from '@/sync/domains/session/sessionRouteHydrationState';
-import {
     getStorage,
     readSessionLastMobileSurfaceFromMap,
     storage,
     useEndpointConnectivity,
     useSyncError,
 } from '@/sync/domains/state/storage';
-import { ActivitySpinner } from '@/components/ui/feedback/ActivitySpinner';
+import { ActivitySpinner, HERO_SPINNER_SIZE } from '@/components/ui/feedback/ActivitySpinner';
 
 type InitialMobileSurfaceHintCache = Readonly<{
     sessionId: string;
@@ -76,7 +73,25 @@ function useInitialMobileSurfaceHint(
     return cacheRef.current?.persistedSurface ?? null;
 }
 
-export default React.memo(() => {
+function readSessionRouteIdParam(value: string | string[] | undefined): string {
+    return (typeof value === 'string'
+        ? value
+        : Array.isArray(value)
+            ? (value[0] ?? '')
+            : '').trim();
+}
+
+// Web keeps one stack entry per visit for Back/Forward; only the presented entry mounts the route.
+export default React.memo(function SessionRoute() {
+    const { id } = useLocalSearchParams<{ id?: string | string[] }>();
+    return (
+        <SessionRouteEntryGate sessionId={readSessionRouteIdParam(id)}>
+            <SessionRouteContent />
+        </SessionRouteEntryGate>
+    );
+});
+
+function SessionRouteContent() {
     const params = useLocalSearchParams<{
         id?: string | string[];
         serverId?: string | string[];
@@ -96,12 +111,7 @@ export default React.memo(() => {
         jumpSeq: jumpSeqParam,
         recoveryDataId: recoveryDataIdParam,
     } = params;
-    const sessionId =
-        (typeof sessionIdParam === 'string'
-            ? sessionIdParam
-            : Array.isArray(sessionIdParam)
-                ? (sessionIdParam[0] ?? '')
-                : '').trim();
+    const sessionId = readSessionRouteIdParam(sessionIdParam);
     const jumpSeqRaw = typeof jumpSeqParam === 'string'
         ? jumpSeqParam
         : Array.isArray(jumpSeqParam)
@@ -157,7 +167,6 @@ export default React.memo(() => {
         `SessionRoute.ensureSessionVisible gen=${activeServerGeneration}`,
         routeScope.hydrationOptions,
     );
-    const sessionHydrated = isSessionRouteHydrationAvailable(routeHydrationState);
     const sessionCached = storage((state) => {
         return Boolean(selectSessionViewShellSessionForRouteState(
             {
@@ -182,10 +191,10 @@ export default React.memo(() => {
         return <SessionInvalidLinkFallback />;
     }
 
-    if (isSessionRouteHydrationPending(routeHydrationState) && !sessionCached && !authRecoveryActive) {
+    if (routeHydrationState.kind === 'loading' && !sessionCached && !authRecoveryActive) {
         return (
             <View testID="session-route-loading" style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-                <ActivitySpinner size="small" />
+                <ActivitySpinner size={HERO_SPINNER_SIZE} />
             </View>
         );
     }
@@ -228,4 +237,4 @@ export default React.memo(() => {
                 )}
         </TranscriptSameSessionHandoffProvider>
     );
-});
+}

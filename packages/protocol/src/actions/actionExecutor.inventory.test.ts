@@ -1105,7 +1105,7 @@ describe('createActionExecutor (inventory/discovery)', () => {
     const deps = createDeps();
     const executor = createActionExecutor(deps);
 
-    const res = await executor.execute('action.spec.search', { query: '', limit: 50 }, { surface: 'mcp' });
+    const res = await executor.execute('action.spec.search', { query: '', limit: 100 }, { surface: 'mcp' });
     expect(res.ok).toBe(true);
     expect((res as any).result.actionSpecs.some((spec: any) => spec.id === 'session.mode.set')).toBe(true);
     expect((res as any).result.actionSpecs.some((spec: any) => spec.id === 'ui.voice_global.reset')).toBe(false);
@@ -1232,11 +1232,16 @@ describe('createActionExecutor (inventory/discovery)', () => {
   });
 
   it('uses a direct optionsSourceId fallback when actionId + fieldPath are also provided', async () => {
-    const deps = createDeps();
+    const deps = {
+      ...createDeps(),
+      sessionModesList: async () => ({ items: [
+        { value: '', label: 'Use permission setting' },
+        { id: 'default', label: 'Native Default' },
+        { id: 'plan', label: 'Plan' },
+        { label: 'Missing value' },
+      ] }),
+    };
     const executor = createActionExecutor(deps);
-    (deps.sessionModesList as any).mockResolvedValueOnce({
-      items: [{ id: 'plan', label: 'Plan' }],
-    });
 
     const res = await executor.execute('action.options.resolve', {
       actionId: 'session.mode.set',
@@ -1250,7 +1255,7 @@ describe('createActionExecutor (inventory/discovery)', () => {
       actionId: 'session.mode.set',
       fieldPath: 'modeId',
       optionsSourceId: 'session.modes.available',
-      options: [{ value: 'plan', label: 'Plan' }],
+      options: [{ value: '', label: 'Use permission setting' }, { value: 'default', label: 'Native Default' }, { value: 'plan', label: 'Plan' }],
     });
   });
 
@@ -1326,7 +1331,7 @@ describe('createActionExecutor (inventory/discovery)', () => {
     expect(deps.sessionModeSet).toHaveBeenCalledWith({ sessionId: 's1', modeId: 'plan' });
   });
 
-  it('preserves default as a real mode id when the available modes literally include default', async () => {
+  it.each(['default', ''])('preserves mode id %j when the provider offers native Default', async (modeId) => {
     const deps = createDeps();
     const executor = createActionExecutor(deps);
     (deps.sessionModesList as any).mockResolvedValueOnce({
@@ -1335,11 +1340,11 @@ describe('createActionExecutor (inventory/discovery)', () => {
 
     const res = await executor.execute('session.mode.set', {
       sessionId: 's1',
-      modeId: 'default',
+      modeId,
     });
 
     expect(res.ok).toBe(true);
-    expect(deps.sessionModeSet).toHaveBeenCalledWith({ sessionId: 's1', modeId: 'default' });
+    expect(deps.sessionModeSet).toHaveBeenCalledWith({ sessionId: 's1', modeId });
   });
 
   it('rejects session.mode.set when the requested mode is unavailable', async () => {
@@ -1477,5 +1482,38 @@ describe('createActionExecutor (inventory/discovery)', () => {
       errorCode: 'session_not_found',
       error: 'Session was not found.',
     });
+  });
+});
+
+describe('createActionExecutor (screen.capture)', () => {
+  it('captures for the voice agent itself without falling back to the current session', async () => {
+    const deps = createDeps();
+    deps.screenCapture = vi.fn(async () => ({ path: '/tmp/screen.png' }));
+    const executor = createActionExecutor(deps);
+
+    const res = await executor.execute('screen.capture', {}, { defaultSessionId: 'session_current', surface: 'voice_action_block' });
+
+    expect(res).toEqual({ ok: true, result: { path: '/tmp/screen.png' } });
+    expect(deps.screenCapture).toHaveBeenCalledWith({});
+  });
+
+  it('sends the capture to a session named by title, with the spoken message', async () => {
+    const deps = createDeps();
+    deps.sessionList = vi.fn(async () => ({ sessions: [{ id: 's2', title: 'Revit helper' }], nextCursor: null }));
+    deps.screenCapture = vi.fn(async () => ({ sent: true }));
+    const executor = createActionExecutor(deps);
+
+    const res = await executor.execute('screen.capture', { sessionTitle: 'Revit helper', message: 'What is wrong here?' }, { surface: 'voice_action_block' });
+
+    expect(res.ok).toBe(true);
+    expect(deps.screenCapture).toHaveBeenCalledWith({ sessionId: 's2', message: 'What is wrong here?' });
+  });
+
+  it('reports capture as unavailable where the app cannot take screenshots', async () => {
+    const executor = createActionExecutor(createDeps());
+
+    const res = await executor.execute('screen.capture', {}, { surface: 'voice_action_block' });
+
+    expect(res).toEqual({ ok: false, errorCode: 'screen_capture_unavailable', error: 'screen_capture_unavailable' });
   });
 });

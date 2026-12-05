@@ -15,8 +15,9 @@ import type { SpawnSessionOptions } from '@/rpc/handlers/registerSessionHandlers
 import type { TerminalHostHealthState } from './types';
 import { writeJsonAtomic } from '@/utils/fs/writeJsonAtomic';
 import { withJsonOwnerFileLock } from '@/utils/fs/jsonOwnerFileLock';
+import { lazySchema } from '@happier-dev/protocol';
 
-const DaemonSessionMarkerSchema = z.object({
+const DaemonSessionMarkerSchema = lazySchema(() => z.object({
   pid: z.number().int().positive(),
   happySessionId: z.string(),
   happyHomeDir: z.string(),
@@ -48,7 +49,7 @@ const DaemonSessionMarkerSchema = z.object({
     reason: z.string().trim().min(1),
   }).optional(),
   activeTurnId: z.string().trim().min(1).max(512).optional(),
-});
+}));
 
 export type DaemonSessionMarker = z.infer<typeof DaemonSessionMarkerSchema>;
 
@@ -139,7 +140,7 @@ function withoutMirroredReplaySeedText(metadata: unknown): unknown {
 
 async function writeSessionMarkerUnlocked(
   marker: Omit<DaemonSessionMarker, 'createdAt' | 'updatedAt' | 'happyHomeDir'> & { createdAt?: number; updatedAt?: number },
-  options: WriteSessionMarkerOptions = {},
+  options: WriteSessionMarkerOptions & { preserveActiveTurn?: boolean } = {},
 ): Promise<void> {
   const currentDir = currentDaemonSessionsDir();
   await ensureDir(currentDir);
@@ -180,6 +181,12 @@ async function writeSessionMarkerUnlocked(
       : undefined;
   const payload: DaemonSessionMarker = DaemonSessionMarkerSchema.parse({
     ...marker,
+    // Routine metadata refreshes may have captured their snapshot before a turn
+    // settled. Only the lifecycle updater changes custody on an existing marker.
+    activeTurnId: options.preserveActiveTurn === true
+      && existingMarkerFromDisk?.happySessionId === marker.happySessionId
+        ? existingMarkerFromDisk.activeTurnId
+        : marker.activeTurnId,
     ...(preservedConnectedServiceRestartIntent
       ? { connectedServiceRestartIntent: preservedConnectedServiceRestartIntent }
       : {}),
@@ -198,7 +205,7 @@ export async function writeSessionMarker(
   marker: Omit<DaemonSessionMarker, 'createdAt' | 'updatedAt' | 'happyHomeDir'> & { createdAt?: number; updatedAt?: number },
   options: WriteSessionMarkerOptions = {},
 ): Promise<void> {
-  await runWithSessionMarkerMutationLock(marker.pid, () => writeSessionMarkerUnlocked(marker, options));
+  await runWithSessionMarkerMutationLock(marker.pid, () => writeSessionMarkerUnlocked(marker, { ...options, preserveActiveTurn: true }));
 }
 
 export async function updateSessionMarkerActiveTurn(params: Readonly<{
@@ -424,7 +431,9 @@ export async function removeSessionMarker(pid: number): Promise<void> {
   });
 }
 
-export async function listSessionMarkers(): Promise<DaemonSessionMarker[]> {
+export async function listSessionMarkers(
+  options: Readonly<{ requireComplete?: boolean }> = {},
+): Promise<DaemonSessionMarker[]> {
   const markersByPid = new Map<number, DaemonSessionMarker>();
 
   for (const dir of markerReadDirs()) {
@@ -438,6 +447,7 @@ export async function listSessionMarkers(): Promise<DaemonSessionMarker[]> {
         const parsed = DaemonSessionMarkerSchema.safeParse(JSON.parse(raw));
         if (!parsed.success) {
           logger.debug(`[sessionRegistry] Failed to parse session marker ${name}`, parsed.error);
+          if (options.requireComplete) throw new Error(`Session custody marker is invalid: ${name}`);
           continue;
         }
         // Extra safety: only accept markers for our home dir.
@@ -447,6 +457,7 @@ export async function listSessionMarkers(): Promise<DaemonSessionMarker[]> {
         }
       } catch (e) {
         logger.debug(`[sessionRegistry] Failed to read or parse session marker ${name}`, e);
+        if (options.requireComplete) throw e;
         // ignore unreadable marker
       }
     }

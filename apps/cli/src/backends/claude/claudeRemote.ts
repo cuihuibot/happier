@@ -4,14 +4,14 @@ import { resolveClaudeSdkPermissionModeFromEnhancedMode } from "./utils/permissi
 import { parseSpecialCommand } from "@/cli/parsers/specialCommands";
 import { logger } from "@/lib";
 import { PushableAsyncIterable } from "@/utils/PushableAsyncIterable";
-import type { PermissionResult } from "./sdk/types";
+import { ClaudeNativeProviderExitUnverifiedError, type PermissionResult } from "./sdk/types";
 import type { JsRuntime } from "./runClaude";
 import { getClaudeRemoteSystemPrompt } from "./utils/remoteSystemPrompt";
 import { parseClaudeSdkFlagOverridesFromArgs } from "./remote/sdkFlagOverrides";
 import { resolveClaudeRemoteSessionStartPlan } from "./remote/sessionStartPlan";
 import { resolveClaudeConfigDirOverride } from "./utils/resolveClaudeConfigDirOverride";
 import { resolveClaudeConfigDirEnvOverlay } from "./utils/resolveClaudeConfigDirEnvOverlay";
-import { resolveClaudeCodeExperimentalEnvOverlay } from "./spawn/resolveClaudeCodeExperimentalEnvOverlay";
+import { resolveClaudeSessionEnvOverlay } from "./spawn/resolveClaudeSessionEnvOverlay";
 import { logClaudeRuntimeAuthEnvDiagnostic } from "./spawn/logClaudeRuntimeAuthEnvDiagnostic";
 import { ensureClaudeJsRuntimeExecutable } from "./utils/ensureClaudeJsRuntimeExecutable";
 import { resolveClaudeCliPath } from "./utils/resolveClaudeCliPath";
@@ -24,16 +24,19 @@ import {
     type ClaudeCompletionEvent,
 } from './contextCompactionEvents';
 import {
-    confirmClaudeRemoteProviderPromptAccepted,
-    reportClaudeRemoteProviderPromptTransportFailure,
+    createClaudeRemotePromptSettlementTracker,
     type ClaudeRemoteProviderAcceptedPrompt,
     type ClaudeRemoteProviderPromptAcceptedHandler,
     type ClaudeRemoteProviderPromptTransportFailureHandler,
 } from './remote/providerPromptAcceptance';
 import type { createClaudeProviderRuntimeActivityAdapter } from './providerActivity/createClaudeProviderRuntimeActivityAdapter';
-import { isClaudeLegacyRequiredHookObservationFailure } from './remote/runtimeActivityEvidence';
+import { isClaudeLegacyRequiredHookObservationFailure, isReplaySdkMessage } from './remote/runtimeActivityEvidence';
 import { materializeClaudeMcpConfigArgsForSpawn } from './utils/materializeClaudeMcpConfigArgsForSpawn';
 import { normalizeCurrentHappierSessionId } from '@/agent/runtime/session/currentSessionIdEnv';
+import type { ClaudeEffectiveModelObservation } from './sessionModels/effectiveModelUpdate';
+import { readClaudeMainChainAssistantModelId } from './sessionModels/readClaudeMainChainAssistantModelId';
+import { isLivePrimaryClaudeProviderMessage, isSidechainSessionHook } from './utils/sessionHookAttribution';
+import { completeClaudeRemoteClear } from './remote/localCommands';
 
 function buildClaudeEffortArgs(params: Readonly<{
     modelId: unknown;
@@ -131,7 +134,7 @@ export async function claudeRemote(opts: {
         toolName: string,
         input: unknown,
         mode: EnhancedMode,
-        options: { signal: AbortSignal; toolUseId?: string | null },
+        options: { signal: AbortSignal; toolUseId?: string | null; agentId?: string | null },
     ) => Promise<PermissionResult>,
     /** Path to temporary settings file with SessionStart hook (required for session tracking) */
     hookSettingsPath: string,
@@ -148,7 +151,12 @@ export async function claudeRemote(opts: {
     // Callbacks
     onSessionFound: (id: string) => void,
     onThinkingChange?: (thinking: boolean) => void,
+    /** Called at a new provider submission, after input selection and before provider effects. */
+    onBeforeProviderPrompt?: () => void | Promise<void>,
     onMessage: (message: SDKMessage) => void,
+    /** Live provider ingress, before transcript filtering or buffering. */
+    onProviderEvent?: () => void,
+    onEffectiveModel?: (facts: ClaudeEffectiveModelObservation) => void,
     onCompletionEvent?: (event: ClaudeCompletionEvent) => void,
     onSessionReset?: () => void,
     setUserMessageSender?: (sender: ((message: SDKUserMessage) => void) | null) => void,
@@ -198,17 +206,20 @@ export async function claudeRemote(opts: {
         return;
     }
 
+    const promptSettlements = createClaudeRemotePromptSettlementTracker({
+        onAccepted: opts.onPromptAcceptedByProvider,
+        onTransportFailure: opts.onPromptTransportFailure,
+    });
+    promptSettlements.track(initial);
+
+    try {
+
     // Handle special commands
     const specialCommand = parseSpecialCommand(initial.message);
 
     // Handle /clear command
     if (specialCommand.type === 'clear') {
-        if (opts.onCompletionEvent) {
-            opts.onCompletionEvent('Context was reset');
-        }
-        if (opts.onSessionReset) {
-            opts.onSessionReset();
-        }
+        await completeClaudeRemoteClear(opts, () => promptSettlements.accept(initial));
         return;
     }
 
@@ -239,6 +250,7 @@ export async function claudeRemote(opts: {
         supportedLevels: resolveModeEffortLevelsForModel(initial.mode, argOverrides.model ?? initial.mode.model),
     });
     const rawExtraArgs = [
+        '--replay-user-messages',
         ...(opts.hookPluginDir ? ['--plugin-dir', opts.hookPluginDir] : []),
         ...effortArgs,
         ...(settingSourcesArgs ?? []),
@@ -249,8 +261,9 @@ export async function claudeRemote(opts: {
     const resolvedClaudeCliPath = resolveClaudeCliPath();
     const happierSessionId = normalizeCurrentHappierSessionId(opts.happySessionId);
     const launcherEnv: NodeJS.ProcessEnv = {
-        ...resolveClaudeCodeExperimentalEnvOverlay({
+        ...resolveClaudeSessionEnvOverlay({
             claudeCodeExperimentalAgentTeamsEnabled: mode.claudeCodeExperimentalAgentTeamsEnabled,
+            claudeCodeIncludeInNativeHistory: mode.claudeCodeIncludeInNativeHistory,
         }),
         ...resolveClaudeConfigDirEnvOverlay(process.env),
         ...(happierSessionId ? { HAPPIER_SESSION_ID: happierSessionId } : {}),
@@ -284,8 +297,10 @@ export async function claudeRemote(opts: {
         // The authenticated hook plugin is the canonical permission bridge. Register the legacy
         // stdio prompt tool only as a fallback when hook installation was explicitly unavailable.
         ...(opts.hookPluginDir ? {} : {
-            canCallTool: (toolName: string, input: unknown, options: { signal: AbortSignal; toolUseId?: string | null }) =>
-                opts.canCallTool(toolName, input, mode, options),
+            canCallTool: (toolName: string, input: unknown, options: { signal: AbortSignal; toolUseId?: string | null; agentId?: string | null }) => {
+                if (!isSidechainSessionHook({ agentId: options.agentId })) opts.onProviderEvent?.();
+                return opts.canCallTool(toolName, input, mode, options);
+            },
         }),
         executable: runtimeExecutable,
         abort: opts.signal,
@@ -306,62 +321,59 @@ export async function claudeRemote(opts: {
         }
     };
 
-    type ProviderInputEnvelope = Readonly<{
-        message: SDKUserMessage;
-        acceptedPrompt?: ClaudeRemoteProviderAcceptedPrompt<EnhancedMode>;
-    }>;
-    const messages = new PushableAsyncIterable<ProviderInputEnvelope>();
-    const pendingPromptByMessage = new WeakMap<object, ClaudeRemoteProviderAcceptedPrompt<EnhancedMode>>();
-    const providerMessages: AsyncIterable<SDKUserMessage> = {
-        async *[Symbol.asyncIterator]() {
-            for await (const envelope of messages) {
-                if (envelope.acceptedPrompt) {
-                    pendingPromptByMessage.set(envelope.message, envelope.acceptedPrompt);
-                }
-                yield envelope.message;
-            }
-        },
-    };
+    const messages = new PushableAsyncIterable<SDKUserMessage>();
+    let ownsQuery = true;
+    let currentProviderSessionId = startFrom;
+    let unpublishedLaunchEffort: string | undefined = effortArgs[1];
     // Start the loop
+    if (initial.pendingProviderAction !== 'steer' && opts.onBeforeProviderPrompt) await opts.onBeforeProviderPrompt();
     const response = query({
-        prompt: providerMessages,
+        prompt: messages,
         options: sdkOptions,
-        onPromptTransportOutcome: (message, outcome) => {
-            if (!message || typeof message !== 'object') return;
-            const acceptedPrompt = pendingPromptByMessage.get(message);
-            if (!acceptedPrompt) return;
-            pendingPromptByMessage.delete(message);
-            if (outcome === 'accepted') {
-                confirmClaudeRemoteProviderPromptAccepted(
-                    opts.onPromptAcceptedByProvider,
-                    acceptedPrompt,
-                );
-                return;
-            }
-            reportClaudeRemoteProviderPromptTransportFailure(
-                opts.onPromptTransportFailure,
-                acceptedPrompt,
-                outcome,
-            );
-        },
         onMessageReceived: (message) => {
+            if (isLivePrimaryClaudeProviderMessage(message, id => !currentProviderSessionId || id === currentProviderSessionId)) {
+                if (message.type === 'system' && (message.subtype === 'init' || message.subtype === 'compact_boundary')
+                    && typeof message.session_id === 'string') currentProviderSessionId = message.session_id;
+                opts.onProviderEvent?.();
+            }
+            if (promptSettlements.observeProviderMessage(message)) return;
             if (isClaudeHookLifecycleStreamMessage(message)) return;
             logger.debugLargeJson(`[claudeRemote] Message ${message.type}`, message);
+            const observedModelId = isReplaySdkMessage(message) ? null : readClaudeMainChainAssistantModelId(message);
+            if (observedModelId) {
+                const reasoningEffort = unpublishedLaunchEffort;
+                unpublishedLaunchEffort = undefined;
+                opts.onEffectiveModel?.({
+                    modelId: observedModelId,
+                    ...(reasoningEffort ? { reasoningEffort } : {}),
+                });
+            }
             opts.onMessage(message);
         },
+        onProcessExited: async ({ nativeExited, processTreeStopped }) => {
+            if (!ownsQuery) return;
+            // Native provider exit requires the launcher's positive IPC fact or owned tree cleanup.
+            const providerStopped = nativeExited || processTreeStopped;
+            try {
+                await opts.runtimeActivityAdapter?.handleRuntimeLoss('claude_process_exit', { providerStopped });
+            } finally {
+                if (!providerStopped) throw new ClaudeNativeProviderExitUnverifiedError();
+            }
+        },
     });
+    const responseIterator = response[Symbol.asyncIterator]();
+    let responseError: unknown;
+    try {
     opts.onWorkflowActivityObserverReady?.();
     await opts.runtimeActivityAdapter?.activateObservation('claude-legacy-provider-observer-installed');
-    opts.setUserMessageSender?.((message: SDKUserMessage) => messages.push({ message }));
+    opts.setUserMessageSender?.((message: SDKUserMessage) => messages.push(message));
     messages.push({
+        type: 'user',
+        uuid: promptSettlements.submit(initial),
         message: {
-            type: 'user',
-            message: {
-                role: 'user',
-                content: initial.message,
-            },
+            role: 'user',
+            content: initial.message,
         },
-        acceptedPrompt: initial,
     });
 
     const interruptTurn = async (): Promise<void> => {
@@ -379,11 +391,13 @@ export async function claudeRemote(opts: {
     opts.setTurnInterrupt?.(interruptTurn);
 
     updateThinking(true);
-    let currentProviderSessionId = startFrom;
     try {
         logger.debug(`[claudeRemote] Starting to iterate over response`);
 
-        for await (const message of response) {
+        for (;;) {
+            const next = await responseIterator.next();
+            if (next.done) break;
+            const message = next.value;
             // NOTE: opts.onMessage is already called via onMessageReceived above.
             // This loop handles control flow only (result/init/abort).
 
@@ -394,7 +408,7 @@ export async function claudeRemote(opts: {
 
                 const systemInit = message as SDKSystemMessage;
                 if (systemInit.session_id) {
-                    currentProviderSessionId = systemInit.session_id;
+                    // Raw ingress already owns current identity; iterator lag must not rewind it.
                     // Do not block on filesystem writes here.
                     // The session scanner can handle missing files via watcher retries + UI warnings.
                     logger.debug(`[claudeRemote] Session initialized: ${systemInit.session_id}`);
@@ -408,6 +422,9 @@ export async function claudeRemote(opts: {
 
             // Handle result messages
             if (message.type === 'result') {
+                // The CLI already owns these sends; keep draining its result stream rather
+                // than waiting for another Pending message while that work is still running.
+                if (promptSettlements.shouldRetainForegroundForResult(message)) continue;
                 updateThinking(false);
                 logger.debug('[claudeRemote] Result received, exiting claudeRemote');
 
@@ -427,11 +444,10 @@ export async function claudeRemote(opts: {
                     messages.end();
                     return;
                 }
+                promptSettlements.track(next);
                 mode = next.mode;
-                messages.push({
-                    message: { type: 'user', message: { role: 'user', content: next.message } },
-                    acceptedPrompt: next,
-                });
+                if (next.pendingProviderAction !== 'steer' && opts.onBeforeProviderPrompt) await opts.onBeforeProviderPrompt();
+                messages.push({ type: 'user', uuid: promptSettlements.submit(next), message: { role: 'user', content: next.message } });
             }
 
             // Handle tool result
@@ -459,7 +475,32 @@ export async function claudeRemote(opts: {
         opts.setUserMessageSender?.(null);
         updateThinking(false);
     }
+    } catch (error) {
+        responseError = error;
+        throw error;
     } finally {
-        await materializedMcpConfig.cleanup();
+        // The next runner shares this session's provider ledger. Finish this owned query's
+        // process exit observation before admitting replacement provider tasks.
+        try {
+            await responseIterator.return?.();
+        } catch (error) {
+            await opts.runtimeActivityAdapter?.handleRuntimeLoss('claude_process_cleanup_failed').catch((observationError) => {
+                logger.debug('[claudeRemote] Failed to publish cleanup observation loss', observationError);
+            });
+            if (responseError && responseError !== error) {
+                throw new AggregateError([responseError, error], 'Claude legacy runtime failed with incomplete owned process cleanup', { cause: responseError });
+            }
+            throw error;
+        } finally {
+            ownsQuery = false;
+        }
+    }
+    } finally {
+        // File retirement is nonfatal to the completed provider outcome. Its owner
+        // records incomplete cleanup by default; do not mask an existing turn error.
+        await materializedMcpConfig.cleanup().catch(() => undefined);
+    }
+    } finally {
+        promptSettlements.settleUnresolved();
     }
 }

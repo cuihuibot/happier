@@ -62,6 +62,7 @@ vi.mock('@happier-dev/connection-supervisor', () => ({
 vi.mock('@/rpc/handlers/executionRuns', () => ({
   registerExecutionRunHandlers: (_rpc: unknown, ctx: unknown) => {
     sessionSocketStubState.executionRunHandlerContext = ctx;
+    return { dispose: async () => {} };
   },
 }));
 
@@ -138,6 +139,73 @@ describe('ApiSessionClient execution-run backend wiring', () => {
     await client.close();
   });
 
+  it('sends the canonical permission notification for an interactive execution-run request', async () => {
+    const { ApiClient } = await import('../api');
+    const api = await ApiClient.create({
+      token: 'tok',
+      encryption: { type: 'legacy', secret: new Uint8Array(32) },
+    });
+    const sendToAllDevicesAsync = vi.spyOn(api.push(), 'sendToAllDevicesAsync').mockResolvedValue();
+    const client = api.sessionSyncClient(
+      createPlainSessionFixture({ id: 's1', metadata: createTestMetadata({ path: '/tmp/project' }) }),
+    );
+    const agentState = { requests: {}, completedRequests: {} } as Record<string, any>;
+    vi.spyOn(client, 'getAgentStateSnapshot').mockImplementation(() => agentState as any);
+    vi.spyOn(client, 'updateAgentState').mockImplementation(async (updater) => {
+      Object.assign(agentState, updater(agentState as any));
+    });
+
+    sessionSocketStubState.executionRunHandlerContext.createBackend({
+      runId: 'run-1',
+      backendId: 'opencode',
+      backendTarget: { kind: 'builtInAgent', agentId: 'opencode' },
+      permissionMode: 'default',
+    });
+    const backendArgs = sessionSocketStubState.createExecutionRunBackendMock.mock.calls.at(-1)?.[0];
+    const pending = backendArgs.interactivePermissionHandler.handleToolCall(
+      'execution-run:run-1:occurrence-1:permission-1',
+      'bash',
+      { command: 'echo hi' },
+    );
+
+    await vi.waitFor(() => expect(sendToAllDevicesAsync).toHaveBeenCalledTimes(1));
+    expect(sendToAllDevicesAsync).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.stringContaining('asks permission to use bash'),
+      expect.objectContaining({
+        sessionId: 's1',
+        requestId: 'execution-run:run-1:occurrence-1:permission-1',
+      }),
+    );
+
+    await client.rpcHandlerManager.invokeLocal('permission', {
+      id: 'execution-run:run-1:occurrence-1:permission-1',
+      approved: false,
+      decision: 'denied',
+    });
+    await expect(pending).resolves.toEqual({ decision: 'denied' });
+    await client.close();
+  });
+
+  it('uses the provider runtime working directory for execution-run backends after resume', async () => {
+    const { ApiSessionClient } = await import('./sessionClient');
+    const client = new ApiSessionClient('tok', createPlainSessionFixture({ id: 's1', metadata: createTestMetadata({ path: '/tmp/original' }) }));
+
+    client.setRuntimeWorkingDirectory('/tmp/resumed-opencode');
+
+    expect(sessionSocketStubState.executionRunHandlerContext.resolveCwd()).toBe('/tmp/resumed-opencode');
+    sessionSocketStubState.executionRunHandlerContext.createBackend({
+      backendId: 'opencode',
+      backendTarget: { kind: 'builtInAgent', agentId: 'opencode' },
+      permissionMode: 'read_only',
+    });
+    expect(sessionSocketStubState.createExecutionRunBackendMock).toHaveBeenCalledWith(expect.objectContaining({
+      cwd: '/tmp/resumed-opencode',
+    }));
+
+    await client.close();
+  });
+
   it('routes execution-run completion through the canonical Session user-message ingress', async () => {
     const { ApiSessionClient } = await import('./sessionClient');
     const client = new ApiSessionClient('tok', createPlainSessionFixture({ id: 's1', metadata: createTestMetadata({ path: '/tmp/project' }) }));
@@ -146,7 +214,11 @@ describe('ApiSessionClient execution-run backend wiring', () => {
 
     await sessionSocketStubState.executionRunHandlerContext.enqueueParentSessionInput(input);
 
-    expect(enqueue).toHaveBeenCalledWith({ ...input, inputOrigin: 'session_generated' });
+    expect(enqueue).toHaveBeenCalledWith({
+      ...input,
+      requestedAction: { v: 1, kind: 'steer_if_active' },
+      inputOrigin: 'session_generated',
+    });
     await client.close();
   });
 
@@ -161,8 +233,8 @@ describe('ApiSessionClient execution-run backend wiring', () => {
     await client.executionRuns.stop({ runId: 'run_1' });
     await client.executionRuns.action({ runId: 'run_1', actionId: 'review.apply' });
     expect(typeof (client.executionRuns as any).wait).toBe('function');
-    await (client.executionRuns as any).wait({ runId: 'run_1', timeoutSeconds: 2, pollIntervalMs: 10 });
-    await (client.executionRuns as any).wait({ runId: 'run_2', pollIntervalMs: 10 });
+    await (client.executionRuns as any).wait({ runId: 'run_1', timeoutSeconds: 2 });
+    await (client.executionRuns as any).wait({ runId: 'run_2' });
 
     expect(sessionSocketStubState.executionRunServiceMocks.startExecutionRun).toHaveBeenCalledWith(expect.objectContaining({
       token: 'tok',
@@ -230,7 +302,6 @@ describe('ApiSessionClient execution-run backend wiring', () => {
       mode: 'plain',
       runId: 'run_1',
       timeoutMs: 2_000,
-      pollIntervalMs: 10,
       ctx: expect.objectContaining({
         encryptionVariant: 'dataKey',
         encryptionKey: expect.any(Uint8Array),
@@ -242,7 +313,6 @@ describe('ApiSessionClient execution-run backend wiring', () => {
       mode: 'plain',
       runId: 'run_2',
       timeoutMs: null,
-      pollIntervalMs: 10,
       ctx: expect.objectContaining({
         encryptionVariant: 'dataKey',
         encryptionKey: expect.any(Uint8Array),

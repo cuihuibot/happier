@@ -1,3 +1,4 @@
+import { isAcpToolCallTerminalStatus } from './toolCalls/types';
 import type { SessionUpdate } from './types';
 
 /**
@@ -23,8 +24,7 @@ export function extractToolInput(update: SessionUpdate): unknown {
 }
 
 export function extractToolOutput(update: SessionUpdate): unknown {
-  const isTerminalStatus =
-    update.status === 'completed' || update.status === 'failed' || update.status === 'cancelled';
+  const isTerminalStatus = isAcpToolCallTerminalStatus(update.status);
 
   if (update.rawOutput !== undefined) {
     const isEmptyRawOutput = typeof update.rawOutput === 'string' && update.rawOutput.trim() === '';
@@ -127,7 +127,10 @@ export function attachAcpMetadataToArgs(
 
   // Always attach ACP metadata so downstream consumers (tooltrace, forks, debugging)
   // have a stable opaque `_acp` envelope even when providers omit rawInput/title/etc.
-  args._acp = { ...(getAcpMetaFromArgs(args) ?? {}), ...acp };
+  const envelope = { ...(getAcpMetaFromArgs(args) ?? {}), ...acp };
+  // Provider title/absence owns identity; user arguments remain in rawInput.
+  if (!('title' in acp)) delete envelope.title;
+  args._acp = envelope;
 }
 
 /**

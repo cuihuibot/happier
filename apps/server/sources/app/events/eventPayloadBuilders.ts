@@ -152,6 +152,7 @@ export function buildNewMessageUpdate(
         body: {
             t: 'new-message',
             sid: sessionId,
+            cloudCopyLeftAt: null,
             // Compatibility: some clients use `id` for sessionId.
             id: sessionId,
             message: serializeUpdateMessage(message, options),
@@ -200,12 +201,14 @@ export function buildUpdateSessionUpdate(
         latestTurnStatus?: PrimaryTurnStatusV1 | null;
         latestTurnStatusObservedAt?: number | null;
         lastRuntimeIssue?: SessionRuntimeIssueV1 | null;
+        rollbackEligibleTurnStarts?: readonly number[];
         runtimeActivityState?: SessionRuntimeActivityState | null;
         runtimeActivityRevision?: number;
         runtimeActivityActiveCount?: number;
         runtimeActivityObservedAt?: number | null;
         meaningfulActivityAt?: number;
         archivedAt?: number | null;
+        cloudCopyLeftAt?: number | null;
     },
 ): UpdatePayload {
     const hasRuntimeActivityProjection = projection && [
@@ -228,6 +231,7 @@ export function buildUpdateSessionUpdate(
             sid: sessionId,
             metadata,
             agentState,
+            ...(projection && 'cloudCopyLeftAt' in projection ? { cloudCopyLeftAt: projection.cloudCopyLeftAt } : {}),
             ...(projection && "active" in projection ? { active: projection.active } : {}),
             ...(typeof projection?.activeAt === "number" ? { activeAt: projection.activeAt } : {}),
             ...(typeof projection?.lastViewedSessionSeq === 'number' ? { lastViewedSessionSeq: projection.lastViewedSessionSeq } : {}),
@@ -252,6 +256,9 @@ export function buildUpdateSessionUpdate(
                 ? { latestTurnStatusObservedAt: projection.latestTurnStatusObservedAt ?? null }
                 : {}),
             ...(projection && 'lastRuntimeIssue' in projection ? { lastRuntimeIssue: projection.lastRuntimeIssue ?? null } : {}),
+            ...(Array.isArray(projection?.rollbackEligibleTurnStarts)
+                ? { rollbackEligibleTurnStarts: projection.rollbackEligibleTurnStarts }
+                : {}),
             ...(runtimeActivityProjection ?? {}),
             ...(typeof projection?.meaningfulActivityAt === "number" && Number.isFinite(projection.meaningfulActivityAt)
                 ? { meaningfulActivityAt: projection.meaningfulActivityAt }
@@ -488,8 +495,10 @@ export function buildUpdateMachineUpdate(
     updateSeq: number,
     updateId: string,
     metadata?: { value: string; version: number },
-    daemonState?: { value: string; version: number },
+    daemonState?: { value: string | null; version: number },
     extra?: {
+        dataEncryptionKey?: string | null;
+        contentPublicKeyFingerprint?: string | null;
         active?: boolean;
         activeAt?: number;
         revokedAt?: number | null;

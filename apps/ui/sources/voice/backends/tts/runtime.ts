@@ -3,25 +3,40 @@ import { speakDeviceText, stopDeviceSpeech } from '@/voice/local/speakDeviceText
 import { speakGoogleCloudText } from '@/voice/output/GoogleCloudTtsController';
 import { speakKokoroText } from '@/voice/output/KokoroTtsController';
 import { speakOpenAiCompatText } from '@/voice/output/TtsController';
-import type { VoiceLocalTtsSettings } from '@/sync/domains/settings/voiceLocalTtsSettings';
+import { isVoiceLocalTtsConfigured, type VoiceLocalTtsSettings } from '@/sync/domains/settings/voiceLocalTtsSettings';
 import type { VoicePlaybackStopperRegistrar } from '@/voice/runtime/VoicePlaybackController';
 import { resolveKokoroOperationTimeoutMs } from '@/voice/kokoro/config/kokoroConfig';
 
+/**
+ * Speaks text with the configured local-voice TTS provider. Resolves when speech finishes or is
+ * deliberately stopped; rejects on a real provider failure so the caller can report it. There is
+ * no silent fallback to another voice.
+ */
 export async function speakWithLocalTtsProvider(ctx: {
   text: string;
+  readAloudChunkChars?: number;
   settings: any;
   tts: VoiceLocalTtsSettings;
   networkTimeoutMs: number;
   registerPlaybackStopper: VoicePlaybackStopperRegistrar;
   onSpeaking: () => void;
 }): Promise<void> {
+  if (!isVoiceLocalTtsConfigured(ctx.tts)) return;
   const provider = ctx.tts.provider;
 
   if (provider === 'device') {
-    let clearStopper = () => {};
+    // Browsers report speechSynthesis.cancel() as an utterance error ('interrupted'/'canceled'),
+    // which expo-speech surfaces through onError without the error code; a stop we requested
+    // is therefore recognized by this flag, not by the error.
+    let stopped = false;
+    const clearStopper = ctx.registerPlaybackStopper(() => {
+      stopped = true;
+      stopDeviceSpeech();
+    });
     try {
-      clearStopper = ctx.registerPlaybackStopper(() => stopDeviceSpeech());
-      await speakDeviceText(ctx.text, ctx.onSpeaking).catch(() => {});
+      await speakDeviceText(ctx.text, ctx.onSpeaking, { language: ctx.settings?.voice?.assistantLanguage ?? null });
+    } catch (error) {
+      if (!stopped) throw error;
     } finally {
       clearStopper();
     }
@@ -34,30 +49,19 @@ export async function speakWithLocalTtsProvider(ctx: {
     if (model !== 'kokoro') return;
 
     const assetSetId = typeof localNeural?.assetId === 'string' && localNeural.assetId.trim() ? localNeural.assetId.trim() : null;
-    const voiceId = typeof localNeural?.voiceId === 'string' && localNeural.voiceId.trim() ? localNeural.voiceId.trim() : 'af_heart';
+    // Unset stays null: each platform resolves it against its own installed voice catalog.
+    const voiceId = typeof localNeural?.voiceId === 'string' && localNeural.voiceId.trim() ? localNeural.voiceId.trim() : null;
     const speed = typeof localNeural?.speed === 'number' && Number.isFinite(localNeural.speed) ? localNeural.speed : 1;
 
     ctx.onSpeaking();
-    const ok = await speakKokoroText({
+    await speakKokoroText({
       text: ctx.text,
       assetSetId,
       voiceId,
       speed,
       timeoutMs: resolveKokoroOperationTimeoutMs(ctx.networkTimeoutMs),
       registerPlaybackStopper: ctx.registerPlaybackStopper,
-    })
-      .then(() => true)
-      .catch(() => false);
-
-    if (ok) return;
-
-    let clearStopper = () => {};
-    try {
-      clearStopper = ctx.registerPlaybackStopper(() => stopDeviceSpeech());
-      await speakDeviceText(ctx.text, ctx.onSpeaking).catch(() => {});
-    } finally {
-      clearStopper();
-    }
+    });
     return;
   }
 
@@ -83,6 +87,7 @@ export async function speakWithLocalTtsProvider(ctx: {
       apiKey,
       androidCertSha1,
       input: ctx.text,
+      readAloudChunkChars: ctx.readAloudChunkChars,
       voiceName,
       languageCode,
       format,
@@ -90,13 +95,12 @@ export async function speakWithLocalTtsProvider(ctx: {
       pitch,
       timeoutMs: ctx.networkTimeoutMs,
       registerPlaybackStopper: ctx.registerPlaybackStopper,
-    }).catch(() => {});
+    });
     return;
   }
 
   // openai_compat
   const baseUrl = String(ctx.tts.openaiCompat.baseUrl ?? '').trim();
-  if (!baseUrl) return;
   const apiKey = ctx.tts.openaiCompat.apiKey ? (sync.decryptSecretValue(ctx.tts.openaiCompat.apiKey) ?? null) : null;
   const model = ctx.tts.openaiCompat.model ?? 'tts-1';
   const voice = ctx.tts.openaiCompat.voice ?? 'alloy';
@@ -110,7 +114,8 @@ export async function speakWithLocalTtsProvider(ctx: {
     voice,
     format,
     input: ctx.text,
+    readAloudChunkChars: ctx.readAloudChunkChars,
     timeoutMs: ctx.networkTimeoutMs,
     registerPlaybackStopper: ctx.registerPlaybackStopper,
-  }).catch(() => {});
+  });
 }

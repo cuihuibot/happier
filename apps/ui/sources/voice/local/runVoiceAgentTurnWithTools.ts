@@ -1,7 +1,13 @@
 import { createVoiceToolHandlers } from '@/voice/tools/handlers';
 import { resolveToolSessionId } from '@/voice/tools/resolveToolSessionId';
 import { resolveVoiceToolResultHumanSummary } from '@/voice/context/resolveVoiceToolResultHumanSummary';
-import type { ExecutionRunUserTranscriptDirective } from '@happier-dev/protocol';
+import {
+  describeVoiceActionsBlockRejection,
+  extractVoiceActionsFromAssistantText,
+  sanitizeVoiceAssistantReply,
+  VOICE_ACTIONS_BLOCK,
+  type ExecutionRunUserTranscriptDirective,
+} from '@happier-dev/protocol';
 
 type VoiceToolAction = Readonly<{ t?: unknown; args?: unknown }>;
 
@@ -15,6 +21,7 @@ type VoiceAgentSessionsLike = Readonly<{
           onTextDelta?: (delta: string) => void;
           signal?: AbortSignal;
           userTranscript?: ExecutionRunUserTranscriptDirective;
+          displayUserText?: string;
         }
       | undefined,
   ) => Promise<{ assistantText: string; actions?: ReadonlyArray<unknown> }>;
@@ -29,6 +36,8 @@ export type LocalVoiceAgentToolResultEntry = Readonly<{
 const FOLLOW_UP_RESULT_MAX_ITEMS = 10;
 const FOLLOW_UP_RESULT_MAX_STRING_LENGTH = 160;
 const FOLLOW_UP_RESULT_OMITTED_KEYS = new Set(['uiConnectedService', 'flavorAliases']);
+// These tools exist to show the agent what a session said; their own limit and cursor bound the payload.
+const FOLLOW_UP_FULL_CONTENT_TOOL_NAMES = new Set(['getSessionBrief', 'getSessionTranscript']);
 
 function compactToolResultValue(value: unknown): unknown {
   if (value == null) return value;
@@ -118,7 +127,7 @@ function compactToolResultsForFollowUp(toolResults: ReadonlyArray<LocalVoiceAgen
       t: entry.t,
       args: compactToolResultValue(entry.args),
       result: (() => {
-        const compacted = compactToolResultValue(entry.result);
+        const compacted = FOLLOW_UP_FULL_CONTENT_TOOL_NAMES.has(entry.t) ? entry.result : compactToolResultValue(entry.result);
         if (!humanSummary) {
           return compacted;
         }
@@ -276,12 +285,60 @@ function resolveDirectPermissionDisambiguationText(
   return null;
 }
 
+const VIETNAMESE_TEXT_PATTERN = /[ăâđêôơưàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵ]/i;
+
+const INVALID_VOICE_ACTIONS_PROMPT =
+  'VOICE_ACTIONS_PARSE_ERROR: Your previous <voice_actions> block was not valid JSON, so NOTHING was executed. '
+  + 'Re-emit the same intended actions in one <voice_actions> block containing only valid JSON. '
+  + 'Do not say the action is done until you receive VOICE_TOOL_RESULTS_JSON.';
+
+/** Well-formed JSON whose actions were refused: retrying the same block cannot work, so say why. */
+function buildRejectedVoiceActionsPrompt(
+  rejected: ReadonlyArray<Readonly<{ t: string; problem: 'unknown_action' | 'invalid_args' }>>,
+): string {
+  const details = rejected
+    .map(({ t, problem }) => `${t} (${problem === 'unknown_action' ? 'not an available action' : 'arguments do not match its schema'})`)
+    .join(', ');
+  return `VOICE_ACTIONS_REJECTED: Your previous <voice_actions> block was valid JSON, but NOTHING was executed: ${details}. `
+    + 'Do not retry an unavailable action; use only the listed actions (searchActionSpecs finds others). '
+    + 'Fix arguments using getActionSpec. If nothing fits, tell the user briefly. '
+    + 'Do not say the action is done until you receive VOICE_TOOL_RESULTS_JSON.';
+}
+
+/**
+ * The daemon parser drops action blocks it cannot parse and returns the raw text. Re-parse here so a
+ * recoverable block still runs, and flag an unrecoverable one instead of letting the reply claim success.
+ */
+function recoverVoiceActions(response: Readonly<{ assistantText?: string; actions?: ReadonlyArray<unknown> }>): Readonly<{
+  assistantText: string;
+  actions: ReadonlyArray<unknown>;
+  invalidActionBlock: boolean;
+  retryPrompt?: string;
+}> {
+  const assistantText = String(response.assistantText ?? '');
+  const actions = Array.isArray(response.actions) ? response.actions : [];
+  if (actions.length > 0 || !assistantText.includes(VOICE_ACTIONS_BLOCK.startTag)) {
+    return { assistantText, actions, invalidActionBlock: false };
+  }
+  const extracted = extractVoiceActionsFromAssistantText(assistantText);
+  if (extracted.actions.length > 0) {
+    return { assistantText: extracted.assistantText, actions: extracted.actions, invalidActionBlock: false };
+  }
+  const startIndex = assistantText.lastIndexOf(VOICE_ACTIONS_BLOCK.startTag);
+  const rejection = describeVoiceActionsBlockRejection(assistantText);
+  const retryPrompt = rejection?.reason === 'rejected_actions' && rejection.rejected.length > 0
+    ? buildRejectedVoiceActionsPrompt(rejection.rejected)
+    : INVALID_VOICE_ACTIONS_PROMPT;
+  return { assistantText: assistantText.slice(0, startIndex).trim(), actions: [], invalidActionBlock: true, retryPrompt };
+}
+
 function normalizeAssistantTextForActions(
   assistantText: string,
   actions: ReadonlyArray<unknown>,
   turnIndex: number,
+  userText = '',
 ): string {
-  const trimmed = String(assistantText ?? '').trim();
+  const trimmed = sanitizeVoiceAssistantReply(String(assistantText ?? '')).text;
   if (turnIndex !== 0) return trimmed;
 
   const actionNames = actions
@@ -292,7 +349,9 @@ function normalizeAssistantTextForActions(
     .filter((name) => name.length > 0);
 
   if (actionNames.includes('sendSessionMessage')) {
-    return 'I sent that to the coding assistant and am waiting for its update.';
+    return VIETNAMESE_TEXT_PATTERN.test(userText)
+      ? 'Em đang gửi cho trợ lý lập trình, chờ chút nhé.'
+      : 'Sending that to the coding assistant now.';
   }
 
   return trimmed;
@@ -301,6 +360,8 @@ function normalizeAssistantTextForActions(
 export async function runVoiceAgentTurnWithTools(params: Readonly<{
   sessionId: string;
   userText: string;
+  /** What the model receives instead of userText, e.g. both speech transcripts; userText stays the transcript. */
+  agentUserText?: string;
   durableLocalId: string;
   currentToolSessionId?: string | null;
   voiceAgentSessions: VoiceAgentSessionsLike;
@@ -482,7 +543,7 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
   const assistantTurns: string[] = [];
   const toolResultBatches: Array<ReadonlyArray<LocalVoiceAgentToolResultEntry>> = [];
   let totalActions = 0;
-  let nextPrompt = params.userText;
+  let nextPrompt = params.agentUserText ?? params.userText;
 
   for (let turnIndex = 0; turnIndex <= maxToolRounds; turnIndex += 1) {
     throwIfAborted(params.signal);
@@ -494,6 +555,7 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
         ? {
             ...(params.onTextDelta ? { onTextDelta: params.onTextDelta } : {}),
             ...(params.signal ? { signal: params.signal } : {}),
+            ...(params.agentUserText ? { displayUserText: params.userText } : {}),
             userTranscript: {
               ...(outerTranscriptCommitted
                 ? { mode: 'suppress' as const }
@@ -511,8 +573,11 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
 
     throwIfAborted(params.signal);
 
-    const assistantText = normalizeAssistantTextForActions(response.assistantText ?? '', Array.isArray(response.actions) ? response.actions : [], turnIndex);
-    const actions = Array.isArray(response.actions) ? response.actions : [];
+    const recovered = recoverVoiceActions(response);
+    const actions = recovered.actions;
+    const assistantText = recovered.invalidActionBlock
+      ? (VIETNAMESE_TEXT_PATTERN.test(params.userText) ? 'Em đang thử lại thao tác đó.' : 'Retrying that action.')
+      : normalizeAssistantTextForActions(recovered.assistantText, actions, turnIndex, params.userText);
     assistantTurns.push(assistantText);
     totalActions += actions.length;
 
@@ -521,6 +586,11 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
       actions,
       turnIndex,
     });
+
+    if (recovered.invalidActionBlock && turnIndex < maxToolRounds) {
+      nextPrompt = recovered.retryPrompt ?? INVALID_VOICE_ACTIONS_PROMPT;
+      continue;
+    }
 
     if (actions.length === 0 || turnIndex === maxToolRounds) {
       return {

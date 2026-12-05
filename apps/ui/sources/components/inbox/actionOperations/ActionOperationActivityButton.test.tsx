@@ -5,7 +5,14 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ActionOperationSnapshotV1 } from '@happier-dev/protocol';
 
 import { renderScreen } from '@/dev/testkit';
+import { DeferredAnchoredTooltip } from '@/components/ui/overlays/DeferredAnchoredTooltip';
 import { actionOperationStore } from '@/sync/domains/actionOperations/actionOperationStore';
+
+const storageHooks = vi.hoisted(() => ({
+    useAllMachines: vi.fn(() => []),
+    useAllSessionListRenderables: vi.fn(() => []),
+    useAllSessions: vi.fn(() => []),
+}));
 
 vi.mock('react-native', async () => {
     const { createReactNativeWebMock } = await import('@/dev/testkit/mocks/reactNative');
@@ -23,9 +30,9 @@ vi.mock('@/sync/domains/state/storage', async () => {
     const { createStorageModuleStub } = await import('@/dev/testkit/mocks/storage');
     return createStorageModuleStub({
         useActiveServerAccountScope: () => ({ accountId: 'account-1', serverId: 'server-1' }),
-        useAllMachines: () => [],
-        useAllSessions: () => [],
-        useAllSessionListRenderables: () => [],
+        useAllMachines: storageHooks.useAllMachines,
+        useAllSessions: storageHooks.useAllSessions,
+        useAllSessionListRenderables: storageHooks.useAllSessionListRenderables,
     });
 });
 
@@ -171,7 +178,37 @@ describe('ActionOperationActivityButtonView', () => {
 });
 
 describe('ActionOperationActivityButton', () => {
-    it('marks terminal operations seen when the model-backed popover opens', async () => {
+    it('does not mount detail-only subscriptions until the popover opens', async () => {
+        const active = operation({ operationId: 'operation-lazy-details' });
+        actionOperationStore.merge(active);
+        storageHooks.useAllMachines.mockClear();
+        storageHooks.useAllSessions.mockClear();
+        storageHooks.useAllSessionListRenderables.mockClear();
+
+        const { ActionOperationActivityButton } = await import('./ActionOperationActivityButton');
+        const screen = await renderScreen(<ActionOperationActivityButton />);
+
+        const trigger = screen.findByTestId('action-operation-activity-button')!;
+        await act(async () => { trigger.props.onHoverIn?.(); });
+        const tooltips = screen.findAllByType(DeferredAnchoredTooltip);
+        expect(tooltips).toHaveLength(1);
+        expect(tooltips[0]!.props.label).toBe(trigger.props.accessibilityLabel);
+        await act(async () => { trigger.props.onHoverOut?.(); });
+        expect(screen.findAllByType(DeferredAnchoredTooltip)).toHaveLength(0);
+
+        expect(storageHooks.useAllMachines).not.toHaveBeenCalled();
+        expect(storageHooks.useAllSessions).not.toHaveBeenCalled();
+        expect(storageHooks.useAllSessionListRenderables).not.toHaveBeenCalled();
+
+        await screen.pressByTestIdAsync('action-operation-activity-button');
+
+        expect(storageHooks.useAllMachines).toHaveBeenCalledOnce();
+        expect(storageHooks.useAllSessions).toHaveBeenCalledOnce();
+        expect(storageHooks.useAllSessionListRenderables).toHaveBeenCalledOnce();
+        expect(screen.findByTestId(`action-operation-row-${active.operationId}`)).not.toBeNull();
+    });
+
+    it('acknowledges terminal operations on explicit open without acknowledging later arrivals on render', async () => {
         const terminal = operation({
             operationId: 'operation-model-backed',
             state: 'succeeded',
@@ -184,5 +221,13 @@ describe('ActionOperationActivityButton', () => {
         expect(actionOperationStore.getState().terminalSeenAtById.has(terminal.operationId)).toBe(false);
         await screen.pressByTestIdAsync('action-operation-activity-button');
         expect(actionOperationStore.getState().terminalSeenAtById.has(terminal.operationId)).toBe(true);
+
+        const later = operation({ ...terminal, operationId: 'operation-arrived-while-open' });
+        await act(async () => { actionOperationStore.merge(later); });
+        expect(actionOperationStore.getState().terminalSeenAtById.has(later.operationId)).toBe(false);
+
+        await screen.pressByTestIdAsync('action-operation-activity-button');
+        await screen.pressByTestIdAsync('action-operation-activity-button');
+        expect(actionOperationStore.getState().terminalSeenAtById.has(later.operationId)).toBe(true);
     });
 });

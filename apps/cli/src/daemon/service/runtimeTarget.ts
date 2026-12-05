@@ -15,12 +15,12 @@ function normalizeBasename(pathLike: string | null | undefined): string {
   return basename(String(pathLike ?? '').trim()).toLowerCase();
 }
 
-function isJavaScriptRuntimeExecutable(pathLike: string | null | undefined): boolean {
+export function isJavaScriptRuntimeExecutable(pathLike: string | null | undefined): boolean {
   return JAVA_SCRIPT_RUNTIME_BASENAMES.has(normalizeBasename(pathLike));
 }
 
 function resolveBundledDaemonEntrypoint(): string {
-  return resolvePackagedRuntimeEntrypoint('index.mjs', { packageDistOnly: true });
+  return resolvePackagedRuntimeEntrypoint('index.mjs');
 }
 
 export function resolveDaemonServiceRuntimeTarget(params: Readonly<{

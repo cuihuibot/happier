@@ -1,3 +1,5 @@
+import { installDesktopDeepLinks } from '@/desktop/deepLinks/installDesktopDeepLinks';
+import { isTauriDesktop } from '@/utils/platform/tauri';
 import { router, useGlobalSearchParams, usePathname, useSegments } from 'expo-router';
 import * as React from 'react';
 import { Platform, View } from 'react-native';
@@ -14,12 +16,13 @@ import {
 } from '@/sync/domains/server/url/bootstrapActiveServerFromWebLocation';
 import { buildTerminalConnectWebHref } from '@/utils/path/terminalConnectUrl';
 import { useWebInitialRouteReconcile } from '@/hooks/ui/useWebInitialRouteReconcile';
+import { shouldTurnOffHostedVoice } from '@/voice/settings/hostedVoiceGate';
 import { useHappierVoiceSupport } from '@/hooks/server/useHappierVoiceSupport';
 import { buildScopedSessionRouteHref } from '@/hooks/session/sessionRouteServerScope';
 import { useNotificationResponseRouting } from '@/activity/notifications/runtime/useNotificationResponseRouting';
 import { Modal } from '@/modal';
 import { t } from '@/text';
-import { useActiveServerAccountScope } from '@/sync/domains/state/storage';
+import { storage, useActiveServerAccountScope } from '@/sync/domains/state/storage';
 
 const bootstrappedWebServerOverride = bootstrapActiveServerFromWebLocation({ scope: 'device' });
 
@@ -84,8 +87,18 @@ export function RootLayoutNavigationEffects(): React.ReactElement | null {
     }>();
     const debugRouterEnabled = process.env.EXPO_PUBLIC_DEBUG === '1';
     const happierVoiceSupported = useHappierVoiceSupport();
+    const usesHappierVoice = storage((state) =>
+        state.settings.voice.providerId === 'realtime_elevenlabs'
+        && state.settings.voice.adapters.realtime_elevenlabs.billingMode === 'happier');
+    const accountSettingsLoaded = storage((state) => state.settingsVersion != null);
     const activeServerAccountScope = useActiveServerAccountScope();
     const isTerminalConnectRoute = segments.includes('terminal') && segments.includes('connect');
+
+    React.useEffect(() => {
+        if (Platform.OS === 'web' && isTauriDesktop()) {
+            return installDesktopDeepLinks((href) => router.push(href));
+        }
+    }, []);
 
     useWebInitialRouteReconcile({ routerPathname: pathname });
 
@@ -226,30 +239,25 @@ export function RootLayoutNavigationEffects(): React.ReactElement | null {
     React.useEffect(() => {
         if (!auth.isAuthenticated) return;
         if (happierVoiceSupported !== false) return;
+        if (!usesHappierVoice || !accountSettingsLoaded) return;
         let cancelled = false;
         fireAndForget((async () => {
-            try {
-                // Defer loading sync/storage modules until needed to keep module evaluation light.
-                const [{ storage }, { applySystemSettings }] = await Promise.all([
-                    import('@/sync/domains/state/storage'),
-                    import('@/sync/store/settingsWriters'),
-                ]);
+            const { applySystemSettings } = await import('@/sync/store/settingsWriters');
 
-                if (cancelled) return;
-                const voice = (storage.getState().settings as any)?.voice ?? null;
-                const providerId = voice?.providerId ?? 'off';
-                const billingMode = voice?.adapters?.realtime_elevenlabs?.billingMode ?? 'happier';
-                if (providerId !== 'realtime_elevenlabs') return;
-                if (billingMode !== 'happier') return;
-                applySystemSettings({ voice: { ...voice, providerId: 'off' } });
-            } catch {
-                // Non-fatal: feature gating should never crash the root layout.
-            }
+            if (cancelled) return;
+            const { settings, settingsVersion } = storage.getState();
+            if (!shouldTurnOffHostedVoice({
+                isAuthenticated: auth.isAuthenticated,
+                happierVoiceSupported,
+                settingsVersion,
+                voice: settings.voice,
+            })) return;
+            applySystemSettings({ voice: { ...settings.voice, providerId: 'off' } });
         })(), { tag: 'RootLayout.happierVoiceGate' });
         return () => {
             cancelled = true;
         };
-    }, [auth.isAuthenticated, happierVoiceSupported]);
+    }, [accountSettingsLoaded, auth.isAuthenticated, happierVoiceSupported, usesHappierVoice]);
 
     if (debugRouterEnabled && Platform.OS === 'web') {
         return (

@@ -1,4 +1,4 @@
-import { truncateDeep } from '../redaction/redact';
+import { withUnrepresentedRaw } from './rawRetention';
 import type { ToolHappierMetaV2, ToolNormalizationProtocol } from '@happier-dev/protocol';
 import { isChangeTitleToolNameAlias } from '@happier-dev/protocol/tools/v2';
 import { normalizeBashInput, normalizeBashResult } from './families/execute';
@@ -29,8 +29,16 @@ import {
     extractCanonicalInputFromHappierToolsShellBridge,
     resolveCanonicalToolNameFromHappierToolsShellBridge,
 } from './happierToolsShellBridgeCanonicalization';
+import { extractDeferredToolExecutionCall } from './deferredToolExecutionCanonicalization';
 
 type UnknownRecord = Record<string, unknown>;
+
+function isShellToolNameAlias(name: string): boolean {
+    const lower = name.toLowerCase();
+    return lower === 'execute_command' || lower === 'exec_command'
+        || lower === 'execute' || lower === 'bash' || lower === 'shell'
+        || name === 'GeminiBash' || name === 'CodexBash';
+}
 
 function asRecord(value: unknown): UnknownRecord | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -88,8 +96,13 @@ export function canonicalizeToolNameV2(opts: {
 }): string {
     const name = opts.toolName;
     const lower = name.toLowerCase();
-    const shellBridgeCanonical = resolveCanonicalToolNameFromHappierToolsShellBridge(opts.toolInput);
+    const shellBridgeCanonical = isShellToolNameAlias(name)
+        ? resolveCanonicalToolNameFromHappierToolsShellBridge(opts.toolInput) : null;
     if (shellBridgeCanonical) return shellBridgeCanonical;
+    const deferredCall = extractDeferredToolExecutionCall({ ...opts, rawInput: opts.toolInput });
+    if (deferredCall) {
+        return canonicalizeToolNameV2({ ...opts, toolName: deferredCall.toolName, toolInput: deferredCall.params });
+    }
     const record = asRecord(opts.toolInput) ?? {};
     const titleCandidate =
         typeof (record as any).title === 'string'
@@ -150,7 +163,6 @@ export function canonicalizeToolNameV2(opts: {
 
     // Common provider variants (underscore-based).
     // Keep this list provider-agnostic: normalize obvious synonyms to our canonical tool families.
-    if (lower === 'execute_command' || lower === 'exec_command') return 'Bash';
     if (lower === 'read_file') return 'Read';
     if (lower === 'write_file' || lower === 'write_to_file') return 'Write';
     if (lower === 'apply_diff' || lower === 'apply_patch') return 'Patch';
@@ -158,7 +170,7 @@ export function canonicalizeToolNameV2(opts: {
     if (lower === 'search_code' || lower === 'code_search') return 'CodeSearch';
 
     // Shell / terminal.
-    if (lower === 'execute' || lower === 'bash' || lower === 'shell' || name === 'GeminiBash' || name === 'CodexBash') return 'Bash';
+    if (isShellToolNameAlias(name)) return 'Bash';
 
     // Files.
     if (lower === 'read' && inferredFromTitle && inferredFromTitle !== 'Read') return inferredFromTitle;
@@ -197,7 +209,10 @@ export function canonicalizeToolNameV2(opts: {
                     ? (record as any).content.trim().length > 0
                     : typeof (record as any).text === 'string'
                         ? (record as any).text.trim().length > 0
-                        : false;
+                        // agy write_to_file sends the file text as Content.
+                        : typeof (record as any).Content === 'string'
+                            ? (record as any).Content.trim().length > 0
+                            : false;
         const changes = asRecord((record as any).changes);
         if (changes && Object.keys(changes).length > 0) return 'Patch';
         if (hasEdits) return 'MultiEdit';
@@ -287,7 +302,7 @@ export function canonicalizeToolNameV2(opts: {
     // Tasks / notebooks.
     // Claude emits TaskCreate/TaskList/TaskUpdate; keep them unified for rendering.
     if (lower === 'task' || lower.startsWith('task')) return 'SubAgent';
-    if (name === 'Agent') return 'SubAgent';
+    if (name === 'Agent' || lower === 'subagent') return 'SubAgent';
     if (lower === 'todowrite') return 'TodoWrite';
     if (lower === 'todoread') return 'TodoRead';
 
@@ -308,7 +323,11 @@ export function normalizeToolCallInputV2(opts: {
     canonicalToolName: string;
     rawInput: unknown;
 }): unknown {
-    const effectiveRawInput = extractCanonicalInputFromHappierToolsShellBridge(opts.rawInput) ?? opts.rawInput;
+    const deferredCall = extractDeferredToolExecutionCall(opts);
+    const effectiveToolName = deferredCall?.toolName ?? opts.toolName;
+    const unwrappedInput = deferredCall?.params ?? opts.rawInput;
+    const effectiveRawInput = (isShellToolNameAlias(effectiveToolName)
+        ? extractCanonicalInputFromHappierToolsShellBridge(unwrappedInput) : null) ?? unwrappedInput;
 
     if (opts.canonicalToolName.startsWith('mcp__')) {
         const normalized = normalizeMcpInput(opts.canonicalToolName, effectiveRawInput);
@@ -320,11 +339,11 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Bash') {
-        const normalized = normalizeBashInput(opts.rawInput);
+        const normalized = normalizeBashInput(effectiveRawInput);
         const meta: ToolHappierMetaV2 = {
             v: 2,
             protocol: opts.protocol,
@@ -333,11 +352,11 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Read') {
-        const normalized = normalizeReadInput(opts.rawInput);
+        const normalized = normalizeReadInput(effectiveRawInput);
         const meta: ToolHappierMetaV2 = {
             v: 2,
             protocol: opts.protocol,
@@ -346,11 +365,11 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Delete') {
-        const normalized = normalizeDeleteInput(opts.rawInput);
+        const normalized = normalizeDeleteInput(effectiveRawInput);
         const meta: ToolHappierMetaV2 = {
             v: 2,
             protocol: opts.protocol,
@@ -359,11 +378,11 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'TodoWrite') {
-        const normalized = normalizeTodoWriteInput(opts.rawInput);
+        const normalized = normalizeTodoWriteInput(effectiveRawInput);
         const meta: ToolHappierMetaV2 = {
             v: 2,
             protocol: opts.protocol,
@@ -372,11 +391,11 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'TodoRead') {
-        const normalized = normalizeTodoReadInput(opts.rawInput);
+        const normalized = normalizeTodoReadInput(effectiveRawInput);
         const meta: ToolHappierMetaV2 = {
             v: 2,
             protocol: opts.protocol,
@@ -385,11 +404,11 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'SubAgent' || opts.canonicalToolName === 'Task') {
-        const normalized = normalizeTaskInput(opts.toolName, effectiveRawInput);
+        const normalized = normalizeTaskInput(effectiveToolName, effectiveRawInput);
         const meta: ToolHappierMetaV2 = {
             v: 2,
             protocol: opts.protocol,
@@ -398,7 +417,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Write') {
@@ -411,7 +430,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Edit') {
@@ -424,7 +443,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'MultiEdit') {
@@ -437,7 +456,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Diff') {
@@ -450,7 +469,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Patch') {
@@ -463,7 +482,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Reasoning') {
@@ -476,7 +495,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Glob') {
@@ -489,7 +508,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'CodeSearch') {
@@ -502,7 +521,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'Grep') {
@@ -515,7 +534,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'LS') {
@@ -528,7 +547,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'WebFetch') {
@@ -541,7 +560,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     if (opts.canonicalToolName === 'WebSearch') {
@@ -554,7 +573,7 @@ export function normalizeToolCallInputV2(opts: {
             canonicalToolName: opts.canonicalToolName,
         };
         const withHappier = mergeHappierMeta(normalized, meta);
-        return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+        return withUnrepresentedRaw(withHappier, opts.rawInput);
     }
 
     const meta: ToolHappierMetaV2 = {
@@ -566,7 +585,7 @@ export function normalizeToolCallInputV2(opts: {
     };
     const record = asRecord(effectiveRawInput) ?? {};
     const withHappier = mergeHappierMeta(record, meta);
-    return { ...withHappier, _raw: truncateDeep(opts.rawInput) };
+    return withUnrepresentedRaw(withHappier, opts.rawInput);
 }
 
 export function normalizeToolCallV2(opts: {
@@ -665,5 +684,5 @@ export function normalizeToolResultV2(opts: {
     })();
 
     const withHappier = mergeHappierMeta(withCommonErrorMessage(normalized), meta);
-    return { ...withHappier, _raw: truncateDeep(opts.rawOutput) };
+    return withUnrepresentedRaw(withHappier, opts.rawOutput);
 }

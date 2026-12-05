@@ -1,14 +1,11 @@
 import { computeHasUnreadActivity } from '@/sync/domains/messages/unread';
-import {
-    readStoredSessionMessages,
-    readStoredSessionMessagesFromStateLike,
-} from '@/sync/domains/messages/readStoredSessionMessages';
-import type { Message } from '@/sync/domains/messages/messageTypes';
+import { readStoredSessionMessagesReadProjectionFromStateLike } from '@/sync/domains/messages/readStoredSessionMessages';
 import { isUserFacingSession } from '@/sync/domains/session/listing/isUserFacingSession';
 import type { SessionListRenderableSession } from '@/sync/domains/session/listing/sessionListRenderable';
 import {
     deriveLatestPendingRequestObservedAtFromSession,
     derivePendingRequestFlagsFromSession,
+    readStoredTranscriptRequestStatesCache,
 } from '@/sync/domains/session/pending/listPendingSessionRequests';
 import { resolveLastViewedSessionSeq } from '@/sync/domains/session/readCursor/resolveLastViewedSessionSeq';
 import { resolveSessionReadableSeq } from '@/sync/domains/session/readCursor/resolveSessionReadableSeq';
@@ -53,25 +50,25 @@ function hasMetadataAvailable(session: ActivityAttentionSession): boolean {
     return !('metadataUnavailable' in session && session.metadataUnavailable === true);
 }
 
-function readSessionMessagesForAttention(
+function readSessionMessagesStateForAttention(
     session: ActivityAttentionSession,
     options?: ActivityAttentionSessionOptions,
-): readonly Message[] | null {
+): StorageState['sessionMessages'][string] | null | undefined {
     if (!isHydratedSession(session)) return null;
     if (options?.sessionMessagesById) {
-        return readStoredSessionMessagesFromStateLike(options.sessionMessagesById[session.id]);
+        return options.sessionMessagesById[session.id];
     }
     const storageState = readRegisteredStorageState();
     if (!storageState) return null;
-    return readStoredSessionMessages(storageState, session.id);
+    return storageState.sessionMessages?.[session.id];
 }
 
 function resolveActivityReadableSeq(
     session: ActivityAttentionSession,
-    options?: ActivityAttentionSessionOptions,
+    sessionMessages: StorageState['sessionMessages'][string] | null | undefined,
 ): number {
     return resolveSessionReadableSeq({
-        messages: readSessionMessagesForAttention(session, options),
+        messagesProjection: readStoredSessionMessagesReadProjectionFromStateLike(sessionMessages),
         sessionSeq: session.seq,
         latestReadyEventSeq: session.latestReadyEventSeq,
         latestTurnStatus: session.latestTurnStatus ?? null,
@@ -140,19 +137,23 @@ export function deriveActivityAttentionFlags(
     options?: ActivityAttentionSessionOptions,
 ): ActivityAttentionFlags {
     const metadataAvailable = hasMetadataAvailable(session);
-    const sessionMessages = readSessionMessagesForAttention(session, options) ?? undefined;
+    const sessionMessagesState = readSessionMessagesStateForAttention(session, options);
 
     const hasUnread = metadataAvailable && options?.showUnread !== false
         ? readSessionBooleanFlag(session, 'hasUnreadMessages') ?? computeHasUnreadActivity({
-            sessionSeq: resolveActivityReadableSeq(session, options),
+            sessionSeq: resolveActivityReadableSeq(session, sessionMessagesState),
             pendingActivityAt: 0,
             lastViewedSessionSeq: resolveLastViewedSessionSeq(session),
             lastViewedPendingActivityAt: session.metadata?.readStateV1?.pendingActivityAt,
         })
         : false;
 
-    const pendingFlags = isHydratedSession(session)
-        ? derivePendingRequestFlagsFromSession(session, sessionMessages)
+    const hydratedSession = isHydratedSession(session) ? session : null;
+    const transcriptRequestStates = hydratedSession
+        ? readStoredTranscriptRequestStatesCache(sessionMessagesState, hydratedSession)
+        : null;
+    const pendingFlags = hydratedSession && transcriptRequestStates
+        ? derivePendingRequestFlagsFromSession(hydratedSession, undefined, transcriptRequestStates)
         : null;
 
     const pendingPermissionCandidate = options?.showPendingPermissionRequests !== false
@@ -180,8 +181,8 @@ export function deriveActivityAttentionFlags(
         meaningfulActivityAt: session.meaningfulActivityAt,
         hasPendingPermissionRequests: pendingPermissionCandidate,
         hasPendingUserActionRequests: pendingUserActionCandidate,
-        pendingRequestObservedAt: isHydratedSession(session)
-            ? deriveLatestPendingRequestObservedAtFromSession(session, sessionMessages)
+        pendingRequestObservedAt: hydratedSession && transcriptRequestStates
+            ? deriveLatestPendingRequestObservedAtFromSession(hydratedSession, undefined, transcriptRequestStates)
             : session.pendingRequestObservedAt ?? null,
     }, options?.nowMs ?? Date.now());
 
@@ -212,5 +213,6 @@ export function hasActivityAttention(
         || flags.hasPendingPermissionRequests
         || flags.hasPendingUserActionRequests
         || flags.hasBlockedPendingDelivery
+        || flags.hasQueuedUserInput
     );
 }

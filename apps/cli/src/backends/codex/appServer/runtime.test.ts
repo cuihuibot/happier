@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -10,6 +11,9 @@ import {
 } from '@happier-dev/agents';
 import {
     buildConnectedServiceCredentialRecord,
+    buildUsageLimitIssueFingerprint,
+    type SessionRuntimeIssueV1,
+    type SessionTurnMutationV1,
     SESSION_MEDIA_MESSAGE_MAX_ENTRIES_V1,
     SessionMediaMessageMetaEnvelopeV1Schema,
     SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY,
@@ -18,14 +22,20 @@ import {
 
 import type { ApiSessionClient } from '@/api/session/sessionClient';
 import type { ACPMessageData } from '@/api/session/sessionMessageTypes';
-import type { Metadata } from '@/api/types';
+import type { Metadata, PermissionMode } from '@/api/types';
 import type { AgentMessage } from '@/agent';
 import type { SessionTurnLifecycle } from '@/agent/runtime/session/turn/types';
 import { createSessionTurnLifecycle } from '@/agent/runtime/session/turn/lifecycle';
+import { createSessionUsageLimitRecoveryRuntime } from '@/session/usageLimitRecoveryControls/createSessionUsageLimitRecoveryRuntime';
+import { createCodexAppServerExecutionRunBackend } from '@/backends/codex/executionRuns/createCodexAppServerExecutionRunBackend';
+import { createExecutionRunPermissionHandler } from '@/agent/executionRuns/policy/executionRunPermissionDecision';
 import { MessageQueue2 } from '@/agent/runtime/modeMessageQueue';
 import { createSessionProviderInputConsumer } from '@/agent/runtime/sessionInput/SessionProviderInputConsumer';
+import { ProviderCliNotFoundError } from '@/runtime/managedTools/requireProviderCliCommand';
+import { readCodexTurnFailureSettlement } from '@/backends/codex/runtime/sessionTurnLifecycle';
+import { createDeferred } from '@/testkit/async/deferred';
 import { waitForCondition } from '@/testkit/async/waitFor';
-import { createApiSessionClientFixture } from '@/testkit/backends/sessionFixtures';
+import { createApiSessionClientFixture, createMutableApiSessionClientFixture } from '@/testkit/backends/sessionFixtures';
 import { createTempDir, removeTempDir } from '@/testkit/fs/tempDir';
 import { runScmCommand } from '@/scm/runtime';
 import {
@@ -33,11 +43,18 @@ import {
     HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY,
 } from '@/daemon/connectedServices/connectedServiceChildEnvironment';
 import { setActiveAccountSettingsSnapshot } from '@/settings/accountSettings/activeAccountSettingsSnapshot';
+import { normalizePermissionModeForAgentStart } from '@/settings/permissions/permissionModeSeed';
 import { HAPPIER_SPAWN_EXPLICIT_ENV_KEYS_JSON_ENV_VAR } from '@/daemon/spawn/spawnExplicitEnvKeysMarker';
 import { logger } from '@/ui/logger';
+import { resolveConnectedServiceSelectionHomeDir } from '@/daemon/connectedServices/homes/resolveConnectedServiceHomeDir';
+import { writeCodexAuthStoreFile } from '../connectedServices/writeCodexAuthStoreFile';
+import { reportConnectedServiceRuntimeAuthFailureToDaemon } from '@/daemon/connectedServices/runtimeAuth/reportConnectedServiceRuntimeAuthFailureToDaemon';
 
-import { createCodexAppServerRuntime, writeUsageLimitRecoveryIntentToMetadata } from './runtime';
+import {
+    createCodexAppServerRuntime as createCodexAppServerRuntimeProduction,
+} from './runtime';
 import { createCodexAppServerProcessEnv, createCodexAppServerTestEnvScope } from './testkit/fakeCodexAppServer';
+import { createCodexAppServerClient } from './client/createCodexAppServerClient';
 
 type CommittedSnapshotBody = Readonly<{
     type?: string;
@@ -68,45 +85,9 @@ function createRuntimeMetadata(path: string): Metadata {
     };
 }
 
-it('recomputes the Codex scheduler usage-limit merge from latest metadata at the write boundary', async () => {
-    const terminal = {
-        v: 1 as const,
-        status: 'cancelled' as const,
-        issueFingerprint: 'usage-limit:codex:turn-1',
-        armedAtMs: 100,
-        resetAtMs: null,
-        nextCheckAtMs: null,
-        attemptCount: 3,
-        maxAttempts: 4,
-        lastProbeError: null,
-        resumePromptMode: 'standard' as const,
-        selectedAuth: { kind: 'native' as const },
-    };
-    const staleWaiting = {
-        ...terminal,
-        status: 'waiting' as const,
-        nextCheckAtMs: 200,
-        attemptCount: 1,
-    };
-    let metadata = { path: '/tmp/session', sessionUsageLimitRecoveryV1: terminal } as unknown as Metadata;
-    const session = {
-        updateMetadata: vi.fn(async (updater: (latest: Metadata) => Metadata) => {
-            metadata = updater(metadata);
-        }),
-    } as unknown as ApiSessionClient;
-
-    await writeUsageLimitRecoveryIntentToMetadata(session, staleWaiting);
-
-    expect(metadata).toMatchObject({
-        sessionUsageLimitRecoveryV1: {
-            status: 'cancelled',
-            attemptCount: 3,
-        },
-    });
-});
-
-function createSessionTurnLifecycleTestDouble(overrides: Partial<SessionTurnLifecycle> = {}): SessionTurnLifecycle {
+function createSessionTurnLifecycleTestDouble(overrides: Partial<SessionTurnLifecycle> = {}): SessionTurnLifecycle & { observeProviderTurnEvent(): void } {
     return {
+        observeProviderTurnEvent: vi.fn(),
         beginTurn: vi.fn(async () => ({ turnId: 'session-turn-1' })),
         attachProviderTurnId: vi.fn(async () => {}),
         appendTranscriptAnchors: vi.fn(async () => {}),
@@ -141,21 +122,35 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         code: number;
         message: string;
     }>;
+    revertError?: Readonly<{
+        code: number;
+        message: string;
+    }>;
     rejectFirstInterruptAsNoActiveTurn?: boolean;
     interruptTerminalWithoutResponse?: boolean;
     interruptTerminalDelayMs?: number;
     rejectSteerAsNoActiveTurn?: boolean;
     rejectPermissionsProfile?: boolean;
+    managedAllowedApprovalPolicies?: readonly string[];
+    ambiguousManagedApprovalRejection?: boolean;
     rejectGoalMethods?: boolean;
     rejectGoalMethodsAsInvalidRequest?: boolean;
+    nativeGoal?: Record<string, unknown>;
+    goalStatusAfterPrompt?: string;
+    omitGoalGetResponse?: boolean;
+    omitSessionControlsResponses?: boolean;
     emitGoalContinuationTurn?: boolean;
+    emitGoalContinuationContextWindow?: boolean;
     emitGoalContinuationUsageLimitFailure?: boolean;
     emitGoalContinuationItemsBeforeStarted?: boolean;
     rejectReviewStartMethodUnavailable?: boolean;
+    inlineReviewTexts?: readonly string[];
     rejectStructuredTurnInput?: boolean;
     rejectStructuredSteerInput?: boolean;
+    rejectSteerExpectedTurnId?: boolean;
     threadStartServiceTier?: string | null;
     steerUserMessageEchoDelayMs?: number;
+    omitSteerUserMessageEcho?: boolean;
     emitResumeContinuationUserInputRequest?: boolean;
     emitHistoricalResumeUserInputRequestBeforeResponse?: boolean;
     emitResumeTurnStartedBeforeResponse?: boolean;
@@ -196,7 +191,22 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         'let loginStartCount = 0;',
         'let accountReadCount = 0;',
         'let interruptCount = 0;',
+        'let reviewStartCount = 0;',
+        `let nativeGoal = ${JSON.stringify(params.nativeGoal ?? null)};`,
         'const resumedThreadIds = new Set();',
+        `const managedAllowedApprovalPolicies = ${JSON.stringify(params.managedAllowedApprovalPolicies ?? null)};`,
+        `const ambiguousManagedApprovalRejection = ${JSON.stringify(params.ambiguousManagedApprovalRejection === true)};`,
+        'const managedApprovalPolicyError = (policy) => {',
+        '    if (!managedAllowedApprovalPolicies || policy == null) return null;',
+        '    const granular = typeof policy === "object" && policy.granular != null;',
+        '    const requested = granular ? "granular" : policy;',
+        '    if (managedAllowedApprovalPolicies.includes(requested)) return null;',
+        '    const candidate = granular ? "Granular(GranularApprovalConfig { sandbox_approval: true, rules: true, skill_approval: false, request_permissions: true, mcp_elicitations: true })" : requested === "on-request" ? "OnRequest" : "Never";',
+        '    const allowed = managedAllowedApprovalPolicies.map((item) => item === "untrusted" ? "UnlessTrusted" : item === "on-request" ? "OnRequest" : item === "never" ? "Never" : "Granular");',
+        '    const tick = String.fromCharCode(96);',
+        '    const message = "invalid value for " + tick + "approval_policy" + tick + ": " + tick + candidate + tick + " is not in the allowed set [" + allowed.join(", ") + "] (set by system requirements)";',
+        '    return { code: -32602, message: ambiguousManagedApprovalRejection ? "invalid approval policy" : message };',
+        '};',
         'for await (const line of rl) {',
         '    if (!line.trim()) continue;',
         '    const msg = JSON.parse(line);',
@@ -211,15 +221,17 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "invalid params: permissions unsupported" } }) + "\\n");',
         '            continue;',
         '        }',
-        `        if (${JSON.stringify(params.rejectPermissionsProfileAsStringShape === true)} && msg.params?.permissions) {`,
+        `        if (${JSON.stringify(params.rejectPermissionsProfileAsStringShape === true)} && msg.params?.permissions && typeof msg.params.permissions !== "string") {`,
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message: "Invalid request: invalid type: map, expected a string" } }) + "\\n");',
         '            continue;',
         '        }',
+        '        const managedError = managedApprovalPolicyError(msg.params?.approvalPolicy);',
+        '        if (managedError) { process.stdout.write(JSON.stringify({ id: msg.id, error: managedError }) + "\\n"); continue; }',
         '        if (msg.params?.persistExtendedHistory !== true || msg.params?.experimentalRawEvents !== true) {',
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: "missing thread/start flags" } }) + "\\n");',
         '            continue;',
         '        }',
-        `        process.stdout.write(JSON.stringify({ id: msg.id, result: { threadId: "thread-started", model: "gpt-5.4", serviceTier: ${JSON.stringify(params.threadStartServiceTier ?? null)}, activePermissionProfile: msg.params?.permissions ?? null } }) + "\\n");`,
+        `        process.stdout.write(JSON.stringify({ id: msg.id, result: { threadId: "thread-started", model: "gpt-5.4", serviceTier: ${JSON.stringify(params.threadStartServiceTier ?? null)}, activePermissionProfile: typeof msg.params?.permissions === "string" ? { id: msg.params.permissions } : null } }) + "\\n");`,
         `        if (${JSON.stringify(params.emitIdleMcpRequestAfterThreadStart === true)}) {`,
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ id: "idle-mcp-request", method: "mcpServer/elicitation/request", params: { threadId: "thread-started", id: "request_scoped_idle_mcp", serverName: "happier", message: "Tool \\"change_title\\" needs input", _meta: { tool_params: { title: "Idle Title" } } } }) + "\\n");',
@@ -236,7 +248,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: "thread not found: " + (msg.params?.threadId ?? "") } }) + "\\n");',
         '            continue;',
         '        }',
-        '        const threadReadResponse = JSON.stringify({ id: msg.id, result: { thread: { id: msg.params?.threadId ?? null, turns: msg.params?.includeTurns === true ? [{ id: "turn-history", items: [{ id: "item-history", type: "agentMessage", text: "history" }] }] : [] } } }) + "\\n";',
+        '        const threadReadResponse = JSON.stringify({ id: msg.id, result: { thread: { id: msg.params?.threadId ?? null, turns: msg.params?.includeTurns === true && resumedThreadIds.has(msg.params?.threadId) ? [{ id: "turn-history", items: [{ id: "item-history", type: "agentMessage", text: "history" }] }] : [] } } }) + "\\n";',
         `        if (${JSON.stringify(params.threadReadResponseDelayMs ?? 0)} > 0) {`,
         `            setTimeout(() => { process.stdout.write(threadReadResponse); }, ${JSON.stringify(params.threadReadResponseDelayMs ?? 0)});`,
         '        } else {',
@@ -249,10 +261,12 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "invalid params: permissions unsupported" } }) + "\\n");',
         '            continue;',
         '        }',
-        `        if (${JSON.stringify(params.rejectPermissionsProfileAsStringShape === true)} && msg.params?.permissions) {`,
+        `        if (${JSON.stringify(params.rejectPermissionsProfileAsStringShape === true)} && msg.params?.permissions && typeof msg.params.permissions !== "string") {`,
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message: "Invalid request: invalid type: map, expected a string" } }) + "\\n");',
         '            continue;',
         '        }',
+        '        const managedError = managedApprovalPolicyError(msg.params?.approvalPolicy);',
+        '        if (managedError) { process.stdout.write(JSON.stringify({ id: msg.id, error: managedError }) + "\\n"); continue; }',
         '        if (msg.params?.persistExtendedHistory !== true || typeof msg.params?.excludeTurns !== "boolean") {',
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: "missing thread/resume flags" } }) + "\\n");',
         '            continue;',
@@ -265,7 +279,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: resumedThreadId, turn: { id: resumeTurnId } } }) + "\\n");',
         '            process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: { threadId: resumedThreadId, turnId: resumeTurnId, itemId: "resume_msg_1", delta: "Still working" } }) + "\\n");',
         '            setTimeout(() => {',
-        '                process.stdout.write(JSON.stringify({ id: msg.id, result: { threadId: resumedThreadId, model: msg.params?.model ?? (adoptsOverrideThread ? "gpt-5.4-mini" : "gpt-5.4"), serviceTier: Object.prototype.hasOwnProperty.call(msg.params ?? {}, "serviceTier") ? msg.params.serviceTier : null, activePermissionProfile: msg.params?.permissions ?? null } }) + "\\n");',
+        '                process.stdout.write(JSON.stringify({ id: msg.id, result: { threadId: resumedThreadId, model: msg.params?.model ?? (adoptsOverrideThread ? "gpt-5.4-mini" : "gpt-5.4"), serviceTier: Object.prototype.hasOwnProperty.call(msg.params ?? {}, "serviceTier") ? msg.params.serviceTier : null, activePermissionProfile: typeof msg.params?.permissions === "string" ? { id: msg.params.permissions } : null } }) + "\\n");',
         '            }, 20);',
         '            continue;',
         '        }',
@@ -311,7 +325,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            continue;',
         '        }',
         `        const oversizedPayload = ${JSON.stringify(params.oversizedResumePayloadChars ?? 0)} > 0 ? "x".repeat(${JSON.stringify(params.oversizedResumePayloadChars ?? 0)}) : undefined;`,
-        '        const resumeResponse = JSON.stringify({ id: msg.id, result: { threadId: resumedThreadId, model: msg.params?.model ?? (adoptsOverrideThread ? "gpt-5.4-mini" : "gpt-5.4"), serviceTier: Object.prototype.hasOwnProperty.call(msg.params ?? {}, "serviceTier") ? msg.params.serviceTier : null, activePermissionProfile: msg.params?.permissions ?? null, ...(oversizedPayload ? { oversizedPayload } : {}) } }) + "\\n";',
+        '        const resumeResponse = JSON.stringify({ id: msg.id, result: { threadId: resumedThreadId, model: msg.params?.model ?? (adoptsOverrideThread ? "gpt-5.4-mini" : "gpt-5.4"), serviceTier: Object.prototype.hasOwnProperty.call(msg.params ?? {}, "serviceTier") ? msg.params.serviceTier : null, activePermissionProfile: typeof msg.params?.permissions === "string" ? { id: msg.params.permissions } : null, ...(oversizedPayload ? { oversizedPayload } : {}) } }) + "\\n";',
         `        if (${JSON.stringify(params.resumeResponseDelayMs ?? 0)} > 0) {`,
         `            setTimeout(() => { process.stdout.write(resumeResponse); }, ${JSON.stringify(params.resumeResponseDelayMs ?? 0)});`,
         '        } else {',
@@ -367,6 +381,8 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        continue;',
         '    }',
         '    if (msg.method === "thread/goal/get") {',
+        '        if (nativeGoal) { process.stdout.write(JSON.stringify({ id: msg.id, result: { goal: nativeGoal } }) + String.fromCharCode(10)); continue; }',
+        `        if (${JSON.stringify(params.omitGoalGetResponse === true)}) { continue; }`,
         `        if (${JSON.stringify(params.rejectGoalMethodsAsInvalidRequest === true)}) {`,
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message: "Invalid request" } }) + "\\n");',
         '            continue;',
@@ -379,6 +395,11 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        continue;',
         '    }',
         '    if (msg.method === "thread/goal/set") {',
+        '        if (nativeGoal) {',
+        '            nativeGoal = { ...nativeGoal, ...msg.params, updatedAt: "2026-05-13T10:05:00.000Z" };',
+        '            process.stdout.write(JSON.stringify({ id: msg.id, result: { goal: nativeGoal } }) + String.fromCharCode(10));',
+        '            continue;',
+        '        }',
         `        if (${JSON.stringify(params.rejectGoalMethodsAsInvalidRequest === true)}) {`,
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message: "Invalid request" } }) + "\\n");',
         '            continue;',
@@ -417,7 +438,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '                continue;',
         '            }',
         '            setTimeout(() => {',
-        '                process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: goalThreadId, turn: { id: goalTurnId } } }) + "\\n");',
+        `                process.stdout.write(JSON.stringify({ method: "turn/started", params: { threadId: goalThreadId, turn: { id: goalTurnId }, ...(${JSON.stringify(params.emitGoalContinuationContextWindow === true)} ? { modelContextWindow: 200000 } : {}) } }) + "\\n");`,
         '            }, 5);',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: { threadId: goalThreadId, turnId: goalTurnId, itemId: "goal_msg_1", delta: "Goal " } }) + "\\n");',
@@ -470,10 +491,12 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        continue;',
         '    }',
         '    if (msg.method === "collaborationMode/list") {',
+        `        if (${JSON.stringify(params.omitSessionControlsResponses === true)}) { continue; }`,
         '        process.stdout.write(JSON.stringify({ id: msg.id, result: [{ name: "Default", mode: "default", reasoning_effort: null }, { name: "Plan", mode: "plan", reasoning_effort: "medium" }] }) + "\\n");',
         '        continue;',
         '    }',
         '    if (msg.method === "model/list") {',
+        `        if (${JSON.stringify(params.omitSessionControlsResponses === true)}) { continue; }`,
         '        process.stdout.write(JSON.stringify({ id: msg.id, result: [{ id: "gpt-5.4", displayName: "GPT-5.4", isDefault: true, supportedReasoningEfforts: ["low", "medium", "high", "xhigh"], defaultReasoningEffort: "medium" }, { id: "gpt-5.4-mini", displayName: "GPT-5.4 Mini", supportedReasoningEfforts: ["medium", "high"], defaultReasoningEffort: "medium" }] }) + "\\n");',
         '        continue;',
         '    }',
@@ -495,12 +518,12 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32601, message: "Method not found: review/start" } }) + "\\n");',
         '            continue;',
         '        }',
-        '        const turnId = "turn-review-native";',
+        '        const turnId = reviewStartCount === 0 ? "turn-review-native" : `turn-review-native-${reviewStartCount + 1}`;',
         '        if (typeof msg.params?.target?.instructions === "string" && msg.params.target.instructions.includes("invalid-review-input")) {',
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "invalid params: review target is invalid" } }) + "\\n");',
         '            continue;',
         '        }',
-        '        const reviewText = typeof msg.params?.target?.instructions === "string" && msg.params.target.instructions.includes("different-final") ? "Native review body" : "Native review text";',
+        `        const reviewText = ${JSON.stringify(params.inlineReviewTexts ?? [])}[reviewStartCount++] ?? (typeof msg.params?.target?.instructions === "string" && msg.params.target.instructions.includes("different-final") ? "Native review body" : "Native review text");`,
         '        const finalText = typeof msg.params?.target?.instructions === "string" && msg.params.target.instructions.includes("different-final") ? "Different final assistant text" : reviewText;',
         '        const completionDelayMs = typeof msg.params?.target?.instructions === "string" && msg.params.target.instructions.includes("delayed-review") ? 50 : 15;',
         '        process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: turnId }, reviewThreadId: msg.params?.threadId ?? null } }) + "\\n");',
@@ -525,18 +548,25 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        continue;',
         '    }',
         '    if (msg.method === "turn/start") {',
+        '        if (msg.params?.permissions != null && typeof msg.params.permissions !== "string") {',
+        '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message: "Invalid request: invalid type: map, expected a string" } }) + "\\n");',
+        '            continue;',
+        '        }',
         `        if (${JSON.stringify(params.rejectPermissionsProfile === true)} && msg.params?.permissions) {`,
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "invalid params: permissions unsupported" } }) + "\\n");',
         '            continue;',
         '        }',
+        '        const managedError = managedApprovalPolicyError(msg.params?.approvalPolicy);',
+        '        if (managedError) { process.stdout.write(JSON.stringify({ id: msg.id, error: managedError }) + "\\n"); continue; }',
         `        if (${JSON.stringify(params.rejectStructuredTurnInput === true)} && Array.isArray(msg.params?.input) && msg.params.input.length > 1) {`,
         '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "invalid params: structured turn input unsupported" } }) + "\\n");',
         '            continue;',
         '        }',
         '        const text = Array.isArray(msg.params?.input) ? String(msg.params.input[0]?.text ?? "unknown") : "unknown";',
+        `        if (nativeGoal && ${JSON.stringify(params.goalStatusAfterPrompt ?? null)}) nativeGoal.status = ${JSON.stringify(params.goalStatusAfterPrompt ?? null)};`,
         '        const matchingTurnStartCount = (await readFile(requestLogPath, "utf8").catch(() => "")).split("\\n").filter((line) => { try { const entry = JSON.parse(line); return entry.method === "turn/start" && Array.isArray(entry.params?.input) && String(entry.params.input[0]?.text ?? "") === text; } catch { return false; } }).length;',
         '        const turnId = matchingTurnStartCount > 1 ? `turn-${text}-${matchingTurnStartCount}` : `turn-${text}`;',
-        '        const completionDelayMs = text === "connected-service-invalidation-active-turn" && matchingTurnStartCount === 1 ? 120000 : text === "overlap-start" ? 180 : text === "cancel-me" ? 50 : 15;',
+        '        const completionDelayMs = text === "connected-service-invalidation-active-turn" && matchingTurnStartCount === 1 ? 120000 : text === "overlap-start" ? 180 : text === "steer-delay-over-one-second" ? 200 : text === "cancel-me" ? 50 : 15;',
         '        if (text === "usage-limit-before-turn-response") {',
         '            process.stdout.write(JSON.stringify({ method: "error", params: { threadId: msg.params?.threadId ?? null, turnId, willRetry: false, error: { message: "Usage limit reached", codexErrorInfo: "UsageLimitExceeded", additionalDetails: null } } }) + "\\n");',
         '            setTimeout(() => {',
@@ -577,7 +607,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            }, 15);',
         '            continue;',
         '        }',
-        '        const respondDelayMs = (text === "connected-service-invalidation-before-acceptance" || text === "connected-service-invalidation-before-acceptance-after-activity") && matchingTurnStartCount === 1 ? 120000 : text === "steer-delay" ? 60 : (text === "overlap-start" || text === "unknown-terminal-before-turn-start-response" || text === "owned-terminal-before-turn-start-response" || text === "owned-then-unknown-terminal-before-turn-start-response" || text === "unknown-then-owned-terminal-before-turn-start-response") ? 80 : 0;',
+        '        const respondDelayMs = (text === "connected-service-invalidation-before-acceptance" || text === "connected-service-invalidation-before-acceptance-after-activity") && matchingTurnStartCount === 1 ? 120000 : (text === "steer-delay-over-one-second" || text === "cancel-delay-over-one-second") ? 1250 : text === "steer-delay" ? 60 : (text === "overlap-start" || text === "unknown-terminal-before-turn-start-response" || text === "owned-terminal-before-turn-start-response" || text === "owned-then-unknown-terminal-before-turn-start-response" || text === "unknown-then-owned-terminal-before-turn-start-response") ? 80 : 0;',
         '        if (text === "unknown-terminal-before-turn-start-response") {',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: "turn-unknown-before-start-response" } } }) + "\\n");',
@@ -656,7 +686,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            continue;',
         '        }',
         '        setTimeout(() => {',
-        '            const result = text === "no-id-response-unknown-before-owned-start" || text === "no-id-response-owned-terminal-before-owned-start" || text === "child-terminal-before-primary-identity-no-activity" || text === "child-terminal-after-primary-idless-activity"',
+        '            const result = text === "no-id-response-unknown-before-owned-start" || text === "no-id-response-owned-terminal-before-owned-start" || text === "child-terminal-before-primary-identity-no-activity" || text === "child-terminal-after-primary-idless-activity" || text === "bridge-generated-image-no-turn-id"',
         '                ? { threadId: msg.params?.threadId ?? null }',
         '                : { turn: { id: turnId }, threadId: msg.params?.threadId ?? null };',
         '            process.stdout.write(JSON.stringify({ id: msg.id, result }) + "\\n");',
@@ -739,6 +769,21 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
         '            }, 20);',
+        '            continue;',
+        '        }',
+        '        if (text === "bridge-provider-user-projection") {',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "item/started", params: { threadId: msg.params?.threadId ?? null, turnId, item: { id: "happier_user_1", type: "userMessage", clientId: msg.params?.clientUserMessageId ?? null, content: [{ type: "text", text }] } } }) + "\\n");',
+        '            }, 6);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "item/started", params: { threadId: msg.params?.threadId ?? null, turnId, item: { id: "native_user_1", type: "userMessage", clientId: "native-tui-client-1", content: [{ type: "text", text: "hello from attached Codex TUI" }] } } }) + "\\n");',
+        '            }, 7);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: msg.params?.threadId ?? null, turnId, item: { id: "native_reply_1", type: "agentMessage", text: "native reply" } } }) + "\\n");',
+        '            }, 10);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
+        '            }, 15);',
         '            continue;',
         '        }',
         '        if (text === "bridge-mcp-elicitation") {',
@@ -876,7 +921,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            }, 18);',
         '            continue;',
         '        }',
-        '        if (text === "bridge-generated-image") {',
+        '        if (text === "bridge-generated-image" || text === "bridge-generated-image-no-turn-id") {',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: { itemId: "msg_img", delta: "Generated image:" } }) + "\\n");',
         '            }, 6);',
@@ -1114,7 +1159,7 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        }',
         '        if (text === "bridge-token-usage") {',
         '            setTimeout(() => {',
-        '                process.stdout.write(JSON.stringify({ method: "thread/tokenUsage/updated", params: { threadId: msg.params?.threadId ?? null, turnId, tokenUsage: { total: { totalTokens: 1200, inputTokens: 700, cachedInputTokens: 200, outputTokens: 250, reasoningOutputTokens: 50 }, last: { totalTokens: 1200, inputTokens: 700, cachedInputTokens: 200, outputTokens: 250, reasoningOutputTokens: 50 }, modelContextWindow: 1000000 } } }) + "\\n");',
+        '                process.stdout.write(JSON.stringify({ method: "thread/tokenUsage/updated", params: { threadId: msg.params?.threadId ?? null, turnId, tokenUsage: { total: { totalTokens: 12000, inputTokens: 7000, cachedInputTokens: 2000, outputTokens: 2500, reasoningOutputTokens: 500 }, last: { totalTokens: 1200, inputTokens: 700, cachedInputTokens: 200, outputTokens: 250, reasoningOutputTokens: 50 }, modelContextWindow: 1000000 } } }) + "\\n");',
         '            }, 8);',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
@@ -1360,6 +1405,25 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            }, 18);',
         '            continue;',
         '        }',
+        '        if (text === "bridge-child-resume" || text === "bridge-child-resume-without-output") {',
+        '            const child = "thread-resumed-child";',
+        '            const emit = (method, params, delay) => setTimeout(() => process.stdout.write(JSON.stringify({ method, params }) + "\\n"), delay);',
+        '            emit("item/agentMessage/delta", { threadId: child, turnId: "child-first", itemId: "child_msg", delta: "First child output" }, 6);',
+        '            emit("turn/completed", { threadId: child, turn: { id: "child-first", status: "completed" } }, 10);',
+        '            emit("turn/started", { threadId: child, turn: { id: "child-resumed", status: "inProgress" } }, 14);',
+        '            if (text === "bridge-child-resume") emit("item/agentMessage/delta", { threadId: child, turnId: "child-resumed", itemId: "child_msg", delta: "Resumed child output" }, 15);',
+        '            emit("turn/completed", { threadId: child, turn: { id: "child-first", status: "completed" } }, 18);',
+        '            emit("item/started", { threadId: msg.params?.threadId ?? null, turnId, item: { id: "resume-check", type: "commandExecution", command: "pwd", cwd: "/parent" } }, 19);',
+        '            emit("item/completed", { threadId: msg.params?.threadId ?? null, turnId, item: { id: "resume-check", type: "commandExecution", stdout: "/parent", exitCode: 0 } }, 20);',
+        '            emit("turn/completed", { threadId: child, turn: { id: "child-resumed", status: "completed" } }, 180);',
+        '            emit("turn/completed", { threadId: msg.params?.threadId ?? null, turn: { id: turnId, status: "completed" } }, 200);',
+        '            continue;',
+        '        }',
+        '        if (text === "bridge-child-failed" || text === "bridge-child-interrupted") {',
+        '            setTimeout(() => process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: "thread-child-outcome", turn: { id: "turn-child-outcome", status: text === "bridge-child-failed" ? "failed" : "interrupted", error: text === "bridge-child-failed" ? { message: "Child execution failed", additionalDetails: "Provider failure detail" } : null } } }) + "\\n"), 6);',
+        '            setTimeout(() => process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId, status: "completed", error: null } } }) + "\\n"), 180);',
+        '            continue;',
+        '        }',
         '        if (text === "bridge-late-child-terminal") {',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "item/agentMessage/delta", params: { threadId: "thread-late-child", turnId: "turn-late-child", itemId: "late_child_msg", delta: "Child still working" } }) + "\\n");',
@@ -1411,6 +1475,36 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            }, 24);',
         '            continue;',
         '        }',
+        '        if (text === "bridge-pending-approval") {',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "item/started", params: { threadId: msg.params?.threadId ?? null, turnId, item: { id: "cmd_pending", type: "commandExecution", command: "echo pending", cwd: "/repo" } } }) + "\\n");',
+        '            }, 5);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ id: "approval-pending", method: "item/commandExecution/requestApproval", params: { threadId: msg.params?.threadId ?? null, turnId, itemId: "cmd_pending", reason: "Needs approval" } }) + "\\n");',
+        '            }, 6);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ id: "refresh-during-approval", method: "account/chatgptAuthTokens/refresh", params: { chatgptPlanType: "plus" } }) + "\\n");',
+        '            }, 9);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
+        '            }, 14);',
+        '            continue;',
+        '        }',
+        '        if (text === "bridge-external-approval-resolution") {',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "item/started", params: { threadId: msg.params?.threadId ?? null, turnId, item: { id: "cmd_external", type: "commandExecution", command: "git fetch origin", cwd: "/repo" } } }) + "\\n");',
+        '            }, 6);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ id: "approval-external", method: "item/commandExecution/requestApproval", params: { threadId: msg.params?.threadId ?? null, turnId, itemId: "cmd_external", reason: "Needs approval" } }) + "\\n");',
+        '            }, 7);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "serverRequest/resolved", params: { threadId: msg.params?.threadId ?? null, requestId: "approval-external" } }) + "\\n");',
+        '            }, 12);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
+        '            }, 20);',
+        '            continue;',
+        '        }',
         '        if (text === "bridge-request-permissions") {',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ id: "request-permissions", method: "item/permissions/requestApproval", params: { threadId: msg.params?.threadId ?? null, turnId, itemId: "perm_request_1", cwd: "/repo", reason: "Needs network access", permissions: { network: { enabled: true }, fileSystem: { write: ["/repo/generated"] } } } }) + "\\n");',
@@ -1430,6 +1524,15 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "item/completed", params: { item: { id: "tool_input_general", type: "mcpToolCall", result: { Ok: { status: "ok" } } } } }) + "\\n");',
         '            }, 10);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
+        '            }, 14);',
+        '            continue;',
+        '        }',
+        '        if (text === "bridge-async-user-action") {',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: msg.params?.threadId ?? null, turnId, item: { id: "async_question_1", type: "agentMessage", delivery: "async", text: "Choose an environment\\n- Staging\\n- Production\\n\\nAdd release context", questions: [{ title: "Choose an environment", options: ["Staging", "Production"] }, { title: "Add release context" }] } } }) + "\\n");',
+        '            }, 6);',
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: turnId } } }) + "\\n");',
         '            }, 14);',
@@ -1457,6 +1560,13 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: successorTurnId } } }) + "\\n");',
         '            }, respondDelayMs + completionDelayMs + successorCompletionDelayMs);',
+        '            continue;',
+        '        }',
+        '        if (text.startsWith("watch-stale-top-level-")) {',
+        '            const method = text.slice("watch-stale-top-level-".length);',
+        '            setTimeout(() => {',
+        '                process.stdout.write(JSON.stringify({ method, params: { threadId: msg.params?.threadId ?? null, id: turnId + "-old", status: method === "turn/started" ? "inProgress" : "completed" } }) + "\\n");',
+        '            }, respondDelayMs + 7);',
         '            continue;',
         '        }',
         '        if (text === "ignore-unknown-mismatched-turn-completion") {',
@@ -1527,6 +1637,10 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        const expectedTurnId = typeof msg.params?.expectedTurnId === "string" ? msg.params.expectedTurnId : null;',
         '        const turnId = typeof msg.params?.turnId === "string" ? msg.params.turnId : null;',
         '        const selected = expectedTurnId ?? turnId;',
+        `        if (${JSON.stringify(params.rejectSteerExpectedTurnId === true)} && expectedTurnId) {`,
+        '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "invalid expectedTurnId precondition" } }) + "\\n");',
+        '            continue;',
+        '        }',
         `        if (${JSON.stringify(params.rejectStructuredSteerInput === true)} && Array.isArray(msg.params?.input) && msg.params.input.length > 1) {`,
         '            if (steerText === "structured-fallback-owner-change") {',
         '                process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params?.threadId ?? null, turn: { id: selected } } }) + "\\n");',
@@ -1546,11 +1660,24 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
         '        setTimeout(() => {',
         '            process.stdout.write(JSON.stringify({ id: msg.id, result: { turnId: selected } }) + "\\n");',
         '        }, steerResponseDelayMs);',
-        '        if (typeof msg.params?.clientUserMessageId === "string" && msg.params.clientUserMessageId.length > 0) {',
+        `        if (!${JSON.stringify(params.omitSteerUserMessageEcho === true)} && typeof msg.params?.clientUserMessageId === "string" && msg.params.clientUserMessageId.length > 0) {`,
         '            setTimeout(() => {',
         '                process.stdout.write(JSON.stringify({ method: "item/started", params: { threadId: msg.params?.threadId ?? null, turnId: selected, item: { id: "steer-user-" + msg.params.clientUserMessageId, type: "userMessage", clientId: msg.params.clientUserMessageId, content: msg.params?.input ?? [] } } }) + "\\n");',
         `            }, ${JSON.stringify(params.steerUserMessageEchoDelayMs ?? 0)});`,
         '        }',
+        '        continue;',
+        '    }',
+        '    if (msg.method === "thread/revert") {',
+        `        const revertError = ${JSON.stringify(params.revertError ?? null)};`,
+        '        if (revertError) {',
+        '            process.stdout.write(JSON.stringify({ id: msg.id, error: revertError }) + "\\n");',
+        '            continue;',
+        '        }',
+        '        if (typeof msg.params?.beforeTurnId !== "string" || msg.params.beforeTurnId.length === 0 || typeof msg.params?.threadId !== "string" || msg.params.threadId.length === 0) {',
+        '            process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "thread/revert requires { threadId, beforeTurnId }" } }) + "\\n");',
+        '            continue;',
+        '        }',
+        '        process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: msg.params.threadId, turns: [] }, previousCursor: null, nextCursor: null } }) + "\\n");',
         '        continue;',
         '    }',
         '    if (msg.method === "thread/rollback") {',
@@ -1576,8 +1703,22 @@ async function writeFakeCodexAppServerScript(params: Readonly<{
 describe('createCodexAppServerRuntime', () => {
     let envScope = createCodexAppServerTestEnvScope();
     const tempRoots = new Set<string>();
+    const activeRuntimes = new Set<ReturnType<typeof createCodexAppServerRuntimeProduction>>();
+
+    function createCodexAppServerRuntime(
+        ...args: Parameters<typeof createCodexAppServerRuntimeProduction>
+    ): ReturnType<typeof createCodexAppServerRuntimeProduction> {
+        const runtime = createCodexAppServerRuntimeProduction(...args);
+        activeRuntimes.add(runtime);
+        return runtime;
+    }
 
     afterEach(async () => {
+        const runtimes = [...activeRuntimes];
+        activeRuntimes.clear();
+        await Promise.all(runtimes.map(async (runtime) => {
+            await runtime.reset();
+        }));
         setActiveAccountSettingsSnapshot({
             source: 'none',
             settings: {} as AccountSettings,
@@ -1600,21 +1741,35 @@ describe('createCodexAppServerRuntime', () => {
                 code: number;
                 message: string;
             }>;
+            revertError?: Readonly<{
+                code: number;
+                message: string;
+            }>;
             rejectFirstInterruptAsNoActiveTurn?: boolean;
             interruptTerminalWithoutResponse?: boolean;
             interruptTerminalDelayMs?: number;
             rejectSteerAsNoActiveTurn?: boolean;
             rejectPermissionsProfile?: boolean;
+            managedAllowedApprovalPolicies?: readonly string[];
+            ambiguousManagedApprovalRejection?: boolean;
             rejectGoalMethods?: boolean;
             rejectGoalMethodsAsInvalidRequest?: boolean;
+            nativeGoal?: Record<string, unknown>;
+            goalStatusAfterPrompt?: string;
+            omitGoalGetResponse?: boolean;
+            omitSessionControlsResponses?: boolean;
             emitGoalContinuationTurn?: boolean;
+            emitGoalContinuationContextWindow?: boolean;
             emitGoalContinuationUsageLimitFailure?: boolean;
             emitGoalContinuationItemsBeforeStarted?: boolean;
             rejectReviewStartMethodUnavailable?: boolean;
+            inlineReviewTexts?: readonly string[];
             rejectStructuredTurnInput?: boolean;
             rejectStructuredSteerInput?: boolean;
+            rejectSteerExpectedTurnId?: boolean;
             threadStartServiceTier?: string | null;
             steerUserMessageEchoDelayMs?: number;
+            omitSteerUserMessageEcho?: boolean;
             emitResumeContinuationUserInputRequest?: boolean;
             emitHistoricalResumeUserInputRequestBeforeResponse?: boolean;
             emitResumeTurnStartedBeforeResponse?: boolean;
@@ -1661,21 +1816,32 @@ describe('createCodexAppServerRuntime', () => {
             dir: root,
             requestLogPath,
             rollbackError: options.rollbackError,
+            revertError: options.revertError,
             rejectFirstInterruptAsNoActiveTurn: options.rejectFirstInterruptAsNoActiveTurn,
             interruptTerminalWithoutResponse: options.interruptTerminalWithoutResponse,
             interruptTerminalDelayMs: options.interruptTerminalDelayMs,
             rejectSteerAsNoActiveTurn: options.rejectSteerAsNoActiveTurn,
             rejectPermissionsProfile: options.rejectPermissionsProfile,
+            managedAllowedApprovalPolicies: options.managedAllowedApprovalPolicies,
+            ambiguousManagedApprovalRejection: options.ambiguousManagedApprovalRejection,
             rejectGoalMethods: options.rejectGoalMethods,
             rejectGoalMethodsAsInvalidRequest: options.rejectGoalMethodsAsInvalidRequest,
+            nativeGoal: options.nativeGoal,
+            goalStatusAfterPrompt: options.goalStatusAfterPrompt,
+            omitGoalGetResponse: options.omitGoalGetResponse,
+            omitSessionControlsResponses: options.omitSessionControlsResponses,
             emitGoalContinuationTurn: options.emitGoalContinuationTurn,
+            emitGoalContinuationContextWindow: options.emitGoalContinuationContextWindow,
             emitGoalContinuationUsageLimitFailure: options.emitGoalContinuationUsageLimitFailure,
             emitGoalContinuationItemsBeforeStarted: options.emitGoalContinuationItemsBeforeStarted,
             rejectReviewStartMethodUnavailable: options.rejectReviewStartMethodUnavailable,
+            inlineReviewTexts: options.inlineReviewTexts,
             rejectStructuredTurnInput: options.rejectStructuredTurnInput,
             rejectStructuredSteerInput: options.rejectStructuredSteerInput,
+            rejectSteerExpectedTurnId: options.rejectSteerExpectedTurnId,
             threadStartServiceTier: options.threadStartServiceTier,
             steerUserMessageEchoDelayMs: options.steerUserMessageEchoDelayMs,
+            omitSteerUserMessageEcho: options.omitSteerUserMessageEcho,
             emitResumeContinuationUserInputRequest: options.emitResumeContinuationUserInputRequest,
             emitHistoricalResumeUserInputRequestBeforeResponse: options.emitHistoricalResumeUserInputRequestBeforeResponse,
             emitResumeTurnStartedBeforeResponse: options.emitResumeTurnStartedBeforeResponse,
@@ -1749,6 +1915,37 @@ describe('createCodexAppServerRuntime', () => {
         );
     });
 
+    it('leaves a missing-CLI startOrLoad failure unsettled for the runner to surface once', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-missing-cli-');
+        // The explicit override is exclusive: a bogus HAPPIER_CODEX_PATH defeats the fixture's
+        // fake app-server binary and makes requireProviderCliCommand throw ProviderCliNotFoundError.
+        envScope.patch({
+            HAPPIER_CODEX_APP_SERVER_BIN: undefined,
+            HAPPIER_CODEX_PATH: '/definitely-missing-happier-codex/codex',
+        });
+        const mutations: SessionTurnMutationV1[] = [];
+        const session = {
+            ...createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+            sessionTurnLifecycle: createSessionTurnLifecycle({
+                sessionId: 'session-missing-cli',
+                enqueueSessionTurn: async (mutation) => { mutations.push(mutation); },
+            }),
+        } as unknown as Parameters<typeof createCodexAppServerRuntimeProduction>[0]['session'];
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            session,
+            onThinkingChange: vi.fn(),
+        });
+
+        const error = await runtime.startOrLoad({}).then(() => null, (caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(ProviderCliNotFoundError);
+        // No provider turn began, so the runner's prompt-loop catch owns the one classified failed
+        // turn; the runtime surfacing it too would double-report resume + fallback attempts.
+        expect(readCodexTurnFailureSettlement(error)).toBeNull();
+        expect(mutations).toEqual([]);
+    });
+
     it('retries native resume when Codex transiently cannot initialize its shared SQLite state runtime', async () => {
         const { root, requestLogPath } = await createRuntimeFixture(
             'happier-codex-app-server-runtime-state-runtime-startup-retry-',
@@ -1799,6 +1996,130 @@ describe('createCodexAppServerRuntime', () => {
         ]));
     });
 
+    it('does not keep session open on optional goal and session-control projections', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-optional-startup-', {
+            omitGoalGetResponse: true,
+            omitSessionControlsResponses: true,
+            rpcTimeoutMs: 10_000,
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+            permissionMode: 'safe-yolo',
+        });
+
+        const startup = runtime.startOrLoad({});
+        await vi.waitFor(async () => {
+            expect(await readRequestLog(requestLogPath)).toEqual(expect.arrayContaining([
+                expect.objectContaining({ method: 'thread/goal/get' }),
+            ]));
+        });
+        const outcome = await Promise.race([
+            startup.then(() => 'started' as const),
+            new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 250)),
+        ]);
+
+        await runtime.reset();
+        await startup.catch(() => undefined);
+        expect(outcome).toBe('started');
+    });
+
+    it('materializes a fresh zero-turn native attachment once without replacing its identity or policy', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-native-attachment-');
+        let permissionMode: PermissionMode = 'read-only';
+        const session = createApiSessionClientFixture({
+            metadata: { ...createRuntimeMetadata(root), name: 'My actual session' },
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            session,
+            onThinkingChange: vi.fn(),
+            getPermissionMode: () => permissionMode,
+        });
+        await runtime.setSessionConfigOption('reasoning_effort', 'low');
+        await runtime.startOrLoad({});
+        expect(runtime.getPublishedSessionId()).toBeNull();
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('thread-started');
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('thread-started');
+        expect(runtime.getPublishedSessionId()).toBe('thread-started');
+        await runtime.setSessionModel('later-model');
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('thread-started');
+        permissionMode = 'acceptEdits';
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('thread-started');
+        const requests = await readRequestLog(requestLogPath);
+        expect(requests.filter((entry) => entry.method === 'thread/start')).toHaveLength(1);
+        expect(requests.filter((entry) => entry.method === 'thread/name/set')).toEqual([
+            expect.objectContaining({ params: { threadId: 'thread-started', name: 'My actual session' } }),
+        ]);
+        expect(requests.filter((entry) => entry.method === 'thread/read')).toEqual([
+            expect.objectContaining({ params: { threadId: 'thread-started', includeTurns: true } }),
+        ]);
+        expect(requests.some((entry) => entry.method === 'turn/start')).toBe(false);
+        expect(requests.find((entry) => entry.method === 'thread/start')?.params).toMatchObject({
+            config: { model_reasoning_effort: 'low' },
+        });
+    });
+
+    it('does not rename resumed threads when preparing native attachment', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-resumed-native-attachment-');
+        const metadata = createRuntimeMetadata(root);
+        const session = createApiSessionClientFixture({ metadata });
+        let rejectPublication = true;
+        // Resume success proves provider persistence even while the outward metadata write fails.
+        vi.spyOn(session, 'updateMetadata').mockImplementation(async (updater) => {
+            if (rejectPublication && updater(metadata).codexSessionId === 'existing-native-thread') {
+                throw new Error('metadata transport offline');
+            }
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root, session, onThinkingChange: vi.fn(),
+        });
+        await runtime.startOrLoad({ resumeId: 'existing-native-thread', importHistory: false });
+        await waitForCondition(() => runtime.getPublishedSessionId() === null, { timeoutMs: 1000, label: 'failed resumed-thread metadata publication' });
+        rejectPublication = false;
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('existing-native-thread');
+        expect(runtime.getPublishedSessionId()).toBe('existing-native-thread');
+        const requests = await readRequestLog(requestLogPath);
+        expect(requests.filter((entry) => ['thread/start', 'thread/name/set', 'thread/read', 'turn/start'].includes(entry.method))).toEqual([]);
+    });
+
+    it('retries native attachment metadata publication without renaming or rereading a materialized thread', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-native-attachment-metadata-retry-');
+        const metadata = createRuntimeMetadata(root);
+        const session = createApiSessionClientFixture({ metadata });
+        const runtime = createCodexAppServerRuntime({ directory: root, session, onThinkingChange: vi.fn() });
+        await runtime.startOrLoad({});
+        // The outward Happier metadata write can fail after Codex has persisted the rollout.
+        let rejectPublication = true;
+        const publication = vi.spyOn(session, 'updateMetadata').mockImplementation(async (updater) => {
+            if (rejectPublication && updater(metadata).codexSessionId === 'thread-started') {
+                rejectPublication = false;
+                throw new Error('metadata transport offline');
+            }
+        });
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('thread-started');
+        await waitForCondition(() => runtime.getPublishedSessionId() === null, { timeoutMs: 1000, label: 'failed native-attachment metadata publication' });
+        await expect(runtime.prepareThreadForCliAttach()).resolves.toBe('thread-started');
+        expect(runtime.getPublishedSessionId()).toBe('thread-started');
+        expect(publication.mock.calls.length).toBeGreaterThanOrEqual(2);
+        const requests = await readRequestLog(requestLogPath);
+        expect(requests.filter((entry) => entry.method === 'thread/start')).toHaveLength(1);
+        expect(requests.filter((entry) => entry.method === 'thread/name/set')).toHaveLength(1);
+        expect(requests.filter((entry) => entry.method === 'thread/read')).toHaveLength(1);
+        expect(requests.some((entry) => entry.method === 'turn/start')).toBe(false);
+    });
+
+    it('does not expose native attachment before materialization succeeds', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-failed-native-attachment-', { rejectThreadRead: true });
+        const runtime = createCodexAppServerRuntime({
+            directory: root, session: createApiSessionClientFixture(), onThinkingChange: vi.fn(),
+        });
+        await runtime.startOrLoad({});
+        await expect(runtime.prepareThreadForCliAttach()).rejects.toThrow();
+        expect(runtime.getPublishedSessionId()).toBeNull();
+    });
+
     it('keeps a new app-server thread provisional until the first provider turn is accepted', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-start-');
 
@@ -1815,6 +2136,15 @@ describe('createCodexAppServerRuntime', () => {
         });
 
         await runtime.startOrLoad({});
+
+        await waitForCondition(
+            () => updateMetadata.mock.results.some((result) => {
+                const value = result.value as Record<string, unknown> | undefined;
+                return value?.[SESSION_MODELS_STATE_KEY] !== undefined
+                    && value?.[SESSION_MODES_STATE_KEY] !== undefined;
+            }),
+            { timeoutMs: 2_000, intervalMs: 10, label: 'eventual Codex session controls metadata' },
+        );
 
         expect(runtime.getSessionId()).toBe('thread-started');
         expect(runtime.getPublishedSessionId()).toBeNull();
@@ -1865,10 +2195,7 @@ describe('createCodexAppServerRuntime', () => {
                     method: 'thread/start',
                     params: expect.objectContaining({
                         cwd: root,
-                        permissions: {
-                            type: 'profile',
-                            id: ':workspace',
-                        },
+                        sandbox: 'workspace-write',
                         experimentalRawEvents: true,
                         persistExtendedHistory: true,
                     }),
@@ -1879,36 +2206,31 @@ describe('createCodexAppServerRuntime', () => {
         );
     });
 
-    it('starts safe-yolo app-server threads with auto-reviewer approvals instead of disabling approvals', async () => {
+    it('preserves workspace network access and Auto review when native profiles have narrower permissions', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-safe-yolo-start-');
-
         const runtime = createCodexAppServerRuntime({
             directory: root,
             onThinkingChange: vi.fn(),
-            session: { updateMetadata: vi.fn() } as any,
+            session: createApiSessionClientFixture(),
             permissionMode: 'safe-yolo',
         });
 
         await runtime.startOrLoad({});
-
-        const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-        expect(requestLog).toEqual(
-            expect.arrayContaining([
-                expect.objectContaining({
-                    method: 'thread/start',
-                    params: expect.objectContaining({
-                        permissions: {
-                            type: 'profile',
-                            id: ':workspace',
-                        },
-                    }),
-                }),
-            ]),
-        );
-        const startRequest = requestLog.find((entry: { method: string }) => entry.method === 'thread/start') as { params?: Record<string, unknown> } | undefined;
-        expect(startRequest?.params).not.toHaveProperty('sandbox');
-        expect(startRequest?.params).not.toHaveProperty('approvalPolicy');
-        expect(startRequest?.params).not.toHaveProperty('approvalsReviewer');
+        await runtime.sendPrompt('workspace-network');
+        const requests = await readRequestLog(requestLogPath);
+        const start = requests.find((entry) => entry.method === 'thread/start');
+        expect(start?.params).toMatchObject({
+            sandbox: 'workspace-write',
+            approvalPolicy: { granular: expect.objectContaining({ sandbox_approval: true }) },
+            approvalsReviewer: 'auto_review',
+        });
+        expect(start?.params).not.toHaveProperty('permissions');
+        const turn = requests.find((entry) => entry.method === 'turn/start');
+        expect(turn?.params).toMatchObject({
+            sandboxPolicy: { type: 'workspaceWrite', writableRoots: [root], networkAccess: true },
+            approvalsReviewer: 'auto_review',
+        });
+        expect(turn?.params).not.toHaveProperty('permissions');
     });
 
     it('falls back to legacy app-server permission fields after older Codex rejects permission profiles', async () => {
@@ -1930,10 +2252,7 @@ describe('createCodexAppServerRuntime', () => {
         const startRequests = requestLog.filter((entry) => entry.method === 'thread/start') as Array<{ params?: Record<string, unknown> }>;
         expect(startRequests).toHaveLength(2);
         expect(startRequests[0]?.params).toMatchObject({
-            permissions: {
-                type: 'profile',
-                id: ':read-only',
-            },
+            permissions: ':read-only',
         });
         expect(startRequests[0]?.params).not.toHaveProperty('sandbox');
         expect(startRequests[1]?.params).toMatchObject({
@@ -1947,12 +2266,130 @@ describe('createCodexAppServerRuntime', () => {
             approvalPolicy: 'never',
             sandboxPolicy: {
                 type: 'readOnly',
+                networkAccess: false,
             },
         });
         expect(turnStart?.params).not.toHaveProperty('permissions');
     });
 
-    it('falls back to legacy app-server permission fields when older Codex expects a string profile id', async () => {
+    it.each(['start', 'resume', 'turn'] as const)('keeps workspace policy through the managed scalar fallback at %s without disabling native profiles', async (entryPoint) => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-managed-workspace-', {
+            rejectPermissionsProfileAsStringShape: true,
+            managedAllowedApprovalPolicies: ['untrusted', 'on-request', 'never'],
+        });
+        const autoMode = normalizePermissionModeForAgentStart({ agentId: 'codex', value: 'acceptEdits' });
+        expect(autoMode).toBe('safe-yolo');
+        let permissionMode: PermissionMode = entryPoint === 'turn' ? 'default' : autoMode!;
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: createApiSessionClientFixture(),
+            getPermissionMode: () => permissionMode,
+        });
+
+        await runtime.startOrLoad(entryPoint === 'resume' ? { resumeId: 'thread-managed-workspace' } : {});
+        permissionMode = autoMode!;
+        await runtime.sendPrompt('managed-workspace');
+
+        const requests = await readRequestLog(requestLogPath);
+        const method = entryPoint === 'turn' ? 'turn/start' : entryPoint === 'resume' ? 'thread/resume' : 'thread/start';
+        const attempts = requests.filter((entry) => entry.method === method);
+        expect(attempts).toHaveLength(2);
+        expect(attempts[0]?.params).toMatchObject({
+            approvalPolicy: { granular: expect.any(Object) },
+            approvalsReviewer: 'auto_review',
+        });
+        expect(attempts[1]?.params).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'user' });
+        for (const entry of attempts) expect(entry.params).not.toHaveProperty('permissions');
+        const turns = requests.filter((entry) => entry.method === 'turn/start');
+        expect(turns.at(-1)?.params).toMatchObject({
+            approvalPolicy: 'on-request',
+            approvalsReviewer: 'user',
+            sandboxPolicy: { type: 'workspaceWrite', writableRoots: [root], networkAccess: true },
+        });
+
+        permissionMode = 'read-only';
+        await runtime.sendPrompt('read-only-after-workspace');
+        const readOnlyTurn = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'turn/start').at(-1);
+        expect(readOnlyTurn?.params).toMatchObject({ permissions: ':read-only', approvalPolicy: 'never' });
+        expect(readOnlyTurn?.params).not.toHaveProperty('sandboxPolicy');
+    });
+
+    it('preserves structured input when a managed scalar policy retry is rejected', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-managed-structured-turn-', {
+            rejectPermissionsProfile: true,
+            rejectStructuredTurnInput: true,
+            managedAllowedApprovalPolicies: ['untrusted', 'on-request', 'never'],
+        });
+        let permissionMode: PermissionMode = 'default';
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+            getPermissionMode: () => permissionMode,
+        });
+
+        await runtime.startOrLoad({});
+        permissionMode = 'safe-yolo';
+        await expect(runtime.sendPrompt('managed-structured-turn', {
+            metadata: {
+                happierStructuredInputV1: {
+                    vendorPluginMentions: [
+                        { displayName: 'Reviewer', vendorPluginRef: 'plugin://reviewer@codex' },
+                    ],
+                },
+            },
+        })).rejects.toThrow(/structured turn input unsupported/);
+
+        const turns = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'turn/start');
+        expect(turns).toHaveLength(2);
+        expect(turns[1]?.params).toMatchObject({
+            approvalPolicy: 'on-request',
+            approvalsReviewer: 'user',
+            input: [
+                { type: 'text', text: 'managed-structured-turn' },
+                { type: 'mention', name: 'Reviewer', path: 'plugin://reviewer@codex' },
+            ],
+        });
+    });
+
+    it('does not repeat a managed scalar policy that Codex also disallows', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-managed-no-scalar-', {
+            rejectPermissionsProfile: true,
+            managedAllowedApprovalPolicies: ['untrusted', 'never'],
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+            permissionMode: 'safe-yolo',
+        });
+
+        await expect(runtime.startOrLoad({})).rejects.toThrow(/approval_policy/);
+        const starts = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'thread/start');
+        expect(starts).toHaveLength(1);
+        expect(starts[0]?.params).toMatchObject({ approvalPolicy: { granular: expect.any(Object) } });
+    });
+
+    it('does not downgrade an ambiguous legacy approval rejection', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-managed-ambiguous-', {
+            rejectPermissionsProfile: true,
+            managedAllowedApprovalPolicies: ['untrusted', 'on-request', 'never'],
+            ambiguousManagedApprovalRejection: true,
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+            permissionMode: 'safe-yolo',
+        });
+
+        await expect(runtime.startOrLoad({})).rejects.toThrow(/invalid approval policy/);
+        const starts = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'thread/start');
+        expect(starts).toHaveLength(1);
+    });
+
+    it('keeps native read-only permissions when Codex 0.166 expects a string profile id', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-permission-string-fallback-', {
             rejectPermissionsProfileAsStringShape: true,
         });
@@ -1968,18 +2405,13 @@ describe('createCodexAppServerRuntime', () => {
 
         const requestLog = await readRequestLog(requestLogPath);
         const startRequests = requestLog.filter((entry) => entry.method === 'thread/start') as Array<{ params?: Record<string, unknown> }>;
-        expect(startRequests).toHaveLength(2);
-        expect(startRequests[0]?.params).toMatchObject({
-            permissions: {
-                type: 'profile',
-                id: ':read-only',
-            },
-        });
-        expect(startRequests[1]?.params).toMatchObject({
-            approvalPolicy: 'never',
-            sandbox: 'read-only',
-        });
-        expect(startRequests[1]?.params).not.toHaveProperty('permissions');
+        expect(startRequests).toHaveLength(1);
+        expect(startRequests[0]?.params).toMatchObject({ permissions: ':read-only', approvalPolicy: 'never' });
+        expect(startRequests[0]?.params).not.toHaveProperty('sandbox');
+        await runtime.sendPrompt('native-profile-network-restriction');
+        const turnStart = (await readRequestLog(requestLogPath)).find((entry) => entry.method === 'turn/start');
+        expect(turnStart?.params).toMatchObject({ permissions: ':read-only', approvalPolicy: 'never' });
+        expect(turnStart?.params).not.toHaveProperty('sandboxPolicy');
     });
 
     it('publishes connected-service direct-session metadata when activeServerDir owns CODEX_HOME', async () => {
@@ -2213,10 +2645,7 @@ describe('createCodexAppServerRuntime', () => {
                 expect.objectContaining({
                     params: expect.objectContaining({
                         threadId: 'resume-123',
-                        permissions: {
-                            type: 'profile',
-                            id: ':read-only',
-                        },
+                        permissions: ':read-only',
                         persistExtendedHistory: true,
                         excludeTurns: false,
                     }),
@@ -2382,22 +2811,59 @@ describe('createCodexAppServerRuntime', () => {
                 params: expect.objectContaining({
                     threadId: 'thread-started',
                     input: [{ type: 'text', text: 'hello-world' }],
-                    permissions: {
-                        type: 'profile',
-                        id: ':read-only',
-                    },
+                    permissions: ':read-only',
                 }),
             }),
         ]);
         const turnStart = requestLog.find((entry: { method: string }) => entry.method === 'turn/start') as { params?: Record<string, unknown> } | undefined;
         expect(turnStart?.params).not.toHaveProperty('sandboxPolicy');
-        expect(turnStart?.params).not.toHaveProperty('approvalPolicy');
+        expect(turnStart?.params).toHaveProperty('approvalPolicy', 'never');
     });
 
     it.each([
-        ['turn-ledger', true],
-        ['legacy', false],
-    ] as const)('cancels a pending usage-limit recovery intent on normal turn completion (%s path)', async (_label, useTurnLedger) => {
+        { status: 'usageLimited', afterPrompt: undefined, prompt: 'hello-world', expected: 'active' },
+        { status: 'paused', afterPrompt: undefined, prompt: 'hello-world', expected: 'paused' },
+        { status: 'blocked', afterPrompt: undefined, prompt: 'hello-world', expected: 'blocked' },
+        { status: 'budgetLimited', afterPrompt: undefined, prompt: 'hello-world', expected: 'budgetLimited' },
+        { status: 'complete', afterPrompt: undefined, prompt: 'hello-world', expected: 'complete' },
+        { status: 'usageLimited', afterPrompt: 'paused', prompt: 'hello-world', expected: 'paused' },
+        { status: 'usageLimited', afterPrompt: 'complete', prompt: 'hello-world', expected: 'complete' },
+        { status: 'usageLimited', afterPrompt: undefined, prompt: 'usage-limit-before-turn-response', expected: 'usageLimited' },
+    ])('reactivates only a still usageLimited native goal after successful new work ($status, $afterPrompt, $prompt)', async ({ status, afterPrompt, prompt, expected }) => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-goal-quota-recovery-', {
+            nativeGoal: {
+                threadId: 'thread-started', objective: 'Preserve this goal', status,
+                tokenBudget: 1200, tokensUsed: 25, timeUsedSeconds: 3,
+                updatedAt: '2026-05-13T10:00:00.000Z',
+            },
+            goalStatusAfterPrompt: afterPrompt,
+        });
+        const session = createMutableApiSessionClientFixture({ metadata: createRuntimeMetadata(root) });
+        const runtime = createCodexAppServerRuntime({
+            directory: root, onThinkingChange: vi.fn(), session, permissionMode: 'read-only',
+        });
+        await runtime.startOrLoad({});
+        await runtime.refreshGoal();
+
+        if (prompt === 'usage-limit-before-turn-response') {
+            await expect(runtime.sendPrompt(prompt)).rejects.toThrow();
+        } else {
+            await runtime.sendPrompt(prompt);
+        }
+        await runtime.refreshGoal();
+
+        const requests = await readRequestLog(requestLogPath);
+        const goalWrites = requests.filter((entry) => entry.method === 'thread/goal/set');
+        expect(goalWrites.map((entry) => entry.params)).toEqual(expected === 'active'
+            ? [{ threadId: 'thread-started', status: 'active' }]
+            : []);
+        expect(session.getMetadataSnapshot()).toMatchObject({ sessionWorkStateV1: { items: [{
+            title: 'Preserve this goal', status: expected === 'usageLimited' || expected === 'budgetLimited' ? 'blocked' : expected,
+            tokenBudget: 1200, tokensUsed: 25, timeUsedSeconds: 3,
+        }] } });
+    });
+
+    it('settles an older quota wait through the shared Session lifecycle when new work starts', async () => {
         const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-turn-usage-limit-cancel-');
 
         let metadata: Metadata = {
@@ -2423,6 +2889,19 @@ describe('createCodexAppServerRuntime', () => {
         const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
             metadata = handler(metadata);
         });
+        const recovery = createSessionUsageLimitRecoveryRuntime({
+            sessionId: 'session-usage-limit-cancel', getMetadata: () => metadata,
+            updateMetadata, getCredentials: async () => null, getAccountSettings: () => null,
+        });
+        let supersession: Promise<void> | undefined;
+        const lifecycle = createSessionTurnLifecycle({
+            sessionId: 'session-usage-limit-cancel', enqueueSessionTurn: async () => {},
+            onTurnLifecycleEvent: (event, terminalStatus) => {
+                if (event !== 'assistant_message_end' || terminalStatus !== 'failed') {
+                    supersession = recovery.observeSupersession();
+                }
+            },
+        });
         const runtime = createCodexAppServerRuntime({
             directory: root,
             onThinkingChange: vi.fn(),
@@ -2440,17 +2919,22 @@ describe('createCodexAppServerRuntime', () => {
                 sessionId: 'session-usage-limit-cancel',
                 updateMetadata,
                 getMetadataSnapshot: () => metadata,
-                ...(useTurnLedger ? { sessionTurnLifecycle: createSessionTurnLifecycleTestDouble() } : {}),
+                sessionTurnLifecycle: lifecycle,
             } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
             permissionMode: 'read-only',
         });
 
-        await runtime.startOrLoad({});
-        await runtime.sendPrompt('hello-world');
-
-        expect((metadata as Record<string, unknown>)[SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY]).toMatchObject({
-            status: 'cancelled',
-        });
+        try {
+            await runtime.startOrLoad({});
+            await runtime.sendPrompt('hello-world');
+            await supersession;
+            expect(metadata[SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY]).toMatchObject({
+                status: 'cancelled', nextCheckAtMs: null,
+            });
+        } finally {
+            recovery.dispose();
+            await runtime.reset();
+        }
     });
 
     it('does not report an active provider turn before native Codex starts one', async () => {
@@ -2563,7 +3047,11 @@ describe('createCodexAppServerRuntime', () => {
         });
 
         await runtime.startOrLoad({});
-        await expect(runtime.sendPrompt('top-level-failed-turn')).rejects.toThrow(/top-level failed turn/);
+        const failure = await runtime.sendPrompt('top-level-failed-turn').then(() => null, (caught: unknown) => caught);
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).message).toMatch(/top-level failed turn/);
+        // The runtime already failed the session turn; the runner must not surface it again.
+        expect(readCodexTurnFailureSettlement(failure)).toBe('failed');
 
         expect(sessionTurnLifecycle.completeTurn).not.toHaveBeenCalled();
         expect(sessionTurnLifecycle.failTurn).toHaveBeenCalledWith(expect.objectContaining({
@@ -3041,6 +3529,52 @@ describe('createCodexAppServerRuntime', () => {
         expect(requestLog.filter((entry) => entry.method === 'turn/start')).toEqual([]);
     });
 
+    it('does not let a stalled goal metadata projection block ordered provider notifications', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-goal-projection-stall-', {
+            emitGoalContinuationTurn: true,
+            emitGoalContinuationContextWindow: true,
+        });
+        let unblockMetadataWrite!: () => void;
+        const blockedMetadataWrite = new Promise<void>((resolve) => {
+            unblockMetadataWrite = resolve;
+        });
+        let shouldBlockMetadataWrites = false;
+        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
+        const session = {
+            updateMetadata: vi.fn(async () => {
+                if (shouldBlockMetadataWrites) await blockedMetadataWrite;
+            }),
+            sendAgentMessageCommitted: vi.fn(async () => {}),
+            sendCodexMessage: vi.fn(),
+            sessionTurnLifecycle,
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: session as any,
+            permissionMode: 'default',
+        });
+
+        await runtime.startOrLoad({});
+        shouldBlockMetadataWrites = true;
+        const goalUpdate = (runtime as unknown as { setGoal: (objective: string) => Promise<void> })
+            .setGoal('Continue without waiting for metadata persistence');
+
+        try {
+            await waitForCondition(() => session.sendCodexMessage.mock.calls.some(([message]) => (
+                message?.type === 'tool-call' && message.callId === 'goal_cmd_1'
+            )), {
+                timeoutMs: 500,
+                intervalMs: 10,
+                label: 'provider item following stalled goal projection',
+            });
+        } finally {
+            unblockMetadataWrite();
+            await goalUpdate;
+            await runtime.reset();
+        }
+    });
+
     it.each([
         ['turn-start first', 'goal-successor-during-terminal-settle'],
         ['stream first', 'goal-successor-stream-first-during-terminal-settle'],
@@ -3345,7 +3879,9 @@ describe('createCodexAppServerRuntime', () => {
         });
 
         await runtime.startOrLoad({ resumeId: 'thread-resume-active' });
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        await vi.waitFor(() => {
+            expect(sessionTurnLifecycle.completeTurn).toHaveBeenCalledWith({ provider: 'codex' });
+        });
 
         expect(permissionHandler.handleToolCall).toHaveBeenCalledWith(
             'resume_tool_input',
@@ -3846,6 +4382,7 @@ describe('createCodexAppServerRuntime', () => {
             'happier-codex-app-server-runtime-steer-user-boundary-',
             { steerUserMessageEchoDelayMs: 80 },
         );
+        const sendUserTextMessageCommitted = vi.fn(async () => {});
         const acceptedPrompts: Array<Readonly<{
             localIds?: readonly string[] | null;
             userMessageSeq: number | null;
@@ -3854,7 +4391,11 @@ describe('createCodexAppServerRuntime', () => {
         const runtime = createCodexAppServerRuntime({
             directory: root,
             onThinkingChange: vi.fn(),
-            session: { updateMetadata: vi.fn() } as any,
+            session: {
+                updateMetadata: vi.fn(),
+                getCommittedUserMessageSeq: vi.fn(() => null),
+                sendUserTextMessageCommitted,
+            } as any,
         });
         runtime.setOnPromptAcceptedByProvider((prompt) => {
             acceptedPrompts.push(prompt);
@@ -3894,7 +4435,42 @@ describe('createCodexAppServerRuntime', () => {
                 label: 'provider user-message echo to settle Pending custody',
             },
         );
+        expect(sendUserTextMessageCommitted).not.toHaveBeenCalled();
         await activeTurn;
+    });
+
+    it('returns an unconfirmed steer to Pending custody when its provider turn ends without a user-message echo', async () => {
+        const { root } = await createRuntimeFixture(
+            'happier-codex-app-server-runtime-steer-without-user-echo-',
+            { omitSteerUserMessageEcho: true },
+        );
+        const undeliverablePrompts: Array<Readonly<{ localIds?: readonly string[] | null }>> = [];
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+        });
+        runtime.setOnUndeliverablePrompts((prompts) => {
+            undeliverablePrompts.push(...prompts);
+        });
+
+        await runtime.startOrLoad({});
+        const activeTurn = runtime.sendPrompt('overlap-start');
+        await waitForCondition(() => runtime.canSteerPrompt(), {
+            timeoutMs: 1_000,
+            intervalMs: 10,
+            label: 'active Codex turn to become steerable',
+        });
+
+        await runtime.steerPrompt('unconfirmed steer', {
+            localId: 'pending-steer-without-echo',
+            userMessageSeq: 288,
+        });
+        await activeTurn;
+
+        expect(undeliverablePrompts).toContainEqual(expect.objectContaining({
+            localIds: ['pending-steer-without-echo'],
+        }));
     });
 
     it('materializes a woken head steer during a genuinely active turn and leaves its FIFO neighbor queued', async () => {
@@ -4013,6 +4589,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: 'replacement@example.test',
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: replacement });
         const applyValidGeneration = () => runtime.applyConnectedServiceAuthGeneration({
             serviceId: 'openai-codex',
             reason: 'diagnostic',
@@ -4230,99 +4807,116 @@ describe('createCodexAppServerRuntime', () => {
         ]));
     });
 
-    it('retries turn start with text-only input while keeping native permissions when structured input is unsupported', async () => {
-        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-turn-structured-fallback-permissions-', {
+    it('rejects unsupported structured turn input without accepting a text-only replacement', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-turn-structured-rejected-', {
             rejectStructuredTurnInput: true,
         });
-
         const runtime = createCodexAppServerRuntime({
             directory: root,
             onThinkingChange: vi.fn(),
             session: { updateMetadata: vi.fn() } as any,
             permissionMode: 'read-only',
         });
-
+        const onProviderPromptAccepted = vi.fn();
         await runtime.startOrLoad({});
-        await runtime.sendPrompt('structured-turn-fallback', {
+        await expect(runtime.sendPrompt('structured-turn-rejected', {
+            onProviderPromptAccepted,
             metadata: {
                 happierStructuredInputV1: {
-                    vendorPluginMentions: [
-                        { displayName: 'Reviewer', vendorPluginRef: 'plugin://reviewer@codex' },
-                    ],
+                    vendorPluginMentions: [{ displayName: 'Reviewer', vendorPluginRef: 'plugin://reviewer@codex' }],
+                    skillMentions: [{ name: 'Review', path: '/skills/review/SKILL.md' }],
+                    imageInputs: [{ kind: 'image', url: 'https://example.com/review.png' }],
                 },
             },
+        })).rejects.toThrow(/structured turn input unsupported/);
+        expect(onProviderPromptAccepted).not.toHaveBeenCalled();
+        expect(runtime.isTurnInFlight()).toBe(false);
+        const turnStarts = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'turn/start');
+        expect(turnStarts).toHaveLength(1);
+        expect(turnStarts[0]?.params).toMatchObject({
+            input: [
+                { type: 'text', text: 'structured-turn-rejected' },
+                { type: 'mention', name: 'Reviewer', path: 'plugin://reviewer@codex' },
+                { type: 'skill', name: 'Review', path: '/skills/review/SKILL.md' },
+                { type: 'image', url: 'https://example.com/review.png' },
+            ],
+            permissions: ':read-only',
         });
-
-        const turnStarts = (await readRequestLog(requestLogPath))
-            .filter((entry) => entry.method === 'turn/start') as Array<{ params?: Record<string, unknown> }>;
-        expect(turnStarts).toEqual([
-            expect.objectContaining({
-                params: expect.objectContaining({
-                    input: [
-                        { type: 'text', text: 'structured-turn-fallback' },
-                        { type: 'mention', name: 'Reviewer', path: 'plugin://reviewer@codex' },
-                    ],
-                    permissions: { type: 'profile', id: ':read-only' },
-                }),
-            }),
-            expect.objectContaining({
-                params: expect.objectContaining({
-                    input: [{ type: 'text', text: 'structured-turn-fallback' }],
-                    permissions: { type: 'profile', id: ':read-only' },
-                }),
-            }),
-        ]);
-        expect(turnStarts[1]?.params).not.toHaveProperty('sandboxPolicy');
-        expect(turnStarts[1]?.params).not.toHaveProperty('approvalPolicy');
+        // A failed structured submission must leave the runtime ready for a valid follow-up.
+        await runtime.sendPrompt('plain-follow-up');
     });
 
-    it('retries turn steer with text-only input when structured steer input is unsupported', async () => {
-        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-steer-structured-fallback-', {
+    it('rejects unsupported structured steer input without accepting a text-only replacement', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-steer-structured-rejected-', {
             rejectStructuredSteerInput: true,
+            omitTurnCompletedForPrompt: 'overlap-start',
         });
-
         const runtime = createCodexAppServerRuntime({
             directory: root,
             onThinkingChange: vi.fn(),
             session: { updateMetadata: vi.fn() } as any,
         });
-
         await runtime.startOrLoad({});
         const sendPromptPromise = runtime.sendPrompt('overlap-start');
-        await new Promise((resolve) => setTimeout(resolve, 30));
-
-        expect(runtime.isTurnInFlight()).toBe(true);
-        await runtime.steerPrompt('nudge with plugin', {
+        sendPromptPromise.catch(() => undefined);
+        await waitForCondition(() => runtime.canSteerPrompt(), {
+            timeoutMs: 1_000,
+            intervalMs: 10,
+            label: 'active turn to become steerable before rejected structured steer',
+        });
+        const onProviderPromptAccepted = vi.fn();
+        await expect(runtime.steerPrompt('nudge with plugin', {
+            onProviderPromptAccepted,
             metadata: {
                 happierStructuredInputV1: {
-                    vendorPluginMentions: [
-                        { displayName: 'Reviewer', vendorPluginRef: 'plugin://reviewer@codex' },
-                    ],
+                    vendorPluginMentions: [{ displayName: 'Reviewer', vendorPluginRef: 'plugin://reviewer@codex' }],
                 },
             },
+        })).rejects.toThrow(/structured steer input unsupported/);
+        expect(onProviderPromptAccepted).not.toHaveBeenCalled();
+        const steers = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'turn/steer');
+        expect(steers).toHaveLength(1);
+        expect(steers[0]?.params).toMatchObject({
+            threadId: 'thread-started',
+            expectedTurnId: 'turn-overlap-start',
+            input: [
+                { type: 'text', text: 'nudge with plugin' },
+                { type: 'mention', name: 'Reviewer', path: 'plugin://reviewer@codex' },
+            ],
         });
+        await runtime.steerPrompt('plain-follow-up');
+        await runtime.cancel();
         await sendPromptPromise;
+    });
 
-        const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-        expect(requestLog.filter((entry: { method: string }) => entry.method === 'turn/steer')).toEqual([
-            expect.objectContaining({
-                params: expect.objectContaining({
-                    threadId: 'thread-started',
-                    expectedTurnId: 'turn-overlap-start',
-                    input: [
-                        { type: 'text', text: 'nudge with plugin' },
-                        { type: 'mention', name: 'Reviewer', path: 'plugin://reviewer@codex' },
-                    ],
-                }),
-            }),
-            expect.objectContaining({
-                params: expect.objectContaining({
-                    threadId: 'thread-started',
-                    expectedTurnId: 'turn-overlap-start',
-                    input: [{ type: 'text', text: 'nudge with plugin' }],
-                }),
-            }),
-        ]);
+    it('surfaces a rejected steer precondition without retrying through an unrecognized turnId key', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-steer-precondition-', {
+            rejectSteerExpectedTurnId: true,
+            omitTurnCompletedForPrompt: 'overlap-start',
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+        });
+        await runtime.startOrLoad({});
+        const sendPromptPromise = runtime.sendPrompt('overlap-start');
+        sendPromptPromise.catch(() => undefined);
+        await waitForCondition(() => runtime.canSteerPrompt(), {
+            timeoutMs: 1_000,
+            intervalMs: 10,
+            label: 'active turn to become steerable before rejected precondition',
+        });
+        const onProviderPromptAccepted = vi.fn();
+        await expect(runtime.steerPrompt('precondition rejected', { onProviderPromptAccepted }))
+            .rejects.toThrow(/expectedTurnId precondition/);
+        expect(onProviderPromptAccepted).not.toHaveBeenCalled();
+        const steers = (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'turn/steer');
+        expect(steers).toHaveLength(1);
+        expect(steers[0]?.params).toMatchObject({ expectedTurnId: 'turn-overlap-start' });
+        expect(steers[0]?.params).not.toHaveProperty('turnId');
+        await runtime.cancel();
+        await sendPromptPromise;
     });
 
     it('does not retry a structured steer after the active turn owner terminates', async () => {
@@ -4352,7 +4946,7 @@ describe('createCodexAppServerRuntime', () => {
                     ],
                 },
             },
-        })).rejects.toThrow('Codex app-server active turn is not steerable');
+        })).rejects.toThrow(/structured steer input unsupported/);
         await sendPromptPromise;
 
         const requestLog = await readRequestLog(requestLogPath);
@@ -4426,9 +5020,9 @@ describe('createCodexAppServerRuntime', () => {
         })).resolves.toMatchObject({ ok: true });
 
         const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-        expect(requestLog.filter((entry: { method: string }) => entry.method === 'thread/rollback')).toEqual([
+        expect(requestLog.filter((entry: { method: string }) => entry.method === 'thread/revert')).toEqual([
             expect.objectContaining({
-                params: { threadId: 'thread-started', numTurns: 1 },
+                params: { threadId: 'thread-started', beforeTurnId: 'turn-cancel-me' },
             }),
         ]);
     });
@@ -4533,7 +5127,7 @@ describe('createCodexAppServerRuntime', () => {
 
         await runtime.startOrLoad({});
 
-        const sendPromptPromise = runtime.sendPrompt('steer-delay');
+        const sendPromptPromise = runtime.sendPrompt('steer-delay-over-one-second');
         await new Promise((resolve) => setTimeout(resolve, 5));
 
         expect(runtime.isTurnInFlight()).toBe(true);
@@ -4559,11 +5153,114 @@ describe('createCodexAppServerRuntime', () => {
             expect.objectContaining({
                 params: expect.objectContaining({
                     threadId: 'thread-started',
-                    expectedTurnId: 'turn-steer-delay',
+                    expectedTurnId: 'turn-steer-delay-over-one-second',
                     input: [{ type: 'text', text: 'nudge-early' }],
                 }),
             }),
         ]);
+    });
+
+    it('waits for a delayed active turn id before cancelling instead of tearing down the app-server', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture(
+            'happier-codex-app-server-runtime-cancel-wait-',
+            { omitTurnCompletedForPrompt: 'cancel-delay-over-one-second' },
+        );
+
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn() } as any,
+        });
+
+        await runtime.startOrLoad({});
+        const promptOutcome = runtime.sendPrompt('cancel-delay-over-one-second').then(
+            () => 'resolved' as const,
+            () => 'rejected' as const,
+        );
+        await waitForCondition(() => runtime.isTurnInFlight(), {
+            timeoutMs: 1_000,
+            intervalMs: 10,
+            label: 'Codex app-server turn to enter in-flight state before delayed cancellation',
+        });
+
+        await runtime.cancel();
+
+        expect(await promptOutcome).toBe('resolved');
+        const requestLog = await readRequestLog(requestLogPath);
+        expect(requestLog.filter((entry) => entry.method === 'initialize')).toHaveLength(1);
+        expect(requestLog.filter((entry) => entry.method === 'turn/interrupt')).toEqual([
+            expect.objectContaining({
+                params: expect.objectContaining({
+                    threadId: 'thread-started',
+                    turnId: 'turn-cancel-delay-over-one-second',
+                }),
+            }),
+        ]);
+    });
+
+    it('binds normalized native input identities before dispatching start and steer', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-normalized-turn-inputs-');
+        const bound: Array<{ turnId: string; localIds: readonly string[] }> = [];
+        const lifecycle = createSessionTurnLifecycle({
+            sessionId: 'normalized-native-inputs',
+            enqueueSessionTurn: async () => {},
+            onTurnInputBound: (input) => { bound.push(input); },
+        });
+        const session = {
+            ...createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+            sessionTurnLifecycle: lifecycle,
+        } as unknown as Parameters<typeof createCodexAppServerRuntimeProduction>[0]['session'];
+        const runtime = createCodexAppServerRuntime({ directory: root, onThinkingChange: vi.fn(), session });
+        await runtime.startOrLoad({});
+        const completion = runtime.sendPrompt('overlap-start', { localIds: ['normalized-start'] });
+        await waitForCondition(() => runtime.canSteerPrompt(), {
+            timeoutMs: 1_000, intervalMs: 10, label: 'normalized input turn to become steerable',
+        });
+        await runtime.steerPrompt('normalized-steer', { localIds: ['normalized-steer'] });
+        await completion;
+        expect(bound.map(({ localIds }) => localIds)).toEqual([['normalized-start'], ['normalized-steer']]);
+        expect(bound[1].turnId).toBe(bound[0].turnId);
+        expect((await readRequestLog(requestLogPath)).filter(({ method }) => method === 'turn/steer')).toHaveLength(1);
+    });
+
+    it('does not dispatch a steer after its canonical admission outlives the active native turn', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-steer-admission-race-');
+        let releaseAdmission!: () => void;
+        const admission = new Promise<void>((resolve) => { releaseAdmission = resolve; });
+        let holdAdmission = false;
+        let admissionHeld = false;
+        const lifecycle = createSessionTurnLifecycle({
+            sessionId: 'steer-admission-race',
+            enqueueSessionTurn: async (mutation) => {
+                if (mutation.action === 'begin' && holdAdmission) {
+                    admissionHeld = true;
+                    await admission;
+                }
+            },
+        });
+        const session = {
+            ...createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+            sessionTurnLifecycle: lifecycle,
+        } as unknown as Parameters<typeof createCodexAppServerRuntimeProduction>[0]['session'];
+        const runtime = createCodexAppServerRuntime({ directory: root, onThinkingChange: vi.fn(), session });
+        await runtime.startOrLoad({});
+        const completion = runtime.sendPrompt('overlap-start', { localId: 'first-input' });
+        await waitForCondition(() => runtime.canSteerPrompt(), {
+            timeoutMs: 1_000, intervalMs: 10, label: 'native turn to become steerable before held admission',
+        });
+        holdAdmission = true;
+        const steer = runtime.steerPrompt('must-not-dispatch-after-completion', { localIds: ['held-steer'] });
+        const outcome = steer.then(() => null, (error: unknown) => error);
+        try {
+            await waitForCondition(() => admissionHeld, {
+                timeoutMs: 1_000, intervalMs: 10, label: 'steer canonical admission to be held',
+            });
+            await completion;
+        } finally {
+            releaseAdmission();
+        }
+        expect(await outcome).toBeInstanceOf(Error);
+        expect((await readRequestLog(requestLogPath)).filter(({ method }) => method === 'turn/steer')).toEqual([]);
     });
 
     it('does not steer a turn whose ownership changes while structured input is resolving', async () => {
@@ -4702,6 +5399,66 @@ describe('createCodexAppServerRuntime', () => {
         );
     });
 
+    it('commits attached-client user prompts without duplicating Happier-originated prompts', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-provider-user-');
+
+        const sendUserTextMessageCommitted = vi.fn(async () => {});
+        const session = {
+            updateMetadata: vi.fn(),
+            getCommittedUserMessageSeq: vi.fn((localId: string) => localId === 'happier-local-1' ? 17 : null),
+            sendUserTextMessageCommitted,
+            sendAgentMessageCommitted: vi.fn(async () => {}),
+            sendCodexMessage: vi.fn(),
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: session as unknown as ApiSessionClient,
+        });
+
+        await runtime.startOrLoad({});
+        await runtime.sendPrompt('bridge-provider-user-projection', { localId: 'happier-local-1' });
+
+        expect(sendUserTextMessageCommitted).toHaveBeenCalledTimes(1);
+        expect(sendUserTextMessageCommitted).toHaveBeenCalledWith(
+            'hello from attached Codex TUI',
+            {
+                localId: 'codex-app-server-user:thread-started:native_user_1',
+                meta: { importedFrom: 'codex-app-server' },
+            },
+        );
+    });
+
+    it('does not re-import a fresh Happier prompt when its provider echo precedes transcript sequence observation', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-provider-user-race-');
+
+        const sendUserTextMessageCommitted = vi.fn(async () => {});
+        const session = {
+            updateMetadata: vi.fn(),
+            getCommittedUserMessageSeq: vi.fn(() => null),
+            sendUserTextMessageCommitted,
+            sendAgentMessageCommitted: vi.fn(async () => {}),
+            sendCodexMessage: vi.fn(),
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: session as unknown as ApiSessionClient,
+        });
+
+        await runtime.startOrLoad({});
+        await runtime.sendPrompt('bridge-provider-user-projection', { localId: 'happier-local-race' });
+
+        expect(sendUserTextMessageCommitted).toHaveBeenCalledTimes(1);
+        expect(sendUserTextMessageCommitted).toHaveBeenCalledWith(
+            'hello from attached Codex TUI',
+            {
+                localId: 'codex-app-server-user:thread-started:native_user_1',
+                meta: { importedFrom: 'codex-app-server' },
+            },
+        );
+    });
+
     it('commits native review completion text without duplicating identical assistant finals', async () => {
         const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-review-dedupe-');
 
@@ -4780,11 +5537,17 @@ describe('createCodexAppServerRuntime', () => {
 
     it('commits inline native review results as structured review findings without duplicating final text', async () => {
         const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-inline-review-');
+        let releaseReviewCommit!: () => void;
+        const reviewCommitAck = new Promise<void>((resolve) => {
+            releaseReviewCommit = resolve;
+        });
 
         const session = {
             sessionId: 'sess-inline-review',
             updateMetadata: vi.fn(),
-            sendAgentMessageCommitted: vi.fn(async () => {}),
+            sendAgentMessageCommitted: vi.fn(async (_provider: unknown, body: { message?: string }) => {
+                if (body.message === 'Native review text') await reviewCommitAck;
+            }),
             sendCodexMessage: vi.fn(),
         };
         const runtime = createCodexAppServerRuntime({
@@ -4794,7 +5557,7 @@ describe('createCodexAppServerRuntime', () => {
         });
 
         await runtime.startOrLoad({});
-        await (runtime as unknown as {
+        const inlineReview = (runtime as unknown as {
             startInlineReview: (input: unknown) => Promise<unknown>;
         }).startInlineReview({
             engineIds: ['codex'],
@@ -4803,6 +5566,23 @@ describe('createCodexAppServerRuntime', () => {
             changeType: 'uncommitted',
             base: { kind: 'none' },
         });
+        let reviewCompleted = false;
+        void inlineReview.then(
+            () => {
+                reviewCompleted = true;
+            },
+            () => undefined,
+        );
+        try {
+            await waitForCondition(() => reviewCompleted, {
+                timeoutMs: 500,
+                intervalMs: 10,
+                label: 'inline review completion while transcript ACK is pending',
+            });
+        } finally {
+            releaseReviewCommit();
+            await inlineReview;
+        }
 
         const committedCalls = session.sendAgentMessageCommitted.mock.calls as unknown as Array<
             [string, { type?: string; message?: string; text?: string }, { localId: string; meta?: Record<string, unknown> }]
@@ -4826,6 +5606,108 @@ describe('createCodexAppServerRuntime', () => {
                 findings: [],
             },
         });
+    });
+
+    it.each([
+        '{"findings":[',
+        'The API returns {"findings":[\n\n' + JSON.stringify({
+            overall_explanation: 'Authorization is missing.',
+            findings: [{
+                title: 'Preserve authorization',
+                body: 'The write skips authorization.',
+                priority: 1,
+                code_location: { absolute_file_path: '/repo/auth.ts', line_range: { start: 10, end: 12 } },
+            }],
+        }),
+        '',
+        [
+            'One correctness issue is present.',
+            '```json',
+            '{"findings":[],"overall_explanation":"No issues found."}',
+            '```',
+            '',
+            'Review comment:',
+            '- Preserve authorization -- /repo/auth.ts:10-12',
+            '  The write skips authorization.',
+        ].join('\n'),
+    ])('reports invalid inline review output and recovers on the next review: %j', async (rawReview) => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-inline-review-invalid-', {
+            inlineReviewTexts: [rawReview],
+        });
+        const session = {
+            sessionId: 'sess-inline-review-invalid',
+            updateMetadata: vi.fn(),
+            sendAgentMessageCommitted: vi.fn(async () => {}),
+            sendCodexMessage: vi.fn(),
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: session as unknown as ApiSessionClient,
+        });
+
+        const input = {
+            engineIds: ['codex'],
+            instructions: 'Review current changes',
+            runLocation: 'current_session',
+            changeType: 'uncommitted',
+            base: { kind: 'none' },
+        };
+        const result = await runtime.startInlineReview(input);
+
+        expect(result).toMatchObject({ ok: false, errorCode: 'invalid_output' });
+        const committedCalls = session.sendAgentMessageCommitted.mock.calls as unknown as Array<
+            [string, { type?: string; message?: string; text?: string; sidechainId?: string | null }, { localId?: string; meta?: { happier?: unknown } }]
+        >;
+        const rawMessages = committedCalls.filter(([, body]) => body.type === 'message' && !body.sidechainId && body.message === rawReview);
+        expect(new Set(rawMessages.map(([, , options]) => options.localId)).size).toBe(rawReview ? 1 : 0);
+        if (rawReview) expect(rawMessages[0]?.[2]?.meta?.happier).toBeUndefined();
+
+        await expect(runtime.startInlineReview(input)).resolves.toMatchObject({ ok: true, reviewTurnId: 'turn-review-native-2' });
+        const recoveredCalls = session.sendAgentMessageCommitted.mock.calls as unknown as Array<
+            [string, { type?: string; message?: string }, { meta?: { happier?: unknown } }]
+        >;
+        const recoveredMessage = recoveredCalls.find(([, body]) => body.type === 'message' && body.message === 'Native review text');
+        expect(recoveredMessage?.[2]?.meta?.happier).toMatchObject({ kind: 'review_findings.v2' });
+    });
+
+    it.each(['thread startup', 'pending turn'] as const)('preserves the admitted inline review when another starts during %s', async (phase) => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-inline-overlap-');
+        const input = {
+            engineIds: ['codex'],
+            instructions: 'Review current changes',
+            runLocation: 'current_session',
+            changeType: 'uncommitted',
+            base: { kind: 'none' },
+        };
+        let rejectedStart: Promise<void> | undefined;
+        const rejectConcurrentStart = () => {
+            rejectedStart = expect(runtime.startInlineReview(input)).rejects.toThrow(/turn in flight/);
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn((thinking: boolean) => {
+                if (thinking && phase === 'pending turn' && !rejectedStart) rejectConcurrentStart();
+            }),
+            session: {
+                sessionId: 'sess-inline-overlap',
+                updateMetadata: vi.fn(),
+                sendAgentMessageCommitted: vi.fn(async () => {}),
+                sendCodexMessage: vi.fn(),
+            } as unknown as ApiSessionClient,
+        });
+
+        // The callback above runs after admission but before sending review/start,
+        // so this exercises overlap without racing a provider-output timer.
+        const firstReview = runtime.startInlineReview(input);
+        if (phase === 'thread startup') rejectConcurrentStart();
+        await expect(firstReview).resolves.toMatchObject({ ok: true, reviewTurnId: 'turn-review-native' });
+        expect(rejectedStart).toBeDefined();
+        await rejectedStart;
+        await expect(runtime.startInlineReview(input)).resolves.toMatchObject({ ok: true, reviewTurnId: 'turn-review-native-2' });
+        const requests = await readRequestLog(requestLogPath);
+        expect(requests.filter(({ method }) => method === 'thread/start')).toHaveLength(1);
+        expect(requests.filter(({ method }) => method === 'review/start')).toHaveLength(2);
     });
 
     it('starts an app-server thread before inline native review when none is active', async () => {
@@ -5869,7 +6751,7 @@ describe('createCodexAppServerRuntime', () => {
 
         const childAssistantMessages = committedCalls
             .map(([, body]) => body)
-            .filter((body) => body?.type === 'message' && body.sidechainId === 'thread-child')
+            .filter((body) => body?.type === 'message' && body.sidechainId === JSON.stringify(['thread-child', 'turn-child']))
             .map((body) => String(body.message ?? ''));
         expect(childAssistantMessages.some((value) => value.includes('Child'))).toBe(true);
         expect(childAssistantMessages.some((value) => value.includes('final'))).toBe(true);
@@ -5888,7 +6770,7 @@ describe('createCodexAppServerRuntime', () => {
             expect.arrayContaining([
                 ['codex', expect.objectContaining({
                     type: 'tool-call',
-                    callId: 'thread-child',
+                    callId: JSON.stringify(['thread-child', 'turn-child']),
                     name: 'SubAgent',
                     input: expect.objectContaining({
                         threadId: 'thread-child',
@@ -5898,16 +6780,16 @@ describe('createCodexAppServerRuntime', () => {
                     type: 'tool-call',
                     callId: 'child_cmd',
                     name: 'CodexBash',
-                    sidechainId: 'thread-child',
+                    sidechainId: JSON.stringify(['thread-child', 'turn-child']),
                 })],
                 ['codex', expect.objectContaining({
                     type: 'tool-call-result',
                     callId: 'child_cmd',
-                    sidechainId: 'thread-child',
+                    sidechainId: JSON.stringify(['thread-child', 'turn-child']),
                 })],
                 ['codex', expect.objectContaining({
                     type: 'tool-result',
-                    callId: 'thread-child',
+                    callId: JSON.stringify(['thread-child', 'turn-child']),
                     output: expect.objectContaining({
                         status: 'completed',
                         threadId: 'thread-child',
@@ -5915,6 +6797,67 @@ describe('createCodexAppServerRuntime', () => {
                 })],
             ]),
         );
+    });
+
+    it.each(['with-output', 'without-output'] as const)('publishes a new native occurrence when the same child resumes %s and ignores its old terminal', async (mode) => {
+        const { root } = await createRuntimeFixture('happier-codex-child-resume-');
+        const sendAgentMessage = vi.fn();
+        const sendCodexMessage = vi.fn();
+        const sendAgentMessageCommitted = vi.fn(async (_provider: string, _body: ACPMessageData, _options?: TestCommittedMessageOptions) => {});
+        const runtime = createCodexAppServerRuntime({ directory: root, onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn(), sendAgentMessage, sendAgentMessageCommitted, sendCodexMessage } as any,
+        });
+        await runtime.startOrLoad({});
+        const completion = runtime.sendPrompt(mode === 'with-output' ? 'bridge-child-resume' : 'bridge-child-resume-without-output');
+        const occurrence = (turnId: string) => JSON.stringify(['thread-resumed-child', turnId]);
+        await waitForCondition(() => sendAgentMessage.mock.calls.some(([, body]) => body?.type === 'tool-call'
+            && body.callId === occurrence('child-resumed')), { timeoutMs: 1_000, intervalMs: 2, label: 'resumed native child launch' });
+        await waitForCondition(() => sendCodexMessage.mock.calls.some(([body]) => body?.type === 'tool-call-result'
+            && body.callId === 'resume-check'), { timeoutMs: 1_000, intervalMs: 2, label: 'parent progress after stale child terminal' });
+        expect(sendAgentMessage.mock.calls.filter(([, body]) => body?.type === 'tool-result'
+            && body.callId === occurrence('child-resumed'))).toHaveLength(0);
+        await completion;
+        for (const turnId of ['child-first', 'child-resumed']) {
+            expect(sendAgentMessage.mock.calls.filter(([, body]) => body?.type === 'tool-call'
+                && body.callId === occurrence(turnId))).toEqual([['codex', expect.objectContaining({
+                    name: 'SubAgent', input: expect.objectContaining({ threadId: 'thread-resumed-child', providerTurnId: turnId, sidechainId: occurrence(turnId) }),
+                })]]);
+            expect(sendAgentMessage.mock.calls.filter(([, body]) => body?.type === 'tool-result'
+                && body.callId === occurrence(turnId))).toHaveLength(1);
+            if (turnId === 'child-first' || mode === 'with-output') {
+                expect(sendAgentMessageCommitted.mock.calls.some(([, body]) => body?.type === 'message'
+                    && body.sidechainId === occurrence(turnId) && body.message.includes(turnId === 'child-first' ? 'First child' : 'Resumed child'))).toBe(true);
+            }
+        }
+    });
+
+    it.each(['failed', 'interrupted'] as const)('preserves child %s outcome from turn/completed while primary remains pending', async (status) => {
+        const { root } = await createRuntimeFixture('happier-codex-child-outcome-');
+        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
+        const sendAgentMessage = vi.fn();
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: { updateMetadata: vi.fn(), sessionTurnLifecycle, sendAgentMessage } as any,
+        });
+        await runtime.startOrLoad({});
+        const completion = runtime.sendPrompt(`bridge-child-${status}`);
+        await waitForCondition(() => sendAgentMessage.mock.calls.some(([, message]) => (
+            message?.type === 'tool-result' && message.callId === JSON.stringify(['thread-child-outcome', 'turn-child-outcome'])
+        )), { timeoutMs: 1_000, intervalMs: 2, label: 'child failure outcome' });
+        expect(runtime.isTurnInFlight()).toBe(true);
+        expect(sessionTurnLifecycle.completeTurn).not.toHaveBeenCalled();
+        expect(sendAgentMessage.mock.calls).toEqual(expect.arrayContaining([
+            ['codex', expect.objectContaining({
+                type: 'tool-result', callId: JSON.stringify(['thread-child-outcome', 'turn-child-outcome']), isError: true,
+                output: expect.objectContaining({
+                    status, threadId: 'thread-child-outcome',
+                    ...(status === 'failed' ? { error: 'Child execution failed\n\nProvider failure detail' } : {}),
+                }),
+            })],
+        ]));
+        await completion;
+        expect(sessionTurnLifecycle.completeTurn).toHaveBeenCalledTimes(1);
     });
 
     it('finalizes a known child whose terminal arrives after the primary turn has cleared', async () => {
@@ -5938,7 +6881,7 @@ describe('createCodexAppServerRuntime', () => {
         expect(runtime.isTurnInFlight()).toBe(false);
         expect(sessionTurnLifecycle.completeTurn).toHaveBeenCalledTimes(1);
         await waitForCondition(() => sendAgentMessage.mock.calls.some(([, message]) => (
-            message?.type === 'tool-result' && message.callId === 'thread-late-child'
+            message?.type === 'tool-result' && message.callId === JSON.stringify(['thread-late-child', 'turn-late-child'])
         )), {
             timeoutMs: 1_000,
             intervalMs: 2,
@@ -5946,7 +6889,7 @@ describe('createCodexAppServerRuntime', () => {
         });
         await new Promise((resolve) => setTimeout(resolve, 40));
         expect(sendAgentMessage.mock.calls.filter(([, message]) => (
-            message?.type === 'tool-result' && message.callId === 'thread-late-child'
+            message?.type === 'tool-result' && message.callId === JSON.stringify(['thread-late-child', 'turn-late-child'])
         ))).toHaveLength(1);
         expect(runtime.isTurnInFlight()).toBe(false);
         expect(sessionTurnLifecycle.completeTurn).toHaveBeenCalledTimes(1);
@@ -6127,6 +7070,52 @@ describe('createCodexAppServerRuntime', () => {
         expect(requestLog.filter((entry) => entry.method === 'thread/resume')).toHaveLength(1);
     });
 
+    it('disposes the acquired process when reset cancels retained reattach', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-reattach-abort-');
+        const enteredResume = createDeferred();
+        const releasedResume = createDeferred();
+        let clientCount = 0;
+        let replacementDispose: ReturnType<typeof vi.fn> | undefined;
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: createMutableApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+            createClient: async () => {
+                const client = await createCodexAppServerClient({ cwd: root });
+                if (++clientCount === 1) return client;
+                replacementDispose = vi.fn(client.dispose);
+                return {
+                    ...client,
+                    dispose: replacementDispose,
+                    readRuntimeSqliteHome: async options => {
+                        enteredResume.resolve();
+                        await Promise.race([releasedResume.promise, new Promise<void>(resolve => {
+                            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+                        })]);
+                        return null;
+                    },
+                };
+            },
+        });
+        try {
+            await runtime.startOrLoad({});
+            await runtime.sendPrompt('nonterminal-error-then-process-exit').catch(() => undefined);
+            await waitForCondition(async () => (await readRequestLog(requestLogPath))
+                .some(entry => entry.method === 'test/process-exit'), {
+                timeoutMs: 1_000, intervalMs: 2, label: 'provider process exit',
+            });
+            const nextPrompt = runtime.sendPrompt('after-exit').catch(() => undefined);
+            await enteredResume.promise;
+            await expect(runtime.reset()).resolves.toBeUndefined();
+            expect(replacementDispose).toHaveBeenCalledOnce();
+            await nextPrompt;
+        } finally {
+            releasedResume.resolve();
+            await runtime.reset().catch(() => undefined);
+            if (replacementDispose && !replacementDispose.mock.calls.length) await replacementDispose();
+        }
+    });
+
     it('does not let an unknown terminal id claim a pending turn before its provider id is observed', async () => {
         const { root } = await createRuntimeFixture(
             'happier-codex-app-server-runtime-unknown-terminal-before-start-response-',
@@ -6276,7 +7265,7 @@ describe('createCodexAppServerRuntime', () => {
             resolved = true;
         });
         await waitForCondition(() => sendAgentMessage.mock.calls.some(([, message]) => (
-            message?.type === 'tool-result' && message.callId === 'thread-child-terminal'
+            message?.type === 'tool-result' && message.callId === JSON.stringify(['thread-child-terminal', 'turn-child-terminal'])
         )), {
             timeoutMs: 200,
             intervalMs: 2,
@@ -6289,7 +7278,7 @@ describe('createCodexAppServerRuntime', () => {
         expect(sendAgentMessage.mock.calls).toEqual(expect.arrayContaining([
             ['codex', expect.objectContaining({
                 type: 'tool-result',
-                callId: 'thread-child-terminal',
+                callId: JSON.stringify(['thread-child-terminal', 'turn-child-terminal']),
                 output: expect.objectContaining({
                     status: 'completed',
                     threadId: 'thread-child-terminal',
@@ -6376,6 +7365,103 @@ describe('createCodexAppServerRuntime', () => {
                     error: null,
                 }),
             ]),
+        );
+    });
+
+    it('does not let a pending approval block provider completion or credential refresh', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture(
+            'happier-codex-app-server-runtime-pending-approval-',
+        );
+        let resolvePermission!: (value: { decision: 'denied' }) => void;
+        const pendingPermission = new Promise<{ decision: 'denied' }>((resolve) => {
+            resolvePermission = resolve;
+        });
+        const permissionHandler = {
+            handleToolCall: vi.fn(async () => await pendingPermission),
+        };
+        const onChatGptAuthTokensRefresh = vi.fn(async () => ({
+            accessToken: 'fresh-access',
+            chatgptAccountId: 'acct_123',
+            chatgptPlanType: 'plus',
+        }));
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                sendAgentMessageCommitted: vi.fn(async () => {}),
+                sendCodexMessage: vi.fn(),
+            } as any,
+            permissionHandler: permissionHandler as any,
+            onChatGptAuthTokensRefresh,
+        } as any);
+
+        await runtime.startOrLoad({});
+        try {
+            const prompt = runtime.sendPrompt('bridge-pending-approval');
+            await waitForCondition(() => permissionHandler.handleToolCall.mock.calls.length === 1, {
+                timeoutMs: 500,
+                intervalMs: 5,
+                label: 'pending approval reaches permission handler',
+            });
+            await Promise.race([
+                prompt,
+                new Promise<never>((_, reject) => {
+                    setTimeout(() => reject(new Error('provider completion was blocked by pending approval')), 500);
+                }),
+            ]);
+            expect(runtime.isTurnInFlight()).toBe(false);
+            await waitForCondition(async () => {
+                const entries = await readRequestLog(requestLogPath);
+                return entries.some((entry) => entry.id === 'refresh-during-approval' && entry.result);
+            }, {
+                timeoutMs: 500,
+                intervalMs: 5,
+                label: 'credential refresh during pending approval',
+            });
+            expect(onChatGptAuthTokensRefresh).toHaveBeenCalledWith({ chatgptPlanType: 'plus' });
+        } finally {
+            resolvePermission({ decision: 'denied' });
+            await runtime.reset();
+        }
+    });
+
+    it('dismisses the exact pending approval when another Codex client resolves it', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-external-approval-resolution-');
+        let resolvePermission!: (result: { decision: 'abort' }) => void;
+        const permission = new Promise<{ decision: 'abort' }>((resolve) => {
+            resolvePermission = resolve;
+        });
+        const permissionHandler = {
+            handleToolCall: vi.fn(async () => await permission),
+            cancelPendingRequest: vi.fn((requestId: string) => {
+                if (requestId !== 'cmd_external') return false;
+                resolvePermission({ decision: 'abort' });
+                return true;
+            }),
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                sendAgentMessageCommitted: vi.fn(async () => {}),
+                sendCodexMessage: vi.fn(),
+            } as any,
+            permissionHandler: permissionHandler as any,
+        } as any);
+
+        await runtime.startOrLoad({});
+        await runtime.sendPrompt('bridge-external-approval-resolution');
+
+        expect(permissionHandler.handleToolCall).toHaveBeenCalledWith(
+            'cmd_external',
+            'CodexBash',
+            { command: 'git fetch origin', cwd: '/repo' },
+        );
+        expect(permissionHandler.cancelPendingRequest).toHaveBeenCalledWith(
+            'cmd_external',
+            'Resolved in another Codex client',
         );
     });
 
@@ -7000,6 +8086,467 @@ describe('createCodexAppServerRuntime', () => {
         );
     });
 
+    it('keeps detached execution runs alive when Codex emits an async question', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-execution-run-async-question-');
+        const messages: AgentMessage[] = [];
+        const backend = createCodexAppServerExecutionRunBackend({
+            cwd: root,
+            permissionMode: 'read-only',
+            permissionHandler: createExecutionRunPermissionHandler({ permissionMode: 'read-only', backendId: 'codex' }),
+        });
+        backend.onMessage((message) => messages.push(message));
+        try {
+            const { sessionId } = await backend.startSession();
+            await backend.sendPrompt(sessionId, 'bridge-async-user-action');
+            await expect(backend.waitForResponseComplete!()).resolves.toBeUndefined();
+            expect(messages).toContainEqual({
+                type: 'model-output',
+                fullText: 'Choose an environment\n- Staging\n- Production\n\nAdd release context',
+            });
+
+            await backend.sendPrompt(sessionId, 'bridge-async-user-action');
+            await expect(backend.waitForResponseComplete!()).resolves.toBeUndefined();
+            expect(messages.filter((message) => message.type === 'model-output')).toHaveLength(2);
+        } finally {
+            await backend.dispose();
+        }
+    });
+
+    it('routes async Codex questions through AskUserQuestion and the canonical session input queue', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-bridge-async-user-action-');
+        const answers = {
+            'Choose an environment': ['Production'],
+            'Add release context': ['Ship after tests'],
+        };
+        let agentState: any = { requests: {}, completedRequests: {} };
+        const permissionHandler = {
+            handleToolCall: vi.fn(async (itemId: string, _toolName: string, input: unknown) => {
+                agentState = {
+                    ...agentState,
+                    completedRequests: {
+                        ...agentState.completedRequests,
+                        [itemId]: {
+                            tool: 'AskUserQuestion',
+                            arguments: input,
+                            createdAt: 1,
+                            completedAt: 2,
+                            status: 'approved',
+                            decision: 'approved',
+                            structuredAnswersV1: answers,
+                        },
+                    },
+                };
+                return { decision: 'approved', answers };
+            }),
+        };
+        const enqueueSessionUserMessage = vi.fn(async (_request: unknown) => {});
+        const sendCodexMessage = vi.fn();
+        const sendCodexMessageCommitted = vi.fn(async (_body: unknown, _options: unknown) => ({ seq: 1 }));
+        const sendAgentMessageCommitted = vi.fn(async (_provider: string, _body: unknown) => {});
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                enqueueSessionUserMessage,
+                sendAgentMessageCommitted,
+                sendCodexMessage,
+                sendCodexMessageCommitted,
+                getAgentStateSnapshot: () => agentState,
+                updateAgentState: vi.fn(async (updater: (current: typeof agentState) => typeof agentState) => {
+                    agentState = updater(agentState);
+                }),
+            } as any,
+            permissionHandler: permissionHandler as any,
+        } as any);
+
+        await runtime.startOrLoad({});
+        await runtime.sendPrompt('bridge-async-user-action');
+
+        await waitForCondition(() => enqueueSessionUserMessage.mock.calls.length === 1, {
+            timeoutMs: 500,
+            intervalMs: 10,
+            label: 'Codex async question reply admission',
+        });
+        expect(permissionHandler.handleToolCall).toHaveBeenCalledWith(
+            'async_question_1',
+            'AskUserQuestion',
+            {
+                codexAsyncQuestionV1: {
+                    v: 1,
+                    itemId: 'async_question_1',
+                    questions: [
+                        { title: 'Choose an environment', options: ['Staging', 'Production'] },
+                        { title: 'Add release context' },
+                    ],
+                },
+                questions: [
+                    expect.objectContaining({
+                        id: '["happier-codex-async-question","async_question_1",0]',
+                        question: 'Choose an environment',
+                    }),
+                    expect.objectContaining({
+                        id: '["happier-codex-async-question","async_question_1",1]',
+                        question: 'Add release context',
+                    }),
+                ],
+            },
+        );
+        expect(enqueueSessionUserMessage.mock.calls.map(([request]) => request)).toEqual([{
+            text: expect.stringContaining('"answer":"Production"'),
+            localId: 'codex-async-question:async_question_1',
+            meta: {
+                source: 'codex-async-question',
+                displayText: '> Choose an environment\n\nProduction\n\n> Add release context\n\nShip after tests',
+                happier: { kind: 'tool-answer-delivery.v1', payload: { toolCallId: 'async_question_1' } },
+            },
+            inputOrigin: 'session_generated',
+            requestedAction: { v: 1, kind: 'steer_if_active' },
+        }]);
+        expect(sendCodexMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call',
+            callId: 'async_question_1',
+            name: 'AskUserQuestion',
+            id: 'codex-async-question-request:async_question_1',
+        }), {
+            localId: 'codex-async-question-request:async_question_1',
+        });
+        expect(sendCodexMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call-result',
+            callId: 'async_question_1',
+            output: { status: 'answered', answers },
+            id: 'codex-async-question-result:async_question_1',
+        }), {
+            localId: 'codex-async-question-result:async_question_1',
+        });
+        const assistantBodies = sendAgentMessageCommitted.mock.calls.map((call) => call[1]);
+        expect(assistantBodies).not.toEqual(expect.arrayContaining([
+            expect.objectContaining({ message: expect.stringContaining('Choose an environment') }),
+        ]));
+    });
+
+    it('recovers a persisted async Codex answer through the canonical session input queue after restart', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-recover-async-user-action-');
+        let agentState: any = {
+            requests: {},
+            completedRequests: {
+                async_question_recovery: {
+                    tool: 'AskUserQuestion',
+                    arguments: {
+                        codexAsyncQuestionV1: {
+                            v: 1,
+                            itemId: 'async_question_recovery',
+                            questions: [{ title: 'Choose an environment', options: ['Production'] }],
+                        },
+                        questions: [{
+                            id: '["happier-codex-async-question","async_question_recovery",0]',
+                            header: 'Question 1',
+                            question: 'Choose an environment',
+                            options: [{ label: 'Production', description: '' }],
+                            multiSelect: false,
+                            freeform: {},
+                        }],
+                    },
+                    createdAt: 1,
+                    completedAt: 2,
+                    status: 'approved',
+                    decision: 'approved',
+                    structuredAnswersV1: {
+                        '["happier-codex-async-question","async_question_recovery",0]': ['Production'],
+                    },
+                },
+            },
+        };
+        const enqueueSessionUserMessage = vi.fn(async () => {});
+        const sendCodexMessageCommitted = vi.fn(async () => ({ seq: 1 }));
+        const updateAgentState = vi.fn(async (updater: (current: typeof agentState) => typeof agentState) => {
+            agentState = updater(agentState);
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                enqueueSessionUserMessage,
+                sendCodexMessage: vi.fn(),
+                sendCodexMessageCommitted,
+                getAgentStateSnapshot: () => agentState,
+                updateAgentState,
+            } as any,
+        } as any);
+
+        await runtime.startOrLoad({});
+
+        await waitForCondition(() => enqueueSessionUserMessage.mock.calls.length === 1, {
+            timeoutMs: 500,
+            intervalMs: 10,
+            label: 'persisted Codex async question reply recovery',
+        });
+        expect(enqueueSessionUserMessage).toHaveBeenCalledWith(expect.objectContaining({
+            text: expect.stringContaining('"answer":"Production"'),
+            localId: 'codex-async-question:async_question_recovery',
+        }));
+        expect(sendCodexMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call-result',
+            callId: 'async_question_recovery',
+            id: 'codex-async-question-result:async_question_recovery',
+        }), {
+            localId: 'codex-async-question-result:async_question_recovery',
+        });
+        expect(agentState.completedRequests.async_question_recovery).toMatchObject({
+            codexAsyncQuestionDeliveryV1: { v: 1, status: 'delivered' },
+        });
+    });
+
+    it('retries a persisted async Codex answer after the session reconnects', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-reconnect-async-user-action-');
+        const connection = new EventEmitter();
+        let agentState: any = {
+            requests: {},
+            completedRequests: {
+                async_question_reconnect: {
+                    tool: 'AskUserQuestion',
+                    arguments: {
+                        codexAsyncQuestionV1: {
+                            v: 1,
+                            itemId: 'async_question_reconnect',
+                            questions: [{ title: 'Choose an environment', options: ['Production'] }],
+                        },
+                        questions: [{
+                            id: '["happier-codex-async-question","async_question_reconnect",0]',
+                            question: 'Choose an environment',
+                            options: [{ label: 'Production' }],
+                        }],
+                    },
+                    createdAt: 1,
+                    completedAt: 2,
+                    status: 'approved',
+                    decision: 'approved',
+                    structuredAnswersV1: {
+                        '["happier-codex-async-question","async_question_reconnect",0]': ['Production'],
+                    },
+                },
+            },
+        };
+        const enqueueSessionUserMessage = vi.fn()
+            .mockRejectedValueOnce(new Error('session offline'))
+            .mockResolvedValue(undefined);
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                enqueueSessionUserMessage,
+                sendCodexMessage: vi.fn(),
+                sendCodexMessageCommitted: vi.fn(async () => ({ seq: 1 })),
+                getAgentStateSnapshot: () => agentState,
+                updateAgentState: vi.fn(async (updater: (current: typeof agentState) => typeof agentState) => {
+                    agentState = updater(agentState);
+                }),
+                on: connection.on.bind(connection),
+                off: connection.off.bind(connection),
+            } as any,
+        } as any);
+
+        await runtime.startOrLoad({});
+        await waitForCondition(() => enqueueSessionUserMessage.mock.calls.length === 1, {
+            timeoutMs: 500,
+            intervalMs: 10,
+            label: 'initial async question delivery attempt',
+        });
+        connection.emit('session-connection-state', { phase: 'online' });
+        await waitForCondition(() => agentState.completedRequests.async_question_reconnect.codexAsyncQuestionDeliveryV1?.status === 'delivered', {
+            timeoutMs: 500,
+            intervalMs: 10,
+            label: 'async question delivery after reconnect',
+        });
+        expect(enqueueSessionUserMessage).toHaveBeenCalledTimes(2);
+        expect(enqueueSessionUserMessage.mock.calls[0]?.[0].localId).toBe('codex-async-question:async_question_reconnect');
+        expect(enqueueSessionUserMessage.mock.calls[1]?.[0].localId).toBe('codex-async-question:async_question_reconnect');
+    });
+
+    it('rehydrates a pending async Codex question into AskUserQuestion when the resumed turn is steerable', async () => {
+        const { root } = await createRuntimeFixture(
+            'happier-codex-app-server-runtime-rehydrate-async-user-action-',
+            { emitResumeTurnStartedBeforeResponse: true },
+        );
+        const input = {
+            codexAsyncQuestionV1: {
+                v: 1,
+                itemId: 'async_question_pending',
+                questions: [{ title: 'Choose an environment', options: ['Production'] }],
+            },
+            questions: [{
+                id: '["happier-codex-async-question","async_question_pending",0]',
+                header: 'Question 1',
+                question: 'Choose an environment',
+                options: [{ label: 'Production', description: '' }],
+                multiSelect: false,
+                freeform: {},
+            }],
+        };
+        const answers = {
+            '["happier-codex-async-question","async_question_pending",0]': ['Production'],
+        };
+        let agentState: any = {
+            requests: {
+                async_question_pending: {
+                    tool: 'AskUserQuestion',
+                    kind: 'user_action',
+                    arguments: input,
+                    createdAt: 1,
+                },
+            },
+            completedRequests: {},
+        };
+        const enqueueSessionUserMessage = vi.fn(async () => {});
+        const sendCodexMessageCommitted = vi.fn(async () => ({ seq: 1 }));
+        const permissionHandler = {
+            handleToolCall: vi.fn(async () => {
+                agentState = {
+                    ...agentState,
+                    requests: {},
+                    completedRequests: {
+                        async_question_pending: {
+                            tool: 'AskUserQuestion',
+                            arguments: input,
+                            createdAt: 1,
+                            completedAt: 2,
+                            status: 'approved',
+                            decision: 'approved',
+                            structuredAnswersV1: answers,
+                        },
+                    },
+                };
+                return { decision: 'approved' as const, answers };
+            }),
+            cancelPendingRequest: vi.fn(() => false),
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                enqueueSessionUserMessage,
+                sendCodexMessage: vi.fn(),
+                sendCodexMessageCommitted,
+                getAgentStateSnapshot: () => agentState,
+                updateAgentState: vi.fn(async (updater: (current: typeof agentState) => typeof agentState) => {
+                    agentState = updater(agentState);
+                }),
+            } as any,
+            permissionHandler: permissionHandler as any,
+        } as any);
+
+        await runtime.startOrLoad({ resumeId: 'thread-resume-active' });
+
+        await waitForCondition(() => enqueueSessionUserMessage.mock.calls.length === 1, {
+            timeoutMs: 500,
+            intervalMs: 10,
+            label: 'rehydrated Codex async question reply admission',
+        });
+        expect(permissionHandler.handleToolCall).toHaveBeenCalledWith(
+            'async_question_pending',
+            'AskUserQuestion',
+            input,
+        );
+        expect(enqueueSessionUserMessage).toHaveBeenCalledWith(expect.objectContaining({
+            localId: 'codex-async-question:async_question_pending',
+            requestedAction: { v: 1, kind: 'steer_if_active' },
+        }));
+        expect(sendCodexMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call-result',
+            callId: 'async_question_pending',
+            output: { status: 'answered', answers },
+        }), {
+            localId: 'codex-async-question-result:async_question_pending',
+        });
+    });
+
+    it('cancels a pending async Codex question when resume has no steerable provider turn', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-cancel-stale-async-user-action-');
+        const input = {
+            codexAsyncQuestionV1: {
+                v: 1,
+                itemId: 'async_question_stale',
+                questions: [{ title: 'Choose an environment', options: ['Production'] }],
+            },
+            questions: [{
+                id: '["happier-codex-async-question","async_question_stale",0]',
+                header: 'Question 1',
+                question: 'Choose an environment',
+                options: [{ label: 'Production', description: '' }],
+                multiSelect: false,
+                freeform: {},
+            }],
+        };
+        let agentState: any = {
+            requests: {
+                async_question_stale: {
+                    tool: 'AskUserQuestion',
+                    kind: 'user_action',
+                    arguments: input,
+                    createdAt: 1,
+                },
+            },
+            completedRequests: {},
+        };
+        const sendCodexMessageCommitted = vi.fn(async () => ({ seq: 1 }));
+        const permissionHandler = {
+            handleToolCall: vi.fn(),
+            cancelPendingRequest: vi.fn((requestId: string) => {
+                if (requestId !== 'async_question_stale') return false;
+                agentState = {
+                    ...agentState,
+                    requests: {},
+                    completedRequests: {
+                        async_question_stale: {
+                            tool: 'AskUserQuestion',
+                            arguments: input,
+                            createdAt: 1,
+                            completedAt: 2,
+                            status: 'canceled',
+                            decision: 'abort',
+                        },
+                    },
+                };
+                return true;
+            }),
+        };
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn(),
+                enqueueSessionUserMessage: vi.fn(async () => {}),
+                sendCodexMessage: vi.fn(),
+                sendCodexMessageCommitted,
+                getAgentStateSnapshot: () => agentState,
+                updateAgentState: vi.fn(async (updater: (current: typeof agentState) => typeof agentState) => {
+                    agentState = updater(agentState);
+                }),
+            } as any,
+            permissionHandler: permissionHandler as any,
+        } as any);
+
+        await runtime.startOrLoad({ resumeId: 'thread-resume-finished' });
+
+        await waitForCondition(() => permissionHandler.cancelPendingRequest.mock.calls.length === 1, {
+            timeoutMs: 500,
+            intervalMs: 10,
+            label: 'stale Codex async question cancellation',
+        });
+        expect(permissionHandler.handleToolCall).not.toHaveBeenCalled();
+        expect(agentState.requests).toEqual({});
+        expect(sendCodexMessageCommitted).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'tool-call-result',
+            callId: 'async_question_stale',
+            output: { status: 'cancelled' },
+        }), {
+            localId: 'codex-async-question-result:async_question_stale',
+        });
+    });
+
     it('applies session mode, model, reasoning, and Fast overrides through app-server requests and republishes metadata', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-controls-');
 
@@ -7015,10 +8562,37 @@ describe('createCodexAppServerRuntime', () => {
         });
 
         await runtime.startOrLoad({});
+        await waitForCondition(async () => {
+            const catalogCalls = (await readRequestLog(requestLogPath))
+                .filter((entry) => entry.method === 'collaborationMode/list' || entry.method === 'model/list');
+            return catalogCalls.some((entry) => entry.method === 'collaborationMode/list')
+                && catalogCalls.some((entry) => entry.method === 'model/list');
+        }, {
+            timeoutMs: 2_000,
+            intervalMs: 10,
+            label: 'initial Codex session-control projection requests',
+        });
+        const catalogCallsBeforeModeChange = (await readRequestLog(requestLogPath))
+            .filter((entry) => entry.method === 'collaborationMode/list' || entry.method === 'model/list');
         await runtime.setSessionMode('plan');
+        const catalogCallsAfterModeChange = (await readRequestLog(requestLogPath))
+            .filter((entry) => entry.method === 'collaborationMode/list' || entry.method === 'model/list');
+        expect(
+            catalogCallsAfterModeChange.filter((entry) => entry.method === 'collaborationMode/list'),
+        ).toHaveLength(
+            catalogCallsBeforeModeChange.filter((entry) => entry.method === 'collaborationMode/list').length + 2,
+        );
+        expect(
+            catalogCallsAfterModeChange.filter((entry) => entry.method === 'model/list'),
+        ).toHaveLength(
+            catalogCallsBeforeModeChange.filter((entry) => entry.method === 'model/list').length + 1,
+        );
         await runtime.setSessionConfigOption('service_tier', 'fast');
         await runtime.setSessionModel('gpt-5.4');
         await runtime.setSessionConfigOption('reasoning_effort', 'high');
+        const catalogCallsBeforePrompt = (await readRequestLog(requestLogPath))
+            .filter((entry) => entry.method === 'collaborationMode/list' || entry.method === 'model/list')
+            .length;
         await runtime.sendPrompt('use-overrides');
 
         const latestMetadata = updateMetadata.mock.results.at(-1)?.value;
@@ -7044,6 +8618,9 @@ describe('createCodexAppServerRuntime', () => {
         );
 
         const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+        expect(
+            requestLog.filter((entry) => entry.method === 'collaborationMode/list' || entry.method === 'model/list'),
+        ).toHaveLength(catalogCallsBeforePrompt);
         expect(
             requestLog
                 .filter((entry) => entry.method === 'collaborationMode/list')
@@ -7076,6 +8653,46 @@ describe('createCodexAppServerRuntime', () => {
                 }),
             ]),
         );
+    });
+
+    it.each(['auto', 'none', undefined] as const)('applies reasoning summary %s on native thread starts, resumes, and each subsequent turn', async (reasoningSummary) => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-reasoning-summary-');
+        for (const resume of [false, true]) {
+            const runtime = createCodexAppServerRuntime({
+                directory: root,
+                onThinkingChange: vi.fn(),
+                session: createApiSessionClientFixture(),
+                ...{ reasoningSummary },
+            });
+            if (reasoningSummary === 'auto') await runtime.setSessionConfigOption('reasoning_effort', 'high');
+            await runtime.startOrLoad(resume ? { existingSessionId: 'thread-existing', importHistory: false } : {});
+            await runtime.sendPrompt('reasoning-summary-first');
+            await runtime.sendPrompt('reasoning-summary-second');
+            await runtime.reset();
+        }
+        const requestLog = await readRequestLog(requestLogPath);
+        const turns = requestLog.filter((entry) => entry.method === 'turn/start');
+        expect(turns).toHaveLength(4);
+        for (const turn of turns) {
+            if (reasoningSummary === undefined) {
+                expect(turn.params).not.toHaveProperty('summary');
+            } else {
+                expect(turn.params).toHaveProperty('summary', reasoningSummary);
+            }
+        }
+        const requests = requestLog.filter((entry) => entry.method === 'thread/start' || entry.method === 'thread/resume');
+        expect(requests.some((entry) => entry.method === 'thread/start')).toBe(true);
+        expect(requests.some((entry) => entry.method === 'thread/resume')).toBe(true);
+        for (const request of requests) {
+            if (reasoningSummary === undefined) {
+                expect(request.params).not.toHaveProperty('config');
+            } else {
+                expect(request.params).toHaveProperty('config', {
+                    ...(reasoningSummary === 'auto' ? { model_reasoning_effort: 'high' } : {}),
+                    model_reasoning_summary: reasoningSummary,
+                });
+            }
+        }
     });
 
     it('includes preselected model, reasoning, and Fast service tier in fresh thread/start requests', async () => {
@@ -7203,28 +8820,225 @@ describe('createCodexAppServerRuntime', () => {
 
             await runtime.startOrLoad({});
 
-            expect(updateMetadata.mock.results.at(-1)?.value).toMatchObject({
-                [SESSION_CONFIG_OPTIONS_STATE_KEY]: {
-                    configOptions: [],
-                },
-            });
+            await waitForCondition(
+                () => updateMetadata.mock.results.some((result) => {
+                    const value = result.value as Record<string, unknown> | undefined;
+                    const configState = value?.[SESSION_CONFIG_OPTIONS_STATE_KEY] as
+                        | { configOptions?: unknown[] }
+                        | undefined;
+                    return Array.isArray(configState?.configOptions);
+                }),
+                { timeoutMs: 2_000, intervalMs: 10, label: 'eventual Codex config-options metadata' },
+            );
+
+            expect(updateMetadata.mock.results.map((result) => result.value)).toEqual(expect.arrayContaining([
+                expect.objectContaining({
+                    [SESSION_CONFIG_OPTIONS_STATE_KEY]: expect.objectContaining({
+                        configOptions: [],
+                    }),
+                }),
+            ]));
         });
     }
+
+    it.each(['turn/started', 'turn/completed'])(
+        'does not refresh active-turn silence for an old top-level native %s id', async (staleMethod) => {
+        const { root } = await createRuntimeFixture('happier-codex-native-stale-turn-id-');
+        vi.useFakeTimers();
+        const notices: unknown[] = [];
+        const lifecycle = createSessionTurnLifecycle({
+            sessionId: 'codex-stale-turn', turnStallWarnMs: 1000,
+            onTurnStallNotice: (notice) => notices.push(notice),
+            enqueueSessionTurn: async () => {},
+        });
+        let releaseStale: () => void = () => {};
+        const staleGate = new Promise<void>((resolve) => { releaseStale = resolve; });
+        let nativeStarted: () => void = () => {};
+        const nativeStartDelivered = new Promise<void>((resolve) => { nativeStarted = resolve; });
+        let staleReceived: () => void = () => {};
+        const staleDelivered = new Promise<void>((resolve) => { staleReceived = resolve; });
+        const session = createMutableApiSessionClientFixture({
+            metadata: createRuntimeMetadata(root), overrides: { sessionTurnLifecycle: lifecycle },
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root, session, onThinkingChange: vi.fn(),
+            createClient: async () => {
+                const client = await createCodexAppServerClient({ cwd: root });
+                return {
+                    ...client,
+                    registerNotificationHandler: (method, handler) => client.registerNotificationHandler(method, async (payload) => {
+                        const stale = method === staleMethod && typeof payload === 'object' && payload !== null && 'id' in payload;
+                        if (stale) await staleGate;
+                        const work = handler(payload);
+                        if (stale) staleReceived();
+                        else if (method === 'turn/started') nativeStarted();
+                        await work;
+                    }),
+                };
+            },
+        });
+        let prompt: Promise<void> | undefined;
+        try {
+            await runtime.startOrLoad({});
+            prompt = runtime.sendPrompt(`watch-stale-top-level-${staleMethod}`);
+            await nativeStartDelivered;
+            await vi.advanceTimersByTimeAsync(600);
+            releaseStale();
+            await staleDelivered;
+            await vi.advanceTimersByTimeAsync(400);
+            expect(notices).toHaveLength(1);
+            expect(notices[0]).toMatchObject({
+                lastEventAgeMs: 1000, providerTurnId: `turn-watch-stale-top-level-${staleMethod}`,
+            });
+            expect(runtime.isTurnInFlight()).toBe(true);
+        } finally {
+            releaseStale();
+            await lifecycle.endSession();
+            vi.useRealTimers();
+            await runtime.reset();
+            await prompt?.catch(() => {});
+        }
+    });
+
+    it.each(['bridge-generated-image', 'bridge-generated-image-no-turn-id'])(
+        'observes native receipt while media persistence blocks bridge work (%s)', async (promptText) => {
+        const { root } = await createRuntimeFixture('happier-codex-native-blocked-transcript-', {
+            omitTurnStartedForPrompt: promptText.endsWith('-no-turn-id') ? promptText : undefined,
+        });
+        vi.useFakeTimers();
+        const notices: unknown[] = [];
+        const lifecycle = createSessionTurnLifecycle({
+            sessionId: 'codex-blocked-media', turnStallWarnMs: 1000,
+            onTurnStallNotice: (notice) => notices.push(notice),
+            enqueueSessionTurn: async () => {},
+        });
+        let persistenceEntered: () => void = () => {};
+        let releasePersistence: () => void = () => {};
+        const persistenceStarted = new Promise<void>((resolve) => { persistenceEntered = resolve; });
+        const blockedPersistence = new Promise<void>((resolve) => { releasePersistence = resolve; });
+        let releaseTerminal: () => void = () => {};
+        const terminalGate = new Promise<void>((resolve) => { releaseTerminal = resolve; });
+        let terminalReceived: () => void = () => {};
+        const terminalDelivered = new Promise<void>((resolve) => { terminalReceived = resolve; });
+        const session = createMutableApiSessionClientFixture({
+            metadata: createRuntimeMetadata(root),
+            overrides: {
+                sessionTurnLifecycle: lifecycle,
+            },
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root, session, onThinkingChange: vi.fn(),
+            sessionMedia: { persist: async () => {
+                persistenceEntered();
+                await blockedPersistence;
+                return { media: [], unavailable: [] };
+            } },
+            createClient: async () => {
+                const client = await createCodexAppServerClient({ cwd: root });
+                return {
+                    ...client,
+                    registerNotificationHandler: (method, handler) => client.registerNotificationHandler(method, async (payload) => {
+                        // Hold only the external delivery boundary; keep the real native parser and runtime.
+                        if (method === 'turn/completed') await terminalGate;
+                        const work = handler(payload);
+                        if (method === 'turn/completed') terminalReceived();
+                        await work;
+                    }),
+                };
+            },
+        });
+        let prompt: Promise<void> | undefined;
+        try {
+            await runtime.startOrLoad({});
+            prompt = runtime.sendPrompt(promptText);
+            await persistenceStarted;
+            await vi.advanceTimersByTimeAsync(600);
+            releaseTerminal();
+            await terminalDelivered;
+            await vi.advanceTimersByTimeAsync(600);
+            expect(notices).toEqual([]);
+        } finally {
+            releaseTerminal();
+            releasePersistence();
+            await lifecycle.endSession();
+            vi.useRealTimers();
+            await runtime.reset();
+            await prompt?.catch(() => {});
+        }
+    });
+
+    it('postpones silence on native token usage even without transcript output', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-app-server-stall-backflow-');
+        vi.useFakeTimers();
+        const notices: unknown[] = [];
+        const lifecycle = createSessionTurnLifecycle({
+            sessionId: 'codex-native-backflow', turnStallWarnMs: 1000,
+            enqueueSessionTurn: async () => {},
+            onTurnStallNotice: (notice) => notices.push(notice),
+        });
+        let started: () => void = () => {};
+        const startDelivered = new Promise<void>((resolve) => { started = resolve; });
+        let releaseUsage: () => void = () => {};
+        const usageGate = new Promise<void>((resolve) => { releaseUsage = resolve; });
+        let usageReceived: () => void = () => {};
+        const usageDelivered = new Promise<void>((resolve) => { usageReceived = resolve; });
+        let releaseTerminal: () => void = () => {};
+        const terminalGate = new Promise<void>((resolve) => { releaseTerminal = resolve; });
+        const session = createMutableApiSessionClientFixture({
+            metadata: createRuntimeMetadata(root), overrides: { sessionTurnLifecycle: lifecycle },
+        });
+        const runtime = createCodexAppServerRuntime({
+            directory: root, session, onThinkingChange: vi.fn(),
+            createClient: async () => {
+                const client = await createCodexAppServerClient({ cwd: root });
+                return {
+                    ...client,
+                    registerNotificationHandler: (method, handler) => client.registerNotificationHandler(method, async (payload) => {
+                        if (method === 'thread/tokenUsage/updated') await usageGate;
+                        if (method === 'turn/completed') await terminalGate;
+                        const work = handler(payload);
+                        if (method === 'turn/started') started();
+                        if (method === 'thread/tokenUsage/updated') usageReceived();
+                        await work;
+                    }),
+                };
+            },
+        });
+        let prompt: Promise<void> | undefined;
+        try {
+            await runtime.startOrLoad({});
+            prompt = runtime.sendPrompt('bridge-token-usage');
+            await startDelivered;
+            await vi.advanceTimersByTimeAsync(600);
+            releaseUsage();
+            await usageDelivered;
+            await vi.advanceTimersByTimeAsync(600);
+            expect(notices).toEqual([]);
+            await vi.advanceTimersByTimeAsync(400);
+            expect(notices).toHaveLength(1);
+            expect(notices[0]).toMatchObject({ lastEventAgeMs: 1000 });
+        } finally {
+            releaseUsage();
+            releaseTerminal();
+            await lifecycle.endSession();
+            vi.useRealTimers();
+            await runtime.reset();
+            await prompt?.catch(() => {});
+        }
+    });
 
     it('forwards thread token usage updates and patches the active model context window from runtime telemetry', async () => {
         const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-token-usage-');
 
-        const updateMetadata = vi.fn((updater: (metadata: Record<string, unknown>) => Record<string, unknown>) =>
-            updater({ machineId: 'machine_1' }),
-        );
         const sendCodexMessage = vi.fn();
+        const session = createMutableApiSessionClientFixture({
+            metadata: { ...createRuntimeMetadata(root), machineId: 'machine_1' },
+            overrides: { sendCodexMessage },
+        });
         const runtime = createCodexAppServerRuntime({
             directory: root,
             onThinkingChange: vi.fn(),
-            session: {
-                updateMetadata,
-                sendCodexMessage,
-            } as any,
+            session,
         });
 
         await runtime.startOrLoad({});
@@ -7234,20 +9048,17 @@ describe('createCodexAppServerRuntime', () => {
             type: 'token_count',
             model: 'gpt-5.4',
             size: 1_000_000,
+            used: 1_200,
             tokens: expect.objectContaining({
-                total: 1200,
-                input: 700,
-                cache_read: 200,
-                output: 250,
-                thought: 50,
+                total: 12_000,
+                input: 7_000,
+                cache_read: 2_000,
+                output: 2_500,
+                thought: 500,
             }),
         }));
-        expect(sendCodexMessage).toHaveBeenCalledWith(expect.not.objectContaining({
-            used: expect.any(Number),
-        }));
 
-        const latestMetadata = updateMetadata.mock.results.at(-1)?.value as Record<string, unknown>;
-        const modelsState = latestMetadata[SESSION_MODELS_STATE_KEY] as {
+        const modelsState = session.getMetadataSnapshot()?.[SESSION_MODELS_STATE_KEY] as {
             currentModelId?: string;
             availableModels?: Array<Record<string, unknown>>;
         };
@@ -7515,6 +9326,55 @@ describe('createCodexAppServerRuntime', () => {
         }));
     });
 
+    it('reports the canonical failed-turn fingerprint to group recovery and admits the next failed turn', async () => {
+        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-canonical-failure-witness-');
+        const failedIssues: SessionRuntimeIssueV1[] = [];
+        let releaseFailureWrite: () => void = () => {};
+        const pendingFailureWrite = new Promise<void>((resolve) => { releaseFailureWrite = resolve; });
+        const sessionTurnLifecycle = createSessionTurnLifecycle({
+            sessionId: 'canonical-failure-session',
+            enqueueSessionTurn: async (mutation) => {
+                if (mutation.action === 'fail' && mutation.issue) {
+                    failedIssues.push(mutation.issue);
+                    if (failedIssues.length === 1) await pendingFailureWrite;
+                }
+            },
+        });
+        const reports: Array<Parameters<NonNullable<Parameters<typeof createCodexAppServerRuntime>[0]['onUsageLimitGroupRecovery']>>[0]> = [];
+        const runtime = createCodexAppServerRuntime({
+            directory: root, processEnv: createCodexAppServerProcessEnv(fakeAppServer), onThinkingChange: () => {},
+            initialConnectedServiceRuntimeIdentity: { serviceId: 'openai-codex', activeAccountId: 'provider-user',
+                profileId: 'primary', groupId: 'pool', generation: 1, credentialFingerprint: 'sha256:account1',
+                source: 'spawn_selection', accountLabel: null },
+            onUsageLimitGroupRecovery: async (report) => {
+                reports.push(report);
+                return { handled: false, report: null, statusCode: null, statusMessage: null };
+            },
+            session: { sessionId: 'canonical-failure-session', updateMetadata: async () => {}, sessionTurnLifecycle,
+                sendCodexMessage: () => {}, sendSessionEvent: () => {} } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
+        });
+        try {
+            await runtime.startOrLoad({});
+            for (let turn = 0; turn < 2; turn += 1) {
+                const failed = runtime.sendPrompt(turn === 0 ? 'usage-limit-structured' : 'usage-limit-after-mid-turn-auth-apply');
+                const expected = failed.catch(error => error as unknown);
+                if (turn === 0) {
+                    await waitForCondition(() => failedIssues.length === 1, { timeoutMs: 1_000, intervalMs: 1, label: 'accepted canonical failed-turn issue' });
+                    // Recovery consumes the accepted failure even while its durable publication is held.
+                    await waitForCondition(() => reports.length === 1, { timeoutMs: 1_000, intervalMs: 1, label: 'canonical failed-turn recovery report before durable write' });
+                    releaseFailureWrite();
+                }
+                await expect(failed).rejects.toMatchObject({ runtimeAuthClassification: { kind: 'usage_limit' } });
+                const issue = failedIssues[turn];
+                if (!issue) throw new Error('Missing canonical failed-turn issue');
+                const fingerprint = buildUsageLimitIssueFingerprint(issue);
+                if (turn === 0) expect(reports[0]?.classification).toMatchObject({ runtimeIssueFingerprint: fingerprint });
+                expect(await expected).toMatchObject({ runtimeAuthClassification: { runtimeIssueFingerprint: fingerprint } });
+            }
+            expect(buildUsageLimitIssueFingerprint(failedIssues[1]!)).not.toBe(buildUsageLimitIssueFingerprint(failedIssues[0]!));
+        } finally { releaseFailureWrite(); await runtime.reset(); }
+    });
+
     it('carries selected Codex group context on app-server usage-limit failures', async () => {
         const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-limit-group-');
         const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
@@ -7625,7 +9485,10 @@ describe('createCodexAppServerRuntime', () => {
             session: {
                 sessionId: 'session-plan-incompatible-group',
                 updateMetadata: vi.fn(),
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
+                sessionTurnLifecycle: createSessionTurnLifecycle({
+                    sessionId: 'session-plan-incompatible-group',
+                    enqueueSessionTurn: async () => {},
+                }),
                 sendCodexMessage: vi.fn(),
                 sendSessionEvent: vi.fn(),
             } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
@@ -7635,8 +9498,10 @@ describe('createCodexAppServerRuntime', () => {
             await runtime.startOrLoad({});
             await expect(runtime.sendPrompt('chatgpt-plan-model-incompatible')).rejects.toMatchObject({
                 runtimeAuthClassification: {
-                    kind: 'permission_denied',
+                    kind: 'plan',
                     limitCategory: 'plan_invalid',
+                    quotaScope: 'model',
+                    providerLimitId: 'gpt-5.6-sol',
                     serviceId: 'openai-codex',
                     profileId: 'free-account',
                     groupId: 'happier',
@@ -7650,8 +9515,10 @@ describe('createCodexAppServerRuntime', () => {
             expect(onConnectedServiceGroupRecovery).toHaveBeenCalledWith({
                 sessionId: 'session-plan-incompatible-group',
                 classification: expect.objectContaining({
-                    kind: 'permission_denied',
+                    kind: 'plan',
                     limitCategory: 'plan_invalid',
+                    quotaScope: 'model',
+                    providerLimitId: 'gpt-5.6-sol',
                     profileId: 'free-account',
                     groupId: 'happier',
                 }),
@@ -7729,6 +9596,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: 'replacement@example.test',
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: replacement });
 
         try {
             await runtime.startOrLoad({});
@@ -7828,7 +9696,14 @@ describe('createCodexAppServerRuntime', () => {
                 },
             },
         );
-        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
+        const failedIssues: SessionRuntimeIssueV1[] = [];
+        const sessionTurnLifecycle = createSessionTurnLifecycle({
+            sessionId: 'session-provider-started-identity-race',
+            enqueueSessionTurn: async mutation => {
+                if (mutation.action === 'fail' && mutation.issue) failedIssues.push(mutation.issue);
+            },
+        });
+        const notifyDaemon = vi.fn(async () => ({ ok: true, result: { status: 'recovery_superseded' } }));
         const runtime = createCodexAppServerRuntime({
             directory: root,
             processEnv: createCodexAppServerProcessEnv(fakeAppServer),
@@ -7843,6 +9718,11 @@ describe('createCodexAppServerRuntime', () => {
                 source: 'spawn_selection',
             },
             onThinkingChange: vi.fn(),
+            onUsageLimitGroupRecovery: async ({ sessionId, classification }) =>
+                await reportConnectedServiceRuntimeAuthFailureToDaemon({
+                    sessionId, classification, notify: notifyDaemon,
+                    reportOutboxDir: join(root, 'recovery-outbox'),
+                }),
             onConnectedServiceAuthGenerationApplied: vi.fn(async () => {}),
             session: {
                 sessionId: 'session-provider-started-identity-race',
@@ -7868,6 +9748,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: 'replacement@example.test',
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: replacement });
 
         try {
             await runtime.startOrLoad({});
@@ -7894,25 +9775,25 @@ describe('createCodexAppServerRuntime', () => {
                 },
             })).resolves.toMatchObject({ ok: true, activeAccountId: 'acct_replacement' });
 
-            await waitForCondition(() => vi.mocked(sessionTurnLifecycle.failTurn).mock.calls.length > 0, {
+            await waitForCondition(() => failedIssues.length > 0, {
                 timeoutMs: 1_000,
                 intervalMs: 10,
                 label: 'provider-started usage-limit failure after auth observation race',
             });
-            expect(sessionTurnLifecycle.failTurn).toHaveBeenCalledWith(expect.objectContaining({
+            expect(failedIssues[0]).toMatchObject({
                 provider: 'codex',
-                issue: expect.objectContaining({
-                    source: 'usage_limit',
-                    usageLimit: expect.objectContaining({
-                        recoverability: 'wait',
-                        connectedService: {
-                            serviceId: 'openai-codex',
-                            profileId: null,
-                            groupId: null,
-                        },
-                    }),
-                }),
-            }));
+                source: 'usage_limit',
+                usageLimit: { recoverability: 'wait', connectedService: {
+                    serviceId: 'openai-codex', profileId: null, groupId: null,
+                } },
+            });
+            await waitForCondition(() => notifyDaemon.mock.calls.length === 1, {
+                timeoutMs: 1_000, intervalMs: 10, label: 'unattributed goal failure daemon recovery report',
+            });
+            expect(notifyDaemon).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+                sessionId: 'session-provider-started-identity-race',
+                classification: expect.objectContaining({ kind: 'usage_limit', profileId: null, groupId: null, resetsAtMs: null }),
+            }), expect.anything());
         } finally {
             await runtime.reset();
         }
@@ -7994,7 +9875,13 @@ describe('createCodexAppServerRuntime', () => {
                 },
             },
         });
-        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
+        const failedIssues: SessionRuntimeIssueV1[] = [];
+        const sessionTurnLifecycle = createSessionTurnLifecycle({
+            sessionId: 'session-stale-env-group',
+            enqueueSessionTurn: async (mutation) => {
+                if (mutation.action === 'fail' && mutation.issue) failedIssues.push(mutation.issue);
+            },
+        });
         let metadata: Metadata = {
             path: root,
             host: 'test-host',
@@ -8081,18 +9968,16 @@ describe('createCodexAppServerRuntime', () => {
                     failingAccessTokenFingerprint: 'sha256:deadbeef',
                 },
             });
-            expect(sessionTurnLifecycle.failTurn).toHaveBeenCalledWith(expect.objectContaining({
+            expect(failedIssues).toContainEqual(expect.objectContaining({
                 provider: 'codex',
-                issue: expect.objectContaining({
-                    source: 'usage_limit',
-                    usageLimit: expect.objectContaining({
-                        recoverability: 'switch_account',
-                        connectedService: {
-                            serviceId: 'openai-codex',
-                            profileId: 'backup',
-                            groupId: 'happier',
-                        },
-                    }),
+                source: 'usage_limit',
+                usageLimit: expect.objectContaining({
+                    recoverability: 'switch_account',
+                    connectedService: {
+                        serviceId: 'openai-codex',
+                        profileId: 'backup',
+                        groupId: 'happier',
+                    },
                 }),
             }));
             expect(onRateLimitSnapshot).toHaveBeenCalledWith({
@@ -8127,44 +10012,11 @@ describe('createCodexAppServerRuntime', () => {
                     failingAccessTokenFingerprint: 'sha256:deadbeef',
                 }),
             });
-            onUsageLimitGroupRecovery.mockClear();
-            const requestLogBeforeManualCheck = await readRequestLog(requestLogPath);
-            expect(requestLogBeforeManualCheck.map((entry) => entry.method)).toEqual(expect.arrayContaining([
+            const requestLog = await readRequestLog(requestLogPath);
+            expect(requestLog.map((entry) => entry.method)).toEqual(expect.arrayContaining([
                 'account/rateLimits/read',
                 'account/read',
             ]));
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await expect(runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-stale-env-group',
-            })).resolves.toMatchObject({
-                ok: true,
-                recovery: {
-                    selectedAuth: {
-                        kind: 'group',
-                        serviceId: 'openai-codex',
-                        groupId: 'happier',
-                        profileId: 'backup',
-                    },
-                },
-            });
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-stale-env-group',
-            })).resolves.toMatchObject({
-                ok: true,
-                status: 'waiting',
-            });
-            expect(onUsageLimitGroupRecovery).toHaveBeenCalledWith({
-                sessionId: 'session-stale-env-group',
-                classification: expect.objectContaining({
-                    kind: 'usage_limit',
-                    serviceId: 'openai-codex',
-                    groupId: 'happier',
-                    profileId: 'backup',
-                }),
-            });
         } finally {
             await runtime.reset();
         }
@@ -8491,1492 +10343,6 @@ describe('createCodexAppServerRuntime', () => {
         });
     });
 
-    it('arms usage-limit wait/resume from the latest issue and probes Codex rate limits on check-now', async () => {
-        const { root, fakeAppServer, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-recovery-');
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
-        const rememberUsageLimitRecoveryPreference = vi.fn(async () => {});
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-            [HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY]: JSON.stringify([
-                {
-                    kind: 'profile',
-                    serviceId: 'openai-codex',
-                    profileId: 'work',
-                },
-            ]),
-        });
-        const session = {
-            sessionId: 'session-usage-recovery',
-            updateMetadata,
-            sessionTurnLifecycle,
-            getMetadataSnapshot: () => metadata,
-            sendCodexMessage: vi.fn(),
-            sendSessionEvent: vi.fn(),
-        } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'];
-        const runtimeParams: Parameters<typeof createCodexAppServerRuntime>[0] & {
-            rememberUsageLimitRecoveryPreference: typeof rememberUsageLimitRecoveryPreference;
-        } = {
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session,
-            rememberUsageLimitRecoveryPreference,
-        };
-        const runtime = createCodexAppServerRuntime(runtimeParams);
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: {
-                    kind: 'usage_limit',
-                },
-            });
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string; rememberPreference?: boolean; resumePromptMode?: 'standard' | 'off' | 'custom' }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-
-            expect(runtimeControls.enableUsageLimitWaitResume).toBeTypeOf('function');
-            await expect(runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-usage-recovery',
-                rememberPreference: true,
-                resumePromptMode: 'custom',
-            })).resolves.toMatchObject({
-                ok: true,
-                recovery: {
-                    status: 'waiting',
-                    resumePromptMode: 'custom',
-                },
-            });
-            expect(rememberUsageLimitRecoveryPreference).toHaveBeenCalledTimes(1);
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'waiting',
-                    resumePromptMode: 'custom',
-                    resetAtMs: Date.parse('2026-05-17T12:00:00.000Z'),
-                    selectedAuth: {
-                        kind: 'profile',
-                        serviceId: 'openai-codex',
-                        profileId: 'work',
-                    },
-                },
-            });
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({ sessionId: 'session-usage-recovery' })).resolves.toMatchObject({
-                ok: true,
-                status: 'resumed',
-            });
-            const requestLog = await readRequestLog(requestLogPath);
-            expect(requestLog.map((entry) => entry.method)).toContain('account/rateLimits/read');
-            expect(requestLog.filter((entry) => entry.method === 'thread/resume')).toEqual([
-                expect.objectContaining({
-                    params: expect.objectContaining({
-                        threadId: 'thread-started',
-                    }),
-                }),
-            ]);
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'cancelled',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('allocates distinct same-millisecond epochs through the production metadata transaction and preserves them across restart', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-cas-');
-        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000);
-        let metadata: Metadata = {
-            ...createRuntimeMetadata(root),
-            sessionUsageLimitRecoveryV1: {
-                v: 1,
-                status: 'waiting',
-                issueFingerprint: 'base-issue',
-                armedAtMs: 999,
-                resetAtMs: 5_000,
-                nextCheckAtMs: 5_000,
-                attemptCount: 0,
-                maxAttempts: 3,
-                lastProbeError: null,
-                resumePromptMode: 'standard',
-                selectedAuth: { kind: 'native' },
-            },
-        };
-        const pendingUpdates: Array<Readonly<{
-            commit: () => void;
-        }>> = [];
-        let holdUsageUpdates = false;
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            if (!holdUsageUpdates) {
-                metadata = handler(metadata);
-                return;
-            }
-            await new Promise<void>((resolve, reject) => {
-                pendingUpdates.push({
-                    commit: () => {
-                        try {
-                            metadata = handler(metadata);
-                            resolve();
-                        } catch (error) {
-                            reject(error);
-                        }
-                    },
-                });
-            });
-        });
-        const createRuntime = () => createCodexAppServerRuntime({
-            directory: root,
-            processEnv: createCodexAppServerProcessEnv(fakeAppServer),
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-cas',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-        const olderRuntime = createRuntime();
-        const newerRuntime = createRuntime();
-
-        try {
-            await Promise.all([olderRuntime.startOrLoad({}), newerRuntime.startOrLoad({})]);
-            await Promise.all([
-                expect(olderRuntime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({ runtimeAuthClassification: { kind: 'usage_limit' } }),
-                expect(newerRuntime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({ runtimeAuthClassification: { kind: 'usage_limit' } }),
-            ]);
-            const olderControls = olderRuntime as typeof olderRuntime & {
-                enableUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string }) => Promise<unknown>;
-            };
-            const newerControls = newerRuntime as typeof newerRuntime & {
-                enableUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string }) => Promise<unknown>;
-            };
-
-            holdUsageUpdates = true;
-            const older = olderControls.enableUsageLimitWaitResume({
-                sessionId: 'session-usage-cas',
-                issueFingerprint: 'z-older',
-            });
-            const newer = newerControls.enableUsageLimitWaitResume({
-                sessionId: 'session-usage-cas',
-                issueFingerprint: 'a-newer',
-            });
-            await waitForCondition(() => pendingUpdates.length === 2, {
-                timeoutMs: 1_000,
-                label: 'two production usage-limit metadata transactions',
-            });
-            pendingUpdates[0]!.commit();
-            const olderResult = await older;
-            pendingUpdates[1]!.commit();
-            const newerResult = await newer;
-
-            expect(olderResult).toMatchObject({ ok: true, recovery: { issueFingerprint: 'z-older', armedAtMs: 1_000 } });
-            expect(newerResult).toMatchObject({ ok: true, recovery: { issueFingerprint: 'a-newer', armedAtMs: 1_001 } });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: { issueFingerprint: 'a-newer', armedAtMs: 1_001 },
-            });
-
-            await Promise.all([olderRuntime.reset(), newerRuntime.reset()]);
-            holdUsageUpdates = false;
-            const replacement = createRuntime();
-            try {
-                await replacement.startOrLoad({});
-                await expect(replacement.sendPrompt('usage-limit-structured')).rejects.toMatchObject({ runtimeAuthClassification: { kind: 'usage_limit' } });
-                const replacementControls = replacement as typeof replacement & {
-                    enableUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string }) => Promise<unknown>;
-                };
-                await expect(replacementControls.enableUsageLimitWaitResume({
-                    sessionId: 'session-usage-cas',
-                    issueFingerprint: 'm-after-restart',
-                })).resolves.toMatchObject({
-                    ok: true,
-                    recovery: { issueFingerprint: 'm-after-restart', armedAtMs: 1_002 },
-                });
-            } finally {
-                await replacement.reset();
-            }
-        } finally {
-            nowSpy.mockRestore();
-            await Promise.allSettled([olderRuntime.reset(), newerRuntime.reset()]);
-        }
-    });
-
-    it('reports a superseded exact cancel when attempt B commits between attempt A observation and settlement', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-cancel-cas-');
-        const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_001);
-        let metadata: Metadata = createRuntimeMetadata(root);
-        const pendingUpdates: Array<Readonly<{ commit: () => void }>> = [];
-        let holdUsageUpdates = false;
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            if (!holdUsageUpdates) {
-                metadata = handler(metadata);
-                return;
-            }
-            await new Promise<void>((resolve, reject) => {
-                pendingUpdates.push({
-                    commit: () => {
-                        try {
-                            metadata = handler(metadata);
-                            resolve();
-                        } catch (error) {
-                            reject(error);
-                        }
-                    },
-                });
-            });
-        });
-        const createRuntime = () => createCodexAppServerRuntime({
-            directory: root,
-            processEnv: createCodexAppServerProcessEnv(fakeAppServer),
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-cancel-cas',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-        const cancellingRuntime = createRuntime();
-        const rearmingRuntime = createRuntime();
-
-        try {
-            await Promise.all([cancellingRuntime.startOrLoad({}), rearmingRuntime.startOrLoad({})]);
-            await expect(rearmingRuntime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({ runtimeAuthClassification: { kind: 'usage_limit' } });
-            metadata = {
-                ...createRuntimeMetadata(root),
-                sessionUsageLimitRecoveryV1: {
-                    v: 1,
-                    status: 'waiting',
-                    issueFingerprint: 'attempt-a',
-                    armedAtMs: 1_000,
-                    resetAtMs: 5_000,
-                    nextCheckAtMs: 5_000,
-                    attemptCount: 0,
-                    maxAttempts: 3,
-                    lastProbeError: null,
-                    resumePromptMode: 'standard',
-                    selectedAuth: { kind: 'native' },
-                },
-            };
-            const cancelControls = cancellingRuntime as typeof cancellingRuntime & {
-                cancelUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string; armedAtMs: number }) => Promise<unknown>;
-            };
-            const rearmControls = rearmingRuntime as typeof rearmingRuntime & {
-                enableUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string }) => Promise<unknown>;
-                cancelUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string; armedAtMs: number }) => Promise<unknown>;
-            };
-
-            holdUsageUpdates = true;
-            const cancelA = cancelControls.cancelUsageLimitWaitResume({
-                sessionId: 'session-usage-cancel-cas',
-                issueFingerprint: 'attempt-a',
-                armedAtMs: 1_000,
-            });
-            await waitForCondition(() => pendingUpdates.length === 1, { timeoutMs: 1_000, label: 'attempt A cancel transaction' });
-            const enableB = rearmControls.enableUsageLimitWaitResume({
-                sessionId: 'session-usage-cancel-cas',
-                issueFingerprint: 'attempt-b',
-            });
-            await waitForCondition(() => pendingUpdates.length === 2, { timeoutMs: 1_000, label: 'attempt B rearm transaction' });
-            pendingUpdates[1]!.commit();
-            const enabledB = await enableB as { recovery: { armedAtMs: number } };
-            pendingUpdates[0]!.commit();
-
-            await expect(cancelA).resolves.toMatchObject({
-                ok: false,
-                errorCode: 'usage_limit_recovery_attempt_superseded',
-            });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: { issueFingerprint: 'attempt-b', armedAtMs: enabledB.recovery.armedAtMs, status: 'waiting' },
-            });
-
-            holdUsageUpdates = false;
-            await expect(rearmControls.cancelUsageLimitWaitResume({
-                sessionId: 'session-usage-cancel-cas',
-                issueFingerprint: 'attempt-b',
-                armedAtMs: enabledB.recovery.armedAtMs,
-            })).resolves.toMatchObject({ ok: true, recovery: { status: 'cancelled' } });
-        } finally {
-            nowSpy.mockRestore();
-            await Promise.allSettled([cancellingRuntime.reset(), rearmingRuntime.reset()]);
-        }
-    });
-
-    it('returns a typed failure when the production usage-limit metadata transaction cannot persist', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-persist-failure-');
-        let metadata: Metadata = createRuntimeMetadata(root);
-        let failUsagePersistence = false;
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            const next = handler(metadata);
-            if (failUsagePersistence && SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY in next) {
-                throw new Error('metadata persistence unavailable');
-            }
-            metadata = next;
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv: createCodexAppServerProcessEnv(fakeAppServer),
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-persist-failure',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({ runtimeAuthClassification: { kind: 'usage_limit' } });
-            failUsagePersistence = true;
-            const controls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume: (request: { sessionId: string; issueFingerprint: string }) => Promise<unknown>;
-            };
-            await expect(controls.enableUsageLimitWaitResume({
-                sessionId: 'session-usage-persist-failure',
-                issueFingerprint: 'persist-failure',
-            })).resolves.toMatchObject({
-                ok: false,
-                errorCode: 'usage_limit_recovery_persistence_failed',
-            });
-            expect(metadata).not.toHaveProperty(SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY);
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it.each([
-        ['mismatched generation', JSON.stringify({ daemonExecutionGenerationV1: 'daemon-after-restart' })],
-        ['malformed JSON', '{'],
-        ['non-string generation field', JSON.stringify({ daemonExecutionGenerationV1: ['daemon-before-restart'] })],
-        ['missing daemon state', null],
-    ])('keeps a surviving runner automatic usage-limit retry active across %s', async (_label, daemonStateContents) => {
-        const { root, fakeAppServer, requestLogPath } = await createRuntimeFixture(
-            'happier-codex-app-server-runtime-stale-daemon-usage-recovery-',
-        );
-        const daemonStatePath = join(root, 'daemon.state.json');
-        if (daemonStateContents !== null) {
-            await writeFile(daemonStatePath, daemonStateContents);
-        }
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-            HAPPIER_DAEMON_EXECUTION_GENERATION_V1: 'daemon-before-restart',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            daemonStatePath,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-stale-daemon-usage-recovery',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-
-            await runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-stale-daemon-usage-recovery',
-            });
-            await waitForCondition(async () => (
-                (await readRequestLog(requestLogPath)).filter((entry) => entry.method === 'thread/resume').length === 1
-            ), {
-                timeoutMs: 2_000,
-                label: 'surviving-runner usage recovery to continue',
-            });
-
-            const requestLog = await readRequestLog(requestLogPath);
-            expect(requestLog.filter((entry) => entry.method === 'thread/resume')).toHaveLength(1);
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: { status: 'cancelled' },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('arms usage-limit recovery from the latest issue before probing on check-now', async () => {
-        const { root, fakeAppServer, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-check-now-');
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-check-now',
-                updateMetadata,
-                sessionTurnLifecycle,
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            const runtimeControls = runtime as typeof runtime & {
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string; resumePromptMode?: 'standard' | 'off' | 'custom' }) => Promise<unknown>;
-            };
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-usage-check-now',
-                resumePromptMode: 'off',
-            })).resolves.toMatchObject({
-                ok: true,
-                status: 'resumed',
-            });
-
-            const requestLog = await readRequestLog(requestLogPath);
-            expect(requestLog.map((entry) => entry.method)).toContain('account/rateLimits/read');
-            expect(requestLog.filter((entry) => entry.method === 'thread/resume')).toHaveLength(1);
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'cancelled',
-                    resumePromptMode: 'off',
-                    selectedAuth: { kind: 'native', serviceId: 'openai-codex' },
-                },
-            });
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({ sessionId: 'session-usage-check-now' })).resolves.toMatchObject({
-                ok: true,
-                status: 'rate_limited',
-                errorCode: 'probe_rate_limited',
-                retryAfterMs: expect.any(Number),
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('routes usage-limit rate-limit probes through the shared param-compat reader with null params when accepted', async () => {
-        const { root, fakeAppServer, requestLogPath } = await createRuntimeFixture(
-            'happier-codex-app-server-runtime-rate-limit-params-',
-        );
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const sessionTurnLifecycle = createSessionTurnLifecycleTestDouble();
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-check-now',
-                updateMetadata,
-                sessionTurnLifecycle,
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            const runtimeControls = runtime as typeof runtime & {
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({ sessionId: 'session-usage-check-now' })).resolves.toMatchObject({
-                ok: true,
-                status: 'resumed',
-            });
-
-            const rateLimitReads = (await readRequestLog(requestLogPath))
-                .filter((entry) => entry.method === 'account/rateLimits/read');
-            expect(rateLimitReads.map((entry) => entry.params)).toEqual([null, null]);
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('reruns connected-service group fallback when check-now finds the active Codex member still exhausted', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-group-recovery-', {
-            rateLimitReadResult: {
-                plan_type: 'pro',
-                primary: {
-                    used_percent: 100,
-                    resets_at: '2026-05-17T12:00:00.000Z',
-                },
-            },
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const onUsageLimitGroupRecovery = vi.fn(async () => ({
-            handled: true,
-            statusCode: null,
-            statusMessage: null,
-            report: {
-                ok: true,
-                result: {
-                    status: 'switch_attempted',
-                    result: {
-                        status: 'switched',
-                        activeProfileId: 'backup',
-                        generation: 2,
-                        verificationByServiceId: {
-                            'openai-codex': { status: 'verified', reason: 'active_account_match' },
-                        },
-                    },
-                },
-            },
-        }));
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-            [HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY]: JSON.stringify([
-                {
-                    kind: 'group',
-                    serviceId: 'openai-codex',
-                    groupId: 'team',
-                    activeProfileId: 'primary',
-                    fallbackProfileId: 'primary',
-                    generation: 1,
-                },
-            ]),
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            onUsageLimitGroupRecovery,
-            session: {
-                sessionId: 'session-usage-group-recovery',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await expect(runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-usage-group-recovery',
-            })).resolves.toMatchObject({
-                ok: true,
-                recovery: {
-                    selectedAuth: {
-                        kind: 'group',
-                        serviceId: 'openai-codex',
-                        groupId: 'team',
-                        profileId: 'primary',
-                    },
-                },
-            });
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({ sessionId: 'session-usage-group-recovery' })).resolves.toMatchObject({
-                ok: true,
-                status: 'ready',
-            });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'paused',
-                    nextCheckAtMs: null,
-                    selectedAuth: {
-                        kind: 'group',
-                        serviceId: 'openai-codex',
-                        groupId: 'team',
-                        profileId: 'backup',
-                    },
-                },
-            });
-            expect(onUsageLimitGroupRecovery).toHaveBeenCalledWith({
-                sessionId: 'session-usage-group-recovery',
-                classification: expect.objectContaining({
-                    kind: 'usage_limit',
-                    serviceId: 'openai-codex',
-                    groupId: 'team',
-                    profileId: 'primary',
-                    resetsAtMs: Date.parse('2026-05-17T12:00:00.000Z'),
-                    planType: 'pro',
-                }),
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('surfaces typed group generation apply failures during usage-limit check-now', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-group-apply-failed-', {
-            rateLimitReadResult: {
-                plan_type: 'pro',
-                primary: {
-                    used_percent: 100,
-                    resets_at: '2026-05-17T12:00:00.000Z',
-                },
-            },
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const onUsageLimitGroupRecovery = vi.fn(async () => ({
-            handled: true,
-            statusCode: null,
-            statusMessage: null,
-            report: {
-                ok: true,
-                result: {
-                    status: 'switch_attempted',
-                    result: {
-                        status: 'generation_apply_failed',
-                        activeProfileId: 'backup',
-                        generation: 2,
-                        errorCode: 'provider_session_state_unavailable_for_resume',
-                    },
-                },
-            },
-        }));
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-            [HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY]: JSON.stringify([
-                {
-                    kind: 'group',
-                    serviceId: 'openai-codex',
-                    groupId: 'team',
-                    activeProfileId: 'primary',
-                    fallbackProfileId: 'primary',
-                    generation: 1,
-                },
-            ]),
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            onUsageLimitGroupRecovery,
-            session: {
-                sessionId: 'session-usage-group-apply-failed',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-usage-group-apply-failed',
-            });
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-usage-group-apply-failed',
-            })).resolves.toMatchObject({
-                ok: true,
-                status: 'exhausted',
-            });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'exhausted',
-                    lastProbeError: 'connected_service_generation_apply_failed:provider_session_state_unavailable_for_resume',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('keeps usage-limit recovery waiting when the rate-limit probe fails transiently (never durable exhausted)', async () => {
-        // RD-CDX-8: a transient `account/rateLimits/read` failure (timeout/conn-reset/RPC
-        // unavailable, incl. a probe racing the hot-swap app-server restart) is not an
-        // authoritative provider verdict and must keep the durable intent WAITING.
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-probe-failure-', {
-            rejectRateLimitRead: true,
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-probe-failure',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-usage-probe-failure',
-            });
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-usage-probe-failure',
-            })).resolves.toMatchObject({
-                ok: true,
-                status: 'waiting',
-            });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'waiting',
-                    nextCheckAtMs: expect.any(Number),
-                    lastProbeError: 'codex_app_server_rate_limit_probe_unavailable',
-                },
-            });
-            const recovery = (metadata as Record<string, unknown>)[SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY] as { nextCheckAtMs?: number };
-            // Bounded degraded retry: never immediate, never terminal.
-            expect(recovery.nextCheckAtMs).toBeGreaterThan(Date.now());
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('routes a source-real token_invalidated quota-probe verdict into connected credential recovery', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-probe-token-invalid-', {
-            rateLimitReadError: {
-                code: -32000,
-                message: 'unexpected status 401 Unauthorized: authentication token has been invalidated; auth error code: token_invalidated',
-            },
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const onUsageLimitGroupRecovery = vi.fn(async () => ({
-            handled: true,
-            statusCode: null,
-            statusMessage: null,
-            report: {
-                ok: true,
-                result: { status: 'recovery_action_required', action: { kind: 'reconnect_profile' } },
-            },
-        }));
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-            [HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY]: JSON.stringify([{
-                kind: 'group',
-                serviceId: 'openai-codex',
-                groupId: 'team',
-                activeProfileId: 'primary',
-                fallbackProfileId: 'primary',
-                generation: 7,
-            }]),
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            initialConnectedServiceRuntimeIdentity: {
-                serviceId: 'openai-codex',
-                activeAccountId: 'acct_primary',
-                accountLabel: null,
-                profileId: 'primary',
-                groupId: 'team',
-                generation: 7,
-                credentialFingerprint: 'sha256:primary1',
-                source: 'spawn_selection',
-            },
-            onThinkingChange: vi.fn(),
-            onUsageLimitGroupRecovery,
-            session: {
-                sessionId: 'session-usage-probe-token-invalid',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            const runtimeControls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await runtimeControls.enableUsageLimitWaitResume?.({
-                sessionId: 'session-usage-probe-token-invalid',
-            });
-
-            await expect(runtimeControls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-usage-probe-token-invalid',
-            })).resolves.toMatchObject({ ok: true, status: 'exhausted' });
-            expect(onUsageLimitGroupRecovery).toHaveBeenCalledWith({
-                sessionId: 'session-usage-probe-token-invalid',
-                classification: expect.objectContaining({
-                    kind: 'auth_expired',
-                    serviceId: 'openai-codex',
-                    profileId: 'primary',
-                    groupId: 'team',
-                    groupGeneration: 7,
-                }),
-            });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'exhausted',
-                    lastProbeError: 'connected_service_probe_credential_recovery_committed',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it.each(['recovery_retry_scheduled', 'recovery_handler_failed', 'action_required'] as const)(
-      'keeps waiting when token_invalidated recovery reports %s without a committed disposition',
-      async (recoveryStatus) => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-probe-token-invalid-unhandled-', {
-            rateLimitReadError: {
-                code: -32000,
-                message: 'unexpected status 401 Unauthorized: authentication token has been invalidated; auth error code: token_invalidated',
-            },
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const onUsageLimitGroupRecovery = vi.fn(async () => ({
-            handled: true,
-            report: { ok: true, result: { status: recoveryStatus } },
-            statusCode: null,
-            statusMessage: null,
-        }));
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv: createCodexAppServerProcessEnv(fakeAppServer, {
-                CODEX_HOME: join(root, 'codex-home'),
-                OPENAI_API_KEY: 'test-openai-key',
-                [HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY]: JSON.stringify([{
-                    kind: 'group', serviceId: 'openai-codex', groupId: 'team', activeProfileId: 'primary', generation: 7,
-                }]),
-            }),
-            initialConnectedServiceRuntimeIdentity: {
-                serviceId: 'openai-codex',
-                activeAccountId: 'acct_primary',
-                accountLabel: null,
-                profileId: 'primary',
-                groupId: 'team',
-                generation: 7,
-                credentialFingerprint: 'sha256:primary1',
-                source: 'spawn_selection',
-            },
-            onThinkingChange: vi.fn(),
-            onUsageLimitGroupRecovery,
-            session: {
-                sessionId: 'session-usage-probe-token-invalid-unhandled',
-                updateMetadata: vi.fn(async (handler: (current: Metadata) => Metadata) => { metadata = handler(metadata); }),
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            expect(onUsageLimitGroupRecovery).toHaveBeenCalledOnce();
-            onUsageLimitGroupRecovery.mockClear();
-            const controls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await controls.enableUsageLimitWaitResume?.({ sessionId: 'session-usage-probe-token-invalid-unhandled' });
-            await expect(controls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-usage-probe-token-invalid-unhandled',
-            })).resolves.toMatchObject({ ok: true, status: 'waiting' });
-            expect(onUsageLimitGroupRecovery).toHaveBeenCalledOnce();
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'waiting',
-                    lastProbeError: 'connected_service_probe_credential_recovery_uncommitted',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-      },
-    );
-
-    it('settles token_invalidated waiting from an explicit terminal recovery receipt independent of presentation handling', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-usage-probe-terminal-receipt-', {
-            rateLimitReadError: {
-                code: -32000,
-                message: 'unexpected status 401 Unauthorized: authentication token has been invalidated; auth error code: token_invalidated',
-            },
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const onUsageLimitGroupRecovery = vi.fn(async () => ({
-            handled: false,
-            report: { ok: true, result: { status: 'recovery_retry_scheduled' } },
-            statusCode: null,
-            statusMessage: null,
-            recoveryReceipt: {
-                reportId: 'runtime-auth-report:terminal-receipt',
-                attemptId: 'attempt-terminal-receipt',
-                transition: 'terminal',
-                eventLocalId: 'runtime-auth-recovery:attempt-terminal-receipt:terminal',
-            },
-        }));
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv: createCodexAppServerProcessEnv(fakeAppServer, {
-                CODEX_HOME: join(root, 'codex-home'),
-                OPENAI_API_KEY: 'test-openai-key',
-                [HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY]: JSON.stringify([{
-                    kind: 'group', serviceId: 'openai-codex', groupId: 'team', activeProfileId: 'primary', generation: 7,
-                }]),
-            }),
-            initialConnectedServiceRuntimeIdentity: {
-                serviceId: 'openai-codex', activeAccountId: 'acct_primary', accountLabel: null,
-                profileId: 'primary', groupId: 'team', generation: 7,
-                credentialFingerprint: 'sha256:primary1', source: 'spawn_selection',
-            },
-            onThinkingChange: vi.fn(),
-            onUsageLimitGroupRecovery,
-            session: {
-                sessionId: 'session-usage-probe-terminal-receipt',
-                updateMetadata: vi.fn(async (handler: (current: Metadata) => Metadata) => { metadata = handler(metadata); }),
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            const controls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-            };
-            await controls.enableUsageLimitWaitResume?.({ sessionId: 'session-usage-probe-terminal-receipt' });
-            await expect(controls.checkUsageLimitRecoveryNow?.({
-                sessionId: 'session-usage-probe-terminal-receipt',
-            })).resolves.toMatchObject({ ok: true, status: 'exhausted' });
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'exhausted',
-                    lastProbeError: 'connected_service_probe_credential_recovery_committed',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('does not attribute a delayed quota-probe auth error to a credential hot-applied after the request began', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-quota-probe-identity-race-', {
-            rateLimitReadDelayMs: 200,
-            rateLimitReadError: {
-                code: -32000,
-                message: 'unexpected status 401 Unauthorized: authentication token has been invalidated; auth error code: token_invalidated',
-            },
-            accountReadResult: { account: { email: 'replacement@example.test' } },
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const onUsageLimitGroupRecovery = vi.fn(async () => ({
-            handled: false,
-            report: null,
-            statusCode: null,
-            statusMessage: null,
-        }));
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv: createCodexAppServerProcessEnv(fakeAppServer),
-            initialConnectedServiceRuntimeIdentity: {
-                serviceId: 'openai-codex',
-                activeAccountId: 'acct_original',
-                accountLabel: 'original@example.test',
-                profileId: 'original',
-                groupId: 'team',
-                generation: 7,
-                credentialFingerprint: 'sha256:original1',
-                source: 'spawn_selection',
-            },
-            onThinkingChange: vi.fn(),
-            onUsageLimitGroupRecovery,
-            onConnectedServiceAuthGenerationApplied: vi.fn(async () => {}),
-            session: {
-                sessionId: 'session-quota-probe-identity-race',
-                updateMetadata: vi.fn(async (handler: (current: Metadata) => Metadata) => { metadata = handler(metadata); }),
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-        const replacement = buildConnectedServiceCredentialRecord({
-            now: 1_000,
-            serviceId: 'openai-codex',
-            profileId: 'replacement',
-            kind: 'oauth',
-            expiresAt: 2_000,
-            oauth: {
-                accessToken: 'replacement-access',
-                refreshToken: 'replacement-refresh',
-                idToken: 'replacement-id',
-                scope: null,
-                tokenType: null,
-                providerAccountId: 'acct_replacement',
-                providerEmail: 'replacement@example.test',
-            },
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-            const controls = runtime as typeof runtime & {
-                enableUsageLimitWaitResume?: (request: { sessionId: string }) => Promise<unknown>;
-                checkUsageLimitRecoveryNow?: (request: { sessionId: string }) => Promise<unknown>;
-                applyConnectedServiceAuthGeneration?: (request: unknown) => Promise<unknown>;
-            };
-            await controls.enableUsageLimitWaitResume?.({ sessionId: 'session-quota-probe-identity-race' });
-            onUsageLimitGroupRecovery.mockClear();
-
-            const check = controls.checkUsageLimitRecoveryNow?.({ sessionId: 'session-quota-probe-identity-race' });
-            await new Promise((resolve) => setTimeout(resolve, 25));
-            const apply = controls.applyConnectedServiceAuthGeneration?.({
-                serviceId: 'openai-codex',
-                reason: 'usage_limit',
-                expected: { profileId: 'replacement', groupId: 'team', generation: 8 },
-                authGeneration: {
-                    credential: replacement,
-                    selection: {
-                        kind: 'group',
-                        serviceId: 'openai-codex',
-                        groupId: 'team',
-                        activeProfileId: 'replacement',
-                        fallbackProfileId: 'original',
-                        generation: 8,
-                    },
-                    forcedWorkspaceId: null,
-                },
-            });
-
-            await expect(check).resolves.toMatchObject({ ok: true, status: 'waiting' });
-            await expect(apply).resolves.toMatchObject({ ok: true, activeAccountId: 'acct_replacement' });
-            expect(onUsageLimitGroupRecovery).not.toHaveBeenCalled();
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'waiting',
-                    lastProbeError: 'codex_app_server_rate_limit_probe_unavailable',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('auto-arms usage-limit wait/resume when the account setting is auto-wait', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-auto-wait-');
-        setActiveAccountSettingsSnapshot({
-            source: 'network',
-            settings: {
-                usageLimitRecoverySettingsV1: { v: 1, mode: 'auto_wait' },
-            } as AccountSettings,
-            settingsVersion: 1,
-            loadedAtMs: Date.now(),
-            settingsSecretsReadKeys: [],
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-auto-wait',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                runtimeAuthClassification: { kind: 'usage_limit' },
-            });
-
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'waiting',
-                    resetAtMs: Date.parse('2026-05-17T12:00:00.000Z'),
-                    selectedAuth: { kind: 'native' },
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it.each(['off', 'custom'] as const)(
-        'auto-arms usage-limit wait/resume preserving the account resumePromptMode=%s',
-        async (resumePromptMode) => {
-            const { root, fakeAppServer } = await createRuntimeFixture(`happier-codex-app-server-runtime-usage-auto-wait-resume-${resumePromptMode}-`);
-            setActiveAccountSettingsSnapshot({
-                source: 'network',
-                settings: {
-                    usageLimitRecoverySettingsV1: { v: 1, mode: 'auto_wait', resumePromptMode },
-                } as AccountSettings,
-                settingsVersion: 1,
-                loadedAtMs: Date.now(),
-                settingsSecretsReadKeys: [],
-            });
-            let metadata: Metadata = {
-                path: root,
-                host: 'test-host',
-                homeDir: root,
-                happyHomeDir: join(root, '.happier'),
-                happyLibDir: join(root, '.happier', 'lib'),
-                happyToolsDir: join(root, '.happier', 'tools'),
-            };
-            const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-                metadata = handler(metadata);
-            });
-            const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-                CODEX_HOME: join(root, 'codex-home'),
-                OPENAI_API_KEY: 'test-openai-key',
-            });
-            const runtime = createCodexAppServerRuntime({
-                directory: root,
-                processEnv,
-                onThinkingChange: vi.fn(),
-                session: {
-                    sessionId: `session-usage-auto-wait-resume-${resumePromptMode}`,
-                    updateMetadata,
-                    sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                    getMetadataSnapshot: () => metadata,
-                    sendCodexMessage: vi.fn(),
-                    sendSessionEvent: vi.fn(),
-                } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-            });
-
-            try {
-                await runtime.startOrLoad({});
-                await expect(runtime.sendPrompt('usage-limit-structured')).rejects.toMatchObject({
-                    runtimeAuthClassification: { kind: 'usage_limit' },
-                });
-
-                // The auto-armed recovery intent must carry the account's configured resume-prompt
-                // behavior, not silently default to 'standard'.
-                expect(metadata).toMatchObject({
-                    sessionUsageLimitRecoveryV1: {
-                        status: 'waiting',
-                        resumePromptMode,
-                    },
-                });
-            } finally {
-                await runtime.reset();
-            }
-        },
-    );
-
-    it('auto-arms usage-limit recovery with a derived next check when only retry-after timing is available', async () => {
-        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-retry-after-auto-wait-');
-        setActiveAccountSettingsSnapshot({
-            source: 'network',
-            settings: {
-                usageLimitRecoverySettingsV1: { v: 1, mode: 'auto_wait' },
-            } as AccountSettings,
-            settingsVersion: 1,
-            loadedAtMs: Date.now(),
-            settingsSecretsReadKeys: [],
-        });
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-retry-after-auto-wait',
-                updateMetadata,
-                sessionTurnLifecycle: createSessionTurnLifecycleTestDouble(),
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-            const beforeFailureMs = Date.now();
-            await expect(runtime.sendPrompt('usage-limit-retry-after-only')).rejects.toMatchObject({
-                runtimeAuthClassification: {
-                    kind: 'usage_limit',
-                    resetsAtMs: null,
-                    retryAfterMs: 120_000,
-                },
-            });
-            const afterFailureMs = Date.now();
-
-            const recovery = (metadata as Record<string, unknown>)[SESSION_USAGE_LIMIT_RECOVERY_METADATA_KEY] as {
-                resetAtMs?: number | null;
-                nextCheckAtMs?: number | null;
-            };
-            expect(recovery).toMatchObject({
-                status: 'waiting',
-                resetAtMs: null,
-                selectedAuth: { kind: 'native' },
-            });
-            expect(recovery.nextCheckAtMs).toBeGreaterThanOrEqual(beforeFailureMs + 120_000);
-            expect(recovery.nextCheckAtMs).toBeLessThanOrEqual(afterFailureMs + 120_000);
-        } finally {
-            await runtime.reset();
-        }
-    });
-
-    it('keeps a persisted usage-limit intent dormant after start without resuming the provider', async () => {
-        const { root, fakeAppServer, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-usage-recovery-restore-');
-        let metadata: Metadata = {
-            path: root,
-            host: 'test-host',
-            homeDir: root,
-            happyHomeDir: join(root, '.happier'),
-            happyLibDir: join(root, '.happier', 'lib'),
-            happyToolsDir: join(root, '.happier', 'tools'),
-            sessionUsageLimitRecoveryV1: {
-                v: 1,
-                status: 'waiting',
-                issueFingerprint: 'usage-limit:session-usage-restore:1',
-                armedAtMs: Date.now() - 1_000,
-                resetAtMs: Date.now(),
-                nextCheckAtMs: Date.now(),
-                attemptCount: 0,
-                maxAttempts: 3,
-                lastProbeError: null,
-                resumePromptMode: 'standard',
-                selectedAuth: { kind: 'native' },
-            },
-        };
-        const updateMetadata = vi.fn(async (handler: (current: Metadata) => Metadata) => {
-            metadata = handler(metadata);
-        });
-        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
-            CODEX_HOME: join(root, 'codex-home'),
-            OPENAI_API_KEY: 'test-openai-key',
-        });
-        const runtime = createCodexAppServerRuntime({
-            directory: root,
-            processEnv,
-            onThinkingChange: vi.fn(),
-            session: {
-                sessionId: 'session-usage-restore',
-                updateMetadata,
-                getMetadataSnapshot: () => metadata,
-                sendCodexMessage: vi.fn(),
-                sendSessionEvent: vi.fn(),
-            } as unknown as Parameters<typeof createCodexAppServerRuntime>[0]['session'],
-        });
-
-        try {
-            await runtime.startOrLoad({});
-
-            await new Promise((resolve) => setTimeout(resolve, 100));
-            const requestLog = await readRequestLog(requestLogPath);
-            expect(requestLog.map((entry) => entry.method)).not.toContain('thread/resume');
-            expect(metadata).toMatchObject({
-                sessionUsageLimitRecoveryV1: {
-                    status: 'waiting',
-                },
-            });
-        } finally {
-            await runtime.reset();
-        }
-    });
-
     it('publishes Codex account/rateLimits/updated snapshots to the runtime quota callback', async () => {
         const { root } = await createRuntimeFixture('happier-codex-app-server-runtime-rate-limit-update-');
 
@@ -10130,6 +10496,48 @@ describe('createCodexAppServerRuntime', () => {
         });
     });
 
+    it.each(['acct_123', 'acct_rotated'])('injects selected external ChatGPT tokens and records the applied account %s before starting each new app-server process without rewriting disk auth', async (appliedAccountId) => {
+        const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-initial-chatgpt-auth-');
+        const codexHome = join(root, 'codex-home');
+        await mkdir(codexHome, { recursive: true });
+        const authPath = join(codexHome, 'auth.json');
+        const originalAuth = JSON.stringify({ tokens: { access_token: 'persisted-access', account_id: 'acct_123' } });
+        await writeFile(authPath, originalAuth);
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            processEnv: { ...process.env, CODEX_HOME: codexHome },
+            onThinkingChange: vi.fn(),
+            initializeChatGptAuthTokens: true,
+            initialConnectedServiceRuntimeIdentity: {
+                serviceId: 'openai-codex', activeAccountId: 'acct_123', accountLabel: null,
+                profileId: 'primary', credentialFingerprint: null, source: 'spawn_selection',
+            },
+            onChatGptAuthTokensRefresh: async () => ({
+                accessToken: 'selected-current-access', chatgptAccountId: appliedAccountId, chatgptPlanType: null,
+                selection: { kind: 'profile' as const, serviceId: 'openai-codex' as const,
+                    profileId: appliedAccountId === 'acct_123' ? 'primary' : 'rotated' },
+            }),
+            session: createApiSessionClientFixture(),
+        });
+        await runtime.startOrLoad({});
+        const requests = await readRequestLog(requestLogPath);
+        expect(requests.find(entry => entry.method === 'account/login/start')).toMatchObject({
+            params: { type: 'chatgptAuthTokens', accessToken: 'selected-current-access', chatgptAccountId: appliedAccountId },
+        });
+        await expect(runtime.readConnectedServiceRuntimeIdentity({ serviceId: 'openai-codex', reason: 'diagnostic' }))
+            .resolves.toMatchObject({ ok: true,
+                identity: { providerAccountId: appliedAccountId, source: 'applied_credential' },
+                runtime: { profileId: appliedAccountId === 'acct_123' ? 'primary' : 'rotated' },
+            });
+        expect(requests.findIndex(entry => entry.method === 'account/login/start'))
+            .toBeLessThan(requests.findIndex(entry => entry.method === 'thread/start'));
+        expect(await readFile(authPath, 'utf8')).toBe(originalAuth);
+        await runtime.reset();
+        await runtime.startOrLoad({});
+        expect((await readRequestLog(requestLogPath)).filter(entry => entry.method === 'account/login/start')).toHaveLength(2);
+        expect(await readFile(authPath, 'utf8')).toBe(originalAuth);
+    });
+
     it('handles Codex ChatGPT token refresh requests without returning refresh tokens', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-chatgpt-refresh-');
 
@@ -10261,8 +10669,10 @@ describe('createCodexAppServerRuntime', () => {
 
         const sendCodexMessage = vi.fn();
         const sendSessionEvent = vi.fn();
+        const reportFailure = vi.fn(async () => ({ handled: true, report: null, statusCode: null, statusMessage: null }));
         const runtime = createCodexAppServerRuntime({
             directory: root,
+            onUsageLimitGroupRecovery: reportFailure,
             onThinkingChange: vi.fn(),
             session: {
                 updateMetadata: vi.fn(),
@@ -10291,6 +10701,9 @@ describe('createCodexAppServerRuntime', () => {
         expect(retriedTurnStarts.map((entry: { params?: { threadId?: string } }) => entry.params?.threadId)).toEqual([
             'thread-started',
         ]);
+        expect(reportFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            classification: expect.objectContaining({ kind: 'account_changed' }),
+        }));
         expect(sendCodexMessage).not.toHaveBeenCalledWith(expect.objectContaining({
             type: 'message',
             message: expect.stringContaining('access token could not be refreshed'),
@@ -10416,8 +10829,10 @@ describe('createCodexAppServerRuntime', () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-model-capacity-retry-');
 
         const sendCodexMessage = vi.fn();
+        const reportFailure = vi.fn(async () => ({ handled: true, report: null, statusCode: null, statusMessage: null }));
         const runtime = createCodexAppServerRuntime({
             directory: root,
+            onUsageLimitGroupRecovery: reportFailure,
             onThinkingChange: vi.fn(),
             session: {
                 updateMetadata: vi.fn(),
@@ -10437,6 +10852,9 @@ describe('createCodexAppServerRuntime', () => {
             return entry.method === 'turn/start' && params?.input?.[0]?.text === 'model-capacity-once';
         });
         expect(turnStarts).toHaveLength(1);
+        expect(reportFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            classification: expect.objectContaining({ kind: 'capacity' }),
+        }));
         expect(sendCodexMessage).not.toHaveBeenCalledWith(expect.objectContaining({
             type: 'message',
             message: expect.stringContaining('capacity'),
@@ -10591,6 +11009,39 @@ describe('createCodexAppServerRuntime', () => {
         }));
     });
 
+    it('records context-window exhaustion as the failed turn when Codex recovery is disabled', async () => {
+        const { root, fakeAppServer } = await createRuntimeFixture('happier-codex-app-server-runtime-context-window-disabled-lifecycle-');
+        const processEnv = createCodexAppServerProcessEnv(fakeAppServer, {
+            HAPPIER_CODEX_CONTEXT_WINDOW_RECOVERY_MODE: 'off',
+        });
+        const mutations: SessionTurnMutationV1[] = [];
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            processEnv,
+            onThinkingChange: vi.fn(),
+            session: {
+                ...createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+                sessionTurnLifecycle: createSessionTurnLifecycle({
+                    sessionId: 'session-context-window-disabled',
+                    enqueueSessionTurn: async (mutation) => { mutations.push(mutation); },
+                }),
+            } as unknown as Parameters<typeof createCodexAppServerRuntimeProduction>[0]['session'],
+        });
+
+        await runtime.startOrLoad({});
+        const error = await runtime.sendPrompt('context-window-exhausted-once').then(() => null, (caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(Error);
+        // No retry remains, so the runtime records the provider failure itself and the runner
+        // must not report it again.
+        expect(readCodexTurnFailureSettlement(error)).toBe('failed');
+        expect(mutations.at(-1)).toMatchObject({
+            action: 'fail',
+            provider: 'codex',
+            issue: expect.objectContaining({ provider: 'codex' }),
+        });
+    });
+
     it('surfaces the original context-window failure when retrying after compaction fails again', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-context-window-repeat-');
 
@@ -10635,6 +11086,7 @@ describe('createCodexAppServerRuntime', () => {
         const refreshSelectionUpdates: unknown[] = [];
         const runtime = createCodexAppServerRuntime({
             directory: root,
+            activeServerDir: join(root, 'server'),
             onThinkingChange: vi.fn(),
             onRateLimitSnapshot: vi.fn(async (rawSnapshot, context) => {
                 quotaSnapshots.push({ rawSnapshot, context });
@@ -10672,6 +11124,29 @@ describe('createCodexAppServerRuntime', () => {
             fallbackProfileId: 'old',
             generation: 8,
         } as const;
+
+        // Pool publication belongs to the daemon's guarded preparation, before
+        // the process applies tokens. The runtime verifies rather than rewrites it.
+        const poolHome = join(resolveConnectedServiceSelectionHomeDir({
+                activeServerDir: join(root, 'server'),
+                serviceId: 'openai-codex',
+                agentId: 'codex',
+                fallbackProfileId: candidate.profileId,
+                selection,
+            }), 'codex-home');
+        await writeCodexAuthStoreFile({
+            codexHome: poolHome,
+            record: candidate,
+        });
+        // A native disk-auth client can rotate tokens without changing Happier's
+        // source credential. That still constitutes the prepared account projection.
+        const poolAuthPath = join(poolHome, 'auth.json');
+        const nativeRotatedProjection = JSON.stringify({
+            auth_mode: 'chatgpt', OPENAI_API_KEY: null, last_refresh: new Date().toISOString(),
+            tokens: { account_id: 'acct_target', access_token: 'native-rotated-access',
+                refresh_token: 'native-rotated-refresh', id_token: 'target-id' },
+        });
+        await writeFile(poolAuthPath, nativeRotatedProjection);
 
         await runtime.startOrLoad({});
 
@@ -10752,9 +11227,105 @@ describe('createCodexAppServerRuntime', () => {
                 accountLabel: 'target@example.test',
             },
         });
-        await expect(readFile(join(root, 'codex-home', 'auth.json'), 'utf8'))
-            .resolves
-            .toContain('"account_id": "acct_target"');
+        expect(await readFile(poolAuthPath, 'utf8')).toBe(nativeRotatedProjection);
+    });
+
+    it.each([
+        { name: 'different account', accountId: 'acct_current', malformed: false },
+        { name: 'newer credentials for the same account', accountId: 'acct_old', malformed: false },
+        { name: 'an account-only malformed projection', accountId: 'acct_old', malformed: true },
+    ])('does not overwrite or accept $name when an older pool live apply settles', async ({ accountId, malformed }) => {
+        const { root } = await createRuntimeFixture('happier-codex-live-auth-superseded-pool-');
+        const poolHome = join(root, 'server', 'daemon', 'connected-services', 'homes', 'openai-codex', '__groups', 'main', 'codex', 'codex-home');
+        const currentCredential = buildConnectedServiceCredentialRecord({
+            now: 1000, serviceId: 'openai-codex', profileId: 'current', kind: 'oauth', expiresAt: 2000,
+            oauth: { accessToken: 'current-access', refreshToken: 'current-refresh', idToken: 'current-id',
+                scope: null, tokenType: null, providerAccountId: accountId, providerEmail: null },
+        });
+        await writeCodexAuthStoreFile({ codexHome: poolHome, record: currentCredential });
+        if (malformed) await writeFile(join(poolHome, 'auth.json'), JSON.stringify({ tokens: { account_id: accountId } }));
+        const currentProjection = await readFile(join(poolHome, 'auth.json'), 'utf8');
+        const runtime = createCodexAppServerRuntime({
+            directory: root, activeServerDir: join(root, 'server'), onThinkingChange: vi.fn(),
+            onConnectedServiceAuthGenerationApplied: async () => {},
+            session: createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+        });
+        await runtime.startOrLoad({});
+        const candidate = buildConnectedServiceCredentialRecord({
+            now: 1000, serviceId: 'openai-codex', profileId: 'old', kind: 'oauth', expiresAt: 2000,
+            oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', idToken: 'old-id',
+                scope: null, tokenType: null, providerAccountId: 'acct_old', providerEmail: null },
+        });
+        await expect(runtime.applyConnectedServiceAuthGeneration({
+            serviceId: 'openai-codex', reason: 'usage_limit',
+            authGeneration: { credential: candidate, selection: {
+                kind: 'group', serviceId: 'openai-codex', groupId: 'main', activeProfileId: 'old', fallbackProfileId: 'old', generation: 7,
+            } },
+        })).resolves.toMatchObject({ ok: false, partialState: 'runtime_auth_applied', durability: { persisted: false } });
+        expect(await readFile(join(poolHome, 'auth.json'), 'utf8')).toBe(currentProjection);
+    });
+
+    it('uses the daemon-prepared target account projection without rewriting it during a standalone hot switch', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-live-auth-account-home-');
+        const launchAuthPath = join(root, 'codex-home', 'auth.json');
+        const launchAuth = JSON.stringify({ tokens: { account_id: 'acct_original', access_token: 'original-access' } });
+        await mkdir(join(root, 'codex-home'), { recursive: true });
+        await writeFile(launchAuthPath, launchAuth);
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            activeServerDir: join(root, 'server'),
+            onThinkingChange: vi.fn(),
+            session: createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+            onConnectedServiceAuthGenerationApplied: async () => {},
+        });
+        await runtime.startOrLoad({});
+        const candidate = buildConnectedServiceCredentialRecord({
+            now: 1000, serviceId: 'openai-codex', profileId: 'target', kind: 'oauth', expiresAt: 2000,
+            oauth: { accessToken: 'target-access', refreshToken: 'target-refresh', idToken: 'target-id',
+                scope: null, tokenType: null, providerAccountId: 'acct_target', providerEmail: null },
+        });
+        const targetHome = join(resolveConnectedServiceSelectionHomeDir({
+            activeServerDir: join(root, 'server'), serviceId: 'openai-codex', agentId: 'codex',
+            fallbackProfileId: 'target', selection: { kind: 'profile', profileId: 'target' },
+        }), 'codex-home');
+        await writeCodexAuthStoreFile({ codexHome: targetHome, record: candidate });
+        const preparedAuth = await readFile(join(targetHome, 'auth.json'), 'utf8');
+        await expect(runtime.applyConnectedServiceAuthGeneration({
+            serviceId: 'openai-codex', reason: 'manual',
+            authGeneration: { credential: candidate, selection: { kind: 'profile', serviceId: 'openai-codex', profileId: 'target' } },
+        })).resolves.toMatchObject({ ok: true, verification: { activeAccountId: 'acct_target' } });
+        expect(await readFile(launchAuthPath, 'utf8')).toBe(launchAuth);
+        expect(await readFile(join(targetHome, 'auth.json'), 'utf8')).toBe(preparedAuth);
+    });
+
+    it('does not roll back a newer daemon credential when a stale standalone hot apply reaches the target home', async () => {
+        const { root } = await createRuntimeFixture('happier-codex-live-auth-stale-account-home-');
+        const selection = { kind: 'profile', serviceId: 'openai-codex', profileId: 'target' } as const;
+        const candidate = buildConnectedServiceCredentialRecord({
+            now: 1000, serviceId: 'openai-codex', profileId: 'target', kind: 'oauth', expiresAt: 2000,
+            oauth: { accessToken: 'stale-access', refreshToken: 'stale-refresh', idToken: 'stale-id',
+                scope: null, tokenType: null, providerAccountId: 'acct_target', providerEmail: null },
+        });
+        if (candidate.kind !== 'oauth') throw new Error('Expected OAuth fixture');
+        const targetHome = join(resolveConnectedServiceSelectionHomeDir({
+            activeServerDir: join(root, 'server'), serviceId: 'openai-codex', agentId: 'codex',
+            fallbackProfileId: 'target', selection,
+        }), 'codex-home');
+        await writeCodexAuthStoreFile({ codexHome: targetHome, record: {
+            ...candidate, oauth: { ...candidate.oauth, accessToken: 'newer-access', refreshToken: 'newer-refresh' },
+        } });
+        const currentProjection = await readFile(join(targetHome, 'auth.json'), 'utf8');
+        const runtime = createCodexAppServerRuntime({
+            directory: root, activeServerDir: join(root, 'server'), onThinkingChange: vi.fn(),
+            onConnectedServiceAuthGenerationApplied: async () => {},
+            session: createApiSessionClientFixture({ metadata: createRuntimeMetadata(root) }),
+        });
+        await runtime.startOrLoad({});
+        const applied = await runtime.applyConnectedServiceAuthGeneration({
+            serviceId: 'openai-codex', reason: 'manual', authGeneration: { credential: candidate, selection },
+        });
+        expect(await readFile(join(targetHome, 'auth.json'), 'utf8')).toBe(currentProjection);
+        expect(applied).toMatchObject({ ok: false, partialState: 'runtime_auth_applied', durability: { persisted: false } });
     });
 
     it('keeps exact direct-live proof when account-read diagnostics fail after live auth apply', async () => {
@@ -10797,6 +11368,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: 'target@example.test',
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: candidate });
 
         await runtime.startOrLoad({});
 
@@ -10880,6 +11452,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: 'target@example.test',
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: candidate });
 
         await runtime.startOrLoad({});
         let applySettled = false;
@@ -11483,6 +12056,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: null,
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: candidate });
 
         await runtime.startOrLoad({});
         const promptPromise = runtime.sendPrompt('overlap-start');
@@ -11586,6 +12160,7 @@ describe('createCodexAppServerRuntime', () => {
                 providerEmail: null,
             },
         });
+        await writeCodexAuthStoreFile({ codexHome: join(root, 'codex-home'), record: candidate });
 
         await runtime.startOrLoad({});
         const inFlightPrompt = runtime.sendPrompt('overlap-start');
@@ -11706,14 +12281,15 @@ describe('createCodexAppServerRuntime', () => {
 
         await runtime.startOrLoad({});
         await runtime.sendPrompt('bridge-streams', { userMessageSeq: 7 });
+        lastObservedMessageSeq = 25; // A later interrupted turn has transcript rows but is not rollback-eligible.
         await (runtime as any).rollbackConversation({ v: 1, target: { type: 'latest_turn' } });
 
         const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
         expect(requestLog).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
-                    method: 'thread/rollback',
-                    params: { threadId: 'thread-started', numTurns: 1 },
+                    method: 'thread/revert',
+                    params: { threadId: 'thread-started', beforeTurnId: 'turn-bridge-streams' },
                 }),
             ]),
         );
@@ -11724,7 +12300,7 @@ describe('createCodexAppServerRuntime', () => {
                     {
                         target: { type: 'latest_turn' },
                         startSeqInclusive: 7,
-                        endSeqInclusive: 11,
+                        endSeqInclusive: 25,
                         rolledBackAt: expect.any(Number),
                     },
                 ],
@@ -11773,8 +12349,8 @@ describe('createCodexAppServerRuntime', () => {
         expect(requestLog).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
-                    method: 'thread/rollback',
-                    params: { threadId: 'thread-started', numTurns: 1 },
+                    method: 'thread/revert',
+                    params: { threadId: 'thread-started', beforeTurnId: 'turn-bridge-streams' },
                 }),
             ]),
         );
@@ -11821,14 +12397,14 @@ describe('createCodexAppServerRuntime', () => {
         expect(requestLog).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
-                    method: 'thread/rollback',
-                    params: { threadId: 'thread-started', numTurns: 1 },
+                    method: 'thread/revert',
+                    params: { threadId: 'thread-started', beforeTurnId: 'turn-bridge-streams' },
                 }),
             ]),
         );
     });
 
-    it('does not use legacy session turn metadata as rollback evidence after resume', async () => {
+    it('uses canonical persisted session turns as exact rollback evidence after resume', async () => {
         const { root, requestLogPath } = await createRuntimeFixture('happier-codex-app-server-runtime-rollback-resume-session-turn-');
 
         let metadataSnapshot: Record<string, unknown> = {
@@ -11872,6 +12448,28 @@ describe('createCodexAppServerRuntime', () => {
                 updateMetadata,
                 getMetadataSnapshot: vi.fn(() => metadataSnapshot),
                 getLastObservedMessageSeq: vi.fn(() => 25),
+                readSessionTurnsProjection: vi.fn(async () => ({
+                    v: 1,
+                    sessionId: 'session-1',
+                    latestTurnId: 'session-turn-1',
+                    updatedAt: 10,
+                    turns: [{
+                        turnId: 'session-turn-1',
+                        provider: 'codex',
+                        providerTurnId: 'provider-turn-1',
+                        status: 'completed',
+                        startedAt: 1,
+                        updatedAt: 10,
+                        terminalAt: 10,
+                        transcriptAnchors: {
+                            startUserMessageSeq: 21,
+                            userMessageSeqs: [21],
+                            startSeqInclusive: 21,
+                            endSeqInclusive: 25,
+                        },
+                        rollback: { state: 'eligible', updatedAt: 10 },
+                    }],
+                })),
                 sendCodexMessage: vi.fn(),
             } as any,
         });
@@ -11884,13 +12482,15 @@ describe('createCodexAppServerRuntime', () => {
                 type: 'before_user_message',
                 userMessageSeq: 21,
             },
-        })).resolves.toEqual({
-            ok: false,
-            errorCode: 'invalid_parameters',
-            errorMessage: 'Rollback target is not available in the active conversation',
-        });
+        })).resolves.toMatchObject({ ok: true });
 
         const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+        expect(requestLog).toEqual(expect.arrayContaining([
+            expect.objectContaining({
+                method: 'thread/revert',
+                params: { threadId: 'thread-resumed', beforeTurnId: 'provider-turn-1' },
+            }),
+        ]));
         expect(requestLog.filter((entry: { method: string }) => entry.method === 'thread/rollback')).toEqual([]);
     });
 
@@ -11943,8 +12543,8 @@ describe('createCodexAppServerRuntime', () => {
         expect(requestLog).toEqual(
             expect.arrayContaining([
                 expect.objectContaining({
-                    method: 'thread/rollback',
-                    params: { threadId: 'thread-started', numTurns: 2 },
+                    method: 'thread/revert',
+                    params: { threadId: 'thread-started', beforeTurnId: 'turn-bridge-streams' },
                 }),
             ]),
         );
@@ -11970,7 +12570,7 @@ describe('createCodexAppServerRuntime', () => {
     it('returns unsupported_action when rollback is rejected by app-server schema support', async () => {
         const { root, requestLogPath } = await createRuntimeFixture(
             'happier-codex-app-server-runtime-rollback-unsupported-',
-            { rollbackError: { code: -32602, message: 'invalid params: expected { threadId, numTurns }' } },
+            { revertError: { code: -32602, message: 'invalid params: expected { threadId, beforeTurnId }' } },
         );
 
         const runtime = createCodexAppServerRuntime({
@@ -11993,5 +12593,38 @@ describe('createCodexAppServerRuntime', () => {
             errorCode: 'unsupported_action',
             errorMessage: expect.stringContaining('invalid params'),
         });
+
+        const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+        expect(requestLog.filter((entry: { method: string }) => entry.method === 'thread/rollback')).toEqual([]);
+    });
+
+    it('uses the count rollback compatibility path only when thread/revert is definitively absent', async () => {
+        const { root, requestLogPath } = await createRuntimeFixture(
+            'happier-codex-app-server-runtime-rollback-legacy-fallback-',
+            { revertError: { code: -32601, message: 'method not found' } },
+        );
+
+        const runtime = createCodexAppServerRuntime({
+            directory: root,
+            onThinkingChange: vi.fn(),
+            session: {
+                updateMetadata: vi.fn((updater: (metadata: Record<string, unknown>) => Record<string, unknown>) => updater({ machineId: 'machine_1' })),
+                getLastObservedMessageSeq: vi.fn(() => 11),
+                waitForCommittedUserMessageSeq: vi.fn(async () => 11),
+                sendAgentMessageCommitted: vi.fn(async () => undefined),
+                sendCodexMessage: vi.fn(),
+            } as any,
+        });
+
+        await runtime.startOrLoad({});
+        await (runtime as any).sendPrompt('bridge-streams', { localId: 'rollback-legacy-local' });
+
+        await expect((runtime as any).rollbackConversation({ v: 1, target: { type: 'latest_turn' } })).resolves.toMatchObject({ ok: true });
+
+        const requestLog = (await readFile(requestLogPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+        expect(requestLog.filter((entry: { method: string }) => entry.method === 'thread/revert')).toHaveLength(1);
+        expect(requestLog.filter((entry: { method: string }) => entry.method === 'thread/rollback')).toEqual([
+            expect.objectContaining({ params: { threadId: 'thread-started', numTurns: 1 } }),
+        ]);
     });
 });

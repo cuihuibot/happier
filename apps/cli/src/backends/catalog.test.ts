@@ -9,9 +9,11 @@ import { buildConnectedServiceCredentialRecord } from '@happier-dev/protocol';
 import type { ConnectedServicesProviderMaterializer } from '@/daemon/connectedServices/materialize/providerMaterializerTypes';
 
 import * as catalog from './catalog';
+import { canApplyConnectedServiceSwitchMidTurn } from '@/daemon/connectedServices/accountGroups/switching/predictiveSoftSwitchPolicy';
 import {
   AGENTS,
   notifyTerminalAttachmentRetiredThroughCatalog,
+  resolveTerminalAttachmentControlDescriptorStatusThroughCatalog,
   getAcpForkContinuationHandler,
   getConnectedServiceMaterializer,
   getConnectedServiceStateSharingDescriptor,
@@ -29,6 +31,33 @@ import {
 import { DEFAULT_CATALOG_AGENT_ID } from './types';
 
 describe('AGENTS', () => {
+  it('rejects an inherited object key as an unavailable catalog target', () => {
+    expect(() => requireCatalogEntry('toString')).toThrow('Missing catalog agent entry');
+  });
+  it('distinguishes providers without attachment-bound control descriptors from missing descriptors', async () => {
+    const originalClaude = AGENTS.claude;
+    const originalCodex = AGENTS.codex;
+    const hasTerminalAttachmentControlDescriptor = vi.fn(async () => false);
+    AGENTS.claude = originalClaude ? { ...originalClaude, hasTerminalAttachmentControlDescriptor } : originalClaude;
+    AGENTS.codex = originalCodex ? { ...originalCodex, hasTerminalAttachmentControlDescriptor: undefined } : originalCodex;
+    const input = {
+      happyHomeDir: '/tmp/happier',
+      sessionId: 'session-1',
+      attachmentId: 'attachment-1' as never,
+    };
+
+    try {
+      await expect(resolveTerminalAttachmentControlDescriptorStatusThroughCatalog('codex', input))
+        .resolves.toBe('not_applicable');
+      await expect(resolveTerminalAttachmentControlDescriptorStatusThroughCatalog('claude', input))
+        .resolves.toBe('missing');
+      expect(hasTerminalAttachmentControlDescriptor).toHaveBeenCalledOnce();
+    } finally {
+      AGENTS.claude = originalClaude;
+      AGENTS.codex = originalCodex;
+    }
+  });
+
   it('fans exact terminal retirement out through provider-owned lifecycle hooks', async () => {
     const original = AGENTS.codex;
     const onTerminalAttachmentRetired = vi.fn(async () => {});
@@ -129,6 +158,19 @@ describe('AGENTS', () => {
     });
   });
 
+  it('keeps the shared account-switch timing declaration equal to each provider lifecycle fact', async () => {
+    for (const id of AGENT_IDS) {
+      const switchCapability = AGENTS_CORE[id].connectedServices?.sessionAuthSwitch;
+      if (!switchCapability) continue;
+      const descriptor = await catalog.resolveConnectedServiceCredentialLifecycleDescriptor(id);
+      const midTurn = 'accountSwitchTiming' in switchCapability && switchCapability.accountSwitchTiming === 'mid_turn';
+      expect({ id, midTurn }).toEqual({
+        id,
+        midTurn: canApplyConnectedServiceSwitchMidTurn(descriptor.runtimeAuthApply),
+      });
+    }
+  });
+
   it('keeps cloud connect config in sync with catalog entries', async () => {
     for (const id of AGENT_IDS) {
       const core = AGENTS_CORE[id];
@@ -168,6 +210,10 @@ describe('AGENTS', () => {
   it('registers runnable CLI command handlers for built-in generic ACP agents', () => {
     expect(requireCatalogEntry('customAcp').getCliCommandHandler).toBeTypeOf('function');
     expect(requireCatalogEntry('kiro').getCliCommandHandler).toBeTypeOf('function');
+    expect(requireCatalogEntry('devin').getCliCommandHandler).toBeTypeOf('function');
+    expect(requireCatalogEntry('fx' as never).getCliCommandHandler).toBeTypeOf('function');
+    expect(requireCatalogEntry('droid' as never).getCliCommandHandler).toBeTypeOf('function');
+    expect(requireCatalogEntry('codebuddy').getCliCommandHandler).toBeTypeOf('function');
   });
 
   it('registers Cursor through provider-owned ACP, auth, detect, and preflight hooks', async () => {
@@ -187,7 +233,6 @@ describe('AGENTS', () => {
     await expect(entry.getPreflightSessionControlsProbeAdapter!()).resolves.toMatchObject({
       probeModelsRaw: expect.any(Function),
       probeModesRaw: expect.any(Function),
-      cliModelsCommandArgs: ['models'],
       probeConfigOptionsRaw: expect.any(Function),
     });
   });
@@ -225,9 +270,18 @@ describe('AGENTS', () => {
       getActivity: expect.any(Function),
       resolveTakeoverSpawnOptions: expect.any(Function),
     });
+    for (const providerId of ['auggie', 'qwen', 'kilo', 'devin', 'kimi', 'copilot', 'fx'] as const) {
+      await expect(getDirectSessionProviderOps(providerId)).resolves.toMatchObject({
+        listCandidates: expect.any(Function),
+      });
+    }
   });
 
   it('loads provider-attach ops through backend catalog hooks only for supporting providers', async () => {
+    await expect(getProviderAttachOps('codex')).resolves.toMatchObject({
+      evaluateEligibility: expect.any(Function),
+      runAttach: expect.any(Function),
+    });
     await expect(getProviderAttachOps('opencode')).resolves.toMatchObject({
       evaluateEligibility: expect.any(Function),
       runAttach: expect.any(Function),
@@ -273,6 +327,7 @@ describe('AGENTS', () => {
       serviceIds: expect.arrayContaining(['claude-subscription']),
       generationApplicationScope: 'shared_group_auth_surface',
       sharedGenerationApplicationServiceIds: ['claude-subscription'],
+      runtimeAuthApply: { directLiveHotAuth: { supportsInTurnApply: true, requiresExactRuntimeIdentity: false } },
       spawnPreflightOauthRefresh: { mode: 'expiry_window' },
       refreshedCredentialApplication: {
         mode: 'restart_required',
@@ -587,10 +642,7 @@ describe('AGENTS', () => {
       fromBindings: { v: 1, bindingsByServiceId: { 'openai-codex': { source: 'connected', selection: 'group', groupId: 'team', profileId: 'old' } } },
       toBindings: { v: 1, bindingsByServiceId: { 'openai-codex': { source: 'connected', selection: 'group', groupId: 'team', profileId: 'new' } } },
       ...exactContinuityContext,
-    })).resolves.toEqual({
-      mode: 'unsupported',
-      reason: 'provider_session_state_unavailable_for_resume',
-    });
+    })).resolves.toEqual({ mode: 'hot_apply' });
     await expect(resolveConnectedServiceSwitchContinuity('codex', {
       sessionId: 'session-1',
       agentId: 'codex',
@@ -611,7 +663,7 @@ describe('AGENTS', () => {
       },
       fromBindings: { v: 1, bindingsByServiceId: { 'openai-codex': { source: 'connected', selection: 'profile', profileId: 'old' } } },
       toBindings: { v: 1, bindingsByServiceId: { 'openai-codex': { source: 'connected', selection: 'profile', profileId: 'new' } } },
-    })).resolves.toEqual({ mode: 'restart_shared_state_required', reason: 'codex_shared_state_required' });
+    })).resolves.toEqual({ mode: 'hot_apply' });
     await expect(resolveConnectedServiceSwitchContinuity('codex', {
       sessionId: 'session-1',
       agentId: 'codex',
@@ -693,10 +745,7 @@ describe('AGENTS', () => {
         }),
         invalidateTransports: async () => {},
       },
-    })).resolves.toEqual({
-      mode: 'restart_shared_state_required',
-      reason: 'codex_shared_state_required',
-    });
+    })).resolves.toEqual({ mode: 'hot_apply' });
 
     const piRoot = await mkdtemp(join(tmpdir(), 'happier-pi-catalog-continuity-'));
     const piSessionFile = join(

@@ -1,3 +1,4 @@
+import { useLiveQuotaMeterLabel } from '../useLiveQuotaMeterLabel';
 import * as React from 'react';
 import { Platform, Pressable, View } from 'react-native';
 import {
@@ -23,16 +24,26 @@ import { Modal } from '@/modal';
 import type { QuotaResetRow } from '@/sync/domains/connectedServices/buildQuotaResetRows';
 import { resolveSubscriptionEndTime } from '@/sync/domains/connectedServices/resolveSubscriptionEndTime';
 import {
+    resolveConnectedServiceSubscriptionStatus,
+    resolveConnectedServiceSubscriptionStatusLabel,
+    resolveConnectedServiceSubscriptionStatusTone,
+} from '@/sync/domains/connectedServices/subscriptionStatus';
+import {
     isConnectedServiceItemCollapsed,
     resolveConnectedServiceCollapseKey,
     setConnectedServiceItemCollapsed,
 } from '@/sync/domains/connectedServices/resolveConnectedServiceCollapseKey';
 import { useSettingMutable } from '@/sync/store/hooks';
-import type { ConnectedServiceCredentialHealthStatusV1, ConnectedServiceId } from '@happier-dev/protocol';
+import type {
+    ConnectedServiceCredentialHealthStatusV1,
+    ConnectedServiceId,
+    ConnectedServiceQuotaCreditSummary,
+    ConnectedServiceQuotaMeterV1,
+} from '@happier-dev/protocol';
 import type { ProviderAccountSubscriptionV1 } from '@happier-dev/protocol';
 import { t } from '@/text';
 
-import { resolveAccountCapacityRings, type AccountUsageRow } from './accountBlockModel';
+import { resolveResetLimitLabels, type AccountUsageRow, type CapacityRingDatum } from './accountBlockModel';
 import { ConnectedServiceCapacityAvatar, CONNECTED_SERVICE_GAUGE_BOX, CONNECTED_SERVICE_GAUGE_SIZE } from '../ConnectedServiceCapacityAvatar';
 import { Icon } from '@/components/ui/icons/Icon';
 
@@ -60,7 +71,14 @@ export type AccountBlockQuotaView = Readonly<{
     planLabel: string | null;
     usageRows: ReadonlyArray<AccountUsageRow>;
     capacityPct: number | null;
+    capacityRings: ReadonlyArray<CapacityRingDatum>;
+    /** Provider credits (Codex credits, Claude extra usage); null when the account reports none. */
+    credits?: ConnectedServiceQuotaCreditSummary | null;
+    /** Included limits spent while credits keep the account usable. */
+    creditsOnly?: boolean;
     resetRows: ReadonlyArray<QuotaResetRow>;
+    /** Snapshot meters; names the limits a reset clears in the USAGE vocabulary. */
+    resetLimitMeters?: ReadonlyArray<ConnectedServiceQuotaMeterV1>;
     resetAvailableCount: number;
     pinnedMeterIds: ReadonlyArray<string>;
     togglePinnedMeter: (meterId: string) => void;
@@ -107,6 +125,7 @@ export interface AccountBlockViewProps {
 }
 
 const CHEVRON_SIZE = 16;
+const RESET_USE_HIT_SLOP = { top: 12, bottom: 12, left: 12, right: 12 } as const;
 
 const stylesheet = StyleSheet.create((theme) => ({
     // Trailing drag handle for pool members — mirrors SessionItem's
@@ -199,6 +218,9 @@ const stylesheet = StyleSheet.create((theme) => ({
         fontSize: 13,
         flexShrink: 1,
     },
+    creditsBalance: {
+        fontVariant: ['tabular-nums'],
+    },
     subscriptionSummary: {
         color: theme.colors.text.primary,
         fontSize: 13,
@@ -238,7 +260,7 @@ const stylesheet = StyleSheet.create((theme) => ({
     },
     resetRow: {
         flexDirection: 'row',
-        alignItems: 'center',
+        alignItems: 'flex-start',
         justifyContent: 'space-between',
         gap: 12,
     },
@@ -246,6 +268,18 @@ const stylesheet = StyleSheet.create((theme) => ({
         color: theme.colors.text.secondary,
         fontSize: 13,
         flexShrink: 1,
+    },
+    resetDetails: {
+        flex: 1,
+        gap: 2,
+    },
+    resetTitle: {
+        color: theme.colors.text.primary,
+        fontSize: 14,
+        fontWeight: '500',
+    },
+    useActionTarget: {
+        paddingVertical: 2,
     },
     useAction: {
         color: theme.colors.text.link,
@@ -283,7 +317,7 @@ function formatResetExpiryDate(expiresAtMs: number): string {
 
 function resolveResetRowLabel(row: QuotaResetRow): string {
     if (row.expiresAtMs == null) {
-        return t('connectedServices.account.resets.available');
+        return row.canUse ? t('connectedServices.account.resets.available') : t('common.unavailable');
     }
     return t('connectedServices.account.resets.rowLabel', {
         date: formatResetExpiryDate(row.expiresAtMs),
@@ -291,12 +325,22 @@ function resolveResetRowLabel(row: QuotaResetRow): string {
     });
 }
 
-function resolveSubscriptionStatusLabel(subscription: ProviderAccountSubscriptionV1): string {
-    if (subscription.status === 'none') return t('connectedServices.subscription.none');
-    if (subscription.status === 'unavailable') return t('connectedServices.subscription.unavailable');
-    if (subscription.renewal === 'on') return t('connectedServices.subscription.renewalOn');
-    if (subscription.renewal === 'off') return t('connectedServices.subscription.renewalOff');
-    return t('connectedServices.subscription.renewalUnknown');
+function resolveResetAppliesToLabel(row: QuotaResetRow, meters: ReadonlyArray<ConnectedServiceQuotaMeterV1>): string | null {
+    const ids = row.details?.appliesToProviderLimitIds ?? [];
+    if (ids.length === 0) return null;
+    return t('connectedServices.account.resets.appliesTo', {
+        limits: resolveResetLimitLabels(ids, meters, {
+            fiveHour: t('connectedServices.account.resets.fiveHourLimit'),
+            weekly: t('connectedServices.account.resets.weeklyLimit'),
+        }).join(' · '),
+    });
+}
+
+function resolveResetUnavailableLabel(row: QuotaResetRow): string {
+    const reason = row.details?.unavailableReason;
+    return reason
+        ? t(`connectedServices.account.resets.unavailableReasons.${reason}`)
+        : t('common.unavailable');
 }
 
 function resolveSubscriptionEndsLabel(nowMs: number, endAtMs: number): string {
@@ -308,6 +352,23 @@ function resolveSubscriptionEndsLabel(nowMs: number, endAtMs: number): string {
     return endTime.kind === 'relativeDays'
         ? t('connectedServices.subscription.endsInDays', { days: endTime.days })
         : t('connectedServices.subscription.ends', { date: endTime.date });
+}
+
+function AccountUsageMeter({ row, meterTestID, presented }: Readonly<{
+    row: AccountUsageRow;
+    meterTestID: string;
+    presented: boolean;
+}>) {
+    const caption = useLiveQuotaMeterLabel({
+        resetAtMs: row.resetAtMs,
+        remainingPct: row.remaining === null ? null : row.remaining * 100,
+        detailLabel: row.detailLabel,
+        surface: 'account',
+        presented,
+    });
+    return row.remaining === null
+        ? <Text style={stylesheet.subscriptionMeta}>{caption}</Text>
+        : <MeterBar testID={meterTestID} tone={row.tone} fillFraction={row.remaining} caption={caption} />;
 }
 
 export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
@@ -363,7 +424,7 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
     // One concentric ring per usage limit (most-constrained outermost); the center
     // number is the overall capacity. No brand glyph/dot — every row here is the
     // same provider, so the logo would be noise.
-    const capacityRings = resolveAccountCapacityRings(quota?.usageRows ?? []);
+    const capacityRings = quota?.capacityRings ?? [];
     // A first snapshot that is still loading (no cached value yet) must read as
     // "loading" on the gauge, not as an empty "no usage" ring. This mirrors the
     // body skeleton's `loading && !hasSnapshot` signal so the avatar and body agree.
@@ -420,8 +481,14 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
     // The calm meta line (collapsed only): muted resets + pools counts. Per-limit
     // usage now reads from the avatar's concentric capacity rings.
     const poolsCount = poolLabels.length;
+    const refreshStatus = quota?.isRefreshing ? (
+        <Text testID={`${testID}:refresh-status`} style={styles.metaCountText} accessibilityLiveRegion="polite">
+            {t('connectedServices.quota.refreshing')}
+        </Text>
+    ) : null;
     const renderMetaLine = () => (
         <View style={styles.metaRow}>
+            {refreshStatus}
             {quota && quota.resetAvailableCount > 0 ? (
                 <View testID={`${testID}:resets`} style={styles.metaCount}>
                     <Icon name="arrow-clockwise" size={11} color={theme.colors.text.tertiary} />
@@ -614,7 +681,7 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
                 accessibilityLabel={props.title}
                 title={titleNode}
                 subtitle={identitySubtitle}
-                subtitleAccessory={!state.expanded ? renderMetaLine() : undefined}
+                subtitleAccessory={state.expanded ? refreshStatus : renderMetaLine()}
                 subtitleLines={1}
                 leftElement={leadingIcon}
                 iconBoxSize={CONNECTED_SERVICE_GAUGE_BOX}
@@ -624,6 +691,8 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
         );
     };
 
+    const subscriptionStatus = quota?.subscription ? resolveConnectedServiceSubscriptionStatus(quota.subscription) : null;
+    const subscriptionTone = subscriptionStatus ? resolveConnectedServiceSubscriptionStatusTone(subscriptionStatus) : null;
     const usageContent = quota && quota.loading && !quota.hasSnapshot ? (
         <View testID={`${testID}:usage-skeleton`} style={styles.skeleton} />
     ) : quota ? (
@@ -639,14 +708,14 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
                             <View style={styles.subscriptionStatus}>
                                 <View style={[
                                     styles.subscriptionStatusDot,
-                                    quota.subscription.renewal === 'on'
+                                    subscriptionTone === 'on'
                                         ? styles.subscriptionStatusDotOn
-                                        : quota.subscription.renewal === 'off'
+                                        : subscriptionTone === 'off'
                                             ? styles.subscriptionStatusDotOff
                                             : styles.subscriptionStatusDotUnknown,
                                 ]} />
                                 <Text testID={`${testID}:subscription:renewal`} style={styles.subscriptionSummary}>
-                                    {resolveSubscriptionStatusLabel(quota.subscription)}
+                                    {subscriptionStatus ? resolveConnectedServiceSubscriptionStatusLabel(subscriptionStatus) : null}
                                 </Text>
                             </View>
                         </View>
@@ -682,13 +751,10 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
                                             />
                                     </Pressable>
                                 </View>
-                                <MeterBar
-                                    testID={`${testID}:meter:${row.meterId}`}
-                                    tone={row.tone}
-                                    // Remaining-first fill: matches the row's "% left" label and the
-                                    // capacity rings (battery model — see accountBlockModel).
-                                    fillFraction={row.remaining}
-                                    caption={row.detailLabel}
+                                <AccountUsageMeter
+                                    row={row}
+                                    meterTestID={`${testID}:meter:${row.meterId}`}
+                                    presented={expanded}
                                 />
                             </View>
                         </ItemGroupColumn>
@@ -696,9 +762,35 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
                 </ItemSection>
             ) : null}
 
+            {quota.credits && (quota.credits.balance !== null || quota.creditsOnly) ? (
+                <ItemSection testID={`${testID}:credits`}>
+                    <ItemGroupColumn span={2}>
+                        <View style={styles.usageHeaderRow}>
+                            <Text style={styles.usageLabel} numberOfLines={1}>
+                                {t('connectedServices.account.credits.title')}
+                            </Text>
+                            {quota.credits.balance !== null ? (
+                                <Text testID={`${testID}:credits:balance`} style={[styles.subscriptionMeta, styles.creditsBalance]}>
+                                    {quota.credits.available
+                                        ? t('connectedServices.account.credits.balance', {
+                                            balance: quota.credits.balance.toLocaleString(undefined, { maximumFractionDigits: 0 }),
+                                        })
+                                        : t('connectedServices.account.credits.spent')}
+                                </Text>
+                            ) : null}
+                        </View>
+                        {quota.creditsOnly ? (
+                            <Text testID={`${testID}:credits:included-used`} style={styles.subscriptionMeta}>
+                                {t('connectedServices.account.credits.includedUsed')}
+                            </Text>
+                        ) : null}
+                    </ItemGroupColumn>
+                </ItemSection>
+            ) : null}
+
             {quota.resetRows.length > 0 ? (
                 <ItemSection testID={`${testID}:resets`} caption={t('connectedServices.account.resetsCaption')}>
-                    {!quota.canConsume ? (
+                    {!quota.canConsume && quota.resetRows.some((row) => row.canUse) ? (
                         // Explain WHY "Use" is inert (the reachable disabled cause is
                         // no resolvable target machine) instead of a silent dead button.
                         <ItemGroupColumn span={2}>
@@ -708,13 +800,46 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
                         </ItemGroupColumn>
                     ) : null}
                     {quota.resetRows.map((row) => {
-                        const rowPending = quota.consumeRecoveryCreditPendingTarget !== null
+                        const rowPending = row.canUse && quota.consumeRecoveryCreditPendingTarget !== null
                             && quota.consumeRecoveryCreditPendingTarget.providerCreditId === row.consumableCreditId;
                         const useDisabled = !row.canUse || !quota.canConsume || quota.consumeRecoveryCreditPending;
+                        const remainingCountLabel = row.details
+                            ? t('connectedServices.account.resets.remainingCount', { count: row.details.remainingCount })
+                            : null;
+                        const titleLabel = row.title ?? remainingCountLabel ?? resolveResetRowLabel(row);
+                        // One secondary line of facts (expiry, saved count); the inert reason follows.
+                        const metaParts = [
+                            (row.title || row.details) && row.expiresAtMs != null ? resolveResetRowLabel(row) : null,
+                            row.title ? remainingCountLabel : null,
+                        ].filter((part): part is string => !!part);
+                        const unavailableLabel = !row.canUse && (row.title || row.expiresAtMs != null || row.details)
+                            ? resolveResetUnavailableLabel(row)
+                            : null;
+                        const appliesToLabel = resolveResetAppliesToLabel(row, quota.resetLimitMeters ?? []);
                         return (
-                            <ItemGroupColumn key={row.key}>
+                            <ItemGroupColumn key={row.key} span={2}>
                                 <View testID={`${testID}:reset-row:${row.key}`} style={styles.resetRow}>
-                                    <Text style={styles.resetLabel} numberOfLines={2}>{resolveResetRowLabel(row)}</Text>
+                                    <View style={styles.resetDetails}>
+                                        <Text
+                                            testID={row.details && !row.title ? `${testID}:reset-count:${row.key}` : undefined}
+                                            style={styles.resetTitle}
+                                        >{titleLabel}</Text>
+                                        {row.description ? <Text style={styles.resetLabel}>{row.description}</Text> : null}
+                                        {metaParts.length > 0 ? (
+                                            <Text
+                                                testID={row.details && row.title ? `${testID}:reset-count:${row.key}` : undefined}
+                                                style={styles.resetLabel}
+                                            >{metaParts.join(' · ')}</Text>
+                                        ) : null}
+                                        {appliesToLabel ? (
+                                            <Text testID={`${testID}:reset-applies-to:${row.key}`} style={styles.resetLabel}>
+                                                {appliesToLabel}
+                                            </Text>
+                                        ) : null}
+                                        {unavailableLabel ? (
+                                            <Text testID={`${testID}:reset-unavailable:${row.key}`} style={styles.resetLabel}>{unavailableLabel}</Text>
+                                        ) : null}
+                                    </View>
                                     <Pressable
                                         testID={`${testID}:reset-use:${row.key}`}
                                         disabled={useDisabled}
@@ -722,6 +847,8 @@ export const AccountBlockView = React.memo<AccountBlockViewProps>((props) => {
                                         accessibilityRole="button"
                                         accessibilityState={{ disabled: useDisabled }}
                                         accessibilityLabel={t('connectedServices.account.resets.use')}
+                                        hitSlop={RESET_USE_HIT_SLOP}
+                                        style={styles.useActionTarget}
                                     >
                                         {rowPending ? (
                                             <ActivitySpinner size={14} />

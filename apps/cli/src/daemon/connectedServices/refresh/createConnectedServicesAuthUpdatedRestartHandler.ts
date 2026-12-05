@@ -90,7 +90,6 @@ function resolveConnectedServiceBindingGroupMetadata(input: Readonly<{
 }
 
 export function createConnectedServicesAuthUpdatedRestartHandler(params: Readonly<{
-  restartRequestedPids: Set<number>;
   pidToTrackedSession: Map<number, TrackedSession>;
   resolveLifecycleDescriptor: (agentId: CatalogAgentId) => Promise<ConnectedServiceCredentialLifecycleDescriptor>;
   /**
@@ -122,9 +121,8 @@ export function createConnectedServicesAuthUpdatedRestartHandler(params: Readonl
     /**
      * Reports whether a restart signal was ACTUALLY emitted. The gated restart dependency can
      * resolve successfully WITHOUT signalling (e.g. the deferred restart was superseded by a newer
-     * switch — `switch_cancelled`). The handler reserves the pid in `restartRequestedPids` only when
-     * `signaled` is true, so an un-signalled restart never leaks a reservation that would suppress
-     * later refresh restarts for the same process.
+     * switch — `switch_cancelled`). Admission, PID reservation, and completion belong to the
+     * canonical planned restart owner; this handler only schedules eligible credential targets.
      */
   }>) => Promise<Readonly<{ signaled: boolean }>>;
   stopSessionForCredentialDeletion?: (input: Readonly<{
@@ -143,6 +141,7 @@ export function createConnectedServicesAuthUpdatedRestartHandler(params: Readonl
   binding: ConnectedServiceBindingRef;
   affectedTargets: ReadonlyArray<ConnectedServiceSpawnTargetRef>;
   mutation?: 'replaced' | 'deleted';
+  adapterRestartRequiredPids?: ReadonlySet<number>;
   trigger?: Extract<ConnectedServiceDaemonRestartTrigger, 'refresh_triggered_restart' | 'reconnect_propagation'>;
 }>) => Promise<void> {
   return async (event) => {
@@ -193,37 +192,37 @@ export function createConnectedServicesAuthUpdatedRestartHandler(params: Readonl
         );
       }
       if (params.restartEnabled === false) continue;
-      const descriptor = await params.resolveLifecycleDescriptor(target.agentId);
-      if (!(descriptor.serviceIds as readonly string[]).includes(event.binding.serviceId)) continue;
-      const refreshedCredentialApplication = descriptor.refreshedCredentialApplication;
-      if (refreshedCredentialApplication.mode !== 'restart_required') continue;
-      if ((refreshedCredentialApplication.noRestartRequiredServiceIds ?? []).some((serviceId) => serviceId === event.binding.serviceId)) continue;
-      const callbackConditionalService = (
-        refreshedCredentialApplication.noRestartRequiredWhenAccessTokenCallbackServiceIds ?? []
-      ).some((serviceId) => serviceId === event.binding.serviceId);
-      const accessTokenCallbackActive = target.accessTokenRefresh?.mode === 'daemon_callback'
-        && target.accessTokenRefresh.serviceIds.includes(event.binding.serviceId);
-      if (
-        accessTokenCallbackActive
-        && callbackConditionalService
-      ) {
-        continue;
+      if (!event.adapterRestartRequiredPids?.has(target.pid)) {
+        const descriptor = await params.resolveLifecycleDescriptor(target.agentId);
+        if (!(descriptor.serviceIds as readonly string[]).includes(event.binding.serviceId)) continue;
+        const refreshedCredentialApplication = descriptor.refreshedCredentialApplication;
+        if (refreshedCredentialApplication.mode !== 'restart_required') continue;
+        if ((refreshedCredentialApplication.noRestartRequiredServiceIds ?? []).some((serviceId) => serviceId === event.binding.serviceId)) continue;
+        const callbackConditionalService = (
+          refreshedCredentialApplication.noRestartRequiredWhenAccessTokenCallbackServiceIds ?? []
+        ).some((serviceId) => serviceId === event.binding.serviceId);
+        const accessTokenCallbackActive = target.accessTokenRefresh?.mode === 'daemon_callback'
+          && target.accessTokenRefresh.serviceIds.includes(event.binding.serviceId);
+        if (
+          accessTokenCallbackActive
+          && callbackConditionalService
+        ) {
+          continue;
+        }
+        // Broker-conditional no-restart: skip the restart ONLY when this running target actually holds a
+        // broker binding for the service. A non-brokered shape (e.g. a Pi claude-subscription setup-token
+        // baked as a raw api_key at spawn) has no broker to hot-apply the reconnected credential, so it
+        // falls through to a restart instead of being silently skipped by service id alone.
+        const brokerConditionalServiceId = (refreshedCredentialApplication.noRestartRequiredWhenBrokeredServiceIds ?? [])
+          .find((serviceId) => serviceId === event.binding.serviceId);
+        if (brokerConditionalServiceId) {
+          const brokered = refreshedCredentialApplication.isTargetBrokeredForBinding?.({
+            serviceId: brokerConditionalServiceId,
+            environmentVariables: params.pidToTrackedSession.get(target.pid)?.spawnOptions?.environmentVariables ?? {},
+          }) ?? false;
+          if (brokered) continue;
+        }
       }
-      // Broker-conditional no-restart: skip the restart ONLY when this running target actually holds a
-      // broker binding for the service. A non-brokered shape (e.g. a Pi claude-subscription setup-token
-      // baked as a raw api_key at spawn) has no broker to hot-apply the reconnected credential, so it
-      // falls through to a restart instead of being silently skipped by service id alone.
-      const brokerConditionalServiceId = (refreshedCredentialApplication.noRestartRequiredWhenBrokeredServiceIds ?? [])
-        .find((serviceId) => serviceId === event.binding.serviceId);
-      if (brokerConditionalServiceId) {
-        const brokered = refreshedCredentialApplication.isTargetBrokeredForBinding?.({
-          serviceId: brokerConditionalServiceId,
-          environmentVariables: params.pidToTrackedSession.get(target.pid)?.spawnOptions?.environmentVariables ?? {},
-        }) ?? false;
-        if (brokered) continue;
-      }
-      if (params.restartRequestedPids.has(target.pid)) continue;
-
       if (!tracked) {
         emitBlocked(target, null, null, 'tracked_session_missing');
         continue;
@@ -245,9 +244,6 @@ export function createConnectedServicesAuthUpdatedRestartHandler(params: Readonl
       // The gated restart owner may intentionally remain pending until a safe turn boundary.
       // Scheduling that existing owner is sufficient; refresh/reconnect distribution must not
       // retain credential-rotation custody while waiting for future conversational activity.
-      // Reserve while the canonical request itself is pending so a later refresh cannot schedule a
-      // duplicate restart. A resolved no-signal/cancelled request releases the reservation below.
-      params.restartRequestedPids.add(target.pid);
       let restartRequest: Promise<Readonly<{ signaled: boolean }>>;
       try {
         // K5:gated_restart credential refresh inherits canonical deferral and reachability checks.
@@ -277,21 +273,14 @@ export function createConnectedServicesAuthUpdatedRestartHandler(params: Readonl
           recordRestartDiagnostic: params.recordRestartDiagnostic,
           nowMs: params.nowMs,
           onSignalFailure: (error) => {
-            params.restartRequestedPids.delete(target.pid);
             params.onRestartSignalFailure?.(error, target);
           },
         });
       } catch (error) {
-        params.restartRequestedPids.delete(target.pid);
         params.onRestartSignalFailure?.(error, target);
         continue;
       }
-      void restartRequest.then(({ signaled }) => {
-        // A gated restart that resolves without signalling (e.g. superseded by a newer switch /
-        // switch_cancelled) must not leave a reservation behind.
-        if (!signaled) params.restartRequestedPids.delete(target.pid);
-      }).catch((error) => {
-        params.restartRequestedPids.delete(target.pid);
+      void restartRequest.catch((error) => {
         params.onRestartSignalFailure?.(error, target);
       });
     }

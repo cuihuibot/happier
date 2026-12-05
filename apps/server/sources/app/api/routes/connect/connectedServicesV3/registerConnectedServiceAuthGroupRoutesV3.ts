@@ -8,7 +8,14 @@ import {
     ConnectedServiceIdSchema,
     CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER,
     CONNECTED_SERVICE_AUTO_QUOTA_RESET_HEADER_VALUE,
+    CONNECTED_SERVICE_AUTO_DISABLE_PLAN_INVALID_QUERY_KEY,
+    CONNECTED_SERVICE_POOL_QUOTA_LIMIT_SELECTION_QUERY_KEY,
+    CONNECTED_SERVICE_POOL_EXPIRY_FIRST_QUERY_KEY,
+    CONNECTED_SERVICE_CLAUDE_AUTO_CONTINUE_QUERY_KEY,
+    CONNECTED_SERVICE_AUTH_GROUP_READER_CAPABILITY_QUERY_VALUE,
+    CONNECTED_SERVICE_AUTH_GROUP_SWITCH_REASON_HEADER,
     type ConnectedServiceAuthGroupV1,
+    type ConnectedServiceAuthGroupReaderCapabilitiesQueryV1,
     readConnectedServiceManualActiveProfileRuntimeBlocker,
     type ConnectedServiceManualActiveProfileRuntimeBlocker,
 } from "@happier-dev/protocol";
@@ -36,6 +43,7 @@ import {
     AuthGroupMemberInputSchema,
     AuthGroupMemberParamsSchema,
     AuthGroupParamsSchema,
+    AuthGroupReaderCapabilitiesQuerySchema,
     AuthGroupServiceParamsSchema,
     AuthGroupSuccessResponseSchema,
     CreateAuthGroupBodySchema,
@@ -48,6 +56,7 @@ import {
     createAuthGroupMemberAndBumpGenerationInTx,
     deleteAuthGroupMemberAndBumpGenerationInTx,
     encodePolicyForStorage,
+    encodeAuthGroupStateForActiveProfile,
     findAuthGroupForAccount,
     findAuthGroupWithStoredActiveProfileForAccount,
     hasConnectedServiceProfile,
@@ -98,6 +107,12 @@ function parsePolicyPatchForRequest(policy: unknown, serviceId: string): Connect
             || !resolveConnectedServiceRuntimeFallbackCapability(service.data).quotaResetSupported
             || !isServerFeatureEnabledForRequest("connectedServices.autoQuotaReset", process.env)) return null;
     }
+    if (parsed.success && parsed.data.autoDisablePlanInvalidAccounts === true
+        && !isServerFeatureEnabledForRequest("connectedServices.autoDisablePlanInvalid", process.env)) return null;
+    if (parsed.success && parsed.data.quotaLimitSelection !== undefined
+        && !isServerFeatureEnabledForRequest("connectedServices.poolQuotaLimitSelection", process.env)) return null;
+    if (parsed.success && parsed.data.strategy === 'expiry_first'
+        && !isServerFeatureEnabledForRequest("connectedServices.poolExpiryFirst", process.env)) return null;
     return parsed.success ? parsed.data : null;
 }
 
@@ -205,10 +220,47 @@ function canReadAutomaticQuotaResetPolicy(headers: Record<string, string | strin
         && isServerFeatureEnabledForRequest("connectedServices.autoQuotaReset", process.env);
 }
 
-function projectAuthGroupForReader(group: ConnectedServiceAuthGroupV1, exposeAutomaticQuotaReset: boolean): ConnectedServiceAuthGroupV1 {
-    if (exposeAutomaticQuotaReset) return group;
-    // Released V1 readers are strict. Preserve their response shape, not a second policy owner.
-    const { autoUseQuotaResetsWhenExhausted: _optIn, ...policy } = group.policy;
+function canReadAutomaticPlanInvalidDisablePolicy(query: ConnectedServiceAuthGroupReaderCapabilitiesQueryV1): boolean {
+    return query[CONNECTED_SERVICE_AUTO_DISABLE_PLAN_INVALID_QUERY_KEY] === CONNECTED_SERVICE_AUTH_GROUP_READER_CAPABILITY_QUERY_VALUE
+        && isServerFeatureEnabledForRequest("connectedServices.autoDisablePlanInvalid", process.env);
+}
+
+function canReadPoolQuotaLimitSelection(query: ConnectedServiceAuthGroupReaderCapabilitiesQueryV1): boolean {
+    return query[CONNECTED_SERVICE_POOL_QUOTA_LIMIT_SELECTION_QUERY_KEY] === CONNECTED_SERVICE_AUTH_GROUP_READER_CAPABILITY_QUERY_VALUE
+        && isServerFeatureEnabledForRequest("connectedServices.poolQuotaLimitSelection", process.env);
+}
+
+function projectAuthGroupForReader(
+    group: ConnectedServiceAuthGroupV1,
+    reader: Readonly<{
+        headers: Record<string, string | string[] | undefined>;
+        query: ConnectedServiceAuthGroupReaderCapabilitiesQueryV1;
+    }>,
+): ConnectedServiceAuthGroupV1 {
+    // Released V1 readers are strict. Preserve each negotiated response shape, not a second policy owner.
+    let policy = group.policy;
+    if (reader.query[CONNECTED_SERVICE_CLAUDE_AUTO_CONTINUE_QUERY_KEY] !== CONNECTED_SERVICE_AUTH_GROUP_READER_CAPABILITY_QUERY_VALUE) {
+        const { claudeCodeAutoContinueAtUsageLimit: _claudeAutoContinue, ...projected } = policy;
+        policy = projected;
+    }
+    if (policy.strategy === 'expiry_first'
+        && reader.query[CONNECTED_SERVICE_POOL_EXPIRY_FIRST_QUERY_KEY] !== CONNECTED_SERVICE_AUTH_GROUP_READER_CAPABILITY_QUERY_VALUE) {
+        policy = { ...policy, strategy: 'least_limited' };
+    }
+    if (!canReadAutomaticQuotaResetPolicy(reader.headers)) {
+        const { autoUseQuotaResetsWhenExhausted: _quotaReset, ...projected } = policy;
+        policy = projected;
+    }
+    if (!canReadAutomaticPlanInvalidDisablePolicy(reader.query)) {
+        const { autoDisablePlanInvalidAccounts: _autoDisable, ...projected } = policy;
+        policy = projected;
+    }
+    if (!canReadPoolQuotaLimitSelection(reader.query)) {
+        const { quotaLimitSelection: _selection, ...projected } = policy;
+        policy = projected;
+    } else if (!policy.quotaLimitSelection) {
+        policy = { ...policy, quotaLimitSelection: { mode: 'all', providerLimitIds: [] } };
+    }
     return { ...group, policy };
 }
 
@@ -217,9 +269,10 @@ async function loadGroupEnvelope(params: {
     serviceId: string;
     groupId: string;
     headers: Record<string, string | string[] | undefined>;
+    query: ConnectedServiceAuthGroupReaderCapabilitiesQueryV1;
 }): Promise<AuthGroupEnvelopeResponse | null> {
     const group = await findAuthGroupForAccount(params);
-    return group ? { group: projectAuthGroupForReader(group, canReadAutomaticQuotaResetPolicy(params.headers)) } : null;
+    return group ? { group: projectAuthGroupForReader(group, params) } : null;
 }
 
 export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
@@ -227,6 +280,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupServiceParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             response: { 200: AuthGroupListResponseSchema, 404: NotFoundResponseSchema },
         },
     }, async (request, reply) => {
@@ -234,14 +288,17 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             accountId: request.userId,
             serviceId: request.params.serviceId,
         });
-        const exposeAutomaticQuotaReset = canReadAutomaticQuotaResetPolicy(request.headers);
-        return reply.send({ groups: groups.map((group) => projectAuthGroupForReader(group, exposeAutomaticQuotaReset)) });
+        return reply.send({ groups: groups.map((group) => projectAuthGroupForReader(group, {
+            headers: request.headers,
+            query: request.query,
+        })) });
     });
 
     app.post("/v3/connect/:serviceId/groups", {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupServiceParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             body: CreateAuthGroupBodySchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 400: AuthGroupErrorResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]), 409: AuthGroupErrorResponseSchema },
         },
@@ -325,7 +382,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             throw error;
         }
 
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId, serviceId, groupId: body.groupId });
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId, serviceId, groupId: body.groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });
@@ -334,11 +391,13 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]) },
         },
     }, async (request, reply) => {
         const envelope = await loadGroupEnvelope({
             headers: request.headers,
+            query: request.query,
             accountId: request.userId,
             serviceId: request.params.serviceId,
             groupId: request.params.groupId,
@@ -351,6 +410,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             body: UpdateAuthGroupBodySchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 400: AuthGroupErrorResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]), 409: AuthGroupErrorResponseSchema },
         },
@@ -400,11 +460,20 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             })
             : null;
         const changesActiveProfile = activeProfileMutation?.changesActiveProfile === true;
+        const nextActiveStateJson = activeProfileMutation === null ? null : encodeAuthGroupStateForActiveProfile({
+            currentStateJson: stringifyAuthGroupState(existing.state),
+            previousActiveProfileId: existingRecord.storedActiveProfileId,
+            nextActiveProfileId: activeProfileMutation.nextActiveProfileId,
+            switchReason: "manual",
+        });
+        const changesSwitchProvenance = nextActiveStateJson !== null
+            && activeProfileMutation?.nextActiveProfileId !== null
+            && existing.state.lastSwitchReason !== "manual";
         const existingPolicyJson = encodePolicyForStorage(existing.policy);
         const nextPolicyJson = encodePolicyForStorage(policy);
         const changesPolicy = request.body.policy !== undefined
             && existingPolicyJson !== nextPolicyJson;
-        const changesGeneration = changesActiveProfile || changesPolicy;
+        const changesGeneration = changesActiveProfile || changesPolicy || changesSwitchProvenance;
         if (
             generationSensitivePatch
             && request.body.expectedGeneration !== existing.generation
@@ -416,6 +485,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
                 ...(request.body.displayName !== undefined ? { displayName: request.body.displayName } : {}),
                 ...(request.body.policy !== undefined ? { policyJson: nextPolicyJson } : {}),
                 ...(changesActiveProfile && activeProfileMutation !== null ? { activeProfileId: activeProfileMutation.nextActiveProfileId } : {}),
+                ...((changesActiveProfile || changesSwitchProvenance) && nextActiveStateJson !== null ? { stateJson: nextActiveStateJson } : {}),
                 ...(changesGeneration ? { generation: { increment: 1 } } : {}),
             };
             if (changesGeneration) {
@@ -449,7 +519,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         if (patchResult.type === "generation-conflict") {
             return reply.code(409).send({ error: "connect_group_generation_conflict", generation: patchResult.generation });
         }
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId: request.userId, serviceId, groupId });
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId: request.userId, serviceId, groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });
@@ -482,6 +552,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             body: RuntimeStatePatchBodySchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 400: AuthGroupErrorResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]), 409: AuthGroupErrorResponseSchema },
         },
@@ -519,8 +590,12 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             const changedMemberStates = memberStates.filter((member) => (
                 hasMemberRuntimeStateChanged(memberStateJsonByProfileId.get(member.profileId) ?? null, member.state)
             ));
-            const groupStateChanged = request.body.state !== undefined
-                && hasGroupRuntimeStateChanged(group.stateJson, request.body.state);
+            const nextGroupStateJson = request.body.state === undefined ? null : encodeAuthGroupStateForActiveProfile({
+                currentStateJson: group.stateJson, nextState: request.body.state,
+                previousActiveProfileId: null, nextActiveProfileId: null,
+            });
+            const groupStateChanged = nextGroupStateJson !== null
+                && hasGroupRuntimeStateChanged(group.stateJson, JSON.parse(nextGroupStateJson));
             const runtimeStateChanged = groupStateChanged || changedMemberStates.length > 0;
             if (runtimeStateChanged && request.body.expectedGeneration === undefined) {
                 return { type: "generation-required" as const };
@@ -548,8 +623,8 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
                     data: {
                         updatedAt: new Date(),
                         runtimeStateRevision: { increment: 1 },
-                        ...(groupStateChanged && request.body.state !== undefined
-                            ? { stateJson: stringifyAuthGroupState(request.body.state) }
+                        ...(groupStateChanged && nextGroupStateJson !== null
+                            ? { stateJson: nextGroupStateJson }
                             : {}),
                     },
                 });
@@ -607,7 +682,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             });
         }
 
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId: request.userId, serviceId, groupId });
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId: request.userId, serviceId, groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });
@@ -616,6 +691,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             body: AuthGroupMemberInputSchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 400: AuthGroupErrorResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]), 409: AuthGroupErrorResponseSchema },
         },
@@ -660,7 +736,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             }
             throw error;
         }
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId: request.userId, serviceId, groupId });
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId: request.userId, serviceId, groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });
@@ -669,6 +745,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupMemberParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             body: UpdateAuthGroupMemberBodySchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 400: AuthGroupErrorResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]), 409: AuthGroupErrorResponseSchema },
         },
@@ -676,6 +753,9 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         const { serviceId, groupId, profileId } = request.params;
         if (request.body.expectedGeneration === undefined) {
             return reply.code(400).send({ error: "connect_group_generation_required" });
+        }
+        if (request.body.state !== undefined && request.body.expectedRuntimeStateRevision === undefined) {
+            return reply.code(400).send({ error: "connect_group_runtime_state_revision_required" });
         }
         const expectedGeneration = request.body.expectedGeneration;
         const result = await inTx(async (tx) => {
@@ -686,7 +766,9 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
                 profileId,
                 priority: request.body.priority,
                 enabled: request.body.enabled,
+                state: request.body.state,
                 expectedGeneration,
+                expectedRuntimeStateRevision: request.body.expectedRuntimeStateRevision,
             });
             if (mutationResult === "updated") {
                 await recordConnectedServiceAccountProfileChange(tx, { accountId: request.userId });
@@ -697,7 +779,13 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         if (typeof result === "object" && result.type === "generation_conflict") {
             return reply.code(409).send({ error: "connect_group_generation_conflict", generation: result.generation });
         }
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId: request.userId, serviceId, groupId });
+        if (typeof result === "object" && result.type === "runtime_state_revision_conflict") {
+            return reply.code(409).send({
+                error: "connect_group_runtime_state_revision_conflict",
+                runtimeStateRevision: result.runtimeStateRevision,
+            });
+        }
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId: request.userId, serviceId, groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });
@@ -732,7 +820,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         if (typeof result === "object" && result.type === "generation_conflict") {
             return reply.code(409).send({ error: "connect_group_generation_conflict", generation: result.generation });
         }
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId: request.userId, serviceId, groupId });
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId: request.userId, serviceId, groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });
@@ -741,6 +829,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         preHandler: app.authenticate,
         schema: {
             params: AuthGroupParamsSchema,
+            querystring: AuthGroupReaderCapabilitiesQuerySchema,
             body: ActiveProfileBodySchema,
             response: { 200: AuthGroupEnvelopeResponseSchema, 400: AuthGroupErrorResponseSchema, 404: z.union([NotFoundResponseSchema, AuthGroupErrorResponseSchema]), 409: AuthGroupErrorResponseSchema },
         },
@@ -759,7 +848,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
         const result = await inTx(async (tx) => {
             const group = await tx.connectedServiceAuthGroup.findUnique({
                 where: { accountId_vendor_groupId: { accountId: request.userId, vendor: serviceId, groupId } },
-                select: { id: true, activeProfileId: true, generation: true },
+                select: { id: true, activeProfileId: true, generation: true, stateJson: true },
             });
             if (!group) return { type: "not-found" as const };
             const member = await tx.connectedServiceAuthGroupMember.findUnique({
@@ -781,13 +870,23 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
                 storedActiveProfileId: group.activeProfileId,
                 requestedActiveProfileId: request.body.profileId,
             });
-            if (!activeProfileMutation.changesActiveProfile) {
+            const requestedReason = request.headers[CONNECTED_SERVICE_AUTH_GROUP_SWITCH_REASON_HEADER];
+            const switchReason = typeof requestedReason === "string"
+                && ["usage_limit", "rate_limit", "capacity", "temporary_throttle", "soft_threshold", "same_provider_account_exhausted", "auth_expired", "account_changed", "refresh_failed"].includes(requestedReason)
+                ? requestedReason : "manual";
+            const nextStateJson = encodeAuthGroupStateForActiveProfile({
+                currentStateJson: group.stateJson,
+                previousActiveProfileId: group.activeProfileId,
+                nextActiveProfileId: activeProfileMutation.nextActiveProfileId,
+                switchReason,
+            });
+            if (!activeProfileMutation.changesActiveProfile && group.stateJson === nextStateJson) {
                 return { type: "success" as const };
             }
 
             const update = await tx.connectedServiceAuthGroup.updateMany({
                 where: { id: group.id, generation: expectedGeneration },
-                data: { activeProfileId: activeProfileMutation.nextActiveProfileId, generation: { increment: 1 } },
+                data: { activeProfileId: activeProfileMutation.nextActiveProfileId, stateJson: nextStateJson, generation: { increment: 1 } },
             });
             if (update.count !== 1) {
                 const current = await tx.connectedServiceAuthGroup.findUnique({
@@ -814,7 +913,7 @@ export function registerConnectedServiceAuthGroupRoutesV3(app: Fastify): void {
             return reply.code(409).send({ error: "connect_group_generation_conflict", generation: result.generation });
         }
 
-        const envelope = await loadGroupEnvelope({ headers: request.headers, accountId: request.userId, serviceId, groupId });
+        const envelope = await loadGroupEnvelope({ headers: request.headers, query: request.query, accountId: request.userId, serviceId, groupId });
         if (!envelope) return reply.code(404).send({ error: "connect_group_not_found" });
         return reply.send(envelope);
     });

@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { getPriority } from 'node:os';
+
+import { DBUS_SESSION_BUS_ADDRESS_ENV_KEY } from '@/utils/env/linuxUserSessionEnv';
 
 export const HAPPIER_JOBS_SLICE_NAME = 'happier-jobs.slice';
 export const HAPPIER_CRITICAL_SLICE_NAME = 'happier-critical.slice';
@@ -20,15 +23,6 @@ export type SystemdUserScopedLaunchSpec = Readonly<{
   args: string[];
   env?: Record<string, string>;
 }>;
-
-export function shouldUseSystemdUserSessionResourceGovernor(params: Readonly<{
-  platform: NodeJS.Platform;
-  startupSource: string | undefined;
-}>): boolean {
-  // Startup source describes lifecycle ownership, not resource policy. Stack/TUI-managed
-  // Linux daemons are intentionally labelled "manual" and need the same session isolation.
-  return params.platform === 'linux';
-}
 
 export type SystemdUserResourceGovernorExecFile = (
   command: string,
@@ -55,7 +49,7 @@ const defaultExecFile: SystemdUserResourceGovernorExecFile = (command, args, opt
 });
 
 function hasSystemdUserBus(environment: NodeJS.ProcessEnv): boolean {
-  return String(environment.DBUS_SESSION_BUS_ADDRESS ?? '').trim().length > 0;
+  return String(environment[DBUS_SESSION_BUS_ADDRESS_ENV_KEY] ?? '').trim().length > 0;
 }
 
 function parseSystemdProperties(raw: string): ReadonlyMap<string, string> {
@@ -161,7 +155,14 @@ export async function isSystemdUserResourceGovernorReady(params: Readonly<{
 export function buildSystemdUserScopedLaunchSpec(params: Readonly<{
   launchSpec: SystemdUserScopedLaunchSpec;
 }>): SystemdUserScopedLaunchSpec {
-  return buildSystemdUserScopedLaunchSpecForSlice(params, HAPPIER_JOBS_SLICE_NAME, ['--nice=10']);
+  // Raising an inherited nice value requires privileges that agent runners may not have.
+  const niceValue = Math.max(10, getPriority());
+  // A scope's default OOMPolicy=stop tears down the runner and its agent when the kernel OOM-kills any
+  // one process inside it, such as a tool command; with continue only the killed process fails.
+  return buildSystemdUserScopedLaunchSpecForSlice(params, HAPPIER_JOBS_SLICE_NAME, [
+    `--nice=${niceValue}`,
+    '--property=OOMPolicy=continue',
+  ]);
 }
 
 /**

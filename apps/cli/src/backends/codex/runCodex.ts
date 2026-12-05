@@ -4,6 +4,7 @@ import { DiffProcessor } from './utils/diffProcessor';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { logger } from '@/ui/logger';
+import { isConditionalPendingSteerClaim } from '@happier-dev/protocol';
 import { resolveHasTTY } from '@/ui/tty/resolveHasTTY';
 import { Credentials } from '@/persistence';
 import type { Metadata } from '@/api/types';
@@ -35,7 +36,8 @@ import { applyRunnerMcpSessionContext } from '@/mcp/runtime/applyRunnerMcpSessio
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { trimIdent } from "@/utils/trimIdent";
 import { readNonBlankOpaqueIdentifier } from '@/utils/opaqueIdentifiers';
-import { readPendingLocalId } from '@happier-dev/protocol';
+import { readPendingLocalId, resolveCodexReasoningSummaryOverride } from '@happier-dev/protocol';
+import { appendCodexCliConfigOverridesArgs } from './utils/appendCodexCliConfigOverridesArgs';
 import { readNewestSessionModelsMetadataStateV1 } from '@happier-dev/agents';
 import type { CodexSessionConfig } from './types';
 import { registerKillSessionHandler } from '@/rpc/handlers/killSession';
@@ -47,11 +49,10 @@ import {
     createSessionProviderInputConsumer,
     type SessionProviderInputConsumerSession,
 } from '@/agent/runtime/sessionInput/SessionProviderInputConsumer';
-import type { SessionProviderInputConsumer } from '@/agent/runtime/sessionInput/types';
+import type { MessageBatch, SessionProviderInputConsumer } from '@/agent/runtime/sessionInput/types';
 import {
     resolveRuntimeAwarePendingForegroundSteerability,
     resolveSessionPendingQueueDeliveryTiming,
-    resolveSessionPendingQueueMaxPopPerWake,
 } from '@/agent/runtime/sessionInput/pendingQueueDrainPolicy';
 import { connectionState } from '@/api/offline/serverConnectionErrors';
 import type { ApiSessionClient } from '@/api/session/sessionClient';
@@ -81,7 +82,22 @@ import { normalizePermissionModeToIntent, resolvePermissionModeUpdatedAtFromMess
 import { publishCodexSessionIdMetadata } from './utils/codexSessionIdMetadata';
 import { createCodexAcpRuntime } from './acp/runtime';
 import { createCodexAppServerRuntime } from './appServer/runtime';
-import { isCodexAppServerTerminalOwnedGroupRecoveryClassification } from './appServer/recovery/terminalGroupRecovery';
+import { createCodexSharedAppServer } from './appServer/createCodexSharedAppServer';
+import {
+    createCodexAppServerDaemonProxyClient,
+    shouldUseCodexAppServerDaemonProxy,
+} from './appServer/daemon/codexAppServerDaemonTransport';
+import { createCodexSharedLocalControl } from './localControl/createCodexSharedLocalControl';
+import { hasHostedAttachedTerminalPresentation } from '@/agent/localControl/createAttachedTerminalSupervisor';
+import { resolveCodexSharedControlSupport } from './localControl/resolveCodexSharedControlSupport';
+import {
+    removeCodexSharedControlEndpoint,
+    writeCodexSharedControlEndpoint,
+} from './localControl/codexSharedControlEndpoint';
+import {
+    readCodexRuntimeAuthClassification as readRuntimeAuthClassification,
+    createCodexRuntimeAuthFailureTurnHook,
+} from './connectedServices/classifyCodexConnectedServiceAuthFailure';
 import {
     createCodexAcpProviderInputOutcomeBridge,
     createCodexAppServerProviderInputOutcomeBridge,
@@ -89,8 +105,10 @@ import {
     type CodexAppServerProviderInputOutcomeBridge,
 } from './appServer/codexAppServerProviderInputOutcome';
 import { reportSessionToDaemonIfRunning } from '@/agent/runtime/startupSideEffects';
-import { isCodexAppServerNoActiveTurnToSteerError } from './appServer/appServerCompatibility';
-import { rememberCodexUsageLimitRecoveryPreference } from './appServer/rememberCodexUsageLimitRecoveryPreference';
+import {
+    isCodexAppServerInvalidRequestForMethodError,
+    isCodexAppServerNoActiveTurnToSteerError,
+} from './appServer/appServerCompatibility';
 import { resolveConfiguredCodexHome } from './utils/resolveConfiguredCodexHome';
 import { buildCodexAppServerConfigOverrides } from './appServer/buildCodexAppServerConfigOverrides';
 import { reconcileCodexAppServerOverridesBeforeTurn } from './appServer/reconcileCodexAppServerOverridesBeforeTurn';
@@ -105,7 +123,7 @@ import { initializeBackendRunSession } from '@/agent/runtime/initializeBackendRu
 import { initializeBackendApiContext } from '@/agent/runtime/initializeBackendApiContext';
 import { codexLocalLauncher, type CodexLauncherResult } from './codexLocalLauncher';
 import { sendReadyWithPushNotification } from '@/agent/runtime/sendReadyWithPushNotification';
-import { resolveProviderPromptFailureDeliveryReason } from '@/agent/runtime/providerPromptSubmission';
+import { resolveProviderPromptFailureDeliveryReason, type ProviderTurnCompletionResult } from '@/agent/runtime/providerPromptSubmission';
 import { getActiveAccountSettingsSnapshot } from '@/settings/accountSettings/activeAccountSettingsSnapshot';
 import { getSessionNotificationTitle } from '@/agent/runtime/readyNotificationContext';
 import { resolveReadyNotificationAssistantText } from '@/agent/runtime/readyNotificationAssistantText';
@@ -140,6 +158,7 @@ import {
     emitReadyIfIdle,
     extractCodexToolErrorText,
     nextStoredSessionIdForResumeAfterAttempt,
+    readCodexTurnFailureSettlement,
 } from './runtime/sessionTurnLifecycle';
 import { createLocalRemoteModeController } from '@/agent/localControl/createLocalRemoteModeController';
 import { createCodexRemoteTerminalUi } from './runtime/createCodexRemoteTerminalUi';
@@ -187,32 +206,6 @@ import {
 import { readDaemonInitialGoalFromEnv } from '@/agent/runtime/sessionInitialGoal';
 import { withCurrentHappierSessionId } from '@/agent/runtime/session/currentSessionIdEnv';
 
-function isRuntimeAuthFailureClassification(value: unknown): value is ConnectedServiceRuntimeFailureClassification {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const record = value as Record<string, unknown>;
-    if (typeof record.kind !== 'string') return false;
-    if (typeof record.serviceId !== 'string') return false;
-    if (typeof record.profileId !== 'string' && record.profileId !== null) return false;
-    if (typeof record.groupId !== 'string' && record.groupId !== null) return false;
-    if (typeof record.resetsAtMs !== 'number' && record.resetsAtMs !== null) return false;
-    if (typeof record.planType !== 'string' && record.planType !== null) return false;
-    if (
-        record.source !== 'structured_provider_error'
-        && record.source !== 'stable_provider_message'
-        && record.source !== 'provider_runtime_marker'
-    ) {
-        return false;
-    }
-    return true;
-}
-
-function readRuntimeAuthClassification(error: unknown): ConnectedServiceRuntimeFailureClassification | null {
-    if (!error || typeof error !== 'object' || Array.isArray(error)) return null;
-    const record = error as Record<string, unknown>;
-    const classification = record.runtimeAuthClassification ?? null;
-    return isRuntimeAuthFailureClassification(classification) ? classification : null;
-}
-
 function readRuntimeAuthClassificationLogField(
     classification: Record<string, unknown>,
     field: string,
@@ -244,6 +237,33 @@ function attachRuntimeAuthClassificationToError(
 ): Error {
     const nextError = error instanceof Error ? error : new Error('connected_service_chatgpt_refresh_unavailable');
     return Object.assign(nextError, { runtimeAuthClassification: classification });
+}
+
+function formatCodexResumeFailure(params: Readonly<{
+    backendLabel: 'app-server' | 'ACP';
+    resumeId: string;
+    cause: unknown;
+    localToRemote: boolean;
+}>): string {
+    const { backendLabel, resumeId, cause, localToRemote } = params;
+    const activeWriter = backendLabel === 'app-server'
+        && isCodexAppServerInvalidRequestForMethodError(cause, 'thread/resume')
+        && cause instanceof Error
+        && /\bthread\s+\S+\s+already has an active writer\b/i.test(cause.message);
+    const guidance = activeWriter
+        ? 'Another Codex process is already writing to this thread. Happier cannot resume it through a separate app-server while that writer is active. Continue in the original Codex session. To share control of a new session, start a new session in Happier and run `happier attach` on the same machine.'
+        : `ensure Codex ${backendLabel} can run${localToRemote ? ' reliably' : ''} on this machine, then retry${localToRemote ? ' switching to remote' : ''}.`;
+    const reason = formatErrorForUi(cause);
+    return localToRemote
+        ? `Failed to switch this Codex session from local → remote.\n` +
+          `Reason: could not resume the remote Codex ${backendLabel} session (${resumeId}).\n` +
+          `Details: ${reason}\n` +
+          `${activeWriter ? 'What to do' : 'Fix'}: ${guidance}\n` +
+          `Note: Happier refuses to start a new remote Codex session during a local→remote switch, because it would fork the conversation.`
+        : `Failed to resume this Codex ${backendLabel} session (${resumeId}).\n` +
+          `Reason: ${reason}\n` +
+          `${activeWriter ? 'What to do' : 'Fix'}: ${guidance}\n` +
+          `Note: Happier refuses to start a new Codex session when --resume was requested.`;
 }
 
 /**
@@ -281,9 +301,7 @@ export async function runCodex(opts: {
          */
         localId?: string | null;
         model?: string;
-        promptMetadata?: unknown;
         suppressUserEcho?: boolean;
-        providerPromptAlreadyResolved?: boolean;
         pendingProviderAction?: import('@/agent/runtime/modeMessageQueue').PendingProviderAction;
     }
 
@@ -332,7 +350,7 @@ export async function runCodex(opts: {
         clearGoal?: () => Promise<unknown>;
         listVendorPlugins?: () => Promise<unknown>;
         listSkills?: () => Promise<unknown>;
-        flushTurn: () => Promise<void>;
+        flushTurn: () => Promise<void | ProviderTurnCompletionResult>;
         rollbackConversation: (request: import('@happier-dev/protocol').SessionRollbackRpcParams) => Promise<import('@happier-dev/protocol').SessionRollbackRpcResult>;
     }>;
     //
@@ -387,10 +405,11 @@ export async function runCodex(opts: {
     const explicitPermissionMode = opts.permissionMode;
     const hasResumeArg = typeof opts.resume === 'string' && opts.resume.trim().length > 0;
     const loadedAccountSettings = opts.accountSettingsContext?.settings ?? null;
+    const reasoningSummary = resolveCodexReasoningSummaryOverride(loadedAccountSettings?.codexReasoningSummaries);
+    const codexConfigOverrides = reasoningSummary === undefined ? [] : [`model_reasoning_summary=${JSON.stringify(reasoningSummary)}`];
     // Resume suppresses account defaults only for permission seeding. MCP selection is
     // persisted session configuration and must remain available when reattaching.
     const accountSettings = hasResumeArg ? null : loadedAccountSettings;
-    const pendingQueueDrainMaxPopPerWake = resolveSessionPendingQueueMaxPopPerWake(opts.accountSettingsContext?.settings ?? null);
     const permissionModeSeed = resolvePermissionModeSeedForAgentStart({
         agentId: 'codex',
         explicitPermissionMode: opts.permissionMode,
@@ -447,16 +466,16 @@ export async function runCodex(opts: {
     const confirmProviderAcceptedPrompt = (message: Readonly<{
         userMessageLocalIds?: readonly string[] | null;
         mode?: Readonly<{ localId?: string | null }> | null;
-    }>, appliedModelId?: string | null): void => {
+    }>, appliedModelId?: string | null, delivery?: Readonly<{ kind: 'command' }>): void => {
         const localIds = normalizeProviderPromptLocalIds([
             ...(message.userMessageLocalIds ?? []),
             message.mode?.localId ?? null,
         ]);
         if (useCodexAppServer) {
-            codexAppServerProviderInputOutcomes?.observeAcceptedLocalInput({ localIds });
+            codexAppServerProviderInputOutcomes?.observeAcceptedLocalInput({ localIds, ...(delivery ? { delivery } : {}) });
             return;
         }
-        codexAcpProviderInputOutcomes?.observeAccepted({ localIds, appliedModelId });
+        codexAcpProviderInputOutcomes?.observeAccepted({ localIds, appliedModelId, ...(delivery ? { delivery } : {}) });
     };
     const blockProviderPromptDeliveryBeforeAcceptance = async (input: Readonly<{
         localIds: readonly string[];
@@ -510,10 +529,17 @@ export async function runCodex(opts: {
         experimentalCodexAcpEnabledByDefault: isExperimentalCodexAcpEnabled(),
     });
     const experimentalCodexAcpEnabled = codexBackendMode === 'acp';
+    const useCodexAppServerDaemonProxy = codexBackendMode === 'appServer'
+        && shouldUseCodexAppServerDaemonProxy(process.env);
     const localControlBackend = codexBackendMode === 'acp' || codexBackendMode === 'appServer'
         ? codexBackendMode
         : null;
     const localControlEnabled = localControlBackend !== null;
+    const codexSharedControlSupport = codexBackendMode === 'appServer' && !useCodexAppServerDaemonProxy
+        ? await resolveCodexSharedControlSupport({ cwd: requestedDirectory, processEnv: process.env })
+        : { ok: false as const, reason: 'unsupported-version' as const };
+    const useCodexSharedControl = codexSharedControlSupport.ok;
+    const hasHostedTerminal = useCodexSharedControl && hasHostedAttachedTerminalPresentation(opts.terminalRuntime);
 
     const localControlState: {
         experimentalCodexAcpEnabled: boolean;
@@ -528,12 +554,14 @@ export async function runCodex(opts: {
         experimentalCodexAcpEnabled: () => localControlState.experimentalCodexAcpEnabled,
         localControlBackend: () => localControlState.localControlBackend,
         hasTtyForLocal,
+        hasHostedTerminal,
     });
 
     let mode: 'local' | 'remote' = resolveCodexStartingMode({
         explicitStartingMode: opts.startingMode,
         startedBy: startedByForLocalControl,
         hasTtyForLocal,
+        hasHostedTerminal,
         localControlEnabled,
 	    });
 	    let localModeFallbackMessage: string | null = null;
@@ -585,6 +613,7 @@ export async function runCodex(opts: {
 
     const shouldFastStartLocal =
         mode === 'local' &&
+        !useCodexSharedControl &&
         startedByForLocalControl === 'cli' &&
         (typeof opts.existingSessionId !== 'string' || !opts.existingSessionId.trim()) &&
         !resumeIdFromArgs;
@@ -631,6 +660,7 @@ export async function runCodex(opts: {
                     permissionMode: initialPermissionMode,
                     resumeId: resumeIdFromArgs,
                     codexArgs: opts.codexArgs ?? [],
+                    configOverrides: codexConfigOverrides,
                 });
             },
         };
@@ -822,6 +852,7 @@ export async function runCodex(opts: {
         state,
         existingSessionId: opts.existingSessionId,
         uiLogPrefix: '[codex]',
+        terminalAgentLabel: 'codex',
         startupMetadataOverrides: createStartupMetadataOverrides(opts),
         metadataKeysToUnsetOnAttach: codexBackendMode === 'acp'
             ? undefined
@@ -834,6 +865,7 @@ export async function runCodex(opts: {
                 SESSION_CONFIG_OPTIONS_STATE_KEY,
             ],
         startupSideEffectsOrder: 'persist-first',
+        terminalHostOwner: hasHostedTerminal ? 'runtime' : 'startup',
         allowOfflineStub: true,
         deferPendingFirstInputCommitUntilRuntimeReady: true,
         onSessionSwap: (newSession) => {
@@ -945,6 +977,8 @@ export async function runCodex(opts: {
     // Late-initialized when a remote Codex runtime is enabled; referenced by the user-message binding for in-flight steering.
     let codexAcpRuntime: ReturnType<typeof createCodexAcpRuntime> | null = null;
     let codexAppServerRuntime: ReturnType<typeof createCodexAppServerRuntime> | null = null;
+    let codexSharedAppServer: Awaited<ReturnType<typeof createCodexSharedAppServer>> | null = null;
+    let codexSharedLocalControl: ReturnType<typeof createCodexSharedLocalControl> | null = null;
     let providerInputConsumer: SessionProviderInputConsumer<EnhancedMode, string> | null = null;
     let syncOverridesFromMetadata: () => void = () => {};
     let providerInputAdmissionClosed = false;
@@ -1080,7 +1114,6 @@ export async function runCodex(opts: {
             ...resolveAppendSystemPromptModeOverride(message.meta),
             localId: message.localId ?? null,
             model: messageModel,
-            promptMetadata: message.meta,
             ...(info?.pendingProviderAction ? { pendingProviderAction: info.pendingProviderAction } : {}),
         };
 
@@ -1088,6 +1121,10 @@ export async function runCodex(opts: {
         const special = parseSpecialCommand(text);
         const runtime = getCodexRemoteRuntime();
         const pendingProviderAction = info?.pendingProviderAction;
+        const isConditionalSteer = isConditionalPendingSteerClaim({
+            requestedAction: info?.pendingRequestedAction,
+            providerAction: pendingProviderAction,
+        });
         const hasActiveProviderTurn = runtime
             ? (runtime.hasActiveProviderTurn?.() ?? runtime.isTurnInFlight())
             : false;
@@ -1101,6 +1138,7 @@ export async function runCodex(opts: {
                         message: text,
                         text,
                         mode: enhancedMode,
+                        providerPromptMeta: message.meta,
                         userMessageSeq,
                         userMessageLocalIds: localIds,
                         providerAcceptancePending: info?.providerAcceptancePending === true,
@@ -1137,7 +1175,6 @@ export async function runCodex(opts: {
                 const resolvedMode: EnhancedMode = {
                     ...enhancedMode,
                     suppressUserEcho: true,
-                    providerPromptAlreadyResolved: true,
                 };
                 try {
                     const inputConsumer = providerInputConsumer;
@@ -1200,51 +1237,48 @@ export async function runCodex(opts: {
                         });
                         return;
                     }
-                    if (pendingProviderAction === 'steer') {
+                    liveSteerReplaySeedRetirement.register(localIds.length === 1 ? localIds[0] : null, null);
+                    if (isConditionalSteer) {
                         await blockProviderPromptDeliveryBeforeAcceptance({
-                            localIds,
-                            reason: 'steering_unavailable',
-                            userMessageSeq,
-                            providerEffect: 'none',
+                            localIds, reason: 'steering_unavailable', userMessageSeq, providerEffect: 'none',
                         });
                         return;
                     }
                     pushMessageToQueueWithSpecialCommands({
                         queue: messageQueue,
-                        message: providerPromptText,
-                        text: providerPromptText,
+                        message: text,
+                        text,
                         mode: resolvedMode,
+                        providerPromptMeta: message.meta,
                         userMessageSeq,
                         userMessageLocalIds: localIds,
                         providerAcceptancePending: info?.providerAcceptancePending === true,
+                        ...(pendingProviderAction ? { pendingProviderAction: 'send' as const, prioritize: true } : {}),
+                        ...(info?.pendingRequestedAction ? { pendingRequestedAction: info.pendingRequestedAction } : {}),
                     });
                 }
             })();
             return;
         }
 
-        if (
-            pendingProviderAction === 'steer'
-        ) {
-            const localIds = normalizeProviderPromptLocalIds([message.localId ?? null]);
+        if (isConditionalSteer) {
             await blockProviderPromptDeliveryBeforeAcceptance({
-                localIds,
-                reason: 'steering_unavailable',
-                userMessageSeq,
-                providerEffect: 'none',
+                localIds: normalizeProviderPromptLocalIds([message.localId ?? null]),
+                reason: 'steering_unavailable', userMessageSeq, providerEffect: 'none',
             });
             return;
         }
-
         pushMessageToQueueWithSpecialCommands({
             queue: messageQueue,
             message: text,
             text,
             mode: enhancedMode,
+            providerPromptMeta: message.meta,
             userMessageSeq,
             userMessageLocalIds: normalizeProviderPromptLocalIds([message.localId ?? null]),
             providerAcceptancePending: info?.providerAcceptancePending === true,
-            pendingProviderAction,
+            pendingProviderAction: pendingProviderAction === 'steer' ? 'send' : pendingProviderAction,
+            ...(info?.pendingRequestedAction ? { pendingRequestedAction: info.pendingRequestedAction } : {}),
             prioritize: pendingProviderAction !== undefined,
         });
     });
@@ -1258,7 +1292,7 @@ export async function runCodex(opts: {
 
     const keepAliveInterval = startSessionHeartbeatLoop({
         getThinking: () => thinking,
-        getMode: () => mode,
+        getMode: () => codexSharedLocalControl?.resolveKeepAliveMode() ?? mode,
         keepAlive: (nextThinking, nextMode) => session.keepAlive(nextThinking, nextMode),
     });
     const turnAssistantPreviewTracker = createTurnAssistantPreviewTracker();
@@ -1270,7 +1304,8 @@ export async function runCodex(opts: {
         cleanupRunResourcesPromise ??= (async () => {
             quotaSnapshotDeliveryOutbox.clearSession(session.sessionId);
             await closeProviderInputAdmission();
-            await cleanupCodexRunResources({
+            try {
+                await cleanupCodexRunResources({
                 session,
                 reconnectionHandle,
                 client,
@@ -1283,13 +1318,24 @@ export async function runCodex(opts: {
                 messageBuffer,
                 logDebug: (message, error) => logger.debug(message, error),
                 logActiveHandles,
-            });
+                });
+            } finally {
+                await codexSharedLocalControl?.dispose();
+                if (codexSharedAppServer) {
+                    await removeCodexSharedControlEndpoint({
+                        happyHomeDir: configuration.happyHomeDir,
+                        sessionId: session.sessionId,
+                        expectedEndpoint: codexSharedAppServer.endpoint,
+                    });
+                }
+                await codexSharedAppServer?.dispose();
+            }
         })();
         return cleanupRunResourcesPromise;
     };
 
     let resumeIdFromLocalControl: string | null = null;
-    if (mode === 'local') {
+    if (mode === 'local' && !useCodexSharedControl) {
         const localResult = await (localLauncherPromise ??
             codexLocalLauncher<EnhancedMode>({
                 path: workspaceDirFromMetadata ?? requestedDirectory,
@@ -1299,6 +1345,7 @@ export async function runCodex(opts: {
                 permissionMode: initialPermissionMode,
                 resumeId: resumeIdFromArgs,
                 codexArgs: opts.codexArgs ?? [],
+                configOverrides: codexConfigOverrides,
             }));
         if (localResult.type === 'exit') {
             await cleanupRunResourcesOnce();
@@ -1322,6 +1369,7 @@ export async function runCodex(opts: {
             assistantPreviewText: resolveReadyNotificationAssistantText({
                 includeMessageText: includeAssistantPreviewText,
                 explicitAssistantText: turnAssistantPreviewTracker.getPreview(),
+                turnResult: context?.turnResult,
                 session,
                 turnToken: context?.turnToken ?? null,
                 startSeqExclusive: context?.startSeqExclusive ?? null,
@@ -1413,6 +1461,41 @@ export async function runCodex(opts: {
             allocateTurnWhenIdle: true,
         });
         throw createCodexResumeError(message, cause);
+    };
+    // Mirrors the shared prompt loop's `runtime.failTurn`: a prompt-loop failure that no Codex
+    // runtime owner has settled (startup before any provider turn: missing CLI, client creation,
+    // initialize) becomes one classified failed turn instead of a bare status line on an idle session.
+    // Returns whether a classified failure now represents this error.
+    const failUnsettledCodexTurn = async (error: unknown): Promise<boolean> => {
+        if (useCodexAcp) {
+            try {
+                return (await codexAcpRuntime?.failTurn(error)) === true;
+            } catch (failTurnError) {
+                logger.debug('[CodexACP] Failed to surface prompt-loop failure as a failed turn (non-fatal)', failTurnError);
+                return false;
+            }
+        }
+        // The app-server runtime already ended this turn. Only a recorded failure carries the
+        // error; an interrupted turn does not, so the prompt loop still reports it.
+        const settlement = readCodexTurnFailureSettlement(error);
+        if (settlement) return settlement === 'failed';
+        const remoteRuntime = useCodexAppServer ? getCodexRemoteRuntime() : null;
+        // A failed steer leaves the in-flight provider turn running; the runtime still owns that turn.
+        if (remoteRuntime && (remoteRuntime.hasActiveProviderTurn?.() ?? remoteRuntime.isTurnInFlight())) return false;
+        try {
+            await surfacePrimarySessionRuntimeIssue({
+                provider: 'codex',
+                session,
+                sessionSeq: session.getLastObservedMessageSeq(),
+                cause: 'status_error',
+                error,
+                allocateTurnWhenIdle: true,
+            });
+            return true;
+        } catch (surfaceError) {
+            logger.debug('[Codex] Failed to surface prompt-loop failure as a failed turn (non-fatal)', surfaceError);
+            return false;
+        }
     };
 
 	    if (codexAcpFallbackToMcpMessage && codexAcpFallbackToMcpMessage !== initialCodexAcpFallbackToMcpMessage) {
@@ -1620,7 +1703,11 @@ export async function runCodex(opts: {
             await handleAbort();
         },
         onSwitchToLocal: async () => {
-            await requestSwitchToLocalIfSupported();
+            if (codexSharedLocalControl) {
+                await codexSharedLocalControl.switchToLocal();
+            } else {
+                await requestSwitchToLocalIfSupported();
+            }
         },
     });
 
@@ -1629,7 +1716,7 @@ export async function runCodex(opts: {
         messageBuffer.addMessage(message, 'status');
     }
 
-    const localRemoteSwitchController = createLocalRemoteModeController({
+    const localRemoteSwitchController = useCodexSharedControl ? null : createLocalRemoteModeController({
         session,
         getThinking: () => thinking,
         resolveLocalSwitchAvailability,
@@ -1641,7 +1728,7 @@ export async function runCodex(opts: {
 
     // Register the remote switch handler before any remote-mode awaits so a session that becomes
     // externally visible during startup can still fail closed instead of returning "method not available".
-    localRemoteSwitchController.registerRemoteSwitchHandler();
+    localRemoteSwitchController?.registerRemoteSwitchHandler();
 
     //
     // Start Context 
@@ -1682,7 +1769,13 @@ export async function runCodex(opts: {
     mcpServers = happierBridge.mcpServers;
     if (useCodexAppServer) {
         codexAppServerConfigOverrides = buildCodexAppServerConfigOverrides(mcpServers, {
+            codexArgs: appendCodexCliConfigOverridesArgs(
+                { command: 'codex', args: opts.codexArgs ?? [] },
+                codexConfigOverrides,
+            ).args,
             happierSessionId: codexProviderProcessEnv.HAPPIER_SESSION_ID,
+            happierMcpToolCallTimeoutMs: configuration.codexHappierMcpToolCallTimeoutMs,
+            processEnv: codexAppServerProcessEnv,
         });
     }
     const resolveFreshSessionSystemPrompt = async (baseOverride?: string | null): Promise<string> =>
@@ -1690,6 +1783,7 @@ export async function runCodex(opts: {
             credentials: opts.credentials,
             settings: opts.accountSettingsContext?.settings ?? null,
             profileId: session.getMetadataSnapshot()?.profileId ?? null,
+            sessionMetadata: session.getMetadataSnapshot(),
             baseOverride,
             executionRunsFeatureEnabled: resolveCliFeatureDecision({
                 featureId: 'execution.runs',
@@ -1706,6 +1800,7 @@ export async function runCodex(opts: {
             mode: codexMcpServer.mode,
             command: codexMcpServer.command,
             env: codexProviderProcessEnv,
+            onProviderTurnEvent: () => session.sessionTurnLifecycle?.observeProviderTurnEvent(),
         });
     }
 
@@ -1776,7 +1871,6 @@ export async function runCodex(opts: {
     const inputConsumer = createSessionProviderInputConsumer<EnhancedMode, string>({
         messageQueue,
         session: createCodexInputConsumerSession(),
-        pendingDrainMaxPopPerWake: pendingQueueDrainMaxPopPerWake,
         resolveActiveTurnSteerability: resolvePendingForegroundSteerability,
         resolvePendingQueueDeliveryTiming: () => resolveSessionPendingQueueDeliveryTiming(
             getActiveAccountSettingsSnapshot()?.settings
@@ -1790,9 +1884,46 @@ export async function runCodex(opts: {
         providerInputDispatchDrain = inputConsumer.closeProviderInputAdmissionAndWaitForDispatches();
     }
 
+    const reportRuntimeAuthFailure = async (
+        classification: ConnectedServiceRuntimeFailureClassification,
+        failure?: Readonly<{ error: unknown }>,
+    ) => {
+        const report = await reportConnectedServiceRuntimeAuthFailureToDaemon({
+            sessionId: session.sessionId,
+            switchesThisTurn: 0,
+            classification,
+            logPrefix: '[Codex]',
+        });
+        let emitted = projectConnectedServiceRuntimeAuthRecoveryReport({
+            report,
+            classification,
+            addStatusMessage: (message) => {
+                messageBuffer.addMessage(message, 'status');
+            },
+            sendGenericStatusMessage: (message) => {
+                session.sendSessionEvent({ type: 'message', message });
+            },
+            commitTypedProjection: (projection) => {
+                if (projection.transcriptEvent) {
+                    session.sendSessionEvent(projection.transcriptEvent);
+                    return true;
+                }
+                return false;
+            },
+        }).emitted;
+        if (!emitted && failure) {
+            const message = `Codex process error: ${formatErrorForUi(failure.error)}`;
+            messageBuffer.addMessage(message, 'status');
+            session.sendSessionEvent({ type: 'message', message });
+            emitted = true;
+        }
+        return { report, emitted };
+    };
+
     if (useCodexAcp) {
         codexAcpRuntime = createCodexAcpRuntime({
             directory,
+            reasoningSummary,
             processEnv: codexProviderProcessEnv,
             session,
             messageBuffer,
@@ -1801,8 +1932,10 @@ export async function runCodex(opts: {
             permissionMode: initialPermissionMode,
             getPermissionMode: () => currentPermissionMode ?? initialPermissionMode,
             onThinkingChange: (value) => { thinking = value; },
-            pendingQueueDrainMaxPopPerWake,
             providerInputConsumer: inputConsumer as SessionProviderInputConsumer<unknown, unknown>,
+            onTurnFailure: createCodexRuntimeAuthFailureTurnHook(async (classification, error) => {
+                await reportRuntimeAuthFailure(classification, { error });
+            }),
         });
         try {
             publishInFlightSteerCapability({ session, runtime: codexAcpRuntime });
@@ -1810,13 +1943,44 @@ export async function runCodex(opts: {
             logger.debug('[codex] Failed to publish in-flight steer capability (non-fatal)', e);
         }
     } else if (useCodexAppServer) {
+        if (useCodexSharedControl) {
+            codexSharedAppServer = await createCodexSharedAppServer({
+                directory,
+                processEnv: codexAppServerProcessEnv,
+                configOverrides: codexAppServerConfigOverrides,
+            });
+            await writeCodexSharedControlEndpoint({
+                happyHomeDir: configuration.happyHomeDir,
+                sessionId: session.sessionId,
+                endpoint: codexSharedAppServer.endpoint,
+            });
+        }
+        const initialConnectedServiceRuntimeIdentity = resolveCodexInitialConnectedServiceRuntimeIdentity(codexAppServerProcessEnv, session);
         codexAppServerRuntime = createCodexAppServerRuntime({
             directory,
+            reasoningSummary,
             activeServerDir: configuration.activeServerDir,
             daemonStatePath: configuration.daemonStateFile,
             processEnv: codexAppServerProcessEnv,
             configOverrides: codexAppServerConfigOverrides,
-            initialConnectedServiceRuntimeIdentity: resolveCodexInitialConnectedServiceRuntimeIdentity(codexAppServerProcessEnv, session),
+            ...(useCodexAppServerDaemonProxy
+                ? {
+                    createClient: async () => {
+                        const daemonProxyClient = await createCodexAppServerDaemonProxyClient({
+                            cwd: directory,
+                            processEnv: codexAppServerProcessEnv,
+                        });
+                        daemonProxyClient.onExit(() => {
+                            terminationHandlers.requestTermination({ kind: 'exit', code: 0 });
+                        });
+                        return daemonProxyClient;
+                    },
+                }
+                : codexSharedAppServer
+                    ? { createClient: codexSharedAppServer.createClient }
+                    : {}),
+            initialConnectedServiceRuntimeIdentity,
+            initializeChatGptAuthTokens: !useCodexAppServerDaemonProxy,
             session,
             transcriptSession: createCurrentSessionTranscriptPort(() => session),
             onThinkingChange: (value) => { thinking = value; },
@@ -1826,7 +1990,6 @@ export async function runCodex(opts: {
                 drainPending: (drainOpts) => inputConsumer.drainPending(drainOpts),
                 pumpPendingWhileActive: (pumpOpts) => inputConsumer.pumpPendingWhileActive(pumpOpts),
                 drainAfterStartOrLoad: true,
-                maxPopPerWake: pendingQueueDrainMaxPopPerWake,
             },
             onInFlightSteerAvailabilityChange: () => {
                 const runtime = codexAppServerRuntime;
@@ -1848,30 +2011,7 @@ export async function runCodex(opts: {
                 });
             },
             onUsageLimitGroupRecovery: async ({ classification }) => {
-                const recoveryReport = await reportConnectedServiceRuntimeAuthFailureToDaemon({
-                    sessionId: session.sessionId,
-                    switchesThisTurn: 0,
-                    classification,
-                    logPrefix: '[Codex]',
-                });
-                projectConnectedServiceRuntimeAuthRecoveryReport({
-                    report: recoveryReport,
-                    classification,
-                    addStatusMessage: (message) => {
-                        messageBuffer.addMessage(message, 'status');
-                    },
-                    sendGenericStatusMessage: (message) => {
-                        session.sendSessionEvent({ type: 'message', message });
-                    },
-                    commitTypedProjection: (projection) => {
-                        if (projection.transcriptEvent) {
-                            session.sendSessionEvent(projection.transcriptEvent);
-                            return true;
-                        }
-                        return false;
-                    },
-                });
-                return recoveryReport;
+                return (await reportRuntimeAuthFailure(classification)).report;
             },
             onConnectedServiceAuthGenerationApplied: ({ selection }) => {
                 const previousSelection = liveAppliedCodexRefreshSelection;
@@ -1916,29 +2056,7 @@ export async function runCodex(opts: {
                             credentialHealthStatus?: string;
                         }> : undefined,
                     );
-                    const recoveryReport = await reportConnectedServiceRuntimeAuthFailureToDaemon({
-                        sessionId: session.sessionId,
-                        switchesThisTurn: 0,
-                        classification,
-                        logPrefix: '[Codex]',
-                    });
-                    projectConnectedServiceRuntimeAuthRecoveryReport({
-                        report: recoveryReport,
-                        classification,
-                        addStatusMessage: (message) => {
-                            messageBuffer.addMessage(message, 'status');
-                        },
-                        sendGenericStatusMessage: (message) => {
-                            session.sendSessionEvent({ type: 'message', message });
-                        },
-                        commitTypedProjection: (projection) => {
-                            if (projection.transcriptEvent) {
-                                session.sendSessionEvent(projection.transcriptEvent);
-                                return true;
-                            }
-                            return false;
-                        },
-                    });
+                    await reportRuntimeAuthFailure(classification);
                     throw attachRuntimeAuthClassificationToError(error, classification);
                 }
             },
@@ -1956,11 +2074,7 @@ export async function runCodex(opts: {
                 }),
             ...(opts.credentials
                 ? {
-                    rememberUsageLimitRecoveryPreference: async () => {
-                        await rememberCodexUsageLimitRecoveryPreference({
-                            credentials: opts.credentials as Credentials,
-                        });
-                    },
+
                 }
                 : {}),
         });
@@ -2064,19 +2178,11 @@ export async function runCodex(opts: {
     }
 
     let first = true;
+    let wasCreated = false;
+    let sharedThreadNeedsSystemPrompt = false;
 
 	    try {
-		        let wasCreated = false;
-	            let pending: {
-                    message: string;
-                    mode: EnhancedMode;
-                    isolate: boolean;
-                    hash: string;
-                    maxUserMessageSeq?: number | null;
-                    userMessageLocalIds?: readonly string[] | null;
-                    providerAcceptancePending?: boolean;
-                    pendingProviderAction?: import('@/agent/runtime/modeMessageQueue').PendingProviderAction;
-                } | null = null;
+	            let pending: MessageBatch<EnhancedMode, string> | null = null;
 
 	        const codexRemoteRuntimeForSync = getCodexRemoteRuntime();
 	        const modelSync =
@@ -2197,9 +2303,47 @@ export async function runCodex(opts: {
 	            },
 	        });
 
+        let sharedLocalControlStarted = false;
+        if (useCodexSharedControl) {
+            if (!codexSharedAppServer || !codexAppServerRuntime) {
+                throw new Error('Codex shared local control requires an initialized shared app-server runtime');
+            }
+            codexSharedLocalControl = createCodexSharedLocalControl({
+                startingMode: startedInLocalMode ? 'local' : 'remote',
+                getSession: () => session,
+                getSessionId: async () => {
+                    if (!wasCreated) {
+                        if (storedSessionIdForResume) return null;
+                        await seedCodexAppServerOverridesBeforeStartOrLoad();
+                        await codexAppServerRuntime!.startOrLoad({
+                            ...consumeInitialGoalForStartOrLoad(),
+                        });
+                        wasCreated = true;
+                        sharedThreadNeedsSystemPrompt = true;
+                        await codexAppServerRuntime!.prepareThreadForCliAttach();
+                        await sessionModeSync?.flushPendingAfterStart();
+                        await configOptionSync?.flushPendingAfterStart();
+                        await modelSync?.flushPendingAfterStart();
+                        codexAppServerDaemonReportReadiness.resolve?.();
+                        codexAppServerDaemonReportReadiness.resolve = null;
+                    }
+                    return await codexAppServerRuntime!.prepareThreadForCliAttach();
+                },
+                directory,
+                endpoint: codexSharedAppServer.endpoint,
+                processEnv: codexAppServerProcessEnv,
+                terminalRuntime: opts.terminalRuntime,
+                mountRemoteUi: () => remoteTerminalUi!.mount(),
+                unmountRemoteUi: () => remoteTerminalUi!.unmount(),
+            });
+            // Shared attachment changes only the visible control surface. Happier retains the
+            // app-server connection and remains writable while the TUI is attached.
+            mode = 'remote';
+        }
+
         while (!shouldExit) {
-            if (mode === 'local') {
-                await localRemoteSwitchController.publishModeState('local');
+            if (mode === 'local' && !useCodexSharedControl) {
+                await localRemoteSwitchController!.publishModeState('local');
                 const localPass = await runCodexLocalModePass<EnhancedMode>({
                     session,
                     messageQueue,
@@ -2208,6 +2352,7 @@ export async function runCodex(opts: {
                     permissionMode: currentPermissionMode ?? initialPermissionMode,
                     resumeId: storedSessionIdForResume,
                     codexArgs: opts.codexArgs ?? [],
+                    configOverrides: codexConfigOverrides,
                     formatError: formatErrorForUi,
                     launchLocal: codexLocalLauncher,
                 });
@@ -2223,7 +2368,9 @@ export async function runCodex(opts: {
                 continue;
             }
 
-            await localRemoteSwitchController.publishModeState('remote');
+            if (!useCodexSharedControl) {
+                await localRemoteSwitchController!.publishModeState('remote');
+            }
             requestedSwitchToLocal = false;
             startOrLoadAbortController = new AbortController();
             switchToLocalBarrier = createSwitchToLocalBarrier();
@@ -2270,17 +2417,12 @@ export async function runCodex(opts: {
                             void startOrLoadPromise.catch(() => undefined);
                         } else {
                             await invalidateTrackedNativeReturnOnMismatch(e);
-                            const reason = formatErrorForUi(e);
-                            const message = isStrictLocalControl
-                                ? `Failed to switch this Codex session from local → remote.\n` +
-                                  `Reason: could not resume the remote Codex ${remoteResumeBackendLabel} session (${resumeId}).\n` +
-                                  `Details: ${reason}\n` +
-                                  `Fix: ensure Codex ${remoteResumeBackendLabel} can run reliably on this machine, then retry switching to remote.\n` +
-                                  `Note: Happier refuses to start a new remote Codex session during a local→remote switch, because it would fork the conversation.`
-                                : `Failed to resume this Codex ${remoteResumeBackendLabel} session (${resumeId}).\n` +
-                                  `Reason: ${reason}\n` +
-                                  `Fix: ensure Codex ${remoteResumeBackendLabel} can run on this machine, then retry.\n` +
-                                  `Note: Happier refuses to start a new Codex session when --resume was requested.`;
+                            const message = formatCodexResumeFailure({
+                                backendLabel: remoteResumeBackendLabel,
+                                resumeId,
+                                cause: e,
+                                localToRemote: isStrictLocalControl,
+                            });
                             await failStrictCodexResume(message, e);
                         }
                     }
@@ -2353,19 +2495,15 @@ export async function runCodex(opts: {
                 }
             }
 
+            if (codexSharedLocalControl && !sharedLocalControlStarted) {
+                sharedLocalControlStarted = true;
+                await codexSharedLocalControl.onAfterStart();
+            }
+
         while (!shouldExit && !requestedSwitchToLocal) {
             logActiveHandles('loop-top');
             // Get next batch; respect mode boundaries like Claude
-            let message: {
-                message: string;
-                mode: EnhancedMode;
-                isolate: boolean;
-                hash: string;
-                maxUserMessageSeq?: number | null;
-                userMessageLocalIds?: readonly string[] | null;
-                providerAcceptancePending?: boolean;
-                pendingProviderAction?: import('@/agent/runtime/modeMessageQueue').PendingProviderAction;
-            } | null = pending;
+            let message: MessageBatch<EnhancedMode, string> | null = pending;
                 pending = null;
                 if (!message) {
                     // Capture the current signal to distinguish idle-abort from queue close
@@ -2399,9 +2537,7 @@ export async function runCodex(opts: {
                     permissionModeUpdatedAt: message.mode.permissionModeUpdatedAt,
                 });
 
-                const specialCommand: SpecialCommandResult = message.mode.providerPromptAlreadyResolved
-                    ? { type: null }
-                    : parseSpecialCommand(message.message);
+                const specialCommand: SpecialCommandResult = parseSpecialCommand(message.message);
                 if (specialCommand.type === 'clear') {
                     logger.debug('[Codex] Handling /clear command - resetting session');
                 if (client) {
@@ -2415,7 +2551,7 @@ export async function runCodex(opts: {
                 permissionHandler.reset();
                 diffProcessor.reset();
                 thinking = false;
-                session.keepAlive(thinking, 'remote');
+                session.keepAlive(thinking, codexSharedLocalControl?.resolveKeepAliveMode() ?? 'remote');
 
                 messageBuffer.addMessage('Session reset.', 'status');
                 emitReadyIfIdle({
@@ -2424,7 +2560,7 @@ export async function runCodex(opts: {
                     shouldExit,
                     sendReady,
                 });
-                confirmProviderAcceptedPrompt(message);
+                confirmProviderAcceptedPrompt(message, undefined, { kind: 'command' });
                 continue;
             }
 
@@ -2467,7 +2603,7 @@ export async function runCodex(opts: {
                 let resolvedProviderDispatch: Readonly<{ text: string; metadata: unknown }> | null = null;
                 // Prompt finalization runs once per queued message and owns BOTH the provider
                 // prompt text and the dispatch metadata: every Codex send/steer below reads
-                // `metadata` from here, never from `message.mode.promptMetadata` directly, so
+                // `metadata` from here, never from `message.providerPromptMeta` directly, so
                 // composer references cannot reach `turnInput.ts` unresolved (R-10).
                 const resolveProviderDispatch = async (): Promise<Readonly<{ text: string; metadata: unknown }>> => {
                     if (resolvedProviderDispatch !== null) return resolvedProviderDispatch;
@@ -2475,9 +2611,9 @@ export async function runCodex(opts: {
                         sessionClient: session,
                         text: message.message,
                         localId,
-                        replaySeedAllowed: specialCommand.type === null && !message.mode.providerPromptAlreadyResolved,
+                        replaySeedAllowed: specialCommand.type === null,
                         didBootstrap: didReplaySeedBootstrap,
-                        metadata: message.mode.promptMetadata,
+                        metadata: message.providerPromptMeta,
                         catalogs: codexDispatchCatalogReaders(),
                     });
                     didReplaySeedBootstrap = dispatchResolution.didBootstrap;
@@ -2501,6 +2637,17 @@ export async function runCodex(opts: {
                     const canUseInFlightSteerForQueuedMessage =
                         (message.pendingProviderAction === 'steer' || message.pendingProviderAction === undefined)
                         && (codexRuntime.canSteerPrompt ? codexRuntime.canSteerPrompt() : codexRuntime.isTurnInFlight());
+                    const isConditionalSteer = isConditionalPendingSteerClaim({
+                        requestedAction: message.pendingRequestedAction,
+                        providerAction: message.pendingProviderAction,
+                    });
+                    if (isConditionalSteer && !canUseInFlightSteerForQueuedMessage) {
+                        await blockProviderPromptDeliveryBeforeAcceptance({
+                            localIds, reason: 'steering_unavailable',
+                            userMessageSeq: message.maxUserMessageSeq ?? null, providerEffect: 'none',
+                        });
+                        continue;
+                    }
                     if (wasCreated && useCodexAppServer && specialCommand.type === null && canUseInFlightSteerForQueuedMessage) {
                         if (shouldLogAcpDebug) {
                             logger.debug('[CodexAppServer] steerPrompt begin for queued message while turn is in flight');
@@ -2527,13 +2674,16 @@ export async function runCodex(opts: {
                             if (!isCodexAppServerNoActiveTurnToSteerError(error)) {
                                 throw error;
                             }
-                            await blockProviderPromptDeliveryBeforeAcceptance({
-                                localIds,
-                                reason: 'steering_unavailable',
-                                userMessageSeq: message.maxUserMessageSeq ?? null,
-                                providerEffect: 'none',
-                            });
-                            continue;
+                            if (isConditionalSteer) {
+                                await blockProviderPromptDeliveryBeforeAcceptance({
+                                    localIds, reason: 'steering_unavailable',
+                                    userMessageSeq: message.maxUserMessageSeq ?? null, providerEffect: 'none',
+                                });
+                                continue;
+                            }
+                            // The provider proved that the steer had no effect. Deliver the same
+                            // prompt through the ordinary turn path without cancelling a turn.
+                            didAttemptProviderSend = false;
                         }
                     }
                     codexRuntime.beginTurn();
@@ -2589,17 +2739,12 @@ export async function runCodex(opts: {
                                 const isStrictLocalControl = storedSessionIdFromLocalControl === true;
                                 const isStrict = isStrictExplicit || isStrictLocalControl || nativeIdentityMismatch;
                                 if (isStrict) {
-                                    const reason = formatErrorForUi(e);
-                                    const message = isStrictLocalControl
-                                        ? `Failed to switch this Codex session from local → remote.\n` +
-                                          `Reason: could not resume the remote Codex ${remoteResumeBackendLabel} session (${resumeId}).\n` +
-                                          `Details: ${reason}\n` +
-                                          `Fix: ensure Codex ${remoteResumeBackendLabel} can run reliably on this machine, then retry switching to remote.\n` +
-                                          `Note: Happier refuses to start a new remote Codex session during a local→remote switch, because it would fork the conversation.`
-                                        : `Failed to resume this Codex ${remoteResumeBackendLabel} session (${resumeId}).\n` +
-                                          `Reason: ${reason}\n` +
-                                          `Fix: ensure Codex ${remoteResumeBackendLabel} can run on this machine, then retry.\n` +
-                                          `Note: Happier refuses to start a new Codex session when --resume was requested.`;
+                                    const message = formatCodexResumeFailure({
+                                        backendLabel: remoteResumeBackendLabel,
+                                        resumeId,
+                                        cause: e,
+                                        localToRemote: isStrictLocalControl,
+                                    });
                                     await failStrictCodexResume(message, e);
                                 }
 
@@ -2679,6 +2824,9 @@ export async function runCodex(opts: {
                         await sessionModeSync?.flushPendingAfterStart();
                         await configOptionSync?.flushPendingAfterStart();
                         await modelSync?.flushPendingAfterStart();
+                        if (sharedLocalControlStarted) {
+                            await codexSharedLocalControl?.onSessionSwap(session);
+                        }
                     }
 
                     if (specialCommand.type === 'compact') {
@@ -2689,7 +2837,7 @@ export async function runCodex(opts: {
                         if (shouldLogAcpDebug) {
                             logger.debug('[CodexACP] compactContext complete');
                         }
-                        confirmProviderAcceptedPrompt(message);
+                        confirmProviderAcceptedPrompt(message, undefined, { kind: 'command' });
                         continue;
                     }
 
@@ -2715,7 +2863,7 @@ export async function runCodex(opts: {
                             modelSync,
                         });
                     }
-                    const systemPromptText = startedFreshSessionForTurn
+                    const systemPromptText = startedFreshSessionForTurn || sharedThreadNeedsSystemPrompt
                         ? await resolveFreshSessionSystemPrompt(
                             resolveAppendSystemPromptBaseOverride(message.mode),
                         )
@@ -2766,6 +2914,7 @@ export async function runCodex(opts: {
                             await codexRuntime.sendPrompt(promptForProvider, promptOptions);
                         }
                     });
+                    sharedThreadNeedsSystemPrompt = false;
                     // A prompt call that returned without throwing is itself unambiguous delivery
                     // evidence, for the seams that publish no earlier acceptance. Idempotent, so
                     // it is a no-op once the acceptance edge above already retired the seed.
@@ -2801,6 +2950,7 @@ export async function runCodex(opts: {
                         )
                         : undefined;
                     const startConfig: CodexSessionConfig = buildCodexMcpStartConfigForMessage({
+                        reasoningSummary,
                         message: providerPromptText,
                         first,
                         sandbox: mcpPolicy.sandbox,
@@ -2812,7 +2962,7 @@ export async function runCodex(opts: {
                     });
 
                     thinking = true;
-                    session.keepAlive(thinking, 'remote');
+                    session.keepAlive(thinking, codexSharedLocalControl?.resolveKeepAliveMode() ?? 'remote');
                     didAttemptProviderSend = true;
                     const startResponse = await dispatchProviderInputOrThrow(async () => await mcpClient.startSession(
                         startConfig,
@@ -2831,7 +2981,7 @@ export async function runCodex(opts: {
                     first = false;
                 } else {
                     thinking = true;
-                    session.keepAlive(thinking, 'remote');
+                    session.keepAlive(thinking, codexSharedLocalControl?.resolveKeepAliveMode() ?? 'remote');
                     didAttemptProviderSend = true;
                     const response = await dispatchProviderInputOrThrow(async () => await mcpClient.continueSession(
                         providerPromptText,
@@ -2888,13 +3038,16 @@ export async function runCodex(opts: {
                     // Do not clear session state here; the next user message should continue on the
                     // existing session if possible.
                 } else {
-                    const runtimeAuthClassification = readRuntimeAuthClassification(error);
+                    let runtimeAuthClassification = readRuntimeAuthClassification(error);
                     let runtimeAuthRecoveryStatusEmitted = false;
-                    if (runtimeAuthClassification) {
-                        const appServerTerminalOwnsRecovery = useCodexAppServer
-                            && isCodexAppServerTerminalOwnedGroupRecoveryClassification(runtimeAuthClassification);
-                        if (appServerTerminalOwnsRecovery) {
-                            // The app-server terminal notification owns this exact group-bound
+                    let classifiedTurnFailureSurfaced = false;
+                    if (runtimeAuthClassification?.kind === 'usage_limit' && !runtimeAuthClassification.profileId && !runtimeAuthClassification.groupId) {
+                        // Native quota waits belong to the shared Session recovery owner.
+                        // Connected Accounts has no authentication selection to repair.
+                        runtimeAuthRecoveryStatusEmitted = true;
+                    } else if (runtimeAuthClassification) {
+                        if (useCodexAppServer) {
+                            // The accepted app-server failure owns every classified
                             // runtime-failure report. It settles the provider turn before delegating to
                             // the shared reporter, including when the outer prompt await has already
                             // failed through a different error path. Do not report or flush it twice.
@@ -2909,44 +3062,39 @@ export async function runCodex(opts: {
                                 ? getCodexRemoteRuntime()
                                 : null;
                             if (runtime) {
+                                if (useCodexAcp) {
+                                    await codexAcpRuntime?.failTurn(error);
+                                }
                                 // The exact provider turn has already failed. Publish its terminal
                                 // boundary before Connected Services attempts refresh/switch/continuation
                                 // so recovery cannot wait on the turn that is waiting on recovery.
-                                await runtime.flushTurn();
+                                const turnResult = await runtime.flushTurn();
+                                if (turnResult) {
+                                    readyTurnContext = {
+                                        turnToken: readyTurnContext?.turnToken ?? null,
+                                        startSeqExclusive: readyTurnContext?.startSeqExclusive ?? null,
+                                        turnResult,
+                                    };
+                                }
                                 providerTurnSettledBeforeRuntimeAuthRecovery = true;
+                                runtimeAuthClassification = readRuntimeAuthClassification(error) ?? runtimeAuthClassification;
                             }
-                            const recoveryReport = await reportConnectedServiceRuntimeAuthFailureToDaemon({
-                                sessionId: session.sessionId,
-                                switchesThisTurn: 0,
-                                classification: runtimeAuthClassification,
-                                logPrefix: '[Codex]',
-                            });
-                            runtimeAuthRecoveryStatusEmitted = projectConnectedServiceRuntimeAuthRecoveryReport({
-                                report: recoveryReport,
-                                classification: runtimeAuthClassification,
-                                addStatusMessage: (message) => {
-                                    messageBuffer.addMessage(message, 'status');
-                                },
-                                sendGenericStatusMessage: (message) => {
-                                    session.sendSessionEvent({ type: 'message', message });
-                                },
-                                commitTypedProjection: (projection) => {
-                                    if (projection.transcriptEvent) {
-                                        session.sendSessionEvent(projection.transcriptEvent);
-                                        return true;
-                                    }
-                                    return false;
-                                },
-                            }).emitted;
+                            runtimeAuthRecoveryStatusEmitted = useCodexAcp && Boolean(runtimeAuthClassification.runtimeIssueFingerprint)
+                                ? true
+                                : (await reportRuntimeAuthFailure(runtimeAuthClassification)).emitted;
                         }
                     } else {
                         logger.warn('Error in codex session:', error);
+                        classifiedTurnFailureSurfaced = await failUnsettledCodexTurn(error);
                     }
                     if (!runtimeAuthRecoveryStatusEmitted) {
                         const details = formatErrorForUi(error);
                         const messageText = `Codex process error: ${details}`;
                         messageBuffer.addMessage(messageText, 'status');
-                        session.sendSessionEvent({ type: 'message', message: messageText });
+                        // The classified failed turn already carries this error for session clients.
+                        if (!classifiedTurnFailureSurfaced) {
+                            session.sendSessionEvent({ type: 'message', message: messageText });
+                        }
                     }
                     // For unexpected errors, keep the ACP session id (best-effort) so a subsequent start can attempt resume.
                     if (useCodexAcp || useCodexAppServer) {
@@ -2973,7 +3121,14 @@ export async function runCodex(opts: {
                     && hasActiveAppServerProviderTurn;
                 if (useCodexAcp || useCodexAppServer) {
                     if (!preserveActiveAppServerTurn && !providerTurnSettledBeforeRuntimeAuthRecovery) {
-                        await remoteRuntime?.flushTurn();
+                        const turnResult = await remoteRuntime?.flushTurn();
+                        if (turnResult) {
+                            readyTurnContext = {
+                                turnToken: readyTurnContext?.turnToken ?? null,
+                                startSeqExclusive: readyTurnContext?.startSeqExclusive ?? null,
+                                turnResult,
+                            };
+                        }
                     }
                 }
                 if (useCodexAcp) {
@@ -2982,14 +3137,14 @@ export async function runCodex(opts: {
 
                 if (preserveActiveAppServerTurn) {
                     thinking = true;
-                    session.keepAlive(thinking, 'remote');
+                    session.keepAlive(thinking, codexSharedLocalControl?.resolveKeepAliveMode() ?? 'remote');
                 } else {
                     // Reset permission handler, reasoning processor, and diff processor
                     permissionHandler.reset();
                     diffProcessor.flushTurn();
                     diffProcessor.reset();
                     thinking = false;
-                    session.keepAlive(thinking, 'remote');
+                    session.keepAlive(thinking, codexSharedLocalControl?.resolveKeepAliveMode() ?? 'remote');
                     const drainResult = !shouldExit
                         ? await inputConsumer.drainPending({
                             reason: 'codex-finalizer',

@@ -8,7 +8,9 @@ import {
   SessionStopCleanupIncompleteReasonSchema,
   SessionStopOutcomeSchema,
   StopSessionResultSchema,
+  resolveSessionStopAbsenceOutcome,
   type SessionStopOutcome,
+  type StopSessionRequestSource,
   type SessionStopResult as SessionStopCommandResult,
 } from '@happier-dev/protocol';
 import type {
@@ -21,6 +23,7 @@ import { resolveSessionIdOrPrefix } from '@/session/query/resolveSessionId';
 import { fetchSessionByIdCompat } from '@/session/transport/http/sessionsHttp';
 import { tryDecryptSessionMetadata } from '@/session/transport/encryption/sessionEncryptionContext';
 import { callMachineRpc } from '@/session/transport/rpc/machineRpc';
+import { readRpcRequestDisposition } from '@/session/transport/rpc/rpcRequestDisposition';
 import {
   resolveSessionControlStopPollIntervalMs,
   resolveSessionControlStopTimeoutMs,
@@ -84,25 +87,9 @@ async function stopOutcomeFromAttemptResult(params: Readonly<{
     return SessionStopOutcomeSchema.parse({ status: 'physical_stop_unconfirmed', reason: result.reason });
   }
   if (result.status === 'not_found') {
-    // Nothing was found to stop. That is either PROOF that no runtime exists or
-    // a failure to determine it, and the fact that separates them is the one
-    // this owner already accepts as a confirmed stop after signalling a runtime:
-    // the canonical Session row reporting inactive. A Session the addressed
-    // daemon does not track AND the server reports inactive is stopped — a cold
-    // Session cannot otherwise satisfy any consumer that requires a confirmed
-    // stop, because there is nothing left to signal.
-    const inactive = await readSessionInactive({ token: params.token, sessionId: params.sessionId });
-    if (inactive === true) {
-      return SessionStopOutcomeSchema.parse({
-        status: 'already_stopped',
-        reason: 'no_runtime_session_inactive',
-      });
-    }
-    return SessionStopOutcomeSchema.parse({
-      status: 'physical_stop_unconfirmed',
-      reason: params.targetKind === 'owning_machine'
-        ? 'target_session_not_found'
-        : 'local_session_not_found',
+    return resolveSessionStopAbsenceOutcome({
+      sessionInactive: await readSessionInactive({ token: params.token, sessionId: params.sessionId }),
+      targetKind: params.targetKind,
     });
   }
   return SessionStopOutcomeSchema.parse({
@@ -136,13 +123,17 @@ async function stopSessionOnOwningMachine(params: Readonly<{
   credentials: Credentials;
   sessionId: string;
   machineId: string;
+  source?: StopSessionRequestSource;
 }>): Promise<StopSessionAttemptResult> {
   try {
     const rawResult = await callMachineRpc({
       credentials: params.credentials,
       machineId: params.machineId,
       method: RPC_METHODS.STOP_SESSION,
-      request: { sessionId: params.sessionId },
+      request: { sessionId: params.sessionId, ...(params.source ? { source: params.source } : {}) },
+      // Stop's graceful/forced exit and retirement phases can exceed the generic RPC
+      // cutoff. The relay retains its finite forwarding deadline and disconnect guard.
+      timeoutMs: null,
       authorization: {
         kind: SOCKET_RPC_AUTHORIZATION_CONTEXT_KINDS.SESSION_WRITE,
         sessionId: params.sessionId,
@@ -163,8 +154,32 @@ async function stopSessionOnOwningMachine(params: Readonly<{
     }
     return result.data;
   } catch (error) {
-    if (readRpcErrorCode(error) === RPC_ERROR_CODES.FORBIDDEN) {
+    const rpcErrorCode = readRpcErrorCode(error);
+    const disposition = readRpcRequestDisposition(error);
+    const transportErrorCode = error && typeof error === 'object' && 'code' in error
+      ? error.code
+      : undefined;
+    logger.infoFile('[SESSION STOP] Owning-machine acknowledgement failed', {
+      sessionId: params.sessionId,
+      machineId: params.machineId,
+      disposition,
+      rpcErrorCode: Object.values(RPC_ERROR_CODES).some((code) => code === rpcErrorCode)
+        ? rpcErrorCode
+        : undefined,
+      transportErrorCode: transportErrorCode === 'MACHINE_RPC_TIMEOUT' ? transportErrorCode : undefined,
+    });
+    if (rpcErrorCode === RPC_ERROR_CODES.FORBIDDEN) {
       return { status: 'incomplete', reason: 'target_daemon_forbidden' };
+    }
+    if (
+      rpcErrorCode === RPC_ERROR_CODES.METHOD_NOT_AVAILABLE
+      || rpcErrorCode === RPC_ERROR_CODES.METHOD_NOT_FOUND
+      || rpcErrorCode === RPC_ERROR_CODES.SESSION_MACHINE_CONTROL_UNAVAILABLE
+    ) {
+      return { status: 'incomplete', reason: 'target_daemon_unavailable' };
+    }
+    if (disposition === 'outcomeUnknown') {
+      return { status: 'incomplete', reason: 'transport_ambiguous' };
     }
     return { status: 'incomplete', reason: 'target_daemon_unavailable' };
   }
@@ -195,6 +210,7 @@ async function stopSessionViaMarkersBestEffort(params: Readonly<{
   credentials: Credentials;
   sessionId: string;
   expectedTerminalAttachmentId?: string;
+  source?: StopSessionRequestSource;
 }>): Promise<StopSessionResult> {
   const { sessionId } = params;
   const markers = (await listSessionMarkers()).filter((marker) => marker.happySessionId === sessionId);
@@ -229,7 +245,7 @@ async function stopSessionViaMarkersBestEffort(params: Readonly<{
   return await createStopSession({
     pidToTrackedSession,
     loadTerminalHostAdapters: async () => await (
-      terminalHostAdaptersPromise ??= createDefaultTerminalHostRegistry()
+      terminalHostAdaptersPromise ??= createDefaultTerminalHostRegistry({ forExistingAttachments: true })
     ),
     logPidReuseRefusal: (message) => logger.debug(message),
     logWarning: (message, ...args) => logger.debug(message, ...args),
@@ -256,7 +272,7 @@ async function stopSessionViaMarkersBestEffort(params: Readonly<{
         terminalMode: attachmentInfo.terminal.mode ?? attachmentInfo.handle.kind,
       });
     },
-  })(sessionId);
+  })(sessionId, { source: params.source, transport: 'marker_fallback' });
 }
 
 async function readExactTerminalAttachmentId(sessionId: string): Promise<string | null> {
@@ -264,7 +280,7 @@ async function readExactTerminalAttachmentId(sessionId: string): Promise<string 
     happyHomeDir: configuration.happyHomeDir,
     sessionId,
   }).catch(() => ({ status: 'unreadable' as const, reason: 'io_error' as const }));
-  return state.status === 'present' && state.info.version === 2
+  return state.status === 'present' && state.info.version !== 1
     ? state.info.attachmentId
     : null;
 }
@@ -281,6 +297,7 @@ async function cleanupStoppedSessionMarkersBestEffort(sessionId: string): Promis
 export async function requestSessionStop(params: Readonly<{
   credentials: Credentials;
   idOrPrefix: string;
+  source?: StopSessionRequestSource;
 }>): Promise<
   | (Readonly<{ ok: true }> & SessionStopCommandResult)
   | Readonly<{ ok: false; code: 'session_not_found' | 'session_id_ambiguous' | 'session_lookup_timeout' | 'unsupported'; candidates?: string[] }>
@@ -318,6 +335,7 @@ export async function requestSessionStop(params: Readonly<{
         credentials: params.credentials,
         sessionId: resolved.sessionId,
         machineId: owningMachine.machineId,
+        source: params.source,
       });
       if (physicalStopResult.status !== 'stopped') {
         return {
@@ -352,7 +370,7 @@ export async function requestSessionStop(params: Readonly<{
     const exactAttachmentIdBeforeDaemonStop = await readExactTerminalAttachmentId(resolved.sessionId);
     let physicalStopResult: StopSessionAttemptResult;
     try {
-      physicalStopResult = await stopDaemonSession(resolved.sessionId);
+      physicalStopResult = await stopDaemonSession(resolved.sessionId, { source: params.source });
     } catch {
       physicalStopResult = { status: 'incomplete', reason: 'transport_ambiguous' };
     }
@@ -366,6 +384,7 @@ export async function requestSessionStop(params: Readonly<{
       physicalStopResult = await stopSessionViaMarkersBestEffort({
         credentials: params.credentials,
         sessionId: resolved.sessionId,
+        source: params.source,
         ...(mayRunExactAmbiguousFallback && exactAttachmentIdBeforeDaemonStop
           ? { expectedTerminalAttachmentId: exactAttachmentIdBeforeDaemonStop }
           : {}),

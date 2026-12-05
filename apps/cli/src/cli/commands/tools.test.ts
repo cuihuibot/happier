@@ -19,7 +19,7 @@ function createBaseDeps() {
       settings: accountSettingsParse({}), source: 'network' as const, settingsVersion: 1,
       loadedAtMs: 1, settingsSecretsReadKeys: [], whenRefreshed: null,
     }),
-    resolveCustomHappierToolsContext: async () => ({ mcpServers: {}, warnings: [] }),
+    resolveCustomHappierToolsContext: async () => ({ mcpServers: {}, warnings: [], cleanup: () => undefined }),
   };
 }
 
@@ -109,7 +109,7 @@ describe('happier tools --json', () => {
   it('prints a tools_list JSON envelope grouped by source', async () => {
     const output = captureStdoutJsonOutput();
     const initializeBackendApiContext = vi.fn(async () => ({ api: {} as any, machineId: 'machine-1' }));
-    const resolveCustomHappierToolsContext = vi.fn(async () => ({ mcpServers: {}, warnings: [] }));
+    const resolveCustomHappierToolsContext = vi.fn(async () => ({ mcpServers: {}, warnings: [], cleanup: () => undefined }));
     const prevExitCode = process.exitCode;
     process.exitCode = undefined;
 
@@ -273,7 +273,7 @@ describe('happier tools --json', () => {
 
   it('prints a tools_call JSON envelope for custom Happier-managed tools', async () => {
     const output = captureStdoutJsonOutput();
-    const resolveCustomHappierToolsContext = vi.fn(async () => ({ mcpServers: {}, warnings: [] }));
+    const resolveCustomHappierToolsContext = vi.fn(async () => ({ mcpServers: {}, warnings: [], cleanup: () => undefined }));
     const prevExitCode = process.exitCode;
     process.exitCode = undefined;
 

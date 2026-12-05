@@ -4,6 +4,12 @@ type ConnectedServiceSwitchDeferralPolicy =
 
 type ConnectedServiceSwitchSource = 'manual' | 'automatic';
 
+/**
+ * `forced` (default): if the turn boundary does not arrive within `timeoutMs`, the switch closes the
+ * turn and runs anyway. `none`: the switch waits for the real boundary, however long the turn runs.
+ */
+export type ConnectedServiceSwitchBoundaryDeadline = 'forced' | 'none';
+
 type ConnectedServiceSwitchDeferralCompletionReason =
   | 'completed_at_boundary'
   | 'aborted_after_timeout'
@@ -28,8 +34,9 @@ type ConnectedServiceSwitchRequest = Readonly<{
   sessionId: string;
   policy: ConnectedServiceSwitchDeferralPolicy;
   source: ConnectedServiceSwitchSource;
+  boundaryDeadline?: ConnectedServiceSwitchBoundaryDeadline;
   target: ConnectedServiceSwitchTarget;
-  runSwitch: () => Promise<void>;
+  runSwitch: () => Promise<unknown>;
 }>;
 
 type ConnectedServiceSwitchDeferralQueueParams = Readonly<{
@@ -40,7 +47,7 @@ type ConnectedServiceSwitchDeferralQueueParams = Readonly<{
 }>;
 
 type DeferredRequest = Readonly<{
-  resolve: () => void;
+  resolve: (result: unknown) => void;
   reject: (error: unknown) => void;
 }>;
 
@@ -48,8 +55,9 @@ type PendingSwitch = {
   sessionId: string;
   policy: ConnectedServiceSwitchDeferralPolicy;
   source: ConnectedServiceSwitchSource;
+  boundaryDeadline: ConnectedServiceSwitchBoundaryDeadline;
   target: ConnectedServiceSwitchTarget;
-  runSwitch: () => Promise<void>;
+  runSwitch: () => Promise<unknown>;
   requestedAtMs: number;
   timer: ReturnType<typeof setTimeout> | null;
   requests: DeferredRequest[];
@@ -96,7 +104,9 @@ function normalizeTarget(target: ConnectedServiceSwitchTarget): ConnectedService
   };
 }
 
-function isSameTarget(a: ConnectedServiceSwitchTarget, b: ConnectedServiceSwitchTarget): boolean {
+export function isSameConnectedServiceSwitchTarget(a: ConnectedServiceSwitchTarget, b: ConnectedServiceSwitchTarget): boolean {
+  a = normalizeTarget(a);
+  b = normalizeTarget(b);
   return a.serviceId === b.serviceId
     && a.profileId === b.profileId
     && a.groupId === b.groupId
@@ -123,26 +133,26 @@ function shouldReplacePending(input: Readonly<{
 }
 
 function createDeferredPromise(): Readonly<{
-  promise: Promise<void>;
+  promise: Promise<unknown>;
   request: DeferredRequest;
 }> {
-  let resolve: (() => void) | null = null;
+  let resolve: ((result: unknown) => void) | null = null;
   let reject: ((error: unknown) => void) | null = null;
-  const promise = new Promise<void>((promiseResolve, promiseReject) => {
+  const promise = new Promise<unknown>((promiseResolve, promiseReject) => {
     resolve = promiseResolve;
     reject = promiseReject;
   });
   return {
     promise,
     request: {
-      resolve: () => resolve?.(),
+      resolve: (result) => resolve?.(result),
       reject: (error) => reject?.(error),
     },
   };
 }
 
 export type ConnectedServiceSwitchDeferralQueue = Readonly<{
-  requestSwitch: (input: ConnectedServiceSwitchRequest) => Promise<void>;
+  requestSwitch: (input: ConnectedServiceSwitchRequest) => Promise<unknown>;
   recordTurnLifecycleEvent: (input: Readonly<{ sessionId: string; event: ConnectedServiceTurnLifecycleEvent }>) => void;
   isTurnInFlight: (sessionId: string) => boolean;
   getTurnLifecycleState: (sessionId: string) => Readonly<{
@@ -186,7 +196,7 @@ export function createConnectedServiceSwitchDeferralQueue(
     pending.timer = null;
   };
 
-  const settlePending = (pending: PendingSwitch, action: 'resolve' | 'reject', error?: unknown): void => {
+  const settlePending = (pending: PendingSwitch, action: 'resolve' | 'reject', result?: unknown): void => {
     if (pending.settled) return;
     pending.settled = true;
     clearPendingTimer(pending);
@@ -195,9 +205,9 @@ export function createConnectedServiceSwitchDeferralQueue(
     pending.requests.length = 0;
     for (const request of requests) {
       if (action === 'resolve') {
-        request.resolve();
+        request.resolve(result);
       } else {
-        request.reject(error);
+        request.reject(result);
       }
     }
   };
@@ -230,14 +240,14 @@ export function createConnectedServiceSwitchDeferralQueue(
       }));
     }, timeoutMs);
     try {
-      await pending.runSwitch();
+      const result = await pending.runSwitch();
       if (pending.settled) return;
       emit(pending.sessionId, {
         type: 'connected_service_account_switch_deferral_completed',
         policy: pending.policy,
         reason,
       });
-      settlePending(pending, 'resolve');
+      settlePending(pending, 'resolve', result);
     } catch (error) {
       if (pending.settled) return;
       settlePending(pending, 'reject', error);
@@ -279,6 +289,7 @@ export function createConnectedServiceSwitchDeferralQueue(
 
   const schedulePendingTimeout = (pending: PendingSwitch): void => {
     clearPendingTimer(pending);
+    if (pending.boundaryDeadline === 'none') return;
     pending.timer = setTimeout(() => {
       // Lane F deferral-timeout escape hatch: the turn boundary never arrived within the timeout, so
       // the deferred switch is forced. Close the turn cleanly at a forced boundary FIRST so the
@@ -299,6 +310,15 @@ export function createConnectedServiceSwitchDeferralQueue(
     }, timeoutMs);
   };
 
+  // A caller that relies on the forced boundary (a manual switch, failure recovery) keeps it even
+  // when it coalesces into a pending switch that was waiting without a deadline.
+  const adoptForcedDeadline = (pending: PendingSwitch, input: ConnectedServiceSwitchRequest): void => {
+    if ((input.boundaryDeadline ?? 'forced') !== 'forced' || pending.boundaryDeadline === 'forced') return;
+    if (pending.executing || pending.settled) return;
+    pending.boundaryDeadline = 'forced';
+    schedulePendingTimeout(pending);
+  };
+
   const shouldRunImmediately = (input: ConnectedServiceSwitchRequest): boolean => {
     if (params.disableDeferral) return true;
     const state = readTurnState(input.sessionId);
@@ -308,13 +328,12 @@ export function createConnectedServiceSwitchDeferralQueue(
     return state.inFlight !== true;
   };
 
-  const requestSwitch = async (input: ConnectedServiceSwitchRequest): Promise<void> => {
+  const requestSwitch = async (input: ConnectedServiceSwitchRequest): Promise<unknown> => {
     const sessionId = String(input.sessionId ?? '').trim();
     if (!sessionId) return;
     const target = normalizeTarget(input.target);
     if (shouldRunImmediately(input)) {
-      await input.runSwitch();
-      return;
+      return await input.runSwitch();
     }
 
     const deferred = createDeferredPromise();
@@ -324,6 +343,7 @@ export function createConnectedServiceSwitchDeferralQueue(
         sessionId,
         policy: input.policy,
         source: input.source,
+        boundaryDeadline: input.boundaryDeadline ?? 'forced',
         target,
         runSwitch: input.runSwitch,
         requestedAtMs: nowMs(),
@@ -338,12 +358,14 @@ export function createConnectedServiceSwitchDeferralQueue(
         type: 'connected_service_account_switch_deferred',
         policy: input.policy,
         awaitingBoundary: input.policy === 'defer_until_turn_boundary',
-        timeoutMs,
+        // 0 = no forced deadline: the switch waits for the real boundary.
+        timeoutMs: created.boundaryDeadline === 'none' ? 0 : timeoutMs,
       });
       return await deferred.promise;
     }
 
-    if (isSameTarget(pending.target, target)) {
+    if (isSameConnectedServiceSwitchTarget(pending.target, target)) {
+      adoptForcedDeadline(pending, input);
       pending.requests.push(deferred.request);
       return await deferred.promise;
     }
@@ -356,6 +378,7 @@ export function createConnectedServiceSwitchDeferralQueue(
     }
 
     if (!shouldReplacePending({ pendingSource: pending.source, nextSource: input.source })) {
+      adoptForcedDeadline(pending, input);
       pending.requests.push(deferred.request);
       return await deferred.promise;
     }
@@ -371,6 +394,7 @@ export function createConnectedServiceSwitchDeferralQueue(
       sessionId,
       policy: input.policy,
       source: input.source,
+      boundaryDeadline: input.boundaryDeadline ?? 'forced',
       target,
       runSwitch: input.runSwitch,
       requestedAtMs: nowMs(),
@@ -459,6 +483,9 @@ export function createConnectedServiceSwitchDeferralQueue(
       // "terminated"/cancelled completion event — the session continues under the restart (otherwise
       // the UI shows a misleading "Account switch cancelled" right as the session restarts; see the
       // exit-143 crash RCA).
+      // An executing switch already owns retirement. Let its callback return the selected
+      // outcome to every coalesced caller instead of replacing that outcome with void on exit.
+      if (pending.executing) return;
       settlePending(pending, 'resolve');
       return;
     }

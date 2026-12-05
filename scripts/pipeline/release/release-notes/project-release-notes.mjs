@@ -2,11 +2,14 @@
 // @ts-check
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseChangelogSections, stripChangelogComments } from './changelog-sections.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../../../', import.meta.url)));
-const DEFAULT_CHANGELOG_PATH = resolve(REPO_ROOT, 'apps/ui/CHANGELOG.md');
+export const RELEASE_NOTES_SOURCE_PATH = 'apps/ui/CHANGELOG.md';
+const DEFAULT_CHANGELOG_PATH = resolve(REPO_ROOT, RELEASE_NOTES_SOURCE_PATH);
 
 export const RELEASE_NOTES_BUNDLE_KIND = 'happier.release-notes.projection.v2';
 
@@ -20,6 +23,29 @@ export const APPROVED_PROJECTION_MAX_LENGTHS = Object.freeze({
   playStore: 500,
   storyDeck: 280,
 });
+
+/** Consume store text only from the approved release projection bound to this binary's source/version. */
+export function readBoundStoreNotes({ bundlePath, sourceSha, releaseId, appVersion, platform }) {
+  const invalidBinding = () => Object.assign(new Error('Store release notes must match the exact release, source SHA and UI version.'), {
+    code: 'invalid_release_notes_binding',
+  });
+  if (!bundlePath || !/^[a-f0-9]{40}$/u.test(sourceSha) || !releaseId || !appVersion || !['ios', 'android'].includes(platform)) {
+    throw invalidBinding();
+  }
+  let bundle;
+  try { bundle = JSON.parse(readFileSync(bundlePath, 'utf8')); } catch { throw invalidBinding(); }
+  if (bundle?.kind !== RELEASE_NOTES_BUNDLE_KIND || bundle?.schemaVersion !== 2 ||
+      bundle.release?.id !== releaseId || bundle.release?.sourceSha !== sourceSha ||
+      bundle.release?.components?.ui !== appVersion) throw invalidBinding();
+  const projection = platform === 'ios' ? 'appStore' : 'playStore';
+  try {
+    return validateApprovedProjection(bundle.projections?.[projection]?.whatsNew, `${projection}.whatsNew`, APPROVED_PROJECTION_MAX_LENGTHS[projection]);
+  } catch {
+    throw Object.assign(new Error(`Production publication requires approved ${projection}.whatsNew in the bound projection.`), {
+      code: 'missing_store_release_notes',
+    });
+  }
+}
 
 const APPROVED_PROJECTION_MARKER = '<!-- happier-release-note-projections:v1';
 const SOURCE_SHA_PATTERN = /^[0-9a-f]{40}$/u;
@@ -50,16 +76,8 @@ function trimSectionMarkdown(markdown) {
  */
 export function parseReleaseNoteSection(changelog, releaseId) {
   const normalizedReleaseId = normalizeRequiredValue(releaseId, '--release-id');
-  const lines = String(changelog ?? '').replace(/\r\n?/g, '\n').split('\n');
-  const headerPattern = new RegExp(`^## Release ${escapeRegExp(normalizedReleaseId)} - (\\d{4}-\\d{2}-\\d{2})$`);
-  const matches = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const match = lines[index].match(headerPattern);
-    if (match) {
-      matches.push({ index, date: match[1] });
-    }
-  }
+  const matches = parseChangelogSections(String(changelog ?? ''))
+    .filter((section) => section.kind === 'Release' && section.id === normalizedReleaseId);
 
   if (matches.length === 0) {
     throw new Error(`No exact changelog section found for release ${normalizedReleaseId}`);
@@ -68,12 +86,7 @@ export function parseReleaseNoteSection(changelog, releaseId) {
     throw new Error(`Changelog release ${normalizedReleaseId} must appear exactly once; found ${matches.length}`);
   }
 
-  const [{ index: startIndex, date }] = matches;
-  const endIndex = lines.findIndex(
-    (line, index) => index > startIndex && /^## (?:Release|Version) .+ - \d{4}-\d{2}-\d{2}$/.test(line),
-  );
-  const markdown = trimSectionMarkdown(lines.slice(startIndex + 1, endIndex === -1 ? undefined : endIndex).join('\n'));
-
+  const [{ date, markdown }] = matches;
   return { releaseId: normalizedReleaseId, date, markdown };
 }
 
@@ -92,8 +105,7 @@ function stripMarkdownLine(line) {
 }
 
 function hasMeaningfulPublicMarkdown(markdown) {
-  const visibleText = String(markdown ?? '')
-    .replace(/<!--([\s\S]*?)-->/g, '')
+  const visibleText = stripChangelogComments(String(markdown ?? ''))
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map(stripMarkdownLine)

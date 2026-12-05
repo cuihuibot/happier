@@ -20,6 +20,30 @@ function buildChange(params: {
 }
 
 describe('planSyncActionsFromChanges', () => {
+    it.each(['share', 'pins', 'attentionStandings', 'invalid-id', 'session'] as const)('owns account-list reconciliation for %s changes', (kind) => {
+        const planned = planSyncActionsFromChanges([
+            buildChange({ cursor: 1, kind: 'session', entityId: 'changed-row' }),
+            buildChange({ cursor: 2, kind: kind === 'share' ? 'share' : kind === 'pins' || kind === 'attentionStandings' ? 'account' : 'session',
+                entityId: kind === 'invalid-id' ? '' : 'changed-row',
+                hint: kind === 'pins' || kind === 'attentionStandings' ? { sessionOrganization: true, scope: kind } : null }),
+        ]);
+        expect(planned).toMatchObject({ reconcileSessionList: kind !== 'session' });
+    });
+    it('routes a plan change to the plan read alone, never to settings or profile', () => {
+        const planned = planSyncActionsFromChanges([
+            buildChange({ cursor: 1, kind: 'account', entityId: 'plan', hint: { plan: true } }),
+        ]);
+        expect(planned.invalidate).toMatchObject({ accountPlan: true, settings: false, profile: false });
+
+        const profileChange = planSyncActionsFromChanges([buildChange({ cursor: 2, kind: 'account', entityId: 'self' })]);
+        expect(profileChange.invalidate).toMatchObject({ accountPlan: false, settings: true, profile: true });
+    });
+    it('refreshes appearance organization data without fetching unchanged session records', () => {
+        const planned = planSyncActionsFromChanges([buildChange({ cursor: 1, kind: 'session', entityId: 's1', hint: { sessionOrganization: true, scope: 'sessionAppearances', sessionIds: ['s1'] } })]);
+        expect(planned.sessionOrganization).toMatchObject({ mode: 'snapshot', assignmentSessionIds: ['s1'] });
+        expect(planned.invalidate.sessions).toBe(false);
+        expect(planned.sessionIdsToCatchUp).toEqual([]);
+    });
     it('plans session catch-up and invalidations', () => {
         const changes: ApiChangeEntry[] = [
             buildChange({ cursor: 1, kind: 'session', entityId: 's1' }),
@@ -43,6 +67,7 @@ describe('planSyncActionsFromChanges', () => {
             feed: true,
             automations: false,
             pets: false,
+            accountPlan: false,
         });
         expect(planned.kv).toEqual({ type: 'none' });
     });
@@ -100,6 +125,7 @@ describe('planSyncActionsFromChanges', () => {
             sessionId: 's1',
             minSeq: 10,
             messageIds: ['m10', 'm15'],
+            messageSeqs: { m10: 10, m15: 15 },
         }]);
     });
 

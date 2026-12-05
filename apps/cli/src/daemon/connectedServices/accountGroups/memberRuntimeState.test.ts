@@ -15,20 +15,92 @@ import {
 } from './memberRuntimeState';
 
 describe('buildObservedFailureMemberRuntimeState', () => {
-  it('cools down a plan-incompatible permission failure as plan unavailable without requiring reauthentication', () => {
+  it('keeps the failing usage window with its blocker', () => {
+    expect(buildObservedFailureMemberRuntimeState({
+      existing: null,
+      policy: DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1,
+      reason: 'usage_limit',
+      providerLimitId: 'five_hour',
+      retryAtMs: 100_000,
+      planType: null,
+      observedAtMs: 1_000,
+    })).toMatchObject({ lastFailureProviderLimitId: 'five_hour' });
+  });
+  it('does not shrink a known hard-limit block when a same-failure report lacks reset timing', () => {
+    const state = buildObservedFailureMemberRuntimeState({
+      existing: {
+        quotaExhaustedUntilMs: 7_000_000,
+        providerResetsAtMs: 7_000_000,
+        lastFailureKind: 'usage_limit',
+        lastFailureProviderLimitId: 'seven_day',
+      },
+      policy: DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1,
+      reason: 'usage_limit',
+      providerLimitId: null,
+      retryAtMs: 30_000,
+      planType: null,
+      observedAtMs: 2_000,
+    });
+
+    expect(state).toMatchObject({
+      quotaExhaustedUntilMs: 7_000_000,
+      providerResetsAtMs: 7_000_000,
+      lastFailureKind: 'usage_limit',
+    });
+  });
+  it('cools down an unsupported ChatGPT model for 24 hours without blocking other models', () => {
     expect(buildObservedFailureMemberRuntimeState({
       existing: null,
       policy: { ...DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1, cooldownMs: 45_000 },
-      reason: 'permission_denied',
+      reason: 'plan',
       limitCategory: 'plan_invalid',
+      quotaScope: 'model',
+      providerLimitId: 'gpt-5.6-sol',
       retryAtMs: null,
       planType: null,
       observedAtMs: 1_000,
     })).toEqual({
-      lastFailureKind: 'permission_denied',
+      lastFailureKind: 'plan',
+      lastFailureCode: 'model_not_entitled',
       lastObservedAtMs: 1_000,
-      planUnavailableUntilMs: 46_000,
+      modelUnavailableUntilMsByModelId: {
+        'gpt-5.6-sol': 86_401_000,
+      },
     });
+  });
+
+  it('marks the exact model-entitlement failure for persistent disable when the pool opts in', () => {
+    expect(buildObservedFailureMemberRuntimeState({
+      existing: null,
+      policy: { ...DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1, autoDisablePlanInvalidAccounts: true },
+      reason: 'plan',
+      limitCategory: 'plan_invalid',
+      quotaScope: 'model',
+      providerLimitId: 'gpt-5.6-sol',
+      retryAtMs: null,
+      planType: null,
+      observedAtMs: 1_000,
+    })).toMatchObject({
+      autoDisabledReason: 'model_not_entitled',
+      lastFailureCode: 'model_not_entitled',
+    });
+  });
+
+  it('gives generic plan-invalid failures a 24-hour account cooldown without auto-disabling', () => {
+    const state = buildObservedFailureMemberRuntimeState({
+      existing: null,
+      policy: { ...DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1, autoDisablePlanInvalidAccounts: true },
+      reason: 'permission_denied',
+      limitCategory: 'plan_invalid',
+      quotaScope: 'provider',
+      providerLimitId: null,
+      retryAtMs: null,
+      planType: null,
+      observedAtMs: 1_000,
+    });
+
+    expect(state).toMatchObject({ planUnavailableUntilMs: 86_401_000 });
+    expect(state).not.toHaveProperty('autoDisabledReason');
   });
 });
 
@@ -236,6 +308,46 @@ describe('persistMemberRuntimeStateWithPositiveEvidence', () => {
 });
 
 describe('reconcileMemberRuntimeStateWithPositiveEvidence', () => {
+  it.each([
+    { name: 'same window after cooldown', meterId: 'five_hour', capturedAtMs: 31_000, nowMs: 31_000, clears: true },
+    { name: 'different positive window', meterId: 'seven_day', capturedAtMs: 31_000, nowMs: 31_000, clears: false },
+    { name: 'same window during cooldown', meterId: 'five_hour', capturedAtMs: 30_999, nowMs: 31_000, clears: false },
+    { name: 'stale same window', meterId: 'five_hour', capturedAtMs: 31_000, nowMs: 91_000, clears: false },
+    { name: 'future same window', meterId: 'five_hour', capturedAtMs: 31_001, nowMs: 31_000, clears: false },
+  ])('admits quota positive evidence only for $name', ({ meterId, capturedAtMs, nowMs, clears }) => {
+    const state = {
+      lastFailureKind: 'usage_limit',
+      lastFailureProviderLimitId: 'five_hour',
+      lastObservedAtMs: 1_000,
+      quotaExhaustedUntilMs: 500_000,
+      providerResetsAtMs: 500_000,
+      authInvalidUntilMs: 500_000,
+    };
+    const reconciled = reconcileMemberRuntimeStateWithFreshQuotaEvidence({
+      quotaFreshnessMs: 60_000,
+      state,
+      quotaSnapshot: {
+        capturedAtMs,
+        effectiveRemainingPercent: 98,
+        meters: [{ meterId, providerLimitId: meterId, limitCategory: 'usage_limit', remainingPct: 98, resetAtMs: 500_000 }],
+      },
+      policy: { ...DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1, cooldownMs: 30_000 },
+      nowMs,
+    });
+    if (clears) expect(reconciled).toEqual({ authInvalidUntilMs: 500_000 });
+    else expect(reconciled).toBe(state);
+  });
+
+  it('retains model exclusions when a successful turn carries no model entitlement proof', () => {
+    expect(reconcileMemberRuntimeStateWithPositiveEvidence({
+      state: { lastObservedAtMs: 1_000, lastFailureCode: 'model_not_entitled',
+        modelUnavailableUntilMsByModelId: { unsupported: 86_401_000 }, autoDisabledReason: 'model_not_entitled' },
+      evidence: { kind: 'successful_turn', observedAtMs: 2_000 },
+      policy: DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1, nowMs: 2_000,
+    })).toMatchObject({
+      modelUnavailableUntilMsByModelId: { unsupported: 86_401_000 }, autoDisabledReason: 'model_not_entitled',
+    });
+  });
   const allBlockers = {
     authInvalidUntilMs: 10_000,
     capacityLimitedUntilMs: 10_000,
@@ -296,6 +408,7 @@ describe('reconcileMemberRuntimeStateWithPositiveEvidence', () => {
 
   it('does not use generic headroom to clear an exact usage-limit failure without a matching usage meter', () => {
     expect(reconcileMemberRuntimeStateWithFreshQuotaEvidence({
+      quotaFreshnessMs: 60_000,
       state: allBlockers,
       quotaSnapshot: {
         capturedAtMs: 2_000,
@@ -309,9 +422,10 @@ describe('reconcileMemberRuntimeStateWithPositiveEvidence', () => {
 
   it('uses a matching fresh usage meter only for the quota failure class', () => {
     expect(reconcileMemberRuntimeStateWithFreshQuotaEvidence({
+      quotaFreshnessMs: 60_000,
       state: allBlockers,
       quotaSnapshot: {
-        capturedAtMs: 2_000,
+        capturedAtMs: 31_000,
         effectiveMeterId: 'weekly',
         effectiveRemainingPercent: 80,
         meters: [{
@@ -323,7 +437,7 @@ describe('reconcileMemberRuntimeStateWithPositiveEvidence', () => {
         }],
       },
       policy: DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1,
-      nowMs: 2_000,
+      nowMs: 31_000,
     })).toEqual({
       authInvalidUntilMs: 10_000,
       capacityLimitedUntilMs: 10_000,
@@ -332,5 +446,30 @@ describe('reconcileMemberRuntimeStateWithPositiveEvidence', () => {
       rateLimitedUntilMs: 10_000,
       validationBlockedUntilMs: 10_000,
     });
+  });
+
+  it('lets current quota evidence supersede a failure timestamp poisoned by a future clock', () => {
+    expect(reconcileMemberRuntimeStateWithFreshQuotaEvidence({
+      quotaFreshnessMs: 60_000,
+      state: {
+        lastFailureKind: 'usage_limit',
+        lastObservedAtMs: 100_000,
+        quotaExhaustedUntilMs: 200_000,
+      },
+      quotaSnapshot: {
+        capturedAtMs: 10_000,
+        effectiveMeterId: 'weekly',
+        effectiveRemainingPercent: 80,
+        meters: [{
+          meterId: 'weekly',
+          limitCategory: 'usage_limit',
+          remainingPct: 80,
+          resetAtMs: null,
+          providerLimitId: 'weekly',
+        }],
+      },
+      policy: DEFAULT_CONNECTED_SERVICE_AUTH_GROUP_POLICY_V1,
+      nowMs: 10_000,
+    })).toEqual({});
   });
 });

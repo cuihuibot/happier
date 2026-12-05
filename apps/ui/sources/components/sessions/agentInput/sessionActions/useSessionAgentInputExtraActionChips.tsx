@@ -19,13 +19,14 @@ export function useSessionAgentInputExtraActionChips(params: Readonly<{
     onPickAttachmentFile: () => void;
     onPickAttachmentImage: () => void;
     onPasteAttachmentImage?: () => void;
+    onTakeAttachmentPhoto?: () => void;
     onAppendLinkedPath: (path: string) => void;
     reviewCommentsEnabled: boolean;
     reviewScope: WorkspaceScopeBase | null;
     reviewCommentDrafts: readonly ReviewCommentDraft[];
     defaultBackendTarget?: BackendTargetRefV1 | null;
     defaultBackendId: string | null;
-    instructionsText: string;
+    getInstructionsText: () => string;
 }>): ReadonlyArray<AgentInputExtraActionChip> | undefined {
     const reviewWorkspaceCacheKey = React.useMemo(() => (
         params.reviewScope ? tryBuildWorkspaceCacheKey(params.reviewScope) : null
@@ -39,6 +40,7 @@ export function useSessionAgentInputExtraActionChips(params: Readonly<{
                 onPickFile: params.onPickAttachmentFile,
                 onPickImage: params.onPickAttachmentImage,
                 onPasteImage: params.onPasteAttachmentImage,
+                onTakePhoto: params.onTakeAttachmentPhoto,
                 disabled: params.isUploadingAttachments,
             }));
         }
@@ -94,7 +96,7 @@ export function useSessionAgentInputExtraActionChips(params: Readonly<{
             sessionId: params.sessionId,
             defaultBackendTarget: params.defaultBackendTarget ?? null,
             defaultBackendId: params.defaultBackendId,
-            instructionsText: params.instructionsText,
+            getInstructionsText: params.getInstructionsText,
         }));
 
         return chips.length > 0 ? chips : undefined;
@@ -102,13 +104,14 @@ export function useSessionAgentInputExtraActionChips(params: Readonly<{
         params.attachmentsUploadsEnabled,
         params.defaultBackendId,
         params.defaultBackendTarget,
-        params.instructionsText,
+        params.getInstructionsText,
         params.isReadOnly,
         params.isUploadingAttachments,
         params.onAppendLinkedPath,
         params.onPickAttachmentFile,
         params.onPickAttachmentImage,
         params.onPasteAttachmentImage,
+        params.onTakeAttachmentPhoto,
         params.reviewCommentDrafts,
         params.reviewCommentsEnabled,
         params.reviewScope,

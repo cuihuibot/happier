@@ -1,9 +1,9 @@
 import type { ApiSessionClient } from '@/api/session/sessionClient';
-import type { Metadata } from '@/api/types';
+import type { AgentState, Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { writeTerminalAttachmentInfo } from '@/terminal/attachment/terminalAttachmentInfo';
-import { buildTerminalHostHandleFromAttachmentMetadata } from '@/agent/runtime/terminal/attachmentMetadata';
+import { buildTerminalHostHandleFromAttachmentMetadata, resolveInheritedTerminalHostLifecycle } from '@/agent/runtime/terminal/attachmentMetadata';
 import type { TerminalAttachmentId, TerminalHostHandle } from '@/integrations/terminalHost/_types';
 import { buildTerminalFallbackMessage } from '@/terminal/attachment/terminalFallbackMessage';
 import { logger } from '@/ui/logger';
@@ -57,13 +57,17 @@ function isTruthyEnvFlag(raw: string | undefined): boolean {
     return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'y';
 }
 
-export function primeAgentStateForUi(session: ApiSessionClient, logPrefix: string): void {
+export function primeAgentStateForUi(
+    session: ApiSessionClient,
+    logPrefix: string,
+    prepareState: (state: AgentState) => AgentState = (state) => ({ ...state }),
+): void {
     // Bump agentStateVersion early so the UI can reliably treat the agent as "ready" to receive messages.
     // The server does not currently persist agentState during initial session creation; it starts at version 0
     // and only changes via 'update-state'. The UI uses agentStateVersion > 0 as its readiness signal.
     updateAgentStateBestEffort(
         session,
-        (currentState) => ({ ...currentState }),
+        prepareState,
         logPrefix,
         'prime agent state for ui',
     );
@@ -95,6 +99,7 @@ export function resolveTerminalAttachmentPersistenceBinding(
 export async function persistTerminalAttachmentInfoIfNeeded(opts: {
     sessionId: string;
     terminal: Metadata['terminal'] | undefined;
+    startedBy?: Metadata['startedBy'];
 }): Promise<void> {
     if (!opts.terminal) return;
     const binding = resolveTerminalAttachmentPersistenceBinding(opts.terminal);
@@ -104,6 +109,9 @@ export async function persistTerminalAttachmentInfoIfNeeded(opts: {
             sessionId: opts.sessionId,
             terminal: opts.terminal,
             ...(binding ?? {}),
+            ...(binding && opts.startedBy
+                ? { lifecycle: resolveInheritedTerminalHostLifecycle(opts) ?? 'owned' }
+                : {}),
         });
     } catch (error) {
         logger.debug('[START] Failed to persist terminal attachment info', error);

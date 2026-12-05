@@ -17,7 +17,6 @@ import type {
   PendingMaterializationResult,
   SessionProviderInputConsumer,
 } from './types';
-import { PENDING_QUEUE_ONE_AT_A_TIME_MAX_POP_PER_WAKE } from './pendingQueueDrainPolicy';
 import { readPendingLocalId } from '@happier-dev/protocol';
 import type { RuntimeActivitySnapshotTail } from '@/api/session/mutations/createSessionMutationOutbox';
 import type {
@@ -46,7 +45,8 @@ export interface SessionProviderInputConsumerSession {
     reason: 'unknown';
   }>) => Promise<boolean>) | undefined;
   waitForPendingEligibilityUpdate: (abortSignal?: AbortSignal) => Promise<boolean>;
-  readRuntimeActivitySnapshotTail?: (() => RuntimeActivitySnapshotTail) | undefined;
+  waitForMetadataUpdate?: ((abortSignal?: AbortSignal) => Promise<boolean>) | undefined;
+  readRuntimeActivitySnapshotTail?: (() => RuntimeActivitySnapshotTail | undefined) | undefined;
   waitForRuntimeActivitySnapshotTailChange?: ((sequence: number, signal?: AbortSignal) => Promise<boolean>) | undefined;
 }
 
@@ -60,7 +60,6 @@ export interface SessionProviderInputConsumerOptions<Mode, Message> {
   pendingQueueDeliveryTiming?: PendingQueueDeliveryTiming | undefined;
   resolvePendingQueueDeliveryTiming?: (() => PendingQueueDeliveryTiming | undefined) | undefined;
   metadataWaitRetryBackoffMs?: number | undefined;
-  pendingDrainMaxPopPerWake?: number | undefined;
 }
 
 type WakeWinner =
@@ -115,11 +114,7 @@ async function materializeWithRuntimeActivityTail(
       onDiagnosticPhase,
     }),
   );
-  if (
-    options.pendingQueueDeliveryTiming !== 'after_runtime_idle'
-    || first.type !== 'deferred'
-    || first.reason !== 'runtime_activity_unknown'
-  ) return first;
+  if (first.type !== 'deferred' || first.reason !== 'runtime_activity_unknown') return first;
 
   while (!abortSignal.aborted) {
     const tail = session.readRuntimeActivitySnapshotTail?.();
@@ -174,7 +169,7 @@ function logInputConsumerMaterializationDecision(opts: {
   activeTurnSteerability: PendingForegroundSteerability | undefined;
   result: PendingMaterializationResult;
 }): void {
-  logger.debug('[pendingQueue] input consumer materialization decision', {
+  logger.infoFile('[pendingQueue] input consumer materialization decision', {
     source: opts.source,
     reconcileWhenEmpty: opts.reconcileWhenEmpty,
     activeTurnSteerability: opts.activeTurnSteerability ?? 'unsteerable',
@@ -221,6 +216,7 @@ export function createSessionProviderInputConsumer<Mode, Message>(
   let activeProviderInputDispatches = 0;
   let activePendingMaterializationRequests = 0;
   let providerInputBatchReserved = false;
+  let retainedBatch: MessageBatch<Mode, Message> | null = null;
   const activeProviderInputAdmissionWorkDrainWaiters = new Set<() => void>();
 
   const notifyProviderInputAdmissionWorkDrained = (): void => {
@@ -279,6 +275,9 @@ export function createSessionProviderInputConsumer<Mode, Message>(
       }
     },
     waitForPendingEligibilityUpdate: (abortSignal) => opts.session.waitForPendingEligibilityUpdate(abortSignal),
+    ...(opts.session.waitForMetadataUpdate
+      ? { waitForMetadataUpdate: (abortSignal?: AbortSignal) => opts.session.waitForMetadataUpdate!(abortSignal) }
+      : {}),
     ...(opts.session.readRuntimeActivitySnapshotTail
       ? { readRuntimeActivitySnapshotTail: () => opts.session.readRuntimeActivitySnapshotTail!() }
       : {}),
@@ -350,7 +349,7 @@ export function createSessionProviderInputConsumer<Mode, Message>(
       if (!canStart) {
         return { materialized: 0, stoppedReason: 'aborted' };
       }
-      if (opts.messageQueue.size() > 0) {
+      if (retainedBatch !== null || opts.messageQueue.size() > 0) {
         return { materialized: 0, stoppedReason: 'drain_disallowed' };
       }
       // A provider loop normally releases this reservation by dispatching the returned batch or
@@ -364,7 +363,6 @@ export function createSessionProviderInputConsumer<Mode, Message>(
       const callerShouldContinue = drainOpts?.shouldContinue;
       return await drainPendingMessages(withDefaultDrainOptions(
         admissionTrackedSession,
-        opts.pendingDrainMaxPopPerWake,
         opts.activeTurnSteerability,
         opts.resolveActiveTurnSteerability,
         opts.pendingQueueDeliveryTiming,
@@ -405,20 +403,32 @@ export function createSessionProviderInputConsumer<Mode, Message>(
         // returned batch has left the dequeue-to-invocation gap. This is the completion signal
         // for long-lived provider dispatches that consume multiple batches within one dispatch.
         providerInputBatchReserved = false;
-        const batch = await waitForNextInput({
+        const batch = retainedBatch ?? await waitForNextInput({
           ...opts,
+          onMetadataUpdate: waitOpts.onMetadataUpdate === undefined ? opts.onMetadataUpdate : waitOpts.onMetadataUpdate,
           session: admissionTrackedSession,
           abortSignal: waitOpts.abortSignal,
           isProviderInputAdmissionOpen: () => providerInputAdmissionOpen,
         });
+        if (!batch) return null;
+        // Metadata reconciliation can outlive this provider activation. Keep the complete batch
+        // in the session-owned consumer until a live waiter receives it; requeueing would lose
+        // isolation and can let a later control prompt replace its Pending delivery attribution.
+        retainedBatch = batch;
         if (
-          batch?.pendingProviderAction !== undefined
+          batch.pendingProviderAction !== undefined
           && batch.userMessageLocalIds?.length === 1
         ) {
           // The queue no longer exposes this batch, but the provider has not accepted it yet.
           // Reserve local custody across the dequeue-to-dispatch gap.
           providerInputBatchReserved = true;
         }
+        await callMetadataUpdate(
+          waitOpts.onMetadataUpdate === undefined ? opts.onMetadataUpdate : waitOpts.onMetadataUpdate,
+          waitOpts.abortSignal,
+        );
+        if (waitOpts.abortSignal.aborted || !providerInputAdmissionOpen) return null;
+        retainedBatch = null;
         return batch;
       } finally {
         releaseTurn();
@@ -526,6 +536,8 @@ async function waitForNextInput<Mode, Message>(
     const wakePromise = waitForWakeSignal({
       messageQueue: opts.messageQueue,
       waitForPendingEligibilityUpdate: opts.session.waitForPendingEligibilityUpdate,
+      waitForMetadataUpdate: opts.session.waitForMetadataUpdate,
+      onMetadataUpdate: opts.onMetadataUpdate,
       controller,
       metadataWaitRetryBackoffMs,
     }).then((winner) => {
@@ -537,11 +549,6 @@ async function waitForNextInput<Mode, Message>(
     if (existingBatch) {
       controller.abort('sessionProviderInputConsumer-batch');
       opts.abortSignal.removeEventListener('abort', onAbort);
-      if (!opts.isProviderInputAdmissionOpen()) return null;
-      await callMetadataUpdate(opts.onMetadataUpdate, opts.abortSignal);
-      if (opts.abortSignal.aborted) {
-        return null;
-      }
       return existingBatch;
     }
 
@@ -552,10 +559,6 @@ async function waitForNextInput<Mode, Message>(
     if (materializedBatch) {
       controller.abort('sessionProviderInputConsumer-materialized');
       opts.abortSignal.removeEventListener('abort', onAbort);
-      await callMetadataUpdate(opts.onMetadataUpdate, opts.abortSignal);
-      if (opts.abortSignal.aborted) {
-        return null;
-      }
       return materializedBatch;
     }
 
@@ -704,7 +707,6 @@ async function materializePendingMessage<Mode, Message>(
 
 function withDefaultDrainOptions(
   session: SessionProviderInputConsumerSession,
-  defaultMaxPopPerWake: number | undefined,
   defaultActiveTurnSteerability: PendingForegroundSteerability | undefined,
   defaultResolveActiveTurnSteerability: (() => PendingForegroundSteerability) | undefined,
   defaultPendingQueueDeliveryTiming: PendingQueueDeliveryTiming | undefined,
@@ -717,7 +719,6 @@ function withDefaultDrainOptions(
   return {
     ...(drainOpts ?? {}),
     session,
-    maxPopPerWake: drainOpts?.maxPopPerWake ?? defaultMaxPopPerWake,
     activeTurnSteerability: drainOpts?.activeTurnSteerability ?? defaultActiveTurnSteerability,
     resolveActiveTurnSteerability: drainOpts?.resolveActiveTurnSteerability
       ?? (steerabilityOverride ? undefined : defaultResolveActiveTurnSteerability),
@@ -731,49 +732,40 @@ async function drainPendingMessages(
   opts: DrainPendingOptions & { session: SessionProviderInputConsumerSession },
 ): Promise<DrainPendingResult> {
   // A materialized row has already left durable server custody and may be replaced locally by a
-  // later isolate/control prompt. Keep the claim boundary one row wide regardless of legacy
-  // drain-all configuration; the provider loop must consume this invocation before another claim.
-  const maxPopPerWake = PENDING_QUEUE_ONE_AT_A_TIME_MAX_POP_PER_WAKE;
-  let materialized = 0;
-
-  for (let i = 0; i < maxPopPerWake; i += 1) {
-    try {
-      if (opts.abortSignal?.aborted) {
-        return { materialized, stoppedReason: 'aborted' };
-      }
-      if (opts.shouldContinue && !opts.shouldContinue()) {
-        return { materialized, stoppedReason: 'drain_disallowed' };
-      }
-
-      const activeTurnSteerability = readActiveTurnSteerability(opts);
-      const pendingQueueDeliveryTiming = readPendingQueueDeliveryTiming(opts);
-      const attemptOpts = buildAttemptOptions(activeTurnSteerability, pendingQueueDeliveryTiming);
-      const canMaterialize = opts.session.shouldAttemptPendingMaterialization?.(attemptOpts) ?? true;
-      if (!canMaterialize) {
-        await opts.session.reconcilePendingQueueState?.({ force: true });
-        if (opts.abortSignal?.aborted) {
-          return { materialized, stoppedReason: 'aborted' };
-        }
-        if (!(opts.session.shouldAttemptPendingMaterialization?.(attemptOpts) ?? true)) {
-          return { materialized, stoppedReason: 'materialization_blocked' };
-        }
-      }
-
-      const result = await materializeNextPendingForDrain(
-        opts.session,
-        opts,
-      );
-      if (result === 'materialized') {
-        materialized += 1;
-        continue;
-      }
-      return { materialized, stoppedReason: result };
-    } catch (error) {
-      return { materialized, stoppedReason: readDrainErrorStoppedReason(error, opts) };
+  // later isolate/control prompt, so one drain claims at most one row; the provider loop consumes
+  // that invocation before the next drain. The server claim rule decides which row comes next.
+  try {
+    if (opts.abortSignal?.aborted) {
+      return { materialized: 0, stoppedReason: 'aborted' };
     }
-  }
+    if (opts.shouldContinue && !opts.shouldContinue()) {
+      return { materialized: 0, stoppedReason: 'drain_disallowed' };
+    }
 
-  return { materialized, stoppedReason: 'max_pop_per_wake' };
+    const activeTurnSteerability = readActiveTurnSteerability(opts);
+    const pendingQueueDeliveryTiming = readPendingQueueDeliveryTiming(opts);
+    const attemptOpts = buildAttemptOptions(activeTurnSteerability, pendingQueueDeliveryTiming);
+    const canMaterialize = opts.session.shouldAttemptPendingMaterialization?.(attemptOpts) ?? true;
+    if (!canMaterialize) {
+      await opts.session.reconcilePendingQueueState?.({ force: true });
+      if (opts.abortSignal?.aborted) {
+        return { materialized: 0, stoppedReason: 'aborted' };
+      }
+      if (!(opts.session.shouldAttemptPendingMaterialization?.(attemptOpts) ?? true)) {
+        return { materialized: 0, stoppedReason: 'materialization_blocked' };
+      }
+    }
+
+    const result = await materializeNextPendingForDrain(
+      opts.session,
+      opts,
+    );
+    return result === 'materialized'
+      ? { materialized: 1, stoppedReason: 'max_pop_per_wake' }
+      : { materialized: 0, stoppedReason: result };
+  } catch (error) {
+    return { materialized: 0, stoppedReason: readDrainErrorStoppedReason(error, opts) };
+  }
 }
 
 async function materializeNextPendingForDrain(
@@ -841,23 +833,47 @@ function logTerminalAuthDrainStop(opts: DrainPendingOptions, status: 401 | 403 |
 async function waitForWakeSignal<Mode, Message>(opts: {
   messageQueue?: MessageQueue2<Mode, Message>;
   waitForPendingEligibilityUpdate: (abortSignal?: AbortSignal) => Promise<boolean>;
+  waitForMetadataUpdate?: ((abortSignal?: AbortSignal) => Promise<boolean>) | undefined;
+  onMetadataUpdate?: ((abortSignal: AbortSignal) => void | Promise<void>) | null | undefined;
   controller: AbortController;
   metadataWaitRetryBackoffMs: number;
 }): Promise<WakeWinner> {
   const queueWait = opts.messageQueue
     ?.waitForMessagesSignal(opts.controller.signal)
     .then((hasMessages) => ({ kind: 'queue' as const, hasMessages }));
+  const waitForControls = () => opts.onMetadataUpdate && opts.waitForMetadataUpdate
+    ? opts.waitForMetadataUpdate(opts.controller.signal).then(
+      (ok) => ({ kind: 'controls' as const, ok }),
+      () => ({ kind: 'controls' as const, ok: false }),
+    )
+    : undefined;
+  let controlsWait = waitForControls();
   try {
     while (true) {
       if (opts.controller.signal.aborted) {
         return { kind: 'meta', ok: false };
       }
 
-      const metaWait = opts.waitForPendingEligibilityUpdate(opts.controller.signal).then(
+      const pendingWait = opts.waitForPendingEligibilityUpdate(opts.controller.signal).then(
         (ok) => ({ kind: 'meta' as const, ok }),
         () => ({ kind: 'meta' as const, ok: false }),
       );
-      const winner = await Promise.race([...(queueWait ? [queueWait] : []), metaWait]);
+      let winner: WakeWinner;
+      while (true) {
+        if (opts.controller.signal.aborted) return { kind: 'meta', ok: false };
+        const next = await Promise.race([
+          ...(queueWait ? [queueWait] : []), pendingWait,
+          ...(controlsWait ? [controlsWait] : []),
+        ]);
+        if (next.kind !== 'controls') {
+          winner = next;
+          break;
+        }
+        // Keep observing before the callback awaits provider I/O. Metadata controls never
+        // settle the Pending wake or authorize another materialization pass.
+        controlsWait = next.ok ? waitForControls() : undefined;
+        if (next.ok) await callMetadataUpdate(opts.onMetadataUpdate, opts.controller.signal);
+      }
       if (winner.kind !== 'meta' || winner.ok || opts.controller.signal.aborted) {
         return winner;
       }

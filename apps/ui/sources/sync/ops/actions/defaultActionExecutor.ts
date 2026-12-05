@@ -23,25 +23,30 @@ import {
     forkSession as forkSessionOp,
     rollbackSessionConversation as rollbackSessionConversationOp,
     sessionStopWithServerScope,
+    sessionRespondToPermission,
 } from '@/sync/ops/sessions';
 import { delegateSessionHandoffToSourceDaemon } from '@/sync/ops/delegatedSessionHandoff';
 import { sessionRpcWithServerScope } from '@/sync/runtime/orchestration/serverScopedRpc/serverScopedSessionRpc';
 import { sendSessionMessageWithServerScope } from '@/sync/runtime/orchestration/serverScopedRpc/serverScopedSessionSendMessage';
 import { machineRpcWithServerScope } from '@/sync/runtime/orchestration/serverScopedRpc/serverScopedMachineRpc';
+import { machineLocalHistory } from '@/sync/ops/machineDirectSessions';
 import { voiceActivityController } from '@/voice/activity/voiceActivityController';
 import { voiceSessionManager } from '@/voice/session/voiceSession';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { teleportVoiceAgentToSessionRoot } from '@/voice/agent/teleportVoiceAgentToSessionRoot';
 import { storage } from '@/sync/domains/state/storage';
 import { getStructuredQuestionAnswersV1Supported } from '@/sync/domains/state/agentStateCapabilities';
+import { sessionRespondToStructuredQuestion } from '../sessionStructuredQuestion';
 import { resetVoiceAgentPersistenceState } from '@/voice/persistence/resetVoiceAgentPersistenceState';
 import type { ArtifactHeader } from '@/sync/domains/artifacts/artifactTypes';
 import { openSessionForVoiceTool } from '@/voice/tools/actionImpl/openSession';
 import { spawnSessionForVoiceTool } from '@/voice/tools/actionImpl/spawnSession';
 import { spawnSessionWithPickerForVoiceTool } from '@/voice/tools/actionImpl/spawnSessionPicker';
+import { captureScreenForVoiceTool } from '@/voice/tools/actionImpl/captureScreen';
 import { setPrimaryActionSessionId, setTrackedSessionIds } from '@/voice/tools/actionImpl/sessionTargets';
 import { listSessionsForVoiceTool } from '@/voice/tools/actionImpl/sessionList';
 import { getSessionActivityForVoiceTool } from '@/voice/tools/actionImpl/sessionActivity';
+import { getSessionBriefForVoiceTool, listSessionsNeedingAttentionForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 import { getSessionRecentMessagesForVoiceTool } from '@/voice/tools/actionImpl/sessionRecentMessages';
 import { listRecentPathsForVoiceTool } from '@/voice/tools/actionImpl/pathsListRecent';
 import { listMachinesForVoiceTool } from '@/voice/tools/actionImpl/machinesList';
@@ -50,6 +55,8 @@ import { listReviewEnginesForVoiceTool } from '@/voice/tools/actionImpl/reviewEn
 import { listAgentBackendsForVoiceTool, listAgentModelsForVoiceTool } from '@/voice/tools/actionImpl/agentCatalogList';
 import { sync } from '@/sync/sync';
 import { publishAcpSessionModeOverrideToMetadata } from '@/sync/engine/overrides/acpSessionModeOverridePublish';
+import { publishAcpConfigOptionOverrideToMetadata } from '@/sync/engine/overrides/acpConfigOptionOverridePublish';
+import { nowServerMs } from '@/sync/runtime/time';
 import { updatePromptDoc } from '@/sync/ops/promptLibrary/promptDocs';
 import { updateSkillPromptBundle } from '@/sync/ops/promptLibrary/promptBundles';
 import { writePromptLibraryArtifactToExternalAsset } from '@/sync/ops/promptLibrary/exportPromptLibraryArtifact';
@@ -60,6 +67,7 @@ import { resolveLocalFeaturePolicyEnabled } from '@/sync/domains/features/featur
 import { resolveSessionForkStrategyAvailability } from '@/sync/domains/sessionFork/forkUiSupport';
 import { resolveSessionForkReplayOptions } from '@/sync/domains/sessionFork/resolveSessionForkReplayOptions';
 import { readMachineControlTargetForSession } from '@/sync/ops/sessionMachineTarget';
+import { createPlanActionDeps } from './planActionDeps';
 import { randomUUID } from '@/platform/randomUUID';
 import {
   isRequestedSessionModeSupported,
@@ -120,10 +128,10 @@ export function createDefaultActionExecutor(opts?: Readonly<{
         const session = (storage.getState() as any)?.sessions?.[sessionId] ?? null;
         return isSessionModeActionAvailable(session);
       },
-    isActionApprovalRequired: (actionId, ctx) =>
+    isActionApprovalRequired: (actionId, ctx, defaultRequired) =>
       isApprovalRequiredByActionsSettings(actionId, resolveActionsSettingsSnapshot(), {
         surface: ctx.surface ?? null,
-      }),
+      }, defaultRequired),
     executionRunStart: sessionExecutionRunStart,
     executionRunList: sessionExecutionRunList,
     executionRunGet: sessionExecutionRunGet,
@@ -131,6 +139,15 @@ export function createDefaultActionExecutor(opts?: Readonly<{
     executionRunStop: sessionExecutionRunStop,
     executionRunAction: sessionExecutionRunAction,
     executionRunWait: async () => ({ ok: false, error: 'unsupported_action:execution.run.wait', errorCode: 'unsupported_action' }),
+
+    sessionConfigOptionSet: async ({ sessionId, configId, valueId }) => {
+      const updatedAt = nowServerMs();
+      await publishAcpConfigOptionOverrideToMetadata({
+        sessionId, configId, value: valueId, updatedAt,
+        updateSessionMetadataWithRetry: sync.patchSessionMetadataWithRetry,
+      });
+      return { ok: true, sessionId, configId, valueId, updatedAt };
+    },
 
     sessionOpen: async ({ sessionId }) =>
       opts?.openSession
@@ -238,6 +255,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       targetPath,
       requestId: requestedRequestId,
       targetSessionStorageMode,
+      stateTransfer,
       workspaceTransfer,
       serverId,
       signal,
@@ -269,6 +287,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
         sessionStorageMode,
         requestId,
         ...(targetSessionStorageMode ? { targetSessionStorageMode } : {}),
+        ...(stateTransfer ? { stateTransfer } : {}),
         ...(workspaceTransfer ? { workspaceTransfer } : {}),
         serverId,
         ...(signal ? { signal } : {}),
@@ -294,8 +313,16 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       return await listAgentModelsForVoiceTool({ agentId, machineId, limit, backendTargetKey });
     },
 
-    sessionSendMessage: async ({ sessionId, message, requestedAction, serverId }) =>
-      await sendSessionMessageWithServerScope({ sessionId, message, requestedAction, serverId }),
+    sessionSendMessage: async ({ sessionId, message, requestedAction, serverId }) => {
+      // The session list is bounded, so the target may only exist as a list renderable until loaded.
+      const scopedServerId = typeof serverId === 'string' && serverId.trim().length > 0 ? serverId.trim() : null;
+      try {
+        await sync.ensureSessionVisibleForMessageRoute(sessionId, scopedServerId ? { serverId: scopedServerId } : undefined);
+      } catch {
+        // Sending reports its own failure if the session still cannot be resolved.
+      }
+      return await sendSessionMessageWithServerScope({ sessionId, message, requestedAction, serverId });
+    },
 
     sessionTitleSet: async ({ sessionId, title, serverId }) => {
       const sid = String(sessionId ?? '').trim();
@@ -331,12 +358,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       const request = decision === 'allow'
         ? { id: reqId, approved: true }
         : { id: reqId, approved: false };
-      return await sessionRpcWithServerScope({
-        sessionId,
-        serverId,
-        method: 'permission',
-        payload: request,
-      });
+      return await sessionRespondToPermission({ sessionId, request, serverId });
     },
     sessionUserActionAnswer: async ({ sessionId, requestId, answers, decision, reason, updatedPermissions, serverId }) => {
       const reqId = String(requestId ?? '').trim();
@@ -363,21 +385,23 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       if (answerPayload?.kind === 'requires_cli_update') {
         return { ok: false, errorCode: 'cli_update_required', errorMessage: 'cli_update_required', sessionId };
       }
-      return await sessionRpcWithServerScope({
+      if (answerPayload?.send.protocol === 'structured-question-v1') {
+        return await sessionRespondToStructuredQuestion({
+          sessionId,
+          target: { serverId },
+          request: { id: reqId, structuredAnswersV1: answerPayload.send.structuredAnswersV1 },
+        });
+      }
+      return await sessionRespondToPermission({
         sessionId,
         serverId,
-        method: answerPayload?.send.protocol === 'structured-question-v1'
-          ? SESSION_RPC_METHODS.SESSION_STRUCTURED_QUESTION_RESPOND_V1
-          : SESSION_RPC_METHODS.SESSION_PERMISSION_RESPOND_LEGACY,
-        payload: answerPayload?.send.protocol === 'structured-question-v1'
-          ? { id: reqId, structuredAnswersV1: answerPayload.send.structuredAnswersV1 }
-          : {
-              id: reqId,
-              approved,
-              ...(answerPayload?.send.protocol === 'legacy-permission' ? { answers: answerPayload.send.answers } : {}),
-              ...(typeof reason === 'string' && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
-              ...(typeof updatedPermissions !== 'undefined' ? { updatedPermissions } : {}),
-            },
+        request: {
+          id: reqId,
+          approved,
+          ...(answerPayload?.send.protocol === 'legacy-permission' ? { answers: answerPayload.send.answers } : {}),
+          ...(typeof reason === 'string' && reason.trim().length > 0 ? { reason: reason.trim() } : {}),
+          ...(typeof updatedPermissions !== 'undefined' ? { updatedPermissions } : {}),
+        },
       });
     },
     sessionTerminalComposerClear: async ({ sessionId, expectedStateAtMs, serverId }) =>
@@ -431,8 +455,16 @@ export function createDefaultActionExecutor(opts?: Readonly<{
 
     sessionTargetPrimarySet: async ({ sessionId }) => await setPrimaryActionSessionId({ sessionId }),
     sessionTargetTrackedSet: async ({ sessionIds }) => await setTrackedSessionIds({ sessionIds }),
-    sessionList: async ({ limit, cursor, includeLastMessagePreview }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview }),
+    sessionList: async ({ limit, cursor, includeLastMessagePreview, query }) => await listSessionsForVoiceTool({ limit, cursor, includeLastMessagePreview, query }),
     sessionActivityGet: async ({ sessionId, windowSeconds }) => await getSessionActivityForVoiceTool({ sessionId, windowSeconds }),
+    screenCapture: async (args) => await captureScreenForVoiceTool(args),
+    sessionBriefGet: async (args) => await getSessionBriefForVoiceTool(args, {
+      ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
+      ensureMessagesLoaded: (sessionId) => sync.refreshSessionMessages(sessionId),
+    }),
+    sessionAttentionList: async (args) => await listSessionsNeedingAttentionForVoiceTool(args, {
+      ensureSessionHydrated: async (sessionId) => { await sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }); },
+    }),
     sessionTranscriptGet: async ({ sessionId, limit, cursor, roles, maxCharsPerMessage }) => {
       const roleSet = Array.isArray(roles) ? new Set(roles) : null;
       const res = await getSessionRecentMessagesForVoiceTool({
@@ -442,6 +474,9 @@ export function createDefaultActionExecutor(opts?: Readonly<{
         includeUser: roleSet ? roleSet.has('user') : true,
         includeAssistant: roleSet ? roleSet.has('assistant') : true,
         maxCharsPerMessage,
+      }, {
+        refreshMessages: (id) => sync.refreshSessionMessages(id),
+        loadOlderMessages: (id) => sync.loadOlderMessages(id),
       });
       if (!res.ok) return res;
       return {
@@ -455,7 +490,7 @@ export function createDefaultActionExecutor(opts?: Readonly<{
           text: String(message.text ?? ''),
         })),
         nextCursor: res.nextCursor,
-        hasMore: Boolean(res.nextCursor),
+        hasMore: res.hasMore,
       };
     },
     sessionRecentMessagesGet: async ({ sessionId, defaultSessionId, limit, cursor, includeUser, includeAssistant, maxCharsPerMessage }) =>
@@ -604,6 +639,8 @@ export function createDefaultActionExecutor(opts?: Readonly<{
       return { ok: true, artifactId: result.artifactId, exported: result.exported };
     },
 
+    localHistory: ({ machineId, serverId, request }) => machineLocalHistory(machineId, request, { serverId }),
+    ...createPlanActionDeps(() => storage.getState().profile.id),
     ...(opts?.resolveServerIdForSessionId ? { resolveServerIdForSessionId: opts.resolveServerIdForSessionId } : {}),
   };
 

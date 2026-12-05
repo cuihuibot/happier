@@ -11,8 +11,13 @@ import {
     useActionOperationObservations,
     useActionOperationsNeedAttention,
     useAllActionOperations,
+    useInboxActionOperationEntries,
     useUnavailableActionOperationIds,
 } from '@/sync/domains/actionOperations/useActionOperations';
+import {
+    isActionOperationInFlight,
+    type InboxActionOperationEntry,
+} from '@/sync/domains/actionOperations/actionOperationSelectors';
 import { actionOperationStore } from '@/sync/domains/actionOperations/actionOperationStore';
 import { actionOperationReentry } from '@/sync/domains/actionOperations/actionOperationReentry';
 import { getMachineDisplayName } from '@/utils/sessions/machineUtils';
@@ -26,11 +31,11 @@ import type { ActionOperationObservationPresentation } from './actionOperationPr
 
 export type ActionOperationActivityModel = Readonly<{
     operations: readonly ActionOperationSnapshotV1[];
+    inboxEntries: readonly InboxActionOperationEntry[];
     activeCount: number;
     hasAttention: boolean;
     observationForOperation: (operation: ActionOperationSnapshotV1) => ActionOperationObservationPresentation;
     contextForOperation: (operation: ActionOperationSnapshotV1) => string | null;
-    markVisibleTerminalSeen: () => void;
     clearRecent: () => void;
     canDismissOperation: (operation: ActionOperationSnapshotV1) => boolean;
     dismissOperation: (operationId: string) => void;
@@ -58,6 +63,7 @@ export function resolveActionOperationSessionNameById(
 export function useActionOperationActivityModel(): ActionOperationActivityModel {
     const accountId = useActiveServerAccountScope()?.accountId ?? '';
     const operations = useAllActionOperations(accountId);
+    const inboxEntries = useInboxActionOperationEntries(accountId);
     const observations = useActionOperationObservations(accountId);
     const unavailableOperationIds = useUnavailableActionOperationIds(accountId);
     const storeHasAttention = useActionOperationsNeedAttention(accountId);
@@ -80,7 +86,7 @@ export function useActionOperationActivityModel(): ActionOperationActivityModel 
     const activeCount = React.useMemo(
         () => operations.reduce(
             (count, operation) => count + (
-                (operation.state === 'accepted' || operation.state === 'running')
+                isActionOperationInFlight(operation)
                 && observations.get(operation.scope.machineId) !== 'status_unavailable'
                 && !unavailableOperationIds.has(operation.operationId)
                     ? 1
@@ -111,9 +117,6 @@ export function useActionOperationActivityModel(): ActionOperationActivityModel 
         const machine = machineById.get(operation.scope.machineId);
         return machine ? getMachineDisplayName(machine) : null;
     }, [machineById, sessionNameById]);
-    const markVisibleTerminalSeen = React.useCallback(() => {
-        actionOperationStore.markAllTerminalSeen();
-    }, []);
     const clearRecent = React.useCallback(() => {
         if (!accountId) return;
         const preserveOperationIds = new Set(
@@ -124,20 +127,34 @@ export function useActionOperationActivityModel(): ActionOperationActivityModel 
         actionOperationStore.dismissRecent(accountId, { preserveOperationIds });
     }, [accountId, operations]);
     const dismissOperation = React.useCallback((operationId: string) => {
-        actionOperationStore.dismissUnavailable(operationId);
-    }, []);
+        const operation = operations.find((candidate) => candidate.operationId === operationId);
+        if (!operation) return;
+        const entry = inboxEntries.find((candidate) => candidate.operation.operationId === operationId);
+        if (entry?.reason === 'setup_needs_attention') {
+            actionOperationReentry.acknowledgeSetupNeedsAttention(entry.operation);
+            actionOperationStore.markSeen(operationId);
+            return;
+        }
+        if (operation.state === 'failed') {
+            actionOperationStore.dismissTerminal(operationId);
+        } else {
+            actionOperationStore.dismissUnavailable(operationId);
+        }
+    }, [inboxEntries, operations]);
     const canDismissOperation = React.useCallback(
-        (operation: ActionOperationSnapshotV1) => unavailableOperationIds.has(operation.operationId),
-        [unavailableOperationIds],
+        (operation: ActionOperationSnapshotV1) => operation.state === 'failed' || inboxEntries.some(
+            (entry) => entry.operation.operationId === operation.operationId,
+        ),
+        [inboxEntries],
     );
 
     return React.useMemo(() => ({
         operations,
+        inboxEntries,
         activeCount,
         hasAttention,
         observationForOperation,
         contextForOperation,
-        markVisibleTerminalSeen,
         clearRecent,
         canDismissOperation,
         dismissOperation,
@@ -145,11 +162,11 @@ export function useActionOperationActivityModel(): ActionOperationActivityModel 
         activeCount,
         contextForOperation,
         hasAttention,
-        markVisibleTerminalSeen,
         clearRecent,
         canDismissOperation,
         dismissOperation,
         observationForOperation,
         operations,
+        inboxEntries,
     ]);
 }

@@ -1,4 +1,6 @@
+import type { SessionModelOptionsContext } from '@/sync/domains/models/modelOptions';
 import type { TodoState } from '@/sync/domains/todos/todoOps';
+import type { TranscriptLoadingDomain } from './domains/transcriptLoading';
 
 import type { DecryptedArtifact } from '../domains/artifacts/artifactTypes';
 import type { Automation, AutomationRun } from '../domains/automations/automationTypes';
@@ -6,24 +8,22 @@ import type { FeedItem } from '../domains/social/feedTypes';
 import type { RelationshipUpdatedEvent, UserProfile } from '../domains/social/friendTypes';
 import type { LocalSettings } from '../domains/settings/localSettings';
 import type { ReviewCommentDraft } from '../domains/input/reviewComments/reviewCommentTypes';
-import type { PendingMessage, Session, Machine, ScmStatus, ScmWorkingSnapshot, DiscardedPendingMessage } from '../domains/state/storageTypes';
+import type { Session, Machine, ScmStatus, ScmWorkingSnapshot } from '../domains/state/storageTypes';
 import type { ScmCommitSelectionPatch } from '../domains/state/storageTypes';
 import type { NormalizedMessage } from '../typesRaw';
 import type { PermissionMode } from '../domains/permissions/permissionTypes';
 import type { Profile } from '../domains/profiles/profile';
-import type { Purchases } from '../domains/purchases/purchases';
 import type { Settings } from '../domains/settings/settings';
 import type { AccountSettingsSyncStatus } from '../domains/settings/accountSettingsSyncStatus';
 import type { AccountSettingsScope } from '../domains/settings/scope/accountSettingsScope';
 import type { ServerAccountScope } from '../domains/scope/serverAccountScope';
 import type { SessionListViewItem } from '../domains/session/listing/sessionListViewData';
 import type { SessionListRenderableSession } from '../domains/session/listing/sessionListRenderable';
-import type { SessionListRenderableReplacementOptions } from './domains/sessionListRenderableCommit';
 import type { MachineDisplayRenderable } from '../domains/machines/machineDisplayRenderable';
-import type { CustomerInfo } from '../domains/purchases/types';
 import type { ApplyMachinesOptions } from './domains/machines';
+import type { SessionListRenderableReplacementOptions } from './domains/sessionListRenderableStoreUpdate';
 import type { SessionMessages } from './domains/messages';
-import type { SessionPending } from './domains/pending';
+import type { PendingDomain } from './domains/pending';
 import type { PetsDomain } from './domains/pets';
 import type {
     EndpointConnectivitySnapshot,
@@ -39,7 +39,6 @@ import type { SessionActionDraftStatus } from '../domains/sessionActions/session
 import type { SettingsAnalyticsSource } from '@/track/settingsAnalytics/types';
 import type { SessionOrganizationDomain } from './domains/sessionOrganization';
 
-export type KnownEntitlements = 'voice' | 'pro';
 export type SessionListItem = string | Session;
 export type SessionModelMode = NonNullable<Session['modelMode']>;
 
@@ -61,8 +60,6 @@ export interface SettingsDomainSlice {
 export interface ProfileDomainSlice {
     profile: Profile;
     profileScope: ServerAccountScope | null;
-    purchases: Purchases;
-    applyPurchases: (customerInfo: CustomerInfo) => void;
     activateProfileScope: (scope: ServerAccountScope, legacyScopes?: readonly ServerAccountScope[]) => void;
     clearProfileScope: () => void;
     applyProfile: (profile: Profile) => void;
@@ -74,6 +71,9 @@ export interface LegacySessionsSlice {
 }
 
 export interface SessionsDomainSlice {
+    sessionArchiveOperations: import('../domains/session/listing/sessionArchiveState').SessionArchiveOperations;
+    beginSessionArchive: (sessionId: string, serverId: string) => import('../domains/session/listing/sessionArchiveState').SessionArchiveOperation | null;
+    finishSessionArchive: (operation: import('../domains/session/listing/sessionArchiveState').SessionArchiveOperation) => void;
     sessions: Record<string, Session>;
     sessionLocalStateScope: ServerAccountScope | null;
     sessionListRenderables: Record<string, SessionListRenderableSession>;
@@ -102,11 +102,13 @@ export interface SessionsDomainSlice {
         options?: SessionListRenderableReplacementOptions,
     ) => void;
     mergeSessionListRenderables: (sessions: SessionListRenderableSession[]) => void;
+    /** Omit the scope for active-server patches; explicit scopes are canonical server IDs. */
     applySessionListRenderablePatches: (
         patches: ReadonlyArray<Readonly<{
             sessionId: string;
             patch: Readonly<Partial<Omit<SessionListRenderableSession, 'id'>>>;
         }>>,
+        serverId?: string | null,
     ) => void;
     applyScmStatus: (sessionId: string, status: ScmStatus | null) => void;
     getActiveSessions: () => Session[];
@@ -141,8 +143,8 @@ export interface SessionsDomainSlice {
     clearSessionThinkingGrace: (sessionId: string) => void;
     markSessionViewed: (sessionId: string) => void;
     updateSessionPermissionMode: (sessionId: string, mode: PermissionMode) => void;
-    updateSessionModelMode: (sessionId: string, mode: SessionModelMode) => void;
-    deleteSession: (sessionId: string) => void;
+    updateSessionModelMode: (sessionId: string, mode: SessionModelMode, context?: SessionModelOptionsContext) => void;
+    deleteSession: (sessionId: string, serverId?: string | null) => void;
 }
 
 export type SessionListRenderableDelta = Readonly<{
@@ -167,6 +169,8 @@ export interface MachinesDomainSlice {
 
 export interface MessagesDomainSlice {
     sessionMessages: Record<string, SessionMessages>;
+    sessionMessagesHistoryStartLoaded: Record<string, true>;
+    markSessionMessagesHistoryStartLoaded: (sessionId: string) => void;
     applyMessages: (sessionId: string, messages: NormalizedMessage[]) => {
         changed: string[];
         hasReadyEvent: boolean;
@@ -179,29 +183,9 @@ export interface MessagesDomainSlice {
     isMutableToolCall: (sessionId: string, callId: string) => boolean;
 }
 
-export interface PendingDomainSlice {
-    sessionPending: Record<string, SessionPending>;
-    applyPendingLoaded: (sessionId: string) => void;
-    applyPendingSnapshot: (sessionId: string, snapshot: Readonly<{
-        messages: PendingMessage[];
-        discarded: DiscardedPendingMessage[];
-    }>) => void;
-    applyPendingMessages: (sessionId: string, messages: PendingMessage[]) => void;
-    applyDiscardedPendingMessages: (sessionId: string, messages: DiscardedPendingMessage[]) => void;
-    pruneServerPendingMessages: (sessionId: string) => void;
-    upsertPendingMessage: (sessionId: string, message: PendingMessage) => void;
-    removePendingMessage: (sessionId: string, pendingId: string) => void;
-}
+export type PendingDomainSlice = PendingDomain;
 
-export interface TranscriptLoadingDomainSlice {
-    sessionCatchUpNewerInFlight: Record<string, number>;
-    sessionTailContiguousFloorSeq: Record<string, number>;
-    isSessionCatchingUpNewer: (sessionId: string) => boolean;
-    beginSessionCatchUpNewer: (sessionId: string) => void;
-    endSessionCatchUpNewer: (sessionId: string) => void;
-    getSessionTailContiguousFloorSeq: (sessionId: string) => number | null;
-    setSessionTailContiguousFloorSeq: (sessionId: string, floorSeq: number | null) => void;
-}
+export type TranscriptLoadingDomainSlice = TranscriptLoadingDomain;
 
 export interface RealtimeDomainSlice {
     realtimeStatus: RealtimeStatus;
@@ -246,6 +230,7 @@ export interface TodosDomainSlice {
 
 export interface ArtifactsDomainSlice {
     artifacts: Record<string, DecryptedArtifact>;
+    artifactsLoaded: boolean;
     applyArtifacts: (artifacts: DecryptedArtifact[]) => void;
     addArtifact: (artifact: DecryptedArtifact) => void;
     updateArtifact: (artifact: DecryptedArtifact) => void;

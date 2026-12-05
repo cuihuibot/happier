@@ -1,4 +1,5 @@
 import type { MachineDisplayRenderable } from '@/sync/domains/machines/machineDisplayRenderable';
+import type { SessionAppearanceColor } from '@/sync/domains/session/organization/appearanceColor';
 import type { SessionListRenderableSession } from './sessionListRenderable';
 import type { SessionListAttentionPromotionReason } from './attentionPromotion/sessionListAttentionPromotionTypes';
 import type { SessionListWorkingPlacementReason } from './placement/sessionListPlacementProjection';
@@ -12,7 +13,9 @@ import { deriveSessionListMeaningfulActivityAt } from './deriveSessionListActivi
 import { resolveSessionWorkspacePresentation, type WorkspacePathDisplayModeV1 } from './sessionWorkspacePresentation';
 import {
     buildSessionFolderAssignmentKey,
+    buildSessionFolderWorkspaceRefKey,
     buildSessionFolderTree,
+    normalizeSessionFolderWorkspaceRef,
     resolveDurableWorkspaceRefForSessionListHeader,
     type SessionFoldersV1,
     type SessionFolderTreeNode,
@@ -23,9 +26,12 @@ export type SessionListViewItem =
     | {
         type: 'header';
         title: string;
+        projectSection?: SessionListSectionScope;
         headerKind?: 'date' | 'server' | 'active' | 'inactive' | 'sessions' | 'project' | 'pinned' | 'attention' | 'working' | 'shared' | 'folder';
         groupKey?: string;
         workspaceKey?: string;
+        appearanceColor?: SessionAppearanceColor | null;
+        workspaceLabel?: string | null;
         workspace?: SessionFolderWorkspaceRefV1;
         renderWorkspaceKey?: string;
         folderId?: string;
@@ -44,6 +50,7 @@ export type SessionListViewItem =
         session: SessionListRenderableSession;
         section?: 'active' | 'inactive';
         groupKey?: string;
+        pathlessProjectHeader?: Extract<SessionListViewItem, { type: 'header' }>;
         groupKind?: 'active' | 'date' | 'project' | 'pinned' | 'attention' | 'working' | 'shared' | 'folder';
         folderId?: string | null;
         folderDepth?: number;
@@ -58,6 +65,7 @@ export type SessionListViewItem =
 
 export interface BuildSessionListViewDataOptions {
     groupInactiveSessionsByProject: boolean;
+    groupGitWorktreesByRepository?: boolean;
     activeGroupingV1?: 'project' | 'date';
     inactiveGroupingV1?: 'project' | 'date';
     sectionModeV1?: 'activity' | 'single';
@@ -132,6 +140,7 @@ type ProjectGroup = {
     workspaceRootPath: string;
     latestCreatedAt: number;
     sessions: SessionListRenderableSession[];
+    workspacesBySessionId: Map<string, ReturnType<typeof resolveWorkspaceForSession>>;
 };
 
 function hasKnownWorkspaceMachine(
@@ -159,6 +168,7 @@ function mergeMissingMachineProjectGroups(
         if (candidates.length !== 1) continue;
         const target = candidates[0];
         target.sessions.push(...group.sessions);
+        for (const [id, workspace] of group.workspacesBySessionId) target.workspacesBySessionId.set(id, workspace);
         target.latestCreatedAt = Math.max(target.latestCreatedAt, group.latestCreatedAt);
         groups.delete(key);
     }
@@ -169,7 +179,7 @@ function compareSessionsStableNewestFirst(a: SessionListRenderableSession, b: Se
     return a.id.localeCompare(b.id);
 }
 
-function resolveSessionDateGroupingAt(session: SessionListRenderableSession): number {
+export function resolveSessionListDateGroupingAt(session: SessionListRenderableSession): number {
     return deriveSessionListMeaningfulActivityAt({
         sessionCreatedAt: session.createdAt,
         sessionMeaningfulActivityAt: session.meaningfulActivityAt ?? null,
@@ -180,10 +190,35 @@ function resolveSessionDateGroupingAt(session: SessionListRenderableSession): nu
 }
 
 function compareSessionsStableNewestUpdatedFirst(a: SessionListRenderableSession, b: SessionListRenderableSession): number {
-    const left = resolveSessionDateGroupingAt(a);
-    const right = resolveSessionDateGroupingAt(b);
+    const left = resolveSessionListDateGroupingAt(a);
+    const right = resolveSessionListDateGroupingAt(b);
     if (right !== left) return right - left;
     return a.id.localeCompare(b.id);
+}
+
+function resolveWorkspaceForSession(
+    session: SessionListRenderableSession,
+    params: Readonly<{
+        machines: Record<string, MachineDisplayRenderable>;
+        sessionTargetState?: SessionMachineTargetState;
+        workspacePathDisplayModeV1?: WorkspacePathDisplayModeV1 | null;
+        groupGitWorktreesByRepository?: boolean;
+    }>,
+) {
+    const target = params.sessionTargetState
+        ? resolveDisplayIdentityForSessionFromState({
+            state: params.sessionTargetState,
+            sessionId: session.id,
+            metadata: session.metadata ?? null,
+        })
+        : null;
+    return resolveSessionWorkspacePresentation({
+        metadata: session.metadata ?? null,
+        machines: params.machines,
+        target,
+        workspacePathDisplayModeV1: params.workspacePathDisplayModeV1,
+        groupGitWorktreesByRepository: params.groupGitWorktreesByRepository,
+    });
 }
 
 function groupSessionsByProject(params: Readonly<{
@@ -191,27 +226,14 @@ function groupSessionsByProject(params: Readonly<{
     machines: Record<string, MachineDisplayRenderable>;
     sessionTargetState?: SessionMachineTargetState;
     workspacePathDisplayModeV1?: WorkspacePathDisplayModeV1 | null;
+    groupGitWorktreesByRepository?: boolean;
 }>): ProjectGroup[] {
     const groups = new Map<string, ProjectGroup>();
-    const sessionTargetState = params.sessionTargetState;
-
     for (const session of params.sessions) {
-        // One resolution per session. Asking for the machine id and the path separately resolved
-        // the same display target — and re-read the same project — twice per row on the
-        // session-list build path, which the store runs for every list rebuild.
-        const target = sessionTargetState
-            ? resolveDisplayIdentityForSessionFromState({
-                state: sessionTargetState,
-                sessionId: session.id,
-                metadata: session.metadata ?? null,
-            })
-            : null;
-        const workspace = resolveSessionWorkspacePresentation({
-            metadata: session.metadata ?? null,
-            machines: params.machines,
-            target,
-            workspacePathDisplayModeV1: params.workspacePathDisplayModeV1,
-        });
+        const checkout = resolveWorkspaceForSession(session, { ...params, groupGitWorktreesByRepository: false });
+        const workspace = params.groupGitWorktreesByRepository === true && session.metadata?.sessionRepositoryV1
+            ? resolveWorkspaceForSession(session, params)
+            : checkout;
         const key = workspace.groupKey;
 
         const existing = groups.get(key);
@@ -227,9 +249,11 @@ function groupSessionsByProject(params: Readonly<{
                 workspaceRootPath: workspace.pathKey,
                 latestCreatedAt: session.createdAt,
                 sessions: [session],
+                workspacesBySessionId: new Map([[session.id, checkout]]),
             });
         } else {
             existing.sessions.push(session);
+            existing.workspacesBySessionId.set(session.id, checkout);
             existing.latestCreatedAt = Math.max(existing.latestCreatedAt, session.createdAt);
             if (!existing.workspaceMachineId && workspace.machineId) {
                 existing.workspaceMachineId = workspace.machineId;
@@ -258,7 +282,6 @@ function pushProjectGroupsToList(params: Readonly<{
     section: SessionListSectionScope;
     serverKey: string;
     serverScopeMeta: ServerScopeMeta;
-    sessionFolders?: BuildSessionListViewDataOptions['sessionFolders'];
 }>): void {
     for (const group of params.groups) {
         const hasGroupHeader = Boolean(group.displayPath);
@@ -267,6 +290,7 @@ function pushProjectGroupsToList(params: Readonly<{
             type: 'header',
             title: group.displayTitle,
             headerKind: 'project',
+            projectSection: params.section,
             groupKey,
             workspaceKey: group.workspaceKey,
             workspaceScopeHint: params.serverScopeMeta.serverId && group.workspaceMachineId && group.workspaceRootPath
@@ -286,34 +310,21 @@ function pushProjectGroupsToList(params: Readonly<{
             params.listData.push(projectHeader);
         }
 
-        const variant: 'default' | 'no-path' = hasGroupHeader ? 'no-path' : 'default';
-        const folderOptions = params.sessionFolders?.enabled === true && hasGroupHeader ? params.sessionFolders : null;
-        if (folderOptions) {
-            const workspace = resolveDurableWorkspaceRefForSessionListHeader(projectHeader);
-            if (workspace) {
-                pushFolderAwareProjectSessionsToList({
-                    listData: params.listData,
-                    sessions: group.sessions,
-                    section: params.section,
-                    projectGroupKey: groupKey,
-                    variant,
-                    serverScopeMeta: params.serverScopeMeta,
-                    renderWorkspaceKey: group.workspaceKey,
-                    workspace,
-                    sessionFolders: folderOptions,
-                });
-                continue;
-            }
-        }
-
         group.sessions.forEach((session) => {
+            const checkout = group.workspacesBySessionId.get(session.id)!;
+            const workspace = normalizeSessionFolderWorkspaceRef({
+                t: 'workspaceScope', serverId: params.serverScopeMeta.serverId,
+                machineId: checkout.machineId, rootPath: checkout.pathKey,
+            });
             params.listData.push({
                 type: 'session',
                 session,
                 section: resolveSectionForSession(params.section, session),
                 groupKey,
                 groupKind: 'project',
-                variant,
+                ...(!hasGroupHeader ? { pathlessProjectHeader: projectHeader } : {}),
+                variant: hasGroupHeader && checkout.pathKey === group.workspaceRootPath ? 'no-path' : 'default',
+                workspace: workspace ?? undefined,
                 ...params.serverScopeMeta,
             });
         });
@@ -338,6 +349,7 @@ function pushFolderAwareProjectSessionsToList(params: Readonly<{
     workspace: SessionFolderWorkspaceRefV1;
     sessionFolders: NonNullable<BuildSessionListViewDataOptions['sessionFolders']>;
     sectionBySessionId?: ReadonlyMap<string, SessionListActivitySection>;
+    variantBySessionId?: ReadonlyMap<string, 'default' | 'no-path'>;
 }>): void {
     const tree = buildSessionFolderTree(params.sessionFolders.folders, params.workspace);
     if (tree.rootNodes.length === 0) {
@@ -348,9 +360,10 @@ function pushFolderAwareProjectSessionsToList(params: Readonly<{
                 section: params.sectionBySessionId?.get(session.id) ?? resolveSectionForSession(params.section, session),
                 groupKey: params.projectGroupKey,
                 groupKind: 'project',
-                variant: params.variant,
+                variant: params.variantBySessionId?.get(session.id) ?? params.variant,
                 folderId: null,
                 folderDepth: 0,
+                workspace: params.workspace,
                 ...params.serverScopeMeta,
             });
         });
@@ -400,9 +413,10 @@ function pushFolderAwareProjectSessionsToList(params: Readonly<{
                 section: params.sectionBySessionId?.get(session.id) ?? resolveSectionForSession(params.section, session),
                 groupKey: folderGroupKey,
                 groupKind: 'folder',
-                variant: params.variant,
+                variant: params.variantBySessionId?.get(session.id) ?? params.variant,
                 folderId: node.id,
                 folderDepth: sessionDepth,
+                workspace: params.workspace,
                 ...params.serverScopeMeta,
             });
         });
@@ -416,9 +430,10 @@ function pushFolderAwareProjectSessionsToList(params: Readonly<{
             section: params.sectionBySessionId?.get(session.id) ?? resolveSectionForSession(params.section, session),
             groupKey: params.projectGroupKey,
             groupKind: 'project',
-            variant: params.variant,
+            variant: params.variantBySessionId?.get(session.id) ?? params.variant,
             folderId: null,
             folderDepth: 0,
+            workspace: params.workspace,
             ...params.serverScopeMeta,
         });
     });
@@ -482,27 +497,42 @@ export function applySessionFoldersToSessionListViewData(
 
         out.push(item);
         const beforeLength = out.length;
-        const sectionBySessionId = new Map<string, SessionListActivitySection>();
-        for (const session of sessions) {
-            if (session.section === 'active' || session.section === 'inactive') {
-                sectionBySessionId.set(session.session.id, session.section);
-            }
+        const buckets = new Map<string, { workspace: SessionFolderWorkspaceRefV1; rows: typeof sessions }>();
+        buckets.set(buildSessionFolderWorkspaceRefKey(workspace), { workspace, rows: [] });
+        for (const row of sessions) {
+            const rowWorkspace = row.workspace ?? workspace;
+            const key = buildSessionFolderWorkspaceRefKey(rowWorkspace);
+            const bucket = buckets.get(key) ?? { workspace: rowWorkspace, rows: [] };
+            bucket.rows.push(row);
+            buckets.set(key, bucket);
         }
-        pushFolderAwareProjectSessionsToList({
-            listData: out,
-            sessions: sessions.map((session) => session.session),
-            section: resolveSectionScopeForCollectedProjectSessions(sessions),
-            projectGroupKey: item.groupKey,
-            variant: sessions[0]?.variant ?? 'default',
-            serverScopeMeta: {
-                serverId: item.serverId,
-                serverName: item.serverName,
-            },
-            renderWorkspaceKey: item.workspaceKey ?? item.renderWorkspaceKey ?? '',
-            workspace,
-            sessionFolders: options,
-            sectionBySessionId,
-        });
+        for (const bucket of buckets.values()) {
+            const sectionBySessionId = new Map<string, SessionListActivitySection>();
+            const variantBySessionId = new Map<string, 'default' | 'no-path'>();
+            for (const row of bucket.rows) {
+                if (row.section) sectionBySessionId.set(row.session.id, row.section);
+                variantBySessionId.set(row.session.id, row.variant ?? 'default');
+            }
+            const folderWorkspace = bucket.workspace;
+            const renderWorkspaceKey = folderWorkspace.t === 'workspaceScope'
+                ? resolveSessionWorkspacePresentation({
+                    metadata: { machineId: folderWorkspace.machineId, path: folderWorkspace.rootPath }, machines: {},
+                }).workspaceKey
+                : item.workspaceKey ?? item.renderWorkspaceKey ?? '';
+            pushFolderAwareProjectSessionsToList({
+                listData: out,
+                sessions: bucket.rows.map((row) => row.session),
+                section: resolveSectionScopeForCollectedProjectSessions(bucket.rows),
+                projectGroupKey: item.groupKey,
+                variant: bucket.rows[0]?.variant ?? 'default',
+                serverScopeMeta: { serverId: item.serverId, serverName: item.serverName },
+                renderWorkspaceKey,
+                workspace: folderWorkspace,
+                sessionFolders: options,
+                sectionBySessionId,
+                variantBySessionId,
+            });
+        }
         changed = changed || out.length !== beforeLength + sessions.length;
         index = cursor - 1;
     }
@@ -559,7 +589,7 @@ function pushDateGroupsToList(params: Readonly<{
     };
 
     for (const session of sessions) {
-        const sessionDate = new Date(resolveSessionDateGroupingAt(session));
+        const sessionDate = new Date(resolveSessionListDateGroupingAt(session));
         const dateString = sessionDate.toDateString();
 
         if (currentDateString !== dateString) {
@@ -614,7 +644,7 @@ function pushOwnedSessionsToList(params: Readonly<{
     serverScopeMeta: ServerScopeMeta;
     sessionTargetState?: SessionMachineTargetState;
     workspacePathDisplayModeV1?: WorkspacePathDisplayModeV1 | null;
-    sessionFolders?: BuildSessionListViewDataOptions['sessionFolders'];
+    groupGitWorktreesByRepository?: boolean;
 }>): void {
     if (params.sessions.length === 0) return;
 
@@ -626,11 +656,11 @@ function pushOwnedSessionsToList(params: Readonly<{
                 machines: params.machines,
                 sessionTargetState: params.sessionTargetState,
                 workspacePathDisplayModeV1: params.workspacePathDisplayModeV1,
+                groupGitWorktreesByRepository: params.groupGitWorktreesByRepository,
             }),
             section: params.section,
             serverKey: params.serverKey,
             serverScopeMeta: params.serverScopeMeta,
-            sessionFolders: params.sessionFolders,
         });
         return;
     }
@@ -686,6 +716,26 @@ export function buildSessionListViewData(
     const serverKey = normalizeServerIdForKey(options.serverScope?.serverId);
     const sectionMode = options.sectionModeV1 === 'single' ? 'single' : 'activity';
 
+    const completeSessionWorkspaces = () => {
+        for (const item of listData) {
+            if (item.type !== 'session' || item.workspace || !item.serverId) continue;
+            const presentation = resolveWorkspaceForSession(item.session, {
+                machines,
+                sessionTargetState: options.sessionTargetState,
+                workspacePathDisplayModeV1: options.workspacePathDisplayModeV1,
+            });
+            item.workspace = normalizeSessionFolderWorkspaceRef({
+                t: 'workspaceScope',
+                serverId: item.serverId,
+                machineId: presentation.machineId,
+                rootPath: presentation.pathKey,
+            }) ?? undefined;
+        }
+        return options.sessionFolders?.enabled
+            ? applySessionFoldersToSessionListViewData(listData, options.sessionFolders)
+            : listData;
+    };
+
     if (sectionMode === 'single') {
         const allOwnedSessions = [...activeSessions, ...inactiveSessions].sort(compareSessionsStableNewestFirst);
         const allSharedSessions = [...activeSharedSessions, ...inactiveSharedSessions].sort(compareSessionsStableNewestFirst);
@@ -715,10 +765,10 @@ export function buildSessionListViewData(
                 serverScopeMeta,
                 sessionTargetState: options.sessionTargetState,
                 workspacePathDisplayModeV1: options.workspacePathDisplayModeV1,
-                sessionFolders: options.sessionFolders,
+                groupGitWorktreesByRepository: options.groupGitWorktreesByRepository !== false,
             });
         }
-        return listData;
+        return completeSessionWorkspaces();
     }
 
     if (activeSessions.length > 0 || activeSharedSessions.length > 0) {
@@ -741,7 +791,7 @@ export function buildSessionListViewData(
             serverScopeMeta,
             sessionTargetState: options.sessionTargetState,
             workspacePathDisplayModeV1: options.workspacePathDisplayModeV1,
-            sessionFolders: options.sessionFolders,
+            groupGitWorktreesByRepository: options.groupGitWorktreesByRepository !== false,
         });
     }
 
@@ -765,9 +815,9 @@ export function buildSessionListViewData(
             serverScopeMeta,
             sessionTargetState: options.sessionTargetState,
             workspacePathDisplayModeV1: options.workspacePathDisplayModeV1,
-            sessionFolders: options.sessionFolders,
+            groupGitWorktreesByRepository: options.groupGitWorktreesByRepository !== false,
         });
     }
 
-    return listData;
+    return completeSessionWorkspaces();
 }

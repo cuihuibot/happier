@@ -90,6 +90,25 @@ describe('voiceSessionManager (core)', () => {
     expect(snap.canStop).toBe(true);
   });
 
+  it('settles the snapshot to the adapter state when the adapter toggle rejects', async () => {
+    const a = makeAdapter('test_adapter' as VoiceAdapterId);
+    const failing: VoiceAdapterController = {
+      ...a.controller,
+      toggle: async () => {
+        throw new Error('start failed');
+      },
+    };
+    const mgr = createVoiceSessionManager({
+      resolveActiveAdapterId: () => failing.id,
+      getAdapter: (id) => (id === failing.id ? failing : null),
+    });
+
+    await expect(mgr.toggle('s1')).rejects.toThrow('start failed');
+
+    // Not left on the optimistic 'connecting' placeholder.
+    expect(mgr.getSnapshot().status).toBe('disconnected');
+  });
+
   it('stops the active adapter when toggled from connected', async () => {
     const a = makeAdapter('test_adapter' as VoiceAdapterId);
     const mgr = createVoiceSessionManager({
@@ -134,5 +153,39 @@ describe('voiceSessionManager (core)', () => {
     expect(mgr.getSnapshot().status).toBe('connected');
     await mgr.toggle('s1');
     expect(mgr.getSnapshot().status).toBe('disconnected');
+  });
+
+  it('starts the active adapter with the mic off, only while voice is disconnected', async () => {
+    const a = makeAdapter('test_adapter' as VoiceAdapterId);
+    const mutedStarts: string[] = [];
+    const muted: VoiceAdapterController = {
+      ...a.controller,
+      startMuted: async ({ sessionId }) => {
+        mutedStarts.push(sessionId);
+        await a.controller.start({ sessionId });
+      },
+    };
+    const mgr = createVoiceSessionManager({
+      resolveActiveAdapterId: () => muted.id,
+      getAdapter: (id) => (id === muted.id ? muted : null),
+    });
+
+    await mgr.startMuted('voice');
+    await mgr.startMuted('voice');
+
+    expect(mutedStarts).toEqual(['voice']);
+    expect(mgr.getSnapshot()).toMatchObject({ status: 'connected', sessionId: 'voice' });
+  });
+
+  it('does nothing when voice is off or the adapter cannot start muted', async () => {
+    const a = makeAdapter('test_adapter' as VoiceAdapterId);
+    const off = createVoiceSessionManager({ resolveActiveAdapterId: () => 'off', getAdapter: () => a.controller });
+    const plain = createVoiceSessionManager({ resolveActiveAdapterId: () => a.controller.id, getAdapter: () => a.controller });
+
+    await off.startMuted('voice');
+    await plain.startMuted('voice');
+
+    expect(a.started).toBe(false);
+    expect(plain.getSnapshot().status).toBe('disconnected');
   });
 });

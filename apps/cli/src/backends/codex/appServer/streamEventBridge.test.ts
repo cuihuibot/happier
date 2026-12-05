@@ -7,6 +7,94 @@ import { describe, expect, it } from 'vitest';
 import { createCodexAppServerStreamEventBridge } from './streamEventBridge';
 
 describe('createCodexAppServerStreamEventBridge', () => {
+    it('retains collaboration identities that arrive only when a live tool completes', () => {
+        const bridge = createCodexAppServerStreamEventBridge();
+        bridge.onNotification({ method: 'item/started', params: { item: {
+            id: 'spawn', type: 'collabAgentToolCall', tool: 'spawnAgent', receiverThreadIds: [],
+        } } });
+        const result = bridge.onNotification({ method: 'item/completed', params: { item: {
+            id: 'spawn', type: 'collabAgentToolCall', tool: 'spawnAgent', receiverThreadIds: ['child'], status: 'completed',
+        } } });
+        expect(result).toEqual([expect.objectContaining({ type: 'tool-result', output: expect.objectContaining({ receiverThreadIds: ['child'] }) })]);
+    });
+    it.each([
+        { type: 'subAgentActivity', name: 'subAgentActivity', input: { kind: 'interacted', agentThreadId: 'child-1', agentPath: '/root/child', model: 'model', reasoningEffort: 'high' }, result: { completedAtMs: 20 } },
+        { type: 'collabAgentToolCall', name: 'spawnAgent', input: { tool: 'spawnAgent', senderThreadId: 'parent', receiverThreadIds: ['child-1'], prompt: 'Inspect fixture', model: 'model' }, result: { status: 'completed', agentsStates: { 'child-1': { status: 'running' } } } },
+        { type: 'dynamicToolCall', name: 'lookup', input: { namespace: 'catalog', tool: 'lookup', arguments: { query: 'fixture' } }, result: { status: 'completed', success: true, contentItems: [{ type: 'inputText', text: 'result' }], durationMs: 10 } },
+    ])('preserves native $type inputs and results in both history and live projection', ({ type, name, input, result }) => {
+        const completed = { id: 'call-1', type, ...input, ...result };
+        const history = createCodexAppServerStreamEventBridge().onNotification({ method: 'item/completed', params: { item: completed } });
+        expect(history).toEqual([
+            expect.objectContaining({ type: 'tool-call', callId: 'call-1', name, input }),
+            expect.objectContaining({ type: 'tool-result', callId: 'call-1', output: result }),
+        ]);
+        const live = createCodexAppServerStreamEventBridge();
+        expect(live.onNotification({ method: 'item/started', params: { item: { id: 'call-1', type, ...input } } }))
+            .toEqual([expect.objectContaining({ type: 'tool-call', name, input })]);
+        const settled = live.onNotification({ method: 'item/completed', params: { item: completed } });
+        expect(settled).toHaveLength(1);
+        expect(settled[0]).toMatchObject({ type: 'tool-result', callId: 'call-1', output: result });
+    });
+    it('keeps native completed command output in the tool result when no started event was observed', () => {
+        const updates = createCodexAppServerStreamEventBridge().onNotification({ method: 'item/completed', params: {
+            item: { id: 'native-command', type: 'commandExecution', command: 'pwd', cwd: '/project',
+                status: 'completed', aggregatedOutput: '/project\n', exitCode: 0 },
+        } });
+        expect(updates).toEqual([
+            expect.objectContaining({ type: 'tool-call', input: expect.not.objectContaining({ aggregatedOutput: expect.anything() }) }),
+            expect.objectContaining({ type: 'tool-result', output: expect.objectContaining({ stdout: '/project\n', exitCode: 0 }) }),
+        ]);
+    });
+    it('maps provider-native user messages while preserving Happier correlation', () => {
+        const bridge = createCodexAppServerStreamEventBridge();
+
+        expect(
+            bridge.onNotification({
+                method: 'item/started',
+                params: {
+                    item: {
+                        id: 'native_user_1',
+                        type: 'userMessage',
+                        content: [
+                            { type: 'text', text: 'hello from Codex TUI' },
+                            { type: 'mention', name: 'README.md', path: '/repo/README.md' },
+                            { type: 'text', text: 'second paragraph' },
+                        ],
+                    },
+                },
+            }),
+        ).toEqual([{
+            type: 'provider-user-text',
+            itemId: 'native_user_1',
+            clientId: null,
+            text: 'hello from Codex TUI\n[Codex mention: README.md (/repo/README.md)]\nsecond paragraph',
+            nativeContent: [
+                { type: 'text', text: 'hello from Codex TUI' },
+                { type: 'mention', name: 'README.md', path: '/repo/README.md' },
+                { type: 'text', text: 'second paragraph' },
+            ],
+        }]);
+
+        expect(
+            bridge.onNotification({
+                method: 'item/started',
+                params: {
+                    item: {
+                        id: 'happier_user_1',
+                        type: 'userMessage',
+                        clientId: 'happier-local-1',
+                        content: [{ type: 'text', text: 'hello from Happier' }],
+                    },
+                },
+            }),
+        ).toEqual([{
+            type: 'provider-user-text',
+            itemId: 'happier_user_1',
+            clientId: 'happier-local-1',
+            text: 'hello from Happier',
+        }]);
+    });
+
     it('maps app-server v2 agent message, plan, and reasoning notifications', () => {
         const bridge = createCodexAppServerStreamEventBridge();
 
@@ -42,6 +130,26 @@ describe('createCodexAppServerStreamEventBridge', () => {
                 },
             }),
         ).toEqual([{ type: 'assistant-text-final', itemId: 'msg_1', text: 'Hello world' }]);
+
+        expect(
+            bridge.onNotification({
+                method: 'item/completed',
+                params: {
+                    item: {
+                        id: 'async_question_1',
+                        type: 'agentMessage',
+                        text: 'Choose an environment\n- Staging\n- Production',
+                        delivery: 'async',
+                        questions: [{ title: 'Choose an environment', options: ['Staging', 'Production'] }],
+                    },
+                },
+            }),
+        ).toEqual([{
+            type: 'async-user-input-request',
+            itemId: 'async_question_1',
+            text: 'Choose an environment\n- Staging\n- Production',
+            questions: [{ title: 'Choose an environment', options: ['Staging', 'Production'] }],
+        }]);
 
         expect(
             bridge.onNotification({
@@ -463,6 +571,26 @@ describe('createCodexAppServerStreamEventBridge', () => {
                     exitCode: 1,
                 },
             },
+        ]);
+    });
+
+    it('emits web searches when they complete and image views when they start', () => {
+        const bridge = createCodexAppServerStreamEventBridge();
+        const notify = (method: string, item: Record<string, unknown>) => bridge.onNotification({ method, params: { item } });
+        const action = { type: 'search', query: 'fused kernels', queries: ['fused kernels'] };
+        const results = [{ type: 'text_result', ref_id: 'turn0search0', title: 'Fusion benchmark',
+            url: 'https://example.invalid/bench', domain: 'example.invalid', snippet: 'Fused kernels compared.' }];
+
+        expect(notify('item/started', { id: 'search', type: 'webSearch', query: '', action: null, results: null })).toEqual([]);
+        expect(notify('item/completed', { id: 'search', type: 'webSearch', query: 'fused kernels', action, results })).toEqual([
+            expect.objectContaining({ type: 'tool-call', name: 'WebSearch', input: { query: 'fused kernels', action } }),
+            expect.objectContaining({ type: 'tool-result', output: { results } }),
+        ]);
+        expect(notify('item/started', { id: 'view', type: 'imageView', path: '/repo/plot.png' })).toEqual([
+            expect.objectContaining({ type: 'tool-call', name: 'view_image', input: { path: '/repo/plot.png' } }),
+        ]);
+        expect(notify('item/completed', { id: 'view', type: 'imageView', path: '/repo/plot.png' })).toEqual([
+            expect.objectContaining({ type: 'tool-result', callId: 'view' }),
         ]);
     });
 

@@ -92,8 +92,6 @@ async function setupHarness() {
         loadLocalSettings: () => ({}),
         saveLocalSettings: vi.fn(),
         loadThemePreference: () => 'adaptive',
-        loadPurchases: () => ({}),
-        savePurchases: vi.fn(),
         loadLocalPetSourcesBySourceKey: () => ({}),
         saveLocalPetSourcesBySourceKey: vi.fn(),
         loadSessionDrafts: () => ({}),
@@ -156,9 +154,6 @@ async function setupHarness() {
     vi.doMock('@/sync/domains/session/spawn/windowsRemoteSessionConsole', () => ({
         resolveWindowsRemoteSessionConsoleFromMachineMetadata: vi.fn(() => undefined),
     }));
-    vi.doMock('@/components/sessions/new/modules/profileHelpers', () => ({
-        transformProfileToEnvironmentVars: vi.fn(() => ({})),
-    }));
     vi.doMock('@/sync/runtime/time', () => ({
         nowServerMs: vi.fn(() => Date.now()),
     }));
@@ -177,7 +172,8 @@ async function setupHarness() {
         normalizeAutomationName: vi.fn((value: string) => value),
         validateAutomationTemplateTarget: vi.fn(),
     }));
-    vi.doMock('@/utils/timing/time', () => ({
+    vi.doMock('@/utils/timing/time', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('@/utils/timing/time')>()),
         delay: vi.fn(async () => {}),
     }));
     vi.doMock('@/utils/errors/daemonUnavailableAlert', () => ({

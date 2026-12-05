@@ -26,6 +26,20 @@ vocabulary).
 This is not session handoff, which moves a Session between machines and keeps
 the Agent, and not forking, which creates a new Session.
 
+In development source, **Session title updates: At session start** generates a
+title only while the Happier Session has no non-empty `summary.text` or legacy
+`name`. Starting a fresh Agent conversation during continuation does not restart
+that instruction. `resolveCodingPromptSessionTitleInstructionModeV1` owns this
+decision for base prompts, shell-bridge guidance and Pi's extension prompt;
+the runtime passes the Session's existing metadata into prompt composition.
+The session-agent MCP title writer enforces the same decision against current
+metadata, including on conflict retries. This covers `change_title` and
+`session.title.set` through `action_execute` even when the Agent skips permission
+callbacks, so replayed naming instructions cannot overwrite an existing title.
+Ongoing title updates and user-driven renames retain their existing policy.
+The shared `hasSessionTitleInMetadata` reader also governs ACP native-title
+initialization, so a provider title cannot replace a legacy `name` title either.
+
 ## Canonical owners
 
 | Concern | Owner |
@@ -43,14 +57,22 @@ the Agent, and not forking, which creates a new Session.
 | Arming, arm scope, and the transition's correlation id | `apps/ui/sources/components/sessions/agentPicker/useInSessionAgentPickerControls.tsx` |
 | Which destination one composer send reaches | `apps/ui/sources/sync/domains/session/input/resolveSessionComposerSendDestination.ts` |
 
+In development source, an armed continuation is a submit intent even when the
+composer is blank. `resolveSessionComposerSend` supplies the localized
+`common.continue` prompt only when there is no authored text, attachment or
+included review comment. The original draft remains the compare-clear snapshot;
+the existing transition submission retains the resolved input for retries.
+
 Machine RPCs (`packages/protocol/src/rpc.ts`, registered in
 `apps/cli/src/api/machine/rpcHandlers.ts`):
 
 - `session.continuation.inspect` — read-only eligibility for one target.
+- `session.continuation.inspectBatch` — one source read for built-in picker targets.
+- `session.continuation.inspectBackendTargets` — exact configured ACP targets.
 - `session.agentTransition` — the mutation.
 - `session.agentTransition.briefPreview` — read-only rebuild of a divider's brief.
 
-All three run on the machine the client addresses, and the daemon does **not**
+These operations run on the machine the client addresses, and the daemon does **not**
 gate them on the Session's recorded machine id.
 
 That gate was removed deliberately. A machine id is only a PROXY for "can this
@@ -96,7 +118,7 @@ decisions so a selection cannot pass inspection and then be refused at cutover.
 A Session is transitionable when all of these hold:
 
 - it has a non-empty workspace `path` in metadata;
-- `resolveAgentIdFromSessionMetadata` can name its current Agent;
+- `resolveSessionPersistedRuntimeIdentity` can name its exact current backend;
 - `hasCanonicalHostedTranscript(metadata)` is true — i.e. neither an established
   `directSessionV1` (`{ v: 1, ... }`) nor a recorded `transcriptStorage:
   'direct'` spawn intent. A direct/external-transcript Session has no Happier
@@ -104,27 +126,55 @@ A Session is transitionable when all of these hold:
 
 A target is supported when `resolveSessionContinuationTargetAgent` resolves it:
 the selection carries no `providerConnectionId`, the `agentId` is in
-`CATALOG_AGENT_IDS`, and it is not `customAcp` (configured ACP targets are
-excluded in V1 — their create/resume/context contract is unproven). A target
-equal to the current Agent is reported as available-but-not-a-transition
+`CATALOG_AGENT_IDS`. A configured ACP selection additionally carries the existing
+`backendTarget` reference and resolves that exact enabled account definition;
+missing definitions or unavailable environment values fail before source stop.
+Contradictory Agent and target carriers are rejected. A target equal to the
+current backend target is reported as available-but-not-a-transition
 (`sameSessionTransition: false`), not as an error.
+
+Configured source requests carry `expectedCurrentBackendTarget`; the generic
+`customAcp` Agent id alone cannot prove that the source is still configuration A.
+The persisted identity owner rejects a configured flavor that names a different
+configuration, as well as conflicting built-in Agent evidence.
 
 The client adds two Session-level facts before it asks a machine anything
 (`resolveSessionAgentContinuationSessionReason`): no edit access → `read_only`;
-`storageKind === 'direct'` → `external_session`. Non-`builtInAgent` catalog rows
-resolve to `target_not_proven` locally.
+`storageKind === 'direct'` → `external_session`. Configured targets use the same
+inspection and submission lifecycle as built-in targets, retaining the exact
+reference in the armed intent, expected source, current metadata, divider and
+recovery comparison. Two configurations of one executable remain distinct.
+
+In development, configured continuation starts the selected runtime with the
+bounded activation brief. It never transfers an opaque vendor conversation ID
+from another configured target. Built-in native-return behavior is unchanged.
+
+The UI partitions configured inspection onto the dedicated operation. The
+released CLI `0.2.15` / `0.2.15-preview.1` reader at
+`22ac8263cfdbcdb845441b9044ff18199cf7652e` strictly rejects the additive target
+carrier, including the whole legacy batch when one row carries it. A missing
+configured operation therefore disables only configured continuation; built-in
+batch/single inspection keeps its released shape. This adapter may retire once
+those strict peers are unsupported.
 
 ## Flow
 
 Numbered stages match the section comments in the coordinator.
 
 **7.1 Preflight (no effects).** Resolve the Session, refuse archived Sessions,
-decrypt metadata, apply the preconditions above. Resolve the target *before*
-comparing against the expected current Agent, so a Session that already **is**
-the target is recognised as this operation's own committed cutover seen again
-(7.5) rather than as a stale client view. Sanitize the submitted input through
+decrypt metadata, apply the preconditions above. Compare the exact requested
+target with the committed current view before refusing an unavailable target
+definition, so a Session that already **is** the target is recognised as this
+operation's own committed cutover seen again (7.5), even if the configuration
+was subsequently removed. Sanitize the submitted input through
 `sanitizeSessionUserMessageSendMeta` here, before the idle proof, so a rejected
 mention or attachment fails with the source untouched.
+An explicit `input.meta.permissionMode` is validated through
+`resolveSessionMessagePermissionIntent` at this same preflight boundary; malformed
+intent is `unsupported_operation` before stop. On a CLI declaring
+`supportsInputPermissionIntent`, this frozen, provider-neutral intent overrides
+the committed metadata's permission intent at admission.
+An input without it retains the existing metadata-based admission policy.
 
 **Strict idle.** `waitForSessionIdle` with the session-control stop timeout.
 Not idle within that window → `rejected('source_not_idle')`. There is
@@ -166,6 +216,14 @@ view (CAS on `metadataVersion`/`agentStateVersion`), then appends the divider
 through the canonical message owner. Missing, conflicting, unreadable, or
 unverifiable divider evidence after that committed view maps to the one public
 `divider_unavailable` result; storage-specific evidence stays internal.
+
+In current development source, the cutover also retires the departed Agent's
+current turn and runtime-issue projection. It advances the previous observation
+timestamp in the runner's clock domain and publishes that clear alongside the
+target identity. Historical `SessionTurn` rows and their failures remain intact.
+Later transcript-anchor or provider-id
+bookkeeping updates those historical rows without selecting them as current.
+An exact cutover retry leaves the target runtime's new status and issue intact.
 
 **7.4 Admit input, then activate.** Input custody is taken **before** the target
 runtime is started, matching this tree's `sendSessionMessage` invariant:
@@ -342,6 +400,16 @@ over), `unavailable` with `unsupported_session` (not retryable) or
 - The picker is the running Session's Agent/engine picker in the composer. Each
   target row carries its own model/mode/config choice, rendered by the same
   owner New Session uses (`buildSessionAgentPickerDetailContent`).
+- The armed selection also owns the outbound composer Agent, permission
+  presentation and provider-specific message metadata. Running-Agent status and
+  recovery remain source-scoped. Standalone live model/mode/config editors and
+  the source MCP editor are omitted while armed; target choices stay in the
+  target row's detail. Profiles and permission intent remain Session-scoped.
+- The target auth chip is a read-only preview of its configured new-Session
+  default, resolved through the existing connected-service default owner. Target
+  model/config probes use that same requested binding; an unavailable requested
+  profile is shown as unavailable rather than replaced with Native in the
+  preview or probe. Selecting target auth is not part of the transition wire.
 - **Selection is arming**: there is no confirm step, and re-selecting the
   running Agent's row is the cancel gesture. Nothing is sent until the next
   message.
@@ -357,6 +425,26 @@ over), `unavailable` with `unsupported_session` (not retryable) or
   send would reach a voice adapter or execution run), `armedTargetUnreachable`
   (no machine), `unreconciledTransitionOutcome` (an earlier `outcome_unknown`
   window is still open).
+- When the selected canonical permission intent differs from committed Session
+  metadata, `continueSessionWithArmedAgent` probes the existing
+  `tool.sessionAgentTransition` capability for `supportsInputPermissionIntent`
+  before recording a submission or dispatching the transition. Unknown or
+  unsupported capability leaves the draft and arm untouched; an unreadable or
+  failed probe is indeterminate, not proof that an upgrade is needed. Equal
+  canonical aliases need no permission-transfer capability. A compatible older
+  daemon may instead admit the input using the latest committed Session policy,
+  including an immediate Session-global permission edit made while stopping.
+  Account scope is
+  checked after the awaited probe and before dispatch.
+- The retained wire input includes the first submitted permission intent; retries
+  reuse that snapshot. This freezes the authored input, not the effective policy
+  applied by an older daemon on the equivalent-intent compatibility path.
+  After canonical custody, ordinary sends and continuation
+  reconciliation use `Sync.publishNextPromptPermissionModeAfterAdmission` for
+  next-prompt metadata publication. It publishes only the admitted intent while
+  the original account/server scope is current and the local choice still
+  matches; a newer different choice remains pending. Publication is best effort
+  and does not delay continuation draft or arm cleanup.
 - Inspection answers are keyed on both the client's connection generation and
   the machine's daemon generation; either moving discards every prior answer.
 - `resolveSessionContinuationUnavailablePresentationV1` splits an

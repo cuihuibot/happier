@@ -9,6 +9,7 @@ import { emitCanonicalTurnDiffTool } from '@/agent/runtime/emitCanonicalTurnDiff
 import { ensureClaudeJsRuntimeExecutable } from '@/backends/claude/utils/ensureClaudeJsRuntimeExecutable';
 import { ClaudeTurnChangeTracker } from '../utils/ClaudeTurnChangeTracker';
 import { isClaudeExplicitDiffToolInput } from '../utils/isClaudeExplicitDiffToolInput';
+import { createClaudeSdkResultError } from './failure';
 import type { AcpPermissionHandler } from '@/agent/acp/AcpBackend';
 import { readNonBlankOpaqueIdentifier } from '@/utils/opaqueIdentifiers';
 import {
@@ -336,7 +337,7 @@ export class ClaudeSdkAgentBackend implements AgentBackend {
         }
         const result = await this.opts.permissionHandler.handleToolCall(toolUseId, toolName, input);
         if (result.decision === 'denied' || result.decision === 'abort') {
-          return { behavior: 'deny', message: `Tool denied by execution-run policy: ${toolName}`, interrupt: true };
+          return { behavior: 'deny', message: `Tool denied by execution-run policy: ${toolName}`, interrupt: result.decision === 'abort' };
         }
         const updatedInput = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
         return { behavior: 'allow', updatedInput };
@@ -563,18 +564,27 @@ export class ClaudeSdkAgentBackend implements AgentBackend {
 
     if (type === 'result') {
       const result = msg as SDKResultMessage;
-      if (result.num_turns <= this.settledTurnOrdinal) {
+      // Newer Claude CLIs report num_turns per prompt (it resets to 1 each turn) rather than cumulatively,
+      // so a low ordinal alone does not prove the result is stale while a turn is awaiting its result.
+      const pendingTurnAwaitingResult =
+        Boolean(this.pendingTurn) &&
+        this.currentTurnOrdinal > this.settledTurnOrdinal &&
+        !this.ignoreNextNonSuccessResult;
+      if (result.num_turns <= this.settledTurnOrdinal && !pendingTurnAwaitingResult) {
         if (this.ignoreNextNonSuccessResult) {
           this.ignoreNextNonSuccessResult = false;
         }
         return;
       }
+      const resultTurnOrdinal = pendingTurnAwaitingResult
+        ? Math.max(this.currentTurnOrdinal, result.num_turns)
+        : result.num_turns;
 
       this.noteVendorSessionId(result.session_id);
       this.emitTokenCountTelemetry(result);
 
       if (result.subtype === 'success') {
-        this.completeSuccessfulTurn({ settledTurnOrdinal: result.num_turns });
+        this.completeSuccessfulTurn({ settledTurnOrdinal: resultTurnOrdinal });
         return;
       }
 
@@ -588,9 +598,9 @@ export class ClaudeSdkAgentBackend implements AgentBackend {
         this.pendingTurnCompletion = null;
         this.turnChangeTracker.resetTurn();
         this.suppressedExplicitDiffCallIds.clear();
-        pending.reject(new Error(`Claude SDK error: ${result.subtype}`));
+        pending.reject(createClaudeSdkResultError(result));
       }
-      this.settledTurnOrdinal = result.num_turns;
+      this.settledTurnOrdinal = resultTurnOrdinal;
       this.emit({ type: 'status', status: 'error', detail: String(result.subtype) });
       return;
     }

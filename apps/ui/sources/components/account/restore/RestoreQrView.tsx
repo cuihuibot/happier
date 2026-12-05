@@ -7,7 +7,6 @@ import { Typography } from '@/constants/Typography';
 import { encodeBase64 } from '@/encryption/base64';
 import { generateAuthKeyPair, authQRStart } from '@/auth/flows/qrStart';
 import { authQRWait } from '@/auth/flows/qrWait';
-import { resolveAccountLinkCredentials, AccountLinkKeyFamilyError } from '@/auth/flows/resolveAccountLinkCredentials';
 import { buildAccountConnectDeepLink } from '@/auth/pairing/accountConnectUrl';
 import { Modal } from '@/modal';
 import { t } from '@/text';
@@ -132,7 +131,7 @@ export const RestoreQrView = React.memo(function RestoreQrView() {
     useEffect(() => {
         let mounted = true;
         fireAndForget((async () => {
-            const features = await getReadyServerFeatures({ timeoutMs: 800 });
+            const features = await getReadyServerFeatures();
             const enabled = features?.features?.auth?.recovery?.providerReset?.enabled === true;
             if (mounted) setProviderResetEnabled(enabled);
         })(), { tag: 'RestoreQrView.loadProviderResetEnabled' });
@@ -159,28 +158,7 @@ export const RestoreQrView = React.memo(function RestoreQrView() {
                 );
 
                 if (credentials && !isCancelledRef.current) {
-                    let resolved;
-                    try {
-                        resolved = await resolveAccountLinkCredentials({
-                            token: credentials.token,
-                            payload: credentials.secret,
-                        });
-                    } catch (error) {
-                        if (error instanceof AccountLinkKeyFamilyError) {
-                            if (!isCancelledRef.current) {
-                                Modal.alert(
-                                    t('connect.accountLinkKeyFamilyUnverifiedTitle'),
-                                    t('connect.accountLinkKeyFamilyUnverifiedBody'),
-                                );
-                            }
-                            return;
-                        }
-                        throw error;
-                    }
-                    if (isCancelledRef.current) {
-                        return;
-                    }
-                    await auth.loginWithCredentials(resolved);
+                    await auth.loginWithCredentials(credentials);
                     if (!isCancelledRef.current) {
                         router.back();
                     }
@@ -226,7 +204,7 @@ export const RestoreQrView = React.memo(function RestoreQrView() {
                             </View>
                         ) : (
                             <QRCode
-                                data={buildAccountConnectDeepLink({ publicKeyB64Url: encodeBase64(keypair.publicKey, 'base64url') })}
+                                data={buildAccountConnectDeepLink({ publicKeyB64Url: encodeBase64(keypair.publicKey, 'base64url'), supportsCredentialVariants: true })}
                                 size={260}
                                 foregroundColor={theme.colors.text.primary}
                                 backgroundColor={theme.colors.surface.base}

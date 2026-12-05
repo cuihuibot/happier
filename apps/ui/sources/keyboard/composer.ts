@@ -1,6 +1,7 @@
 import { Platform } from 'react-native';
 
-import { createKeyboardShortcutDispatcher } from './runtime';
+import { buildKeyboardShortcutLabels, createKeyboardShortcutDispatcher } from './runtime';
+import type { MessageSendMode } from '@/sync/domains/session/control/submitMode';
 import type { KeyboardPlatform, KeybindingRule } from './types';
 
 export const COMPOSER_ABORT_CONFIRMATION_WINDOW_MS = 1500;
@@ -19,7 +20,7 @@ export type ComposerKeyEvent = Readonly<{
 }>;
 
 export type ComposerEnterAction = 'send';
-export type ComposerSendShortcutAction = 'sendImmediate' | 'sendPending';
+export type ComposerSendShortcutAction = 'sendAlternate' | 'sendPending' | 'sendInterrupt' | 'sendAlternateAfterSend';
 export type ComposerEscapeAction = 'armAbort' | 'confirmAbort';
 
 export type ComposerShortcutSettings = Readonly<{
@@ -60,6 +61,24 @@ function resolveComposerKeyboardPlatform(input: Readonly<{
 
 export function shouldIgnoreComposerKeyboardEvent(event: ComposerKeyEvent): boolean {
     return event.isComposing === true || event.repeat === true;
+}
+
+/**
+ * A key that types visible text: one character, no command modifier, and not Space, which keeps
+ * scrolling the focused transcript. AltGr (Ctrl+Alt on Windows) and macOS Option still type
+ * characters such as "@" or "{".
+ */
+export function isComposerTypeToFocusKey(
+    event: ComposerKeyEvent & Readonly<{ altGraph?: boolean }>,
+    input: Readonly<{ platformOS?: string; webPlatform?: string }> = {},
+): boolean {
+    if (event.isComposing === true) return false;
+    const altTypesText = event.altGraph === true
+        || (event.altKey === true && event.ctrlKey !== true && isAppleKeyboardPlatform(input));
+    const commandModifier = event.metaKey === true
+        || (!altTypesText && (event.ctrlKey === true || event.altKey === true));
+    if (commandModifier) return false;
+    return Array.from(event.key).length === 1 && event.key.trim() !== '';
 }
 
 export function shouldRunComposerModeCycleShortcut(
@@ -107,18 +126,21 @@ export function resolveComposerSendShortcutAction(
     event: ComposerKeyEvent,
     input: ComposerShortcutSettings & Readonly<{
         hasSendableInput: boolean;
+        canSendNextQueued?: boolean;
         sendActionDisabled: boolean;
+        /** A new-session composer: it has no delivery modes, and its second send key chooses what follows. */
+        newSessionComposer?: boolean;
         platformOS?: string;
         webPlatform?: string;
     }>,
 ): ComposerSendShortcutAction | null {
     if (shouldIgnoreComposerKeyboardEvent(event)) return null;
-    if (input.sendActionDisabled || !input.hasSendableInput) return null;
+    if (input.sendActionDisabled || (!input.hasSendableInput && !input.canSendNextQueued)) return null;
 
     let action: ComposerSendShortcutAction | null = null;
     const dispatcher = createKeyboardShortcutDispatcher({
         enabled: input.keyboardShortcutsV2Enabled,
-        enabledWhenDisabledCommandIds: ['composer.sendImmediate'],
+        enabledWhenDisabledCommandIds: ['composer.sendImmediate', 'composer.sendInterrupt', 'composer.sendAlternateAfterSend'],
         platform: resolveComposerKeyboardPlatform({
             platformOS: event.platformOS ?? input.platformOS,
             webPlatform: event.webPlatform ?? input.webPlatform,
@@ -129,11 +151,20 @@ export function resolveComposerSendShortcutAction(
         overrides: input.keyboardShortcutOverridesV1,
         handlers: {
             'composer.sendImmediate': () => {
-                action = 'sendImmediate';
+                action = 'sendAlternate';
             },
-            'composer.sendPending': () => {
-                action = 'sendPending';
-            },
+            ...(input.newSessionComposer ? {
+                'composer.sendAlternateAfterSend': () => {
+                    if (input.hasSendableInput) action = 'sendAlternateAfterSend';
+                },
+            } : {
+                'composer.sendPending': () => {
+                    if (input.hasSendableInput) action = 'sendPending';
+                },
+                'composer.sendInterrupt': () => {
+                    action = 'sendInterrupt';
+                },
+            }),
         },
         getContext: () => ({
             isEditableTarget: true,
@@ -151,6 +182,34 @@ export function resolveComposerSendShortcutAction(
         isComposing: event.isComposing === true,
     });
     return action;
+}
+
+export function buildComposerSendShortcutLabels(input: ComposerShortcutSettings & Readonly<{
+    alternateMode: MessageSendMode;
+    platformOS?: string;
+    webPlatform?: string;
+}>): Partial<Record<MessageSendMode, string>> {
+    const labels = buildKeyboardShortcutLabels(resolveComposerKeyboardPlatform(input), Platform.OS === 'web' ? 'web' : 'native', {
+        overrides: input.keyboardShortcutOverridesV1,
+        disabledCommandIds: input.keyboardShortcutDisabledCommandIdsV1,
+        singleKeyShortcutsEnabled: input.keyboardSingleKeyShortcutsEnabled,
+    });
+    return {
+        ...(input.keyboardShortcutsV2Enabled && labels['composer.sendPending'] ? { server_pending: labels['composer.sendPending'] } : {}),
+        ...(labels['composer.sendImmediate'] ? { [input.alternateMode]: labels['composer.sendImmediate'] } : {}),
+        ...(labels['composer.sendInterrupt'] ? { interrupt: labels['composer.sendInterrupt'] } : {}),
+    };
+}
+
+export function buildComposerAfterSendShortcutLabel(input: ComposerShortcutSettings & Readonly<{
+    platformOS?: string;
+    webPlatform?: string;
+}>): string | undefined {
+    return buildKeyboardShortcutLabels(resolveComposerKeyboardPlatform(input), Platform.OS === 'web' ? 'web' : 'native', {
+        overrides: input.keyboardShortcutOverridesV1,
+        disabledCommandIds: input.keyboardShortcutDisabledCommandIdsV1,
+        singleKeyShortcutsEnabled: input.keyboardSingleKeyShortcutsEnabled,
+    })['composer.sendAlternateAfterSend'];
 }
 
 export function resolveComposerEnterAction(

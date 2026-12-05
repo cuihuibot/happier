@@ -1,4 +1,9 @@
+import { resolveAccountThemeProfileView, type ThemeProfileView } from '../domains/settings/themeProfiles';
+import type { ThemeProfilesLocalStateV1 } from '@/theme/profiles/themeProfileTypes';
+import { applyThemeProfilesFromUi } from './settingsWriters';
+import { loadPendingAccountSettingsState } from '../domains/state/accountSettingsPersistence';
 import React from 'react';
+import type { SessionMessagesTailBoundary } from '@/sync/runtime/sessionMessagesTailDiscontinuity';
 import { useShallow } from 'zustand/react/shallow';
 
 import type {
@@ -26,16 +31,13 @@ import type { AgentTextMessage, Message } from '../domains/messages/messageTypes
 import type { Settings } from '../domains/settings/settings';
 import { settingsDefaults } from '../domains/settings/settings';
 import type { SessionListViewItem } from '../domains/session/listing/sessionListViewData';
+import { didSessionListPlacementProjectionDiverge } from '../domains/session/listing/placement/sessionListPlacementProjection';
 import {
   deriveSessionListRenderableHasUnreadMessagesFromReadableSeq,
   type SessionListRenderableSession,
 } from '../domains/session/listing/sessionListRenderable';
+import { resolveSessionListCacheServerId } from '../domains/session/listing/sessionListPresentation';
 import {
-  areServerProfileIdentifiersEquivalent,
-  resolveServerProfileScopeIdForIdentifier,
-} from '../domains/server/serverProfiles';
-import {
-  resolveLatestUnreadAffectingCommittedMessageSeq,
   resolveSessionReadableSeq,
 } from '../domains/session/readCursor/resolveSessionReadableSeq';
 import { resolveSessionWorkspacePath } from '../domains/session/resolveSessionWorkspacePath';
@@ -57,9 +59,9 @@ import {
 import { useApplyLocalSettings, useApplySettings } from './settingsWriters';
 import type { PrimaryTurnStatusV1 } from '@happier-dev/protocol';
 import type { StorageState } from './types';
+import { createFriendRequestCountSelector } from './friendRequestCount';
 
 import { getStorage } from '../domains/state/storageStore';
-import type { KnownEntitlements } from '../domains/state/storageStore';
 import type { ForkedTranscriptSnapshot } from '../domains/sessionFork/forkedTranscriptSnapshot';
 import { getForkedTranscriptSnapshotCached } from '../domains/sessionFork/forkedTranscriptSnapshot';
 import type { SessionForkSupportSource } from '../domains/sessionFork/forkUiSupport';
@@ -81,15 +83,14 @@ import {
   subscribeMountedSessionRealtimeScmConsumerScopeResets,
 } from '@/sync/runtime/sessionRealtimeScmConsumers';
 import {
-  agentTextLooksLikeExecutionRunSignal,
   shouldIncludeSubagentSourceMessage,
 } from '../domains/session/subagents/subagentSourceMessageDetection';
-import { readExecutionRunResultStatus } from '../domains/session/subagents/executionRuns/executionRunSubagentStatus';
+import { reconcileSubagentSourceMessageProjection, type SubagentSourceMessageProjection } from './subagentSourceMessageProjection';
 import {
-  compareTranscriptMessagesOldestFirst,
+  sortTranscriptMessagesOldestFirst,
   normalizeTranscriptSeq,
 } from '../domains/messages/transcriptOrdering';
-import { readStoredSessionMessagesFromStateLike } from '../domains/messages/readStoredSessionMessages';
+import { readStoredSessionMessagesReadProjectionFromStateLike } from '../domains/messages/readStoredSessionMessages';
 import { registerSessionTranscriptDerivedCacheClear } from '../runtime/sessionTranscriptDerivedCaches';
 import type { MachineDisplayRenderable } from '../domains/machines/machineDisplayRenderable';
 import type { AgentEvent } from '../typesRaw';
@@ -226,7 +227,7 @@ export type SessionReferenceTarget = Readonly<{
  * "Session isn't available" screen — owns the failure the client cannot predict.
  *
  * `deleted` therefore comes from `deletedSessionIds`, written only by `deleteSession` — reached
- * on a `delete-session` update, a `session-share-revoked` update, or an exact session fetch
+ * on a successful deletion response, a `delete-session` update, a `session-share-revoked` update, or an exact session fetch
  * answering `not_found`, which is the server telling this viewer it cannot have the session at
  * all. That is the same ground the route states. `metadata` is whichever cached copy exists so
  * a known session still shows its live title; it is always a *stored* object, never a projection,
@@ -296,9 +297,10 @@ export function useSessionChatFooterState(sessionId: string | null): SessionChat
       const session = sessionId ? state.sessions[sessionId] ?? null : null;
       if (!session) return null;
 
+      const localControl = getSessionLocalControlState(session);
       const value: SessionChatFooterState = {
-        controlledByUser: session.agentState?.controlledByUser === true,
-        localControl: getSessionLocalControlState(session),
+        controlledByUser: localControl?.attached === true && localControl.topology === 'exclusive',
+        localControl,
         permissionsInUiWhileLocal: getPermissionsInUiWhileLocal(session.agentState?.capabilities),
       };
       const signature = buildSessionChatFooterStateSignature(value);
@@ -337,6 +339,8 @@ export function useSessionOrganizationProjection(serverId: string | null | undef
       tagsByTagKey: state.sessionOrganizationTagsByTagKey,
       tagAssignmentsBySessionKey: state.sessionOrganizationTagAssignmentsBySessionKey,
       attentionStandingsBySessionKey: state.sessionOrganizationAttentionStandingsBySessionKey,
+      appearancesBySessionKey: state.sessionOrganizationAppearancesBySessionKey,
+      sessionAppearancesSupportedByServerId: state.sessionOrganizationSessionAppearancesSupportedByServerId,
       orderEntriesByScopeKey: state.sessionOrganizationOrderEntriesByScopeKey,
       labelsByLabelKey: state.sessionOrganizationLabelsByLabelKey,
     })),
@@ -396,12 +400,10 @@ type UseSessionMessagesOptions = Readonly<{
 
 type SessionSubagentSourceMessagesCacheEntry = Readonly<{
   sourceVersion: number;
-  signature: string;
-  messages: readonly Message[];
+  projection: SubagentSourceMessageProjection;
 }>;
 
 const sessionSubagentSourceMessagesCache = new Map<string, SessionSubagentSourceMessagesCacheEntry>();
-const sessionSubagentSourceMessageSignatureCache = new WeakMap<Message, string>();
 
 // These module-scoped caches can root a session's materialized Message objects
 // outside the store. Register them with the canonical transcript-memory release
@@ -412,74 +414,6 @@ registerSessionTranscriptDerivedCacheClear((sessionId) => {
   sessionMessagesArrayCache.delete(sessionId);
   sessionSubagentSourceMessagesCache.delete(sessionId);
 });
-
-function stringifySignatureValue(value: unknown): string {
-  try {
-    return JSON.stringify(value ?? null) ?? 'null';
-  } catch {
-    return String(value);
-  }
-}
-
-function buildExecutionRunSignalTextSignature(text: string): string {
-  const runIds = Array.from(new Set(text.match(/run_[0-9a-z-]{8,}/gi) ?? []))
-    .map((value) => value.trim().toLowerCase())
-    .sort();
-  return JSON.stringify({
-    signal: agentTextLooksLikeExecutionRunSignal(text),
-    runIds,
-  });
-}
-
-function appendSubagentSourceMessageSignature(parts: string[], message: Message): void {
-  const cached = sessionSubagentSourceMessageSignatureCache.get(message);
-  if (cached !== undefined) {
-    parts.push(cached);
-    return;
-  }
-
-  const messageParts: string[] = [];
-  const seq = normalizeTranscriptSeq((message as any).seq) ?? '';
-  messageParts.push(`${message.id}:${message.kind}:${seq}:${message.createdAt ?? ''}`);
-  if (message.kind === 'agent-text') {
-    messageParts.push(buildExecutionRunSignalTextSignature(
-      typeof (message as any).text === 'string' ? String((message as any).text) : '',
-    ));
-    const signature = messageParts.join('\u0001');
-    sessionSubagentSourceMessageSignatureCache.set(message, signature);
-    parts.push(signature);
-    return;
-  }
-  if (message.kind !== 'tool-call') {
-    const signature = messageParts.join('\u0001');
-    sessionSubagentSourceMessageSignatureCache.set(message, signature);
-    parts.push(signature);
-    return;
-  }
-  const tool = (message as any).tool;
-  messageParts.push(stringifySignatureValue({
-    id: tool?.id ?? null,
-    name: tool?.name ?? null,
-    state: tool?.state ?? null,
-    createdAt: tool?.createdAt ?? null,
-    startedAt: tool?.startedAt ?? null,
-    completedAt: tool?.completedAt ?? null,
-    description: tool?.description ?? null,
-    permissionStatus: tool?.permission?.status ?? null,
-    input: tool?.input ?? null,
-    // A still-running run streams its result, so the signature carries only the field the roster
-    // derivation actually reads — the structured status the execution-run manager wrote — through
-    // that derivation's own owner. Reading it any other way (a regex over the payload's prose, a
-    // walk for any nested key named `status`) is D-3: a subagent that *writes about* a status
-    // would change the signature and hand every consumer a fresh array to re-derive.
-    result: tool?.state === 'running'
-      ? { status: readExecutionRunResultStatus(tool?.result) }
-      : tool?.result ?? null,
-  }));
-  const signature = messageParts.join('\u0001');
-  sessionSubagentSourceMessageSignatureCache.set(message, signature);
-  parts.push(signature);
-}
 
 function trimSessionSubagentSourceMessagesCache(): void {
   while (sessionSubagentSourceMessagesCache.size > SESSION_MESSAGES_ARRAY_CACHE_MAX) {
@@ -501,39 +435,31 @@ export function useSessionSubagentSourceMessages(sessionId: string): readonly Me
     if (cached && cached.sourceVersion === sourceVersion) {
       sessionSubagentSourceMessagesCache.delete(sessionId);
       sessionSubagentSourceMessagesCache.set(sessionId, cached);
-      return cached.messages;
+      return cached.projection.messages;
     }
 
     const sourceMessages: Message[] = [];
-    const signatureParts: string[] = [];
     const ids = session.messageIdsOldestFirst;
     const orderedMessages = Array.isArray(ids) && ids.length > 0
       ? ids.map((id) => session.messagesById[id]).filter((message): message is Message => message != null)
-      : Object.values(session.messagesById ?? {}).sort(compareTranscriptMessagesOldestFirst);
+      : sortTranscriptMessagesOldestFirst(Object.values(session.messagesById ?? {}));
 
     for (const message of orderedMessages) {
       if (!shouldIncludeSubagentSourceMessage(message)) continue;
       sourceMessages.push(message);
-      appendSubagentSourceMessageSignature(signatureParts, message);
-    }
-
-    const signature = signatureParts.join('\u0000');
-    if (cached && cached.signature === signature) {
-      sessionSubagentSourceMessagesCache.delete(sessionId);
-      const nextCached = { ...cached, sourceVersion };
-      sessionSubagentSourceMessagesCache.set(sessionId, nextCached);
-      return cached.messages;
     }
 
     const next = {
       sourceVersion,
-      signature,
-      messages: sourceMessages.length > 0 ? sourceMessages : (emptyArray as any as readonly Message[]),
+      projection: reconcileSubagentSourceMessageProjection(
+        sourceMessages.length > 0 ? sourceMessages : emptyArray as readonly Message[],
+        cached?.projection,
+      ),
     } satisfies SessionSubagentSourceMessagesCacheEntry;
     sessionSubagentSourceMessagesCache.delete(sessionId);
     sessionSubagentSourceMessagesCache.set(sessionId, next);
     trimSessionSubagentSourceMessagesCache();
-    return next.messages;
+    return next.projection.messages;
   });
 }
 
@@ -573,7 +499,7 @@ export function useSessionMessages(
           return cached.messages as Message[];
         }
 
-        const out = Object.values(messagesById).slice().sort(compareTranscriptMessagesOldestFirst);
+        const out = sortTranscriptMessagesOldestFirst(Object.values(messagesById));
         sessionMessagesArrayCache.delete(sessionId);
         sessionMessagesArrayCache.set(sessionId, {
           idsRef: ids,
@@ -775,11 +701,8 @@ export function useSessionCatchingUpNewer(sessionId: string, enabled: boolean = 
  * Tail-contiguity floor for the session's MAIN chain (tail-reset discontinuity walk).
  * Null when the full loaded set is contiguous with the live tail.
  */
-export function useSessionTailContiguousFloorSeq(sessionId: string): number | null {
-  return getStorage()((state) => {
-    const floorSeq = state.sessionTailContiguousFloorSeq[sessionId];
-    return typeof floorSeq === 'number' && Number.isFinite(floorSeq) && floorSeq > 0 ? floorSeq : null;
-  });
+export function useSessionTailContiguousBoundary(sessionId: string): SessionMessagesTailBoundary | null {
+  return getStorage()((state) => state.sessionTailContiguousBoundary[sessionId] ?? null);
 }
 
 export function useSessionMessagesById(sessionId: string, enabled: boolean = true): Record<string, Message> {
@@ -996,9 +919,7 @@ export function useSessionVisibleReadSeq(
 function resolveLatestUnreadAffectingCommittedMessageSeqForHooks(
   sessionMessages: StorageState['sessionMessages'][string],
 ): number | null {
-  return resolveLatestUnreadAffectingCommittedMessageSeq(
-    readStoredSessionMessagesFromStateLike(sessionMessages),
-  );
+  return readStoredSessionMessagesReadProjectionFromStateLike(sessionMessages).latestUnreadAffectingMessageSeq;
 }
 
 function resolveLatestUnreadAffectingCommittedMessageSeqForHooksCached(
@@ -1199,6 +1120,36 @@ export function useAllMachines(): Machine[] {
   );
 }
 
+function resolveFirstVisibleMachineId(state: StorageState): string | null {
+  const machines = resolveVisibleMachinesForActiveServerFromState(
+    state.isDataReady
+      ? state
+      : {
+          ...state,
+          machineListByServerId: {},
+        }
+  );
+  const machineId = machines[0]?.id;
+  return typeof machineId === 'string' && machineId.trim().length > 0 ? machineId.trim() : null;
+}
+
+function subscribeToNoMachineUpdates(): () => void {
+  return () => undefined;
+}
+
+export function useFirstVisibleMachineId(enabled: boolean = true): string | null {
+  const store = getStorage();
+  const getSnapshot = React.useCallback(
+    () => enabled ? resolveFirstVisibleMachineId(store.getState()) : null,
+    [enabled, store],
+  );
+  return React.useSyncExternalStore(
+    enabled ? store.subscribe : subscribeToNoMachineUpdates,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
 type LaunchSelectionMachinesCache = Readonly<{
   signature: string;
   machines: Machine[];
@@ -1361,21 +1312,6 @@ function normalizeSelectedSessionListServerIds(serverIds: ReadonlyArray<string> 
   return out;
 }
 
-function resolveSelectedSessionListServerId(
-  dataByServerId: Readonly<Record<string, SessionListViewItem[] | null>>,
-  requestedServerId: string,
-): string | null {
-  if (Object.prototype.hasOwnProperty.call(dataByServerId, requestedServerId)) return requestedServerId;
-
-  const scopedServerId = resolveServerProfileScopeIdForIdentifier(requestedServerId);
-  if (scopedServerId && Object.prototype.hasOwnProperty.call(dataByServerId, scopedServerId)) return scopedServerId;
-
-  for (const cachedServerId of Object.keys(dataByServerId)) {
-    if (areServerProfileIdentifiersEquivalent(cachedServerId, requestedServerId)) return cachedServerId;
-  }
-  return null;
-}
-
 export function useSessionListViewDataByServerId(
   serverIds?: ReadonlyArray<string>,
 ): Record<string, SessionListViewItem[] | null> {
@@ -1437,10 +1373,10 @@ type SessionListShellViewDataReconciliation = Readonly<{
  *
  * A push rebuilds the array but carries every row it did not change by identity, so a row whose
  * object survived inherits its cached signature and only genuinely new row objects are signed.
- * The cached array's rows are never read again — the previous side of every comparison is a
- * signature this cache already holds — which is the invariant the "must not be signed again"
- * probes in `hooks.useSessions.test.tsx` pin. Signing the whole array to compare one string cost
- * O(all rows) for a push that changed one session.
+ * A display-equivalent changed session is additionally compared through the canonical placement
+ * projection so freshness-window changes still reach the visible-list scheduler. Carried rows are
+ * never read again, which the probes in `hooks.useSessions.test.tsx` pin. Signing the whole array
+ * to compare one string cost O(all rows) for a push that changed one session.
  */
 function reconcileSessionListShellViewData(
   cached: SessionListShellViewDataCache | null,
@@ -1466,7 +1402,23 @@ function reconcileSessionListShellViewData(
     }
     const signature = buildSessionListShellViewItemSignature(nextItem);
     signatures[index] = signature;
-    if (equivalent && signature !== previousSignature) equivalent = false;
+    if (equivalent && signature !== previousSignature) {
+      equivalent = false;
+      continue;
+    }
+    const previousItem = previousData?.[index];
+    if (
+      equivalent
+      && previousItem?.type === 'session'
+      && nextItem.type === 'session'
+      && didSessionListPlacementProjectionDiverge({
+        previous: previousItem.session,
+        next: nextItem.session,
+        nowMs: Date.now(),
+      })
+    ) {
+      equivalent = false;
+    }
   }
   return { equivalent, signatures };
 }
@@ -1517,7 +1469,9 @@ export function buildSessionListShellViewItemSignature(item: SessionListViewItem
     item.session.meaningfulActivityAt ?? '',
     item.session.active === true ? '1' : '0',
     item.session.archivedAt ?? '',
+    item.session.cloudCopyLeftAt ?? '',
     item.session.keepVisibleWhenInactive === true ? '1' : '0',
+    item.session.archiving === true ? '1' : '0',
     item.session.pendingCount ?? '',
     item.session.pendingBlockedCount ?? '',
     metadata?.name ?? '',
@@ -1702,7 +1656,7 @@ function getStableSelectedSessionListShellViewDataByServerId(
   const selectedDataByServerId: SessionListShellViewDataByServerId = {};
   let hasSelectedData = false;
   for (const serverId of selectedServerIds) {
-    const cachedServerId = resolveSelectedSessionListServerId(dataByServerId, serverId);
+    const cachedServerId = resolveSessionListCacheServerId(dataByServerId, serverId);
     if (!cachedServerId || Object.prototype.hasOwnProperty.call(selectedDataByServerId, cachedServerId)) continue;
     selectedDataByServerId[cachedServerId] = dataByServerId[cachedServerId] ?? null;
     hasSelectedData = true;
@@ -1731,8 +1685,14 @@ function getStableSelectedSessionListShellViewDataByServerId(
   return stableSelectedDataByServerId;
 }
 
+const sortedValuesByUpdatedAtDescendingCache = new WeakMap<object, readonly { updatedAt: number }[]>();
+
 function sortValuesByUpdatedAtDescending<T extends { updatedAt: number }>(values: Record<string, T>): T[] {
-  return Object.values(values).sort((a, b) => b.updatedAt - a.updatedAt);
+  const cached = sortedValuesByUpdatedAtDescendingCache.get(values) as T[] | undefined;
+  if (cached) return cached;
+  const sorted = Object.values(values).sort((a, b) => b.updatedAt - a.updatedAt);
+  sortedValuesByUpdatedAtDescendingCache.set(values, sorted);
+  return sorted;
 }
 
 export function useAllSessions(): Session[] {
@@ -2063,6 +2023,10 @@ export function useArtifacts(): DecryptedArtifact[] {
   );
 }
 
+export function useArtifactsLoaded(): boolean {
+  return getStorage()((state) => state.isDataReady && state.artifactsLoaded);
+}
+
 function collectOpenApprovalSessionIdListFromArtifacts(
   artifacts: Readonly<Record<string, DecryptedArtifact>>,
 ): ReadonlyArray<string> {
@@ -2263,10 +2227,6 @@ export function useArtifactsCount(): number {
   );
 }
 
-export function useEntitlement(id: KnownEntitlements): boolean {
-  return getStorage()(useShallow((state) => state.purchases.entitlements[id] ?? false));
-}
-
 export function useRealtimeStatus(): 'disconnected' | 'connecting' | 'connected' | 'error' {
   return getStorage()(useShallow((state) => state.realtimeStatus));
 }
@@ -2342,6 +2302,12 @@ export function useFriendRequests() {
   );
 }
 
+const selectFriendRequestCount = createFriendRequestCountSelector();
+
+export function useFriendRequestCount(): number {
+  return getStorage()(selectFriendRequestCount);
+}
+
 export function useAcceptedFriends() {
   return getStorage()(
     useShallow((state) => {
@@ -2375,4 +2341,26 @@ export function useRequestedFriends() {
       return Object.values(state.friends).filter((friend) => friend.status === 'requested');
     })
   );
+}
+/** Shared library plus device activation. The legacy library is migration input only. */
+function useThemeProfileView(): ThemeProfileView {
+  const profiles = useSetting('themeProfiles');
+  const legacy = useLocalSetting('themeProfiles');
+  const selection = useLocalSetting('themeProfileSelection');
+  const legacyScope = useLocalSetting('themeProfileLegacyAccountScope');
+  const scope = getStorage()((state) => state.settingsScope);
+  return React.useMemo(() => {
+    const pending = scope ? loadPendingAccountSettingsState(scope) : null;
+    return resolveAccountThemeProfileView({ profiles, legacy, selection, legacyScope, scope,
+      pendingProfiles: pending?.settings.themeProfiles, pendingIntent: pending?.themeProfileMigration });
+  }, [profiles, legacy, selection, legacyScope, scope]);
+}
+
+export function useThemeProfiles(): ThemeProfilesLocalStateV1 {
+  return useThemeProfileView().state;
+}
+
+export function useThemeProfilesMutable(): [ThemeProfilesLocalStateV1, (value: ThemeProfilesLocalStateV1) => ThemeProfileView, ThemeProfileView] {
+  const before = useThemeProfileView();
+  return [before.state, React.useCallback((value: ThemeProfilesLocalStateV1) => applyThemeProfilesFromUi(value, before), [before]), before];
 }

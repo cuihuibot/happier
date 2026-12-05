@@ -59,7 +59,6 @@ installSettingsViewCommonModuleMocks({
     storage: async () => {
         const { createStorageModuleStub } = await import('@/dev/testkit/mocks/storage');
         return createStorageModuleStub({
-            useEntitlement: () => false,
             useLocalSettingMutable: () => [false, vi.fn()],
             useSetting: () => null,
             useAllMachines: () => [],
@@ -130,13 +129,11 @@ vi.mock('@/auth/context/AuthContext', () => ({
 vi.mock('@/sync/sync', () => ({
     sync: {
         refreshMachinesThrottled: vi.fn(async () => {}),
-        presentPaywall: vi.fn(async () => ({ success: false, error: 'nope' })),
         refreshProfile: vi.fn(async () => {}),
     },
 }));
 
 vi.mock('@/track', () => ({
-    trackPaywallButtonClicked: vi.fn(),
     trackWhatsNewClicked: vi.fn(),
 }));
 
@@ -156,19 +153,8 @@ vi.mock('@/sync/api/account/apiVendorTokens', () => ({
     disconnectVendorToken: vi.fn(async () => {}),
 }));
 
-vi.mock('@/sync/domains/profiles/profile', () => ({
-    profileDefaults: {
-        id: '',
-        timestamp: 0,
-        firstName: null,
-        lastName: null,
-        username: null,
-        avatar: null,
-        linkedProviders: [],
-        connectedServices: [],
-        connectedServicesV2: [],
-        connectedServiceCredentialRevisionsV1: [],
-    },
+vi.mock('@/sync/domains/profiles/profile', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@/sync/domains/profiles/profile')>(),
     getDisplayName: () => null,
     getAvatarUrl: () => null,
     getBio: () => null,
@@ -185,10 +171,6 @@ vi.mock('@/agents/catalog/catalog', () => ({
     getAgentIconSource: () => 1,
     getAgentIconTintColor: () => null,
     resolveAgentIdFromConnectedServiceId: () => null,
-}));
-
-vi.mock('@/components/settings/supportUsBehavior', () => ({
-    resolveSupportUsAction: () => 'github',
 }));
 
 vi.mock('@/utils/system/bugReportActionTrail', () => ({
@@ -216,6 +198,7 @@ vi.mock('@/sync/domains/features/featureBuildPolicy', () => ({
 }));
 
 vi.mock('@/sync/domains/server/serverProfiles', () => ({
+    isHappierCloudServerUrl: () => false,
     getActiveServerSnapshot: () => ({ serverId: 'srv', serverUrl: 'https://local.example.test', generation: 0 }),
     listServerProfiles: () => [],
     subscribeActiveServer: (listener: any) => {

@@ -2,7 +2,7 @@ import * as React from 'react';
 import { View, Pressable } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useSocketStatus } from '@/sync/domains/state/storage';
-import { ActivitySpinner } from '@/components/ui/feedback/ActivitySpinner';
+import { ActivitySpinner, HERO_SPINNER_SIZE } from '@/components/ui/feedback/ActivitySpinner';
 import {
     useVisibleSessionListPaneState,
 } from '@/hooks/session/useVisibleSessionListViewData';
@@ -23,6 +23,7 @@ import { FABWide } from '@/components/ui/buttons/FABWide';
 import { InboxView } from '@/components/navigation/shell/InboxView';
 import { FriendsView } from '@/components/navigation/shell/FriendsView';
 import { SessionsListWrapper } from '@/components/sessions/shell/SessionsListWrapper';
+import { useScreenSafeAreaBackdrop } from '@/components/navigation/safeArea/HorizontalSafeArea';
 import { Header } from '@/components/navigation/Header';
 import { HeaderLogo } from '@/components/ui/navigation/HeaderLogo';
 import { VoiceSurface } from '@/components/voice/surface/VoiceSurface';
@@ -30,11 +31,10 @@ import { StatusDot } from '@/components/ui/status/StatusDot';
 import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 import { isUsingCustomServer } from '@/sync/domains/server/serverConfig';
-import { trackFriendsSearch } from '@/track';
 import { ConnectionStatusControl } from '@/components/navigation/ConnectionStatusControl';
 import { ActionOperationActivityButton } from '@/components/inbox/actionOperations/ActionOperationActivityButton';
 import { useFriendsEnabled } from '@/hooks/server/useFriendsEnabled';
-import { useFriendsIdentityReadiness } from '@/hooks/server/useFriendsIdentityReadiness';
+import { FriendsAddButton } from '@/components/friends/FriendsAddButton';
 import { useAutomationsSupport } from '@/hooks/server/useAutomationsSupport';
 import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
 import { useInboxAvailable } from '@/hooks/inbox/useInboxAvailable';
@@ -69,6 +69,9 @@ const styles = StyleSheet.create((theme) => ({
     },
     phoneContainer: {
         flex: 1,
+    },
+    phoneHeaderContent: {
+        paddingHorizontal: 16,
     },
     sidebarContentContainer: {
         flex: 1,
@@ -127,7 +130,8 @@ const styles = StyleSheet.create((theme) => ({
     },
     titleContainer: {
         flex: 1,
-        alignItems: 'center',
+        alignItems: 'flex-start',
+        marginLeft: -4,
     },
     titleText: {
         fontSize: 16,
@@ -206,8 +210,6 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
     const resolveNewSessionOrdinaryEntryRoute = useResolveNewSessionOrdinaryEntryRoute();
     const { theme } = useUnistyles();
     const isCustomServer = isUsingCustomServer();
-    const friendsIdentityReadiness = useFriendsIdentityReadiness();
-    const friendsIdentityReady = friendsIdentityReadiness.isReady;
     const automationsSupport = useAutomationsSupport();
     const showAutomations = automationsSupport?.enabled !== false;
     const handleNewSession = React.useCallback((event?: unknown) => {
@@ -246,18 +248,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
         return (
             <View style={styles.headerButtonsRow}>
                 <ActionOperationActivityButton testID="main-header-action-operations" />
-                <Pressable
-                    onPress={() => {
-                        trackFriendsSearch();
-                        router.push('/friends/search');
-                    }}
-                    hitSlop={15}
-                    style={[styles.headerButton, { opacity: friendsIdentityReady ? 1 : 0.5 }]}
-                    disabled={!friendsIdentityReady}
-                    accessibilityState={{ disabled: !friendsIdentityReady }}
-                >
-                    <Icon name="user-plus" size={24} color={theme.colors.chrome.header.foreground} />
-                </Pressable>
+                <FriendsAddButton />
             </View>
         );
     }
@@ -296,7 +287,7 @@ const SidebarMainViewContent = React.memo(function SidebarMainViewContent({
     pathname: string;
 }>) {
     const { theme } = useUnistyles();
-    const { directSessionsEnabled, storageKind, setStorageKind } = useSessionListStorageKind();
+    const { directSessionsEnabled, storageKind, storageFilter, setStorageKind } = useSessionListStorageKind();
     const router = useRouter();
     const resolveNewSessionOrdinaryEntryRoute = useResolveNewSessionOrdinaryEntryRoute();
     const activeSessionId = React.useMemo(() => readSessionIdFromPathname(pathname), [pathname]);
@@ -313,7 +304,7 @@ const SidebarMainViewContent = React.memo(function SidebarMainViewContent({
         sessionListViewData,
         visibleSessionCount,
         hasHiddenInactiveSessions,
-    } = useVisibleSessionListPaneState(storageKind, {
+    } = useVisibleSessionListPaneState(storageFilter, {
         activeSessionId,
         sessionListSurfaceDataActive: surfaceOwnership.dataActive,
     });
@@ -340,7 +331,7 @@ const SidebarMainViewContent = React.memo(function SidebarMainViewContent({
                 {storageChrome}
                 <View style={styles.sidebarContentContainer}>
                     <View style={styles.tabletLoadingContainer}>
-                        <ActivitySpinner size="small" color={theme.colors.text.secondary} />
+                        <ActivitySpinner size={HERO_SPINNER_SIZE} color={theme.colors.text.secondary} />
                     </View>
                 </View>
             </View>
@@ -372,7 +363,7 @@ const SidebarMainViewContent = React.memo(function SidebarMainViewContent({
                 {storageChrome}
                 <View style={styles.sidebarContentContainer}>
                     <SessionsListContent
-                        storageKind={storageKind}
+                        storageKind={storageFilter}
                         data={sessionListViewData}
                         pathname={pathname}
                         surfaceOwnership={surfaceOwnership}
@@ -438,6 +429,9 @@ const PhoneTabbedMainViewContent = React.memo(function PhoneTabbedMainViewConten
         return normalized;
     }, [effectiveActiveTab, friendsEnabled, inboxEnabled]);
 
+    // The phone home is a canvas screen: extend it under the side safe-area insets.
+    useScreenSafeAreaBackdrop(theme.colors.background.canvas);
+
     const renderTabContent = React.useCallback(() => {
         switch (effectiveActiveTab) {
             case 'inbox':
@@ -471,6 +465,7 @@ const PhoneTabbedMainViewContent = React.memo(function PhoneTabbedMainViewConten
                     title={<HeaderTitle activeTab={headerTab} />}
                     headerRight={() => <HeaderRight activeTab={headerTab} />}
                     headerLeft={() => <HeaderLogo />}
+                    headerContentStyle={styles.phoneHeaderContent}
                     headerShadowVisible={false}
                     headerTransparent={true}
                 />

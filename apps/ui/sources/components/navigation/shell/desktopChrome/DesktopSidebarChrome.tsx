@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { Pressable, View } from 'react-native';
+import { View } from 'react-native';
+import { PressableSurface } from '@/components/ui/interaction/PressableSurface';
 import { useUnistyles } from 'react-native-unistyles';
 import { ConnectionStatusControl } from '@/components/navigation/ConnectionStatusControl';
 import { useDesktopWindowDragMouseProps } from '@/components/navigation/desktopWindowChrome/DesktopWindowDragRegion';
@@ -16,9 +17,11 @@ import { desktopSidebarChromeStyles } from './desktopSidebarChromeStyles';
 import { DesktopShellWindowControlsHost } from './DesktopShellWindowControlsHost';
 import { SidebarCollapseIcon } from '../SidebarIcons';
 import { SidebarLogoButton } from '../SidebarLogoButton';
-import type { AppUpdateStatusTagProps } from '@/components/ui/feedback/AppUpdateStatusTag';
 import { Icon } from '@/components/ui/icons/Icon';
 import { ActionOperationActivityButton } from '@/components/inbox/actionOperations/ActionOperationActivityButton';
+import { InboxPopoverButton } from '@/components/inbox/InboxPopoverButton';
+import { UpdatesEntry } from '@/components/updates/UpdatesPopoverButton';
+import type { InboxSummary } from '@/hooks/inbox/useInboxSummary';
 
 type DesktopSidebarChromeProps = Readonly<{
     sidebarWidthPx?: number | null;
@@ -35,24 +38,9 @@ type DesktopSidebarChromeProps = Readonly<{
     renderHeaderOverflowVisual: () => React.ReactNode;
     popoverBoundaryRef: React.RefObject<any>;
     desktopWindowControls?: React.ReactNode;
-    desktopUpdateIndicator?: React.ReactNode;
+    inboxSummary?: InboxSummary | null;
+    inboxEnabled?: boolean;
 }>;
-
-function renderUpdateIndicatorWithFallback(
-    indicator: React.ReactNode,
-    fallback: React.ReactNode,
-    props: Pick<AppUpdateStatusTagProps, 'fallback' | 'labelVariant'>,
-): React.ReactNode {
-    if (!indicator) {
-        return fallback;
-    }
-
-    if (!React.isValidElement<AppUpdateStatusTagProps>(indicator)) {
-        return indicator;
-    }
-
-    return React.cloneElement(indicator, props);
-}
 
 export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps) => {
     const styles = desktopSidebarChromeStyles;
@@ -62,6 +50,9 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
     const canNavigateBack = props.canNavigateBack ?? true;
     const canNavigateForward = props.canNavigateForward ?? true;
     const topUtilityActions = props.topUtilityActions ?? [];
+    const backLabel = t('common.previous');
+    const forwardLabel = t('common.next');
+    const collapseLabel = t('common.collapse');
     const topUtilityActionIds = React.useMemo(
         () => new Set(topUtilityActions.map((action) => action.id)),
         [topUtilityActions],
@@ -78,33 +69,27 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
             ? ['projects', 'newSession']
             : ['projects', 'settings', 'newSession'];
     }, [hasDesktopWindowControls]);
-    const titleFallback = (
-        <Text testID="desktop-sidebar-title-text" style={styles.titleText} numberOfLines={1}>
-            {t('sidebar.sessionsTitle')}
-        </Text>
-    );
 
     const renderTopUtilityAction = React.useCallback((action: ItemAction) => {
         const color = action.color ?? theme.colors.chrome.header.foreground;
         const isSettingsAction = action.id === 'settings';
         const icon = typeof action.icon === 'string'
-            ? action.id === 'inbox'
-                ? <Icon name="mailbox" size={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX} color={color} />
-                : <Icon name={action.icon} size={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX} color={color} />
+            ? <Icon name={action.icon} size={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX} color={color} />
             : action.icon;
 
         return (
-            <Pressable
+            <PressableSurface
                 key={action.id}
                 testID={action.inlineTestID}
                 onPress={action.onPress}
                 hitSlop={8}
                 accessibilityRole="button"
                 accessibilityLabel={action.title}
+                webTooltip={action.title}
                 style={isSettingsAction ? styles.topSettingsIconButton : styles.topIconButton}
             >
                 {icon}
-            </Pressable>
+            </PressableSurface>
         );
     }, [styles.topIconButton, styles.topSettingsIconButton, theme.colors.chrome.header.foreground]);
 
@@ -118,33 +103,55 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
                 compactActionIds={compactContentActionIds}
                 pinnedActionIds={compactContentActionIds}
                 leadingPinnedContent={(
-                    <ActionOperationActivityButton
-                        testID="desktop-sidebar-action-operations"
-                        buttonSize={32}
-                        iconSize={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
-                    />
+                    <View style={styles.inlineUtilityRow}>
+                        {/* Without a desktop top rail, Updates joins this icon row; it leads so the
+                            icons after it stay put when it appears. */}
+                        {hasDesktopWindowControls ? null : (
+                            <UpdatesEntry
+                                variant="icon"
+                                buttonSize={32}
+                                iconSize={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
+                                testID="desktop-sidebar-updates-button"
+                            />
+                        )}
+                        {props.inboxEnabled && props.inboxSummary ? (
+                            <InboxPopoverButton
+                                summary={props.inboxSummary}
+                                testID="sidebar-inbox-button"
+                                buttonSize={32}
+                                iconSize={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
+                            />
+                        ) : null}
+                        <ActionOperationActivityButton
+                            testID="desktop-sidebar-action-operations"
+                            buttonSize={32}
+                            iconSize={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
+                        />
+                    </View>
                 )}
                 overflowPosition="beforePinned"
                 overflowTriggerTestID="sidebar-header-actions-overflow"
                 popoverBoundaryRef={props.popoverBoundaryRef}
                 gap={4}
                 renderOverflowTrigger={({ open, toggle, testID, accessibilityLabel, accessibilityHint }) => (
-                    <Pressable
+                    <PressableSurface
                         testID={testID}
                         hitSlop={15}
                         style={open ? { opacity: 0 } : undefined}
                         pointerEvents={open ? 'none' : 'auto'}
+                        disabled={open}
                         onPress={open ? undefined : toggle}
                         focusable={!open}
                         accessibilityRole="button"
                         accessibilityLabel={accessibilityLabel}
+                        webTooltip={accessibilityLabel}
                         accessibilityHint={accessibilityHint}
                         accessibilityState={{ expanded: open, disabled: open }}
                         accessibilityElementsHidden={open}
                         importantForAccessibility={open ? 'no-hide-descendants' : 'auto'}
                     >
                         {props.renderHeaderOverflowVisual()}
-                    </Pressable>
+                    </PressableSurface>
                 )}
             />
         </View>
@@ -162,14 +169,17 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
                         {props.desktopWindowControls}
                     </DesktopShellWindowControlsHost>
                     <View testID="desktop-sidebar-chrome-utility-row" style={styles.utilityRow}>
+                        {/* The desktop top rail holds window-level utilities; inbox and activity stay
+                            in the sidebar's icon row. Back/forward lead; Updates follows them. */}
                         {props.onPressBack ? (
-                            <Pressable
+                            <PressableSurface
                                 testID="sidebar-back-button"
                                 onPress={props.onPressBack}
                                 disabled={!canNavigateBack}
                                 hitSlop={10}
                                 accessibilityRole="button"
-                                accessibilityLabel={t('common.previous')}
+                                accessibilityLabel={backLabel}
+                                webTooltip={backLabel}
                                 accessibilityState={{ disabled: !canNavigateBack }}
                                 style={[styles.topIconButton, !canNavigateBack ? styles.topIconButtonDisabled : null]}
                             >
@@ -178,16 +188,17 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
                                     size={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
                                     color={theme.colors.chrome.header.foreground}
                                 />
-                            </Pressable>
+                            </PressableSurface>
                         ) : null}
                         {props.onPressForward ? (
-                            <Pressable
+                            <PressableSurface
                                 testID="sidebar-forward-button"
                                 onPress={props.onPressForward}
                                 disabled={!canNavigateForward}
                                 hitSlop={10}
                                 accessibilityRole="button"
-                                accessibilityLabel={t('common.next')}
+                                accessibilityLabel={forwardLabel}
+                                webTooltip={forwardLabel}
                                 accessibilityState={{ disabled: !canNavigateForward }}
                                 style={[styles.topIconButton, !canNavigateForward ? styles.topIconButtonDisabled : null]}
                             >
@@ -196,34 +207,30 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
                                     size={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
                                     color={theme.colors.chrome.header.foreground}
                                 />
-                            </Pressable>
+                            </PressableSurface>
                         ) : null}
-                        {topUtilityActions.map((action) => (
-                            <React.Fragment key={action.id}>
-                                {action.id === 'settings' ? (
-                                    <ActionOperationActivityButton
-                                        testID="desktop-sidebar-action-operations"
-                                        buttonSize={DESKTOP_SIDEBAR_CHROME_TOP_NAV_ICON_BUTTON_SIZE_PX}
-                                        iconSize={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
-                                    />
-                                ) : null}
-                                {renderTopUtilityAction(action)}
-                            </React.Fragment>
-                        ))}
+                        <UpdatesEntry
+                            variant="icon"
+                            buttonSize={DESKTOP_SIDEBAR_CHROME_TOP_NAV_ICON_BUTTON_SIZE_PX}
+                            iconSize={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
+                            testID="desktop-sidebar-updates-button"
+                        />
+                        {topUtilityActions.map(renderTopUtilityAction)}
                         {props.onPressCollapse ? (
-                            <Pressable
+                            <PressableSurface
                                 testID="sidebar-collapse-button"
                                 onPress={props.onPressCollapse}
                                 hitSlop={10}
                                 accessibilityRole="button"
-                                accessibilityLabel={t('common.collapse')}
+                                accessibilityLabel={collapseLabel}
+                                webTooltip={collapseLabel}
                                 style={styles.topIconButton}
                             >
                                 <SidebarCollapseIcon
                                     size={DESKTOP_SIDEBAR_CHROME_ICON_GLYPH_SIZE_PX}
                                     color={theme.colors.chrome.header.foreground}
                                 />
-                            </Pressable>
+                            </PressableSurface>
                         ) : null}
                     </View>
                 </View>
@@ -244,14 +251,9 @@ export const DesktopSidebarChrome = React.memo((props: DesktopSidebarChromeProps
                     />
                     <View testID="desktop-sidebar-title-container" style={styles.titleContainerLeft}>
                         <View style={styles.titleRow}>
-                            {renderUpdateIndicatorWithFallback(
-                                props.desktopUpdateIndicator,
-                                titleFallback,
-                                {
-                                    fallback: titleFallback,
-                                    labelVariant: 'full',
-                                },
-                            )}
+                            <Text testID="desktop-sidebar-title-text" style={styles.titleText} numberOfLines={1}>
+                                {t('sidebar.sessionsTitle')}
+                            </Text>
                             {props.environmentBadge ? (
                                 <View style={styles.envBadge}>
                                     <Text style={styles.envBadgeText}>{props.environmentBadge}</Text>

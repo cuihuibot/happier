@@ -75,6 +75,7 @@ export class OpenAiCompatVoiceAgentClient implements VoiceAgentClient {
       role: 'system',
       content: [buildLocalVoiceAgentSystemPrompt({
         verbosity,
+        ...(params.role ? { role: params.role } : {}),
         sessionId: params.sessionId,
         disabledActionIds,
         memoryRecallGuidanceEnabled,

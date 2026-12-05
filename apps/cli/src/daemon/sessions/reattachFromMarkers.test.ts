@@ -1,5 +1,6 @@
 import { sealAccountScopedBlobCiphertext } from '@happier-dev/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { configuration } from '@/configuration';
 
 import { reattachTrackedSessionsFromMarkers } from './reattachFromMarkers';
 import { findAllHappyProcesses, findHappyProcessByPid } from '../doctor';
@@ -28,6 +29,15 @@ const emptyAdoptResult = {
   adoptedPids: [],
   respawnRestoreErrors: [],
 } satisfies ReturnType<typeof adoptSessionsFromMarkers>;
+
+function currentOwnershipEnvironment() {
+  return {
+    HAPPIER_HOME_DIR: configuration.happyHomeDir,
+    HAPPIER_DAEMON_LIFECYCLE_SCOPE_ID: process.env.HAPPIER_DAEMON_LIFECYCLE_SCOPE_ID,
+    HAPPIER_ACTIVE_SERVER_ID: configuration.activeServerId,
+    HAPPIER_SERVER_URL: configuration.serverUrl,
+  };
+}
 
 function mockHappyProcessesForDiscovery(processes: ReadonlyArray<HappyProcessInfo>): void {
   vi.mocked(findAllHappyProcesses).mockResolvedValue([...processes]);
@@ -62,7 +72,8 @@ function mockTerminalAttachmentState(state: TerminalAttachmentReadState): void {
   );
 }
 
-vi.mock('../doctor', () => ({
+vi.mock('../doctor', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../doctor')>(),
   findAllHappyProcesses: vi.fn(async () => []),
   findHappyProcessByPid: vi.fn(async () => null),
 }));
@@ -251,7 +262,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     const result = await reattachTrackedSessionsFromMarkers({
       pidToTrackedSession,
       terminalHostAdapters: { tmux: adapter },
-      hasTerminalAttachmentControlDescriptor: async () => true,
+      resolveTerminalAttachmentControlDescriptorStatus: async () => 'available',
     });
 
     expect(adapter.evaluateLiveness).not.toHaveBeenCalled();
@@ -310,16 +321,16 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     vi.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
     });
-    const hasTerminalAttachmentControlDescriptor = vi.fn(async () => false);
+    const resolveTerminalAttachmentControlDescriptorStatus = vi.fn(async () => 'missing' as const);
 
     const result = await reattachTrackedSessionsFromMarkers({
       pidToTrackedSession: new Map<number, TrackedSession>(),
       terminalHostAdapters: {},
-      hasTerminalAttachmentControlDescriptor,
+      resolveTerminalAttachmentControlDescriptorStatus,
     });
 
-    expect(hasTerminalAttachmentControlDescriptor).toHaveBeenCalledOnce();
-    expect(hasTerminalAttachmentControlDescriptor).toHaveBeenCalledWith('claude', {
+    expect(resolveTerminalAttachmentControlDescriptorStatus).toHaveBeenCalledOnce();
+    expect(resolveTerminalAttachmentControlDescriptorStatus).toHaveBeenCalledWith('claude', {
       happyHomeDir: marker.happyHomeDir,
       sessionId: marker.happySessionId,
       attachmentId,
@@ -329,14 +340,14 @@ describe('reattachTrackedSessionsFromMarkers', () => {
         sessionId: marker.happySessionId,
         pid: marker.pid,
         attachmentId,
-        controlDescriptorAvailable: false,
+        controlDescriptorStatus: 'missing',
       }),
     ]);
     expect(result.orphanedDeadDaemonSessions).toEqual([]);
     expect(removeSessionMarker).not.toHaveBeenCalledWith(marker.pid);
   });
 
-  it('does not probe or destroy a dead legacy terminal attachment during startup reconstruction', async () => {
+  it.each(['ESRCH', 'EPERM'])('fences unrecovered runners and leaves legacy attachments untouched at startup (%s)', async (code) => {
     const marker = {
       pid: 43215,
       happySessionId: 'session-dead-terminal-dead-runner',
@@ -375,7 +386,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     } });
     mockHappyProcessesForDiscovery([]);
     vi.spyOn(process, 'kill').mockImplementation(() => {
-      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+      throw Object.assign(new Error(code), { code });
     });
 
     const result = await reattachTrackedSessionsFromMarkers({
@@ -384,7 +395,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     });
 
     expect(result.orphanedDeadDaemonSessions).toEqual([]);
-    expect(result.unresolvedTerminalHostSessionIds).toEqual(['session-dead-terminal-dead-runner']);
+    expect(result.unresolvedTerminalHostSessionIds).toEqual([marker.happySessionId]);
     expect(adapter.evaluateLiveness).not.toHaveBeenCalled();
     expect(adapter.dispose).not.toHaveBeenCalled();
     expect(removeTerminalAttachmentInfo).not.toHaveBeenCalled();
@@ -812,6 +823,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     mockHappyProcessesForDiscovery([
       {
         pid: 12345,
+        daemonOwnershipEnvironmentVariables: currentOwnershipEnvironment(),
         type: 'daemon-spawned-session',
         cwd: '/tmp/project',
         environmentVariables: {
@@ -832,6 +844,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
         happyProcesses: [
           {
             pid: 12345,
+            daemonOwnershipEnvironmentVariables: currentOwnershipEnvironment(),
             type: 'daemon-spawned-session',
             cwd: '/tmp/project',
             environmentVariables: {
@@ -1301,10 +1314,10 @@ describe('reattachTrackedSessionsFromMarkers', () => {
   });
 
   it('recovers a generic happy user session only when the live command proves the session identity and preserves encrypted respawn env', async () => {
-    const credentials: Credentials = {
+    const credentials = {
       token: 't',
       encryption: { type: 'legacy', secret: new Uint8Array(32).fill(9) },
-    };
+    } satisfies Credentials;
     vi.mocked(listSessionMarkers).mockResolvedValue([
       {
         pid: 12345,
@@ -1703,6 +1716,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     } satisfies HappyProcessInfo;
     const markerlessProcess = {
       pid: 99991,
+      daemonOwnershipEnvironmentVariables: currentOwnershipEnvironment(),
       type: 'daemon-spawned-session',
       cwd: '/tmp/other',
       command: 'happier codex --started-by daemon --existing-session session-markerless',
@@ -1777,6 +1791,7 @@ describe('reattachTrackedSessionsFromMarkers', () => {
     mockHappyProcessesForDiscovery([
       {
         pid: 22222,
+        daemonOwnershipEnvironmentVariables: currentOwnershipEnvironment(),
         type: 'daemon-spawned-session',
         cwd: '/tmp/project',
         command:

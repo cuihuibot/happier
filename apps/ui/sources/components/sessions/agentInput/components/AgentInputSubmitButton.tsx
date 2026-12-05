@@ -1,4 +1,3 @@
-import { Image } from 'expo-image';
 import * as React from 'react';
 import { Platform, View } from 'react-native';
 import Animated, { LinearTransition, ReduceMotion } from 'react-native-reanimated';
@@ -12,6 +11,9 @@ import { hapticsLight } from '@/components/ui/theme/haptics';
 import { useReducedMotionPreference } from '@/hooks/ui/useReducedMotionPreference';
 import { t } from '@/text';
 import { Icon } from '@/components/ui/icons/Icon';
+import { DeferredAnchoredTooltip } from '@/components/ui/overlays/DeferredAnchoredTooltip';
+import { DropdownMenu } from '@/components/ui/forms/dropdown/DropdownMenu';
+import type { AgentInputSendIntentOptions, AgentInputSendMenuItem } from '../agentInputSendOptions';
 
 import {
     resolveAgentContinuationSubmitPresentation,
@@ -114,8 +116,6 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
     isStopping?: boolean;
     hasSendableContent: boolean;
     canStop?: boolean;
-    micPressHandler?: (() => void) | undefined;
-    micActive: boolean;
     /**
      * The Agent the in-session picker has armed, or null for an ordinary send.
      *
@@ -124,29 +124,38 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
      * says so, at the moment of consequence.
      */
     armedContinuationTarget?: Readonly<{ agentId: string; label: string }> | null;
-    onSend: () => void;
+    onSend: (options?: AgentInputSendIntentOptions) => void;
+    sendMenuItems?: readonly AgentInputSendMenuItem[];
     onStop?: () => void;
 }>) {
     const { theme } = useUnistyles();
-    const showStopWhenEmpty = !props.hasSendableContent && !props.micPressHandler && props.canStop === true;
-    /*
-     * With nothing to send, a composer that has Voice hands this button to the
-     * microphone — `submitPress` routes there before it ever reaches Stop, whether
-     * or not the mic is already listening. Text takes the button back.
-     */
-    const micHoldsSubmit = Boolean(props.micPressHandler) && !props.hasSendableContent;
+    const sendMenuAnchorRef = React.useRef<View>(null);
+    const [sendMenuOpen, setSendMenuOpen] = React.useState(false);
+    const [sendTooltipOpen, setSendTooltipOpen] = React.useState(false);
+    const hasSendIntent = props.hasSendableContent || props.armedContinuationTarget != null;
+    const sendMenuEnabled = props.hasSendableContent && !props.disabled && !props.isSending
+        && !props.armedContinuationTarget && Boolean(props.sendMenuItems?.length);
+    const openSendMenu = () => {
+        if (!sendMenuEnabled) return;
+        hapticsLight();
+        setSendMenuOpen(true);
+    };
+
+    React.useEffect(() => { setSendMenuOpen(false); }, [props.sessionId, sendMenuEnabled]);
+    // The composer only sends or stops a run; voice lives in the voice surface.
+    const showStopWhenEmpty = !hasSendIntent && props.canStop === true;
+    const disabled = props.disabled || (!hasSendIntent && !showStopWhenEmpty);
 
     // The armed switch only reaches the button while the button is actually a
-    // send. The mic and Stop are other actions, and labelling either
-    // "Continue with {Agent}" would promise something that press does not do.
-    // An empty composer is NOT one of those: with no mic and no running turn the
-    // control is still the send, just an inert one, so it keeps naming the switch
-    // it would take.
+    // send. Stop is another action, and labelling it "Continue with {Agent}"
+    // would promise something that press does not do.
+    // An armed continuation is sendable even without text, and takes precedence
+    // over the empty composer's Stop action.
     // The composer's engine chip reads the SAME armed target and only skips this
     // narrowing, so the two cannot name different Agents.
     const armedTarget = resolveArmedSubmitContinuation({
         armedContinuationTarget: props.armedContinuationTarget,
-        otherActionHoldsSubmit: micHoldsSubmit || showStopWhenEmpty,
+        otherActionHoldsSubmit: showStopWhenEmpty,
     });
     const armedContinuation = armedTarget
         ? resolveAgentContinuationSubmitPresentation({
@@ -157,14 +166,12 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
 
     const submitPress = React.useCallback(() => {
         hapticsLight();
-        if (props.hasSendableContent) {
+        if (hasSendIntent) {
             props.onSend();
-        } else if (props.micPressHandler) {
-            props.micPressHandler();
         } else if (showStopWhenEmpty) {
             props.onStop?.();
         }
-    }, [props.hasSendableContent, props.micPressHandler, props.onSend, props.onStop, showStopWhenEmpty]);
+    }, [hasSendIntent, props.onSend, props.onStop, showStopWhenEmpty]);
 
     if (armedContinuation) {
         const mark = armedContinuation.markAgentId ? (
@@ -192,15 +199,10 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
                     // The full sentence, always in words: this press commits an Agent
                     // switch, and a glyph reads as nothing to a screen reader.
                     accessibilityLabel={armedContinuation.accessibilityLabel}
-                    // Named but not yet pressable. The circular send explains that
-                    // same state with this exact hint, and the armed shape is the
-                    // same control, so it says the same thing rather than leaving a
-                    // screen reader with a disabled button and no reason.
-                    accessibilityHint={props.hasSendableContent ? undefined : t('session.inputPlaceholder')}
                     leading={armedContinuation.markPlacement === 'leading' ? mark : undefined}
                     trailing={armedContinuation.markPlacement === 'trailing' ? mark : undefined}
                     loading={props.isSending}
-                    disabled={props.disabled}
+                    disabled={disabled}
                     onPress={submitPress}
                 />
             </AgentInputSubmitShape>
@@ -208,33 +210,55 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
     }
 
     return (
-        <AgentInputSubmitShape>
+        <View
+            ref={sendMenuAnchorRef}
+            collapsable={false}
+            {...(Platform.OS === 'web' && sendMenuEnabled ? {
+                onContextMenu: (event: React.MouseEvent) => {
+                    event.preventDefault();
+                    openSendMenu();
+                },
+                onKeyDown: (event: React.KeyboardEvent) => {
+                    if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10') && !(event.altKey && event.key === 'ArrowDown')) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openSendMenu();
+                },
+            } : {})}
+        >
+          <AgentInputSubmitShape>
             <PrimaryCircleIconButton
                 testID={props.testID}
-                active={props.hasSendableContent || props.isSending || Boolean(props.micPressHandler) || showStopWhenEmpty}
+                active={props.hasSendableContent || props.isSending || showStopWhenEmpty}
                 loading={props.isSending || (showStopWhenEmpty && props.isStopping)}
-                disabled={props.disabled}
+                disabled={disabled}
                 accessibilityLabel={
                     props.hasSendableContent
                         ? (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
-                        : (
-                            props.micPressHandler
-                                ? t('voiceAssistant.label')
-                                : showStopWhenEmpty
-                                    ? t('runs.stop.stopRunA11y')
-                                : (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
-                        )
+                        : showStopWhenEmpty
+                            ? t('runs.stop.stopRunA11y')
+                            : (props.submitAccessibilityLabel ?? (props.sessionId ? t('common.send') : t('newSession.title')))
                 }
                 accessibilityHint={
-                    (!props.hasSendableContent && !props.micPressHandler && !showStopWhenEmpty)
+                    (!props.hasSendableContent && !showStopWhenEmpty)
                         ? t('session.inputPlaceholder')
-                        : undefined
+                        : sendMenuEnabled ? t('agentInput.sendOptions.hint') : undefined
                 }
                 accessibilityState={{
-                    disabled: Boolean(props.disabled),
+                    disabled,
+                    ...(sendMenuEnabled ? { expanded: sendMenuOpen } : {}),
                 }}
                 hitSlop={SUBMIT_HIT_SLOP}
                 onPress={submitPress}
+                onLongPress={sendMenuEnabled ? openSendMenu : undefined}
+                onHoverIn={sendMenuEnabled ? () => setSendTooltipOpen(true) : undefined}
+                onHoverOut={() => setSendTooltipOpen(false)}
+                onFocus={sendMenuEnabled ? () => setSendTooltipOpen(true) : undefined}
+                onBlur={() => setSendTooltipOpen(false)}
+                accessibilityActions={sendMenuEnabled ? [{ name: 'longpress', label: t('agentInput.sendOptions.title') }] : undefined}
+                onAccessibilityAction={sendMenuEnabled ? (event) => {
+                    if (event.nativeEvent.actionName === 'longpress') openSendMenu();
+                } : undefined}
             >
                 {props.hasSendableContent ? (
                     <Icon
@@ -243,16 +267,6 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
                         color={theme.colors.button.primary.tint}
                         style={{ marginTop: Platform.OS === 'web' ? 2 : 0 }}
                     />
-                ) : props.micPressHandler ? (
-                    props.micActive ? (
-                        <Icon name="stop-circle" size={20} color={theme.colors.button.primary.tint} />
-                    ) : (
-                        <Image
-                            source={require('@/assets/images/icon-voice-white.png')}
-                            style={{ width: 24, height: 24 }}
-                            tintColor={theme.colors.button.primary.tint}
-                        />
-                    )
                 ) : showStopWhenEmpty ? (
                     <Icon name="stop" size={16} weight="fill" color={theme.colors.button.primary.tint} />
                 ) : (
@@ -264,6 +278,36 @@ export const AgentInputSubmitButton = React.memo(function AgentInputSubmitButton
                     />
                 )}
             </PrimaryCircleIconButton>
-        </AgentInputSubmitShape>
+          </AgentInputSubmitShape>
+          {Platform.OS === 'web' && sendMenuEnabled && sendTooltipOpen && !sendMenuOpen ? (
+            <DeferredAnchoredTooltip activationKey="send" anchorRef={sendMenuAnchorRef} placement="top"
+                label={(props.sendMenuItems ?? []).map((item) => (
+                    item.shortcut ? `${item.title} (${item.shortcut})` : item.title
+                )).join('\n')} />
+          ) : null}
+          {sendMenuOpen && sendMenuEnabled ? (
+            <DropdownMenu
+                open
+                onOpenChange={setSendMenuOpen}
+                popoverAnchorRef={sendMenuAnchorRef}
+                placement="top"
+                popoverAnchorAlign="end"
+                matchTriggerWidth={false}
+                closeOnSelect={false}
+                items={(props.sendMenuItems ?? []).map((item) => ({
+                    id: item.id,
+                    shortcut: item.shortcut,
+                    testID: `agent-input-send-option-${item.id}`,
+                    title: item.title,
+                }))}
+                onSelect={(id) => {
+                    const item = props.sendMenuItems?.find((candidate) => candidate.id === id);
+                    if (!item) return;
+                    setSendMenuOpen(false);
+                    props.onSend(item.options);
+                }}
+            />
+          ) : null}
+        </View>
     );
 });

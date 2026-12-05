@@ -2,6 +2,7 @@ import type { AgentModelDescriptor } from '@happier-dev/agents';
 
 import type { PreflightSessionControlsProbeAdapter } from '@/capabilities/probes/preflightSessionControlsProbeAdapterTypes';
 import { resolveClaudeModelCatalogResolution } from '@/backends/claude/models/resolveClaudeModelCatalog';
+import { probeClaudeCatalogs } from './probeClaudeCatalogs';
 import {
   isClaudeModelOptionSupportedByInstalledRuntime,
   probeClaudeInstalledRuntimeCapabilities,
@@ -31,18 +32,44 @@ function toProbeRawModel(
  * effort tiers.
  */
 export const claudePreflightModelsProbeAdapter: PreflightSessionControlsProbeAdapter = {
+  connectedServiceAuth: {
+    probeModels: 'provider-owned',
+    probeModes: 'not-required',
+    probeConfigOptions: 'not-required',
+    probeCatalogs: 'materialized-env',
+  },
+  probeCatalogsRaw: probeClaudeCatalogs,
   modelProbeCachePolicy: 'provider-owned',
   failureCacheStrategy: 'cooldown',
-  probeModelsRaw: async ({ cwd, timeoutMs, connectedServices, credentials, accountSettings, profileId }) => {
+  probeModelsRaw: async ({ cwd, timeoutMs, deadlineAt, signal, onNativeCleanup, connectedServices, credentials, accountSettings, profileId, processEnv, bypassCache }) => {
+    const containingDeadlineAt = deadlineAt ?? Date.now() + timeoutMs;
     const resolution = await resolveClaudeModelCatalogResolution({
+      cwd,
       timeoutMs,
+      deadlineAt: containingDeadlineAt,
+      signal,
+      onNativeCleanup,
+      bypassCache,
       connectedServices,
       credentials,
       accountSettings,
       profileId,
+      processEnv,
     });
-    if (resolution.source === 'static') return null;
-    const installedCapabilities = await probeClaudeInstalledRuntimeCapabilities({ cwd, timeoutMs });
-    return resolution.models.map((model) => toProbeRawModel(model, installedCapabilities));
+    if (resolution.source === 'static') {
+      return { availableModels: resolution.models, source: 'static', refreshError: resolution.refreshError };
+    }
+    const installedCapabilities = await probeClaudeInstalledRuntimeCapabilities({
+      cwd, timeoutMs, processEnv,
+      deadlineAt: containingDeadlineAt,
+      ...(signal === undefined ? {} : { signal }),
+      ...(onNativeCleanup === undefined ? {} : { onNativeCleanup }),
+    });
+    return {
+      availableModels: resolution.models.map((model) => toProbeRawModel(model, installedCapabilities)),
+      source: resolution.source,
+      observedAt: resolution.observedAt,
+      ...(resolution.refreshError ? { refreshError: true } : {}),
+    };
   },
 };

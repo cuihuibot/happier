@@ -15,9 +15,13 @@ import type {
 import type { RawJSONLines } from '@/backends/claude/types'
 import type { PermissionMode } from '@/api/types'
 import { normalizeClaudeToolUseNamesInSdkMessage } from './normalizeClaudeToolUseNames'
-import { INTERNAL_CLAUDE_EVENT_TYPES } from './internalClaudeEventTypes'
+import { providers } from '@happier-dev/agents'
 import { buildClaudeSdkResultUsageTelemetry } from './sdkResultUsageTelemetry'
 import { readNonBlankOpaqueIdentifier } from '@/utils/opaqueIdentifiers'
+import { createClaudeTaskNotificationToolResultProjector, isClaudeTaskLifecycleResultEnvelope, readClaudeTaskLifecycleEnvelope } from '../taskNotifications/claudeTaskLifecycleEnvelope'
+import { projectClaudePeerMessage } from '../attachments/claudePeerMessageProjection'
+import { embedClaudeToolResultMetadata } from './claudeToolResultMetadata'
+import { isClaudeInternalUserTextMessage } from './readClaudeUserMessageText'
 
 /**
  * Context for converting SDK messages to log format
@@ -79,6 +83,7 @@ export class SDKToLogConverter {
     private context: ConversionContext
     private responses?: Map<string, { approved: boolean, mode?: PermissionMode, reason?: string }>
     private sidechainLastUUID = new Map<string, string>();
+    private taskNotificationProjector = createClaudeTaskNotificationToolResultProjector();
 
     constructor(
         context: Omit<ConversionContext, 'parentUuid'>,
@@ -108,14 +113,17 @@ export class SDKToLogConverter {
         this.latestMainAssistantContextUsedTokens = null
         this.context.parentUuid = null
         this.sidechainLastUUID.clear()
+        this.taskNotificationProjector.clear()
     }
 
     /**
      * Convert SDK message to log format
      */
     convert(sdkMessage: SDKMessage): RawJSONLines | null {
+        const fact = readClaudeTaskLifecycleEnvelope(sdkMessage);
         const rawType = (sdkMessage as any)?.type;
-        if (typeof rawType === 'string' && INTERNAL_CLAUDE_EVENT_TYPES.has(rawType)) {
+        if (providers.claude.isClaudeInternalEventType(rawType) && rawType !== 'attachment'
+            && !isClaudeTaskLifecycleResultEnvelope(fact)) {
             return null;
         }
 
@@ -129,7 +137,6 @@ export class SDKToLogConverter {
             isSidechain = true;
             sidechainId = (sdkMessage as any).parent_tool_use_id;
             parentUuid = this.sidechainLastUUID.get((sdkMessage as any).parent_tool_use_id) ?? null;
-            this.sidechainLastUUID.set((sdkMessage as any).parent_tool_use_id!, uuid);
         }
         const baseFields = {
             parentUuid: parentUuid,
@@ -144,6 +151,17 @@ export class SDKToLogConverter {
             timestamp
         }
 
+        const nativeRow = { ...sdkMessage, ...baseFields };
+        const peerMessage = projectClaudePeerMessage(nativeRow);
+        // A linked subagent hand-back becomes its launching tool's result.
+        const taskResult = this.taskNotificationProjector.project(peerMessage ?? nativeRow, sidechainId ? { sidechainId } : undefined);
+        const internalUserText = !peerMessage && !taskResult && isClaudeInternalUserTextMessage(sdkMessage);
+        if (sidechainId && !internalUserText) this.sidechainLastUUID.set(sidechainId, uuid);
+        if (peerMessage && !isSidechain) this.lastMainUuid = uuid;
+        if (taskResult) return taskResult.message;
+        if (peerMessage) return peerMessage;
+        if (internalUserText || providers.claude.isClaudeInternalEventType(rawType)) return null;
+
         let logMessage: RawJSONLines | null = null
         let shouldUpdateLastMainUuid = true
 
@@ -154,25 +172,12 @@ export class SDKToLogConverter {
                 logMessage = {
                     ...baseFields,
                     type: 'user',
-                    message: userMsg.message
+                    message: userMsg.message,
+                    ...(userMsg.origin ? { origin: userMsg.origin } : {}),
                 }
 
                 if (toolUseResult !== undefined && Array.isArray(userMsg.message.content)) {
-                    const nextContent = userMsg.message.content.map((block: any) => {
-                        if (!block || typeof block !== 'object') return block;
-                        if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return block;
-                        const existing = block.content;
-                        if (existing && typeof existing === 'object' && !Array.isArray(existing) && (existing as any).tool_use_result !== undefined) {
-                            return block;
-                        }
-                        return {
-                            ...block,
-                            content: {
-                                content: existing,
-                                tool_use_result: toolUseResult,
-                            },
-                        };
-                    });
+                    const nextContent = embedClaudeToolResultMetadata(userMsg.message.content, toolUseResult);
                     (logMessage as any).message = { ...userMsg.message, content: nextContent };
                 }
 

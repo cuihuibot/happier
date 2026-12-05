@@ -10,9 +10,11 @@ import { ensureTauriSigningKeyFile } from './ensure-signing-key-file.mjs';
 import { resolveTauriSigningPrivateKeyPassword } from './resolve-signing-key-password.mjs';
 import { resolveYarnInvocation } from './resolve-yarn-invocation.mjs';
 import { formatPublicReleaseChannelChoices, normalizePublicReleaseChannel } from '../release/lib/public-release-rings.mjs';
-import { BUN_STANDALONE_ENTITLEMENTS_PATH } from '../release/bun-standalone-entitlements.mjs';
 import { execFileSyncPortable } from '../lib/exec-file-sync-portable.mjs';
 import { applyExpoWebModalEnv } from '../expo/expoWebModalEnv.mjs';
+import { createTauriActoolEnvironment } from '../../../apps/ui/scripts/tauriActoolEnvironment.mjs';
+import { readTauriMainBinaryName, resolveTauriChannelConfigFile } from './channel-config.mjs';
+import { validateLinuxWebKitRuntime, linuxWebKitAppImageFilesConfig } from './linux-webkit-runtime.mjs';
 
 function fail(message) {
   console.error(message);
@@ -38,30 +40,21 @@ function parseBool(value, name) {
 }
 
 /**
- * Windows MSI versioning is stricter than plain semver:
- * - pre-release identifiers must be numeric-only
- * - numeric identifiers must fit within a 16-bit unsigned integer (<= 65535)
- *
- * Our dev/preview build versions use `-dev.<n>` / `-preview.<n>`, which fails MSI packaging.
- * This normalizes those versions to `-<n>` for Windows only.
+ * Keep the app's semantic version identical to the updater feed on every platform.
+ * WiX needs a numeric fourth component (<= 65535); its dedicated override must not
+ * replace the app version, or Windows repeatedly offers its own dev/preview build.
  *
  * @param {string} buildVersion
- * @returns {string}
+ * @param {NodeJS.Platform} platform
  */
-export function normalizeTauriBuildVersionForWindows(buildVersion) {
-  const raw = String(buildVersion ?? '').trim();
-  if (!raw) return raw;
+export function resolveTauriBuildVersionConfig(buildVersion, platform) {
+  const version = String(buildVersion ?? '').trim();
+  const match = platform === 'win32' ? version.match(/^(\d+\.\d+\.\d+)-(?:dev|preview)\.(\d+)$/) : null;
+  if (!match) return { version };
 
-  const match = raw.match(/^(\d+\.\d+\.\d+)-(?:dev|preview)\.(\d+)$/);
-  if (!match) return raw;
-
-  const base = match[1];
-  const nRaw = match[2];
-  const n = Number.parseInt(String(nRaw ?? ''), 10);
-  if (!Number.isFinite(n) || n <= 0) return `${base}-1`;
-
-  const clamped = Math.min(65535, n);
-  return `${base}-${clamped}`;
+  const n = Number.parseInt(match[2], 10);
+  const build = !Number.isFinite(n) || n <= 0 ? 1 : Math.min(65535, n);
+  return { version, bundle: { windows: { wix: { version: `${match[1]}.${build}` } } } };
 }
 
 /**
@@ -129,53 +122,7 @@ export function resolveLinuxHsetupResourcesOverrideConfig() {
 }
 
 /**
- * macOS bundle signing configuration for the Desktop app and its nested binaries.
- *
- * Tauri passes `bundle.macOS.entitlements` to `codesign` for every executable
- * sign target, including the `hsetup` sidecar. The sidecar is a Bun-compiled
- * binary, so a hardened-runtime signature without the shared Bun JIT
- * entitlements makes it abort while allocating executable memory.
- *
- * @param {{ signingIdentity: string }} opts
- * @returns {{ bundle: { macOS: { signingIdentity: string; hardenedRuntime: boolean; entitlements: string } } }}
- */
-export function resolveMacosCodesignOverrideConfig(opts) {
-  return {
-    bundle: {
-      macOS: {
-        signingIdentity: String(opts.signingIdentity ?? '').trim(),
-        hardenedRuntime: true,
-      },
-    },
-  };
-}
-
-export function createMacosCodesignWrapper({ dir }) {
-  const wrapperPath = path.join(dir, 'codesign');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(wrapperPath, `#!/bin/sh
-set -eu
-real_codesign="\${HAPPIER_REAL_CODESIGN_PATH:-/usr/bin/codesign}"
-target=""
-is_signing=false
-has_entitlements=false
-for argument in "$@"; do
-  target="$argument"
-  case "$argument" in
-    -s|--sign) is_signing=true ;;
-    --entitlements) has_entitlements=true ;;
-  esac
-done
-if [ "$is_signing" = true ] && [ "$has_entitlements" = false ] && [ "\${target##*/}" = "hsetup" ]; then
-  exec "$real_codesign" --entitlements "$HAPPIER_BUN_ENTITLEMENTS_PATH" "$@"
-fi
-exec "$real_codesign" "$@"
-`, { mode: 0o755 });
-  return wrapperPath;
-}
-
-/**
- * @param {{ environment: string }} opts
+ * @param {{ environment: string; tauriDir?: string }} opts
  * @returns {{
  *   productName: string;
  *   appRelativePath: string;
@@ -189,7 +136,7 @@ export function resolveLinuxAppImageDiagnosticsLayout(opts) {
   const productName = resolveLinuxProductNameOverride({ environment }) ?? 'Happier';
   return {
     productName,
-    appRelativePath: path.join('usr', 'bin', 'app'),
+    appRelativePath: path.join('usr', 'bin', readTauriMainBinaryName(opts)),
     legacyHsetupRelativePath: path.join('usr', 'bin', 'hsetup'),
     resourceHsetupDirRelativePath: path.join('usr', 'lib', productName, 'binaries'),
     resourceHsetupPrefix: 'hsetup-',
@@ -200,7 +147,7 @@ export function resolveLinuxAppImageDiagnosticsLayout(opts) {
  * @param {{ dryRun: boolean }} opts
  * @param {string} cmd
  * @param {string[]} args
- * @param {{ cwd: string; env?: Record<string, string>; timeoutMs?: number; stdio?: import('node:child_process').StdioOptions }} extra
+ * @param {{ cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; stdio?: import('node:child_process').StdioOptions }} extra
  */
 function run(opts, cmd, args, extra) {
   const printable = `${cmd} ${args.map((a) => (a.includes(' ') ? JSON.stringify(a) : a)).join(' ')}`;
@@ -221,7 +168,7 @@ function run(opts, cmd, args, extra) {
  * @param {{ dryRun: boolean }} opts
  * @param {string} cmd
  * @param {string[]} args
- * @param {{ cwd: string; env?: Record<string, string> }} extra
+ * @param {{ cwd: string; env?: NodeJS.ProcessEnv }} extra
  * @returns {string}
  */
 function runCapture(opts, cmd, args, extra) {
@@ -252,7 +199,7 @@ function dumpLinuxAppImageDiagnostics(opts) {
   const absUiDir = String(opts.absUiDir ?? '').trim();
   const environment = String(opts.environment ?? '').trim();
 
-  const layout = resolveLinuxAppImageDiagnosticsLayout({ environment });
+  const layout = resolveLinuxAppImageDiagnosticsLayout({ environment, tauriDir: path.join(absUiDir, 'src-tauri') });
   const productName = layout.productName;
   const appDirPath = path.join(absUiDir, 'src-tauri', 'target', 'release', 'bundle', 'appimage', `${productName}.AppDir`);
   const appPath = path.join(appDirPath, layout.appRelativePath);
@@ -472,6 +419,15 @@ function main() {
   }
 
   const platform = process.platform;
+  if (platform === 'linux' && !noBundle && !dryRun) {
+    try {
+      // This pipeline bundles all configured Linux formats. Native candidate
+      // compilation uses --no-bundle and retains the distro headers and symbols.
+      validateLinuxWebKitRuntime({ root: '/', layout: 'installed' });
+    } catch (error) {
+      throw new Error('Linux AppImage packaging requires the pinned WebKit SDK. Prepare it with .github/actions/install-tauri-linux-dependencies (bundled-webkit: true) before bundling.', { cause: error });
+    }
+  }
   const yarn = platform === 'win32' ? null : resolveYarnInvocation();
   const targetArgs = tauriTarget ? ['--target', tauriTarget] : [];
   /** @type {string[]} */
@@ -504,6 +460,16 @@ function main() {
       );
     }
     configs.push('--config', linuxHsetupOverridePath);
+  }
+
+  if (platform === 'linux' && !noBundle) {
+    const webkitFilesOverridePath = tempFile(tmpRoot, 'tauri.linux.webkit.appimage.files.override.json');
+    if (opts.dryRun) {
+      console.log(`[dry-run] write ${webkitFilesOverridePath} (AppImage WebKit GPU helper)`);
+    } else {
+      fs.writeFileSync(webkitFilesOverridePath, `${JSON.stringify(linuxWebKitAppImageFilesConfig())}\n`, 'utf8');
+    }
+    configs.push('--config', webkitFilesOverridePath);
   }
 
   const signingKeyValue = noBundle ? '' : String(process.env.TAURI_SIGNING_PRIVATE_KEY ?? '').trim();
@@ -548,34 +514,25 @@ function main() {
   }
 
   const appleSigningIdentity = String(process.env.APPLE_SIGNING_IDENTITY ?? '').trim();
-  let macosCodesignWrapperDir = '';
   if (process.platform === 'darwin' && appleSigningIdentity) {
     const codesignOverride = tempFile(tmpRoot, 'tauri.codesign.override.json');
     if (opts.dryRun) {
       console.log(`[dry-run] write ${codesignOverride} (macOS signingIdentity=${appleSigningIdentity})`);
     } else {
-      const payload = resolveMacosCodesignOverrideConfig({ signingIdentity: appleSigningIdentity });
+      const payload = { bundle: { macOS: { signingIdentity: appleSigningIdentity, hardenedRuntime: true } } };
       fs.writeFileSync(codesignOverride, `${JSON.stringify(payload)}\n`, 'utf8');
     }
     configs.push('--config', codesignOverride);
-    macosCodesignWrapperDir = tempFile(tmpRoot, `happier-codesign-${process.pid}`);
-    if (!opts.dryRun) {
-      createMacosCodesignWrapper({ dir: macosCodesignWrapperDir });
-    }
   }
 
   const baseTauriEnv = applyExpoWebModalEnv({
     CI: 'true',
     APP_ENV: environment,
+    // Preparation runs outside Tauri's hook, so forward the same target to hsetup.
+    ...(tauriTarget ? { TAURI_ENV_TARGET_TRIPLE: tauriTarget } : {}),
     ...(process.platform === 'linux' ? resolveLinuxTauriBundlerEnvOverrides(process.env) : {}),
     ...(signingKeyPath ? { TAURI_SIGNING_PRIVATE_KEY: signingKeyPath } : {}),
     ...(signingKeyPassword ? { TAURI_SIGNING_PRIVATE_KEY_PASSWORD: signingKeyPassword } : {}),
-    ...(macosCodesignWrapperDir
-      ? {
-          PATH: `${macosCodesignWrapperDir}${path.delimiter}${process.env.PATH ?? ''}`,
-          HAPPIER_BUN_ENTITLEMENTS_PATH: BUN_STANDALONE_ENTITLEMENTS_PATH,
-        }
-      : {}),
   });
 
   // Build the frontend assets once, outside of Tauri's internal beforeBuild hook.
@@ -605,57 +562,63 @@ function main() {
     }
   }
 
-  if (environment !== 'production') {
-    const tauriBuildVersion = platform === 'win32'
-      ? normalizeTauriBuildVersionForWindows(buildVersion)
-      : buildVersion;
-    const versionOverride = tempFile(tmpRoot, 'tauri.version.override.json');
-    if (opts.dryRun) {
-      console.log(`[dry-run] write ${versionOverride} (version=${tauriBuildVersion})`);
-    } else {
-      fs.writeFileSync(versionOverride, `${JSON.stringify({ version: tauriBuildVersion })}\n`, 'utf8');
-    }
+  const actool = !opts.dryRun && !noBundle
+    ? createTauriActoolEnvironment({ env: { ...process.env, ...baseTauriEnv }, tempRoot: tmpRoot })
+    : null;
+  const tauriEnv = actool?.env ?? baseTauriEnv;
+  try {
+    if (environment !== 'production') {
+      const versionConfig = resolveTauriBuildVersionConfig(buildVersion, platform);
+      const versionOverride = tempFile(tmpRoot, 'tauri.version.override.json');
+      if (opts.dryRun) {
+        console.log(`[dry-run] write ${versionOverride} (${JSON.stringify(versionConfig)})`);
+      } else {
+        fs.writeFileSync(versionOverride, `${JSON.stringify(versionConfig)}\n`, 'utf8');
+      }
 
-    const configPath = environment === 'publicdev' ? 'src-tauri/tauri.publicdev.conf.json' : 'src-tauri/tauri.preview.conf.json';
+      const configPath = `src-tauri/${resolveTauriChannelConfigFile(environment)}`;
+
+      if (platform === 'win32') {
+        const tauri = resolveTauriCliInvocation({ platform, absUiDir });
+        run(opts, tauri.cmd, [bundleOnly ? 'bundle' : 'build', '-v', '--config', configPath, '--config', versionOverride, ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])], {
+          cwd: absUiDir,
+          env: tauriEnv,
+        });
+      } else {
+        try {
+          run(
+            opts,
+            yarn.cmd,
+            [...yarn.prefixArgs, 'tauri', bundleOnly ? 'bundle' : 'build', '-v', '--config', configPath, '--config', versionOverride, ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])],
+            {
+              cwd: absUiDir,
+              env: tauriEnv,
+            },
+          );
+        } catch (error) {
+          dumpLinuxAppImageDiagnostics({ repoRoot, absUiDir, environment });
+          throw error;
+        }
+      }
+      return;
+    }
 
     if (platform === 'win32') {
       const tauri = resolveTauriCliInvocation({ platform, absUiDir });
-      run(opts, tauri.cmd, [bundleOnly ? 'bundle' : 'build', '-v', '--config', configPath, '--config', versionOverride, ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])], {
+      run(opts, tauri.cmd, [bundleOnly ? 'bundle' : 'build', '-v', ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])], {
         cwd: absUiDir,
-        env: baseTauriEnv,
+        env: tauriEnv,
       });
-    } else {
-      try {
-        run(
-          opts,
-          yarn.cmd,
-          [...yarn.prefixArgs, 'tauri', bundleOnly ? 'bundle' : 'build', '-v', '--config', configPath, '--config', versionOverride, ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])],
-          {
-            cwd: absUiDir,
-            env: baseTauriEnv,
-          },
-        );
-      } catch (error) {
-        dumpLinuxAppImageDiagnostics({ repoRoot, absUiDir, environment });
-        throw error;
-      }
+      return;
     }
-    return;
-  }
 
-  if (platform === 'win32') {
-    const tauri = resolveTauriCliInvocation({ platform, absUiDir });
-    run(opts, tauri.cmd, [bundleOnly ? 'bundle' : 'build', '-v', ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])], {
+    run(opts, yarn.cmd, [...yarn.prefixArgs, 'tauri', bundleOnly ? 'bundle' : 'build', '-v', ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])], {
       cwd: absUiDir,
-      env: baseTauriEnv,
+      env: tauriEnv,
     });
-    return;
+  } finally {
+    actool?.cleanup();
   }
-
-  run(opts, yarn.cmd, [...yarn.prefixArgs, 'tauri', bundleOnly ? 'bundle' : 'build', '-v', ...configs, ...targetArgs, ...(noBundle ? ['--no-bundle'] : [])], {
-    cwd: absUiDir,
-    env: baseTauriEnv,
-  });
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';

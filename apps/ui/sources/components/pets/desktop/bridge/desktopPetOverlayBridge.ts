@@ -1,5 +1,7 @@
 import { invokeTauri, isTauriDesktop, listenTauriEvent } from '@/utils/platform/tauri';
 import type { PetCompanionActivityModel } from '@/components/pets/activity';
+import type { DesktopVoiceBarAction } from '@/voice/desktop/desktopVoiceBarActions';
+import type { DesktopVoiceBarModel } from '@/voice/desktop/desktopVoiceBarModel';
 
 export const DESKTOP_PET_OVERLAY_COMMANDS = {
     readWindowState: 'desktop_pet_overlay_read_window_state',
@@ -12,6 +14,7 @@ export const DESKTOP_PET_OVERLAY_COMMANDS = {
     endDragSession: 'desktop_pet_overlay_end_drag_session',
     resetPosition: 'desktop_pet_overlay_reset_position',
     showMainWindow: 'desktop_pet_overlay_show_main_window',
+    requestVoiceAction: 'desktop_pet_overlay_request_voice_action',
 } as const;
 
 export const DESKTOP_PET_OVERLAY_EVENTS = {
@@ -68,6 +71,7 @@ export type DesktopPetOverlaySyncPayload = Readonly<{
     window: DesktopPetOverlaySize;
     nativeMouseTrackingEnabled: boolean;
     activity: PetCompanionActivityModel;
+    voiceBar: DesktopVoiceBarModel | null;
     policy: DesktopPetOverlayPolicy;
 }>;
 
@@ -85,6 +89,7 @@ export type DesktopPetOverlayWindowStatePayload = Readonly<{
     scaleFactor: number;
     lastPlacementRecoveryCode: string | null;
     activity?: PetCompanionActivityModel | null;
+    voiceBar?: DesktopVoiceBarModel | null;
     layout?: DesktopPetOverlayLayoutPayload | null;
 }>;
 
@@ -256,6 +261,11 @@ export async function showMainWindowFromDesktopPetOverlay(
     payload: DesktopPetOverlayShowMainWindow = { reason: 'mascot-click' },
 ): Promise<void> {
     await invokeTauri<void>(DESKTOP_PET_OVERLAY_COMMANDS.showMainWindow, { payload });
+}
+
+/** Forwards a floating voice bar action to the main window, which owns the voice runtime. */
+export async function requestDesktopVoiceActionFromOverlay(action: DesktopVoiceBarAction): Promise<void> {
+    await invokeTauri<void>(DESKTOP_PET_OVERLAY_COMMANDS.requestVoiceAction, { payload: action });
 }
 
 export async function listenDesktopPetOverlayWindowState(

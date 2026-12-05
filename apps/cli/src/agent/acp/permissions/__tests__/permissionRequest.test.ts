@@ -39,6 +39,17 @@ describe('extractPermissionInputWithFallback', () => {
     ).toEqual({ command: "bash -lc 'echo hi'" });
   });
 
+  it('keeps write inputs whose content field is the file text', () => {
+    const rawInput = { file_path: '/tmp/outside/a.txt', content: 'OUTSIDE_DEFAULT_E2E' };
+    expect(
+      extractPermissionInputWithFallback(
+        { toolCall: { kind: 'edit', rawInput } },
+        'call_write',
+        new Map(),
+      ),
+    ).toEqual(rawInput);
+  });
+
   it('uses toolCallId fallback when params input is empty', () => {
     expect(
       extractPermissionInputWithFallback(
@@ -242,6 +253,27 @@ describe('extractPermissionInputWithFallback', () => {
         { toolNameHint: 'Bash' },
       ),
     ).toEqual({ command: titleCommand });
+  });
+
+  it('adds the canonical command to execute inputs that name it CommandLine (agy)', () => {
+    const rawInput = { CommandLine: 'npm test', WaitMsBeforeAsync: 500, toolSummary: 'Run tests' };
+    expect(extractPermissionInputWithFallback({ toolCall: { kind: 'execute', rawInput } }, 'call_agy', new Map()))
+      .toEqual({ ...rawInput, command: 'npm test' });
+    expect(extractPermissionInputWithFallback({ toolCall: { kind: 'execute' } }, 'call_agy', new Map([['call_agy', rawInput]])))
+      .toEqual({ ...rawInput, command: 'npm test' });
+  });
+
+  // Logs 2026-11-28: agy read and edit permission requests carry only its own key names.
+  it('adds the canonical path and text to read, edit and write inputs that use agy key names', () => {
+    const read = { Path: '/repo/a.ts', StartLine: 1, EndLine: 20 };
+    expect(extractPermissionInputWithFallback({ toolCall: { kind: 'read', rawInput: read } }, 'call_read', new Map()))
+      .toEqual({ ...read, file_path: '/repo/a.ts' });
+    const edit = { Path: '/repo/a.ts', Target: 'const a = 1;', Replacement: 'const a = 2;' };
+    expect(extractPermissionInputWithFallback({ toolCall: { kind: 'edit', rawInput: edit } }, 'call_edit', new Map()))
+      .toEqual({ ...edit, file_path: '/repo/a.ts', old_string: 'const a = 1;', new_string: 'const a = 2;' });
+    const write = { Path: '/repo/b.ts', Content: 'export {};\n', Overwrite: true };
+    expect(extractPermissionInputWithFallback({ toolCall: { kind: 'edit' } }, 'call_write', new Map([['call_write', write]])))
+      .toEqual({ ...write, file_path: '/repo/b.ts', content: 'export {};\n' });
   });
 
   it('prefers rich toolCall content when rawInput only contains shell metadata', () => {

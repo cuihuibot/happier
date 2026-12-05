@@ -8,7 +8,8 @@
  */
 
 import { logger } from "@/ui/logger";
-import { ApiSessionClient } from "@/api/session/sessionClient";
+import { isExecutionRunPermissionRequestId } from '@/agent/executionRuns/runtime/runScopedExecutionPermissionHandler';
+import type { ApiSessionClient } from "@/api/session/sessionClient";
 import { AgentState } from "@/api/types";
 import { updateAgentStateBestEffort as updateAgentStateBestEffortShared } from "@/api/session/sessionWritesBestEffort";
 import { isToolAllowedForSession, makeToolIdentifier } from './permissionToolIdentifier';
@@ -22,8 +23,6 @@ import type {
 import { cloneStringKeyedRecordToNullProto } from '@/api/session/agentStateRecords';
 import { resolveAgentRequestKind } from './requestKind';
 import {
-    SESSION_RPC_METHODS,
-    StructuredQuestionResponseV1Schema,
     isAskUserQuestionToolName,
     type StructuredQuestionAnswersV1,
 } from '@happier-dev/protocol';
@@ -47,7 +46,7 @@ import {
 } from './permissionRequestCoordinator';
 import type { PermissionResult } from './permissionResult';
 import type { SessionPermissionRpcPayload } from './sessionPermissionRpc';
-import type { SessionPermissionRpcRouter } from './sessionPermissionRpcRouter';
+import { getOrCreateSessionPermissionRpcRouter } from './sessionPermissionRpcRouter';
 
 export type { PermissionResult } from './permissionResult';
 
@@ -60,36 +59,16 @@ let permissionRpcConsumerSequence = 0;
 /**
  * Permission response from the mobile app.
  */
-export interface PermissionResponse {
-    id: string;
-    approved: boolean;
-    decision?: 'approved' | 'approved_for_session' | 'approved_execpolicy_amendment' | 'denied' | 'abort';
-    // When the user chooses "don't ask again (session)", the UI may send a tool allowlist.
-    allowedTools?: string[];
-    allowTools?: string[]; // legacy alias
-    // Claude Agent SDK / Claude Code hook responses may attach provider-specific permission updates.
-    updatedPermissions?: unknown;
-    /**
-     * Structured user answers (AskUserQuestion user action).
-     *
-     * When present, the agent can complete the request without requiring an additional free-form user message.
-     */
-    answers?: Record<string, string>;
-    execPolicyAmendment?: {
-        command: string[];
-    };
-}
+export type PermissionResponse = SessionPermissionRpcPayload;
 
 /**
- * Pending permission request stored while awaiting user response.
+ * Local routing and policy metadata; the coordinator owns request waiters.
  */
 export interface PendingRequest {
-    resolve: (value: PermissionResult) => void;
-    reject: (error: Error) => void;
     toolName: string;
     input: unknown;
-    coordinatorManaged?: boolean;
     resolveDecisionIfPolicyChanges?: () => PermissionResult | null;
+    requiresExplicitDecision?: boolean;
 }
 
 /**
@@ -102,7 +81,10 @@ export abstract class BasePermissionHandler {
     protected pendingRequests = new Map<string, PendingRequest>();
     protected session: ApiSessionClient;
     private isResetting = false;
+    private readonly requestScope: 'foreground' | 'execution_run';
     private allowedToolIdentifiers = new Set<string>();
+    /** Pending requests the provider keeps waiting on after the turn that asked them ended. */
+    private readonly requestsRetainedPastTurn = new Set<string>();
     private readonly requestStore: AgentStateRequestStore;
     private readonly requestCoordinator: PermissionRequestCoordinator<PermissionResult>;
     private readonly onAbortRequested: (() => void | Promise<void>) | null;
@@ -130,9 +112,11 @@ export abstract class BasePermissionHandler {
             onAbortRequested?: (() => void | Promise<void>) | null;
             toolTrace?: { protocol: ToolTraceProtocol; provider: string } | null;
             triggerAbortCallbackOnAbortDecision?: boolean;
+            requestScope?: 'foreground' | 'execution_run';
         }
     ) {
         this.session = session;
+        this.requestScope = opts?.requestScope ?? 'foreground';
         this.getAccountSettingsSnapshotFn = typeof opts?.getAccountSettings === 'function' ? opts.getAccountSettings : (() => null);
         this.requestStore = new AgentStateRequestStore({
             session,
@@ -175,6 +159,8 @@ export abstract class BasePermissionHandler {
      * This is critical for avoiding stale session references after onSessionSwap.
      */
     updateSession(newSession: ApiSessionClient): void {
+        const pendingContexts = [...this.pendingRequests.keys()]
+            .map((id) => this.requestCoordinator.getResponseContext(id));
         logger.debug(`${this.getLogPrefix()} Session reference updated`);
         this.session = newSession;
         // Re-setup RPC handler with new session
@@ -188,20 +174,16 @@ export abstract class BasePermissionHandler {
 
         // If we were mid-permission when the session reference swapped (offline reconnect),
         // republish still-pending items into the new agentState and re-attempt push notifications.
-        for (const [id, pending] of this.pendingRequests.entries()) {
-            if (this.requestCoordinator.isRequestClaimed(id)) continue;
+        for (const context of pendingContexts) {
+            if (!context) continue;
+            const id = context.requestId;
             if (!this.requestStore.hasOutstandingRequest(id)) {
-                this.requestStore.publishRequest({
-                    requestId: id,
-                    toolName: pending.toolName,
-                    toolInput: pending.input,
-                    createdAt: Date.now(),
-                });
+                this.requestStore.publishRequest(context);
             } else {
                 this.requestStore.notifyPermissionRequestPushBestEffort({
                     permissionId: id,
-                    toolName: pending.toolName,
-                    toolInput: pending.input,
+                    toolName: context.toolName,
+                    toolInput: context.toolInput,
                 });
             }
         }
@@ -329,50 +311,27 @@ export abstract class BasePermissionHandler {
     protected setupRpcHandler(): void {
         this.unregisterPermissionRpcConsumer?.();
         this.unregisterPermissionRpcConsumer = null;
-        const sessionWithRouter = this.session as ApiSessionClient & {
-            getOrCreatePermissionRpcRouter?: () => SessionPermissionRpcRouter;
-        };
-        if (typeof sessionWithRouter.getOrCreatePermissionRpcRouter === 'function') {
-            this.unregisterPermissionRpcConsumer = sessionWithRouter.getOrCreatePermissionRpcRouter().registerConsumer({
-                name: this.permissionRpcConsumerName,
-                tryHandlePermissionRpc: (response) => this.tryHandlePermissionRpc(response, true),
-            });
-            return;
-        }
-
-        this.session.rpcHandlerManager.registerHandler<PermissionResponse, void>(
-            SESSION_RPC_METHODS.SESSION_PERMISSION_RESPOND_LEGACY,
-            async (response) => {
-                this.tryHandlePermissionRpc(response);
-            }
-        );
-        this.session.rpcHandlerManager.registerHandler<unknown, void>(
-            SESSION_RPC_METHODS.SESSION_STRUCTURED_QUESTION_RESPOND_V1,
-            async (rawResponse) => {
-                const parsed = StructuredQuestionResponseV1Schema.safeParse(rawResponse);
-                if (!parsed.success) {
-                    throw new PublicRpcHandlerError(PUBLIC_RPC_HANDLER_ERROR_CODES.STRUCTURED_QUESTION_INVALID);
-                }
-                this.tryHandlePermissionRpc({
-                    id: parsed.data.id,
-                    approved: true,
-                    structuredAnswersV1: parsed.data.structuredAnswersV1,
-                });
-            },
-        );
+        // The session's accessor is optional (the offline stub a provider starts on has none); the
+        // fallback is the same manager-keyed router the live session client returns.
+        const router = this.session.getOrCreatePermissionRpcRouter?.()
+            ?? getOrCreateSessionPermissionRpcRouter(this.session.rpcHandlerManager);
+        this.unregisterPermissionRpcConsumer = router.registerConsumer({
+            name: this.permissionRpcConsumerName,
+            tryHandlePermissionRpc: (response) => this.tryHandlePermissionRpc(response),
+        });
     }
 
-    private tryHandlePermissionRpc(response: SessionPermissionRpcPayload, requireLocalPending: boolean = false): boolean {
-        const legacyPending = this.pendingRequests.get(response.id);
-        if (requireLocalPending && !legacyPending) return false;
+    private async tryHandlePermissionRpc(response: SessionPermissionRpcPayload): Promise<boolean> {
+        const localPending = this.pendingRequests.get(response.id);
+        if (!localPending) return false;
         const hasStructuredAnswers = response.answers !== undefined || response.structuredAnswersV1 !== undefined;
         const candidateContext = hasStructuredAnswers
             ? null
-            : this.requestCoordinator.getResponseContext(response.id);
+            : this.requestCoordinator.getResponseContext(response.id, response.occurrenceId);
         const requiresLocalQuestionOwner = hasStructuredAnswers
             || (candidateContext !== null && this.isStructuredQuestionContext(candidateContext));
         const context = requiresLocalQuestionOwner
-            ? this.requireLocallyOwnedStructuredResponseContext(response.id, legacyPending)
+            ? this.requireLocallyOwnedStructuredResponseContext(response.id, localPending, response.occurrenceId)
             : candidateContext;
         if (!context) {
             logger.debug(
@@ -393,20 +352,20 @@ export abstract class BasePermissionHandler {
                 })
                 : undefined;
 
-        this.handlePermissionResponseWithContext({
+        return await this.handlePermissionResponseWithContext({
             response,
             context,
-            legacyPending,
+            localPending,
             structuredAnswers,
         });
-        return true;
     }
 
     private requireLocallyOwnedStructuredResponseContext(
         requestId: string,
         localPending: PendingRequest | undefined,
+        expectedOccurrenceId?: string,
     ): PermissionRequestCoordinatorContext {
-        const context = this.requestCoordinator.getLocallyOwnedLiveResponseContext(requestId);
+        const context = this.requestCoordinator.getLocallyOwnedLiveResponseContext(requestId, expectedOccurrenceId);
         if (!context || !localPending || !this.isStructuredQuestionContext(context)) {
             throw new PublicRpcHandlerError(PUBLIC_RPC_HANDLER_ERROR_CODES.STRUCTURED_QUESTION_RECEIVER_NOT_OWNER);
         }
@@ -428,60 +387,63 @@ export abstract class BasePermissionHandler {
         return questions as readonly StructuredQuestionLike[];
     }
 
-    private handlePermissionResponseWithContext(params: Readonly<{
+    private async handlePermissionResponseWithContext(params: Readonly<{
         response: PermissionResponse;
         context: PermissionRequestCoordinatorContext;
-        legacyPending: PendingRequest | undefined;
+        localPending: PendingRequest | undefined;
         structuredAnswers?: StructuredQuestionAnswersV1;
-    }>): void {
-                const { response, context, legacyPending, structuredAnswers } = params;
-                const responseAllowedTools = response.allowedTools ?? response.allowTools;
-                const updatedPermissions = response.updatedPermissions;
-                const result = this.buildPermissionResult(response);
-                if (structuredAnswers) result.answers = structuredAnswers;
+    }>): Promise<boolean> {
+        const { response, context, localPending, structuredAnswers } = params;
+        const responseAllowedTools = response.allowedTools ?? response.allowTools;
+        const updatedPermissions = response.updatedPermissions;
+        const result = this.buildPermissionResult(response);
+        if (structuredAnswers) result.answers = structuredAnswers;
 
-                const requestSource = { toolName: context.toolName, input: context.toolInput };
-                if (this.requestCoordinator.isRequestClaimed(response.id)) {
-                    return;
-                }
+        const requestSource = { toolName: context.toolName, input: context.toolInput };
+        if (this.requestCoordinator.isRequestClaimed(response.id)) {
+            return false;
+        }
 
-                this.applyPermissionResponseSideEffects({
-                    response,
-                    result,
-                    responseAllowedTools,
-                    updatedPermissions,
-                    requestSource,
-                    debugMessage:
-                        context.correlation === 'agent_state'
-                            ? 'Permission response received without pending request; finalized agentState best-effort'
-                            : `Permission ${response.approved ? 'approved' : 'denied'} for ${context.toolName}`,
-                });
+        const completedRequest = this.buildCompletedRequestForResponse(
+            response,
+            result,
+            responseAllowedTools,
+            updatedPermissions,
+            requestSource,
+        );
+        const onAdmitted = () => {
+            this.applyPermissionResponseSideEffects({
+                response,
+                result,
+                responseAllowedTools,
+                updatedPermissions,
+                requestSource,
+                debugMessage:
+                    context.correlation === 'agent_state'
+                        ? 'Permission response received without pending request; finalized agentState best-effort'
+                        : `Permission ${response.approved ? 'approved' : 'denied'} for ${context.toolName}`,
+            });
 
-                const completed = this.completePendingPermissionRequest(response.id, context, result, this.buildCompletedRequestForResponse(
-                    response,
-                    result,
-                    responseAllowedTools,
-                    updatedPermissions,
-                    requestSource,
-                ));
+            if (response.approved) {
+                this.autoApproveNowAllowedPendingRequests(response.id);
+            }
 
-                if (!legacyPending?.coordinatorManaged) {
-                    this.pendingRequests.delete(response.id);
-                    legacyPending?.resolve(result);
-                }
-
-                if (response.approved) {
-                    this.autoApproveNowAllowedPendingRequests(response.id);
-                }
-
-                if (!completed && !legacyPending) {
-                    logger.debug(`${this.getLogPrefix()} Permission response did not complete any pending request`);
-                }
+        };
+        const completed = await this.requestCoordinator.completeRpcResponse({
+            context, completion: { result, completedRequest }, onAdmitted,
+            expectedOccurrenceId: response.occurrenceId,
+        });
+        if (!completed && (structuredAnswers || context.status === 'live')) return false;
+        if (completed) this.pendingRequests.delete(response.id);
+        if (!completed && !localPending) {
+            logger.debug(`${this.getLogPrefix()} Permission response did not complete any pending request`);
+        }
+        return true;
     }
 
     private autoApproveNowAllowedPendingRequests(excludePermissionId: string): void {
         for (const [permissionId, pending] of this.pendingRequests.entries()) {
-            if (permissionId === excludePermissionId) continue;
+            if (permissionId === excludePermissionId || pending.requiresExplicitDecision) continue;
             if (this.requestCoordinator.isRequestClaimed(permissionId)) continue;
             if (resolveAgentRequestKind(pending.toolName) !== 'permission') continue;
             if (!this.isAllowedForSession(pending.toolName, pending.input)) continue;
@@ -513,7 +475,7 @@ export abstract class BasePermissionHandler {
         const allowedTools = decision === 'approved_for_session'
             ? [makeToolIdentifier(toolName, input)]
             : undefined;
-        this.requestStore.recordCompletedRequest({
+        void this.requestStore.recordCompletedRequest({
             requestId: toolCallId,
             toolName,
             toolInput: input,
@@ -528,6 +490,7 @@ export abstract class BasePermissionHandler {
         toolName: string,
         input: unknown,
         resolveDecisionIfPolicyChanges?: () => PermissionResult | null,
+        requiresExplicitDecision?: boolean,
     ): Promise<PermissionResult> {
         if (this.isPermissionRequestClaimed(toolCallId)) {
             return Promise.reject(new Error(`Permission request ${toolCallId} is reserved by a newer runtime`));
@@ -542,14 +505,8 @@ export abstract class BasePermissionHandler {
             this.pendingRequests.set(toolCallId, {
                 toolName,
                 input: normalizedInput,
-                coordinatorManaged: true,
                 resolveDecisionIfPolicyChanges,
-                resolve: (value) => {
-                    this.resolvePendingPermissionRequest(toolCallId, value);
-                },
-                reject: (error) => {
-                    this.rejectPendingPermissionRequest(toolCallId, error);
-                },
+                requiresExplicitDecision,
             });
         }
 
@@ -562,20 +519,7 @@ export abstract class BasePermissionHandler {
 
         return pending.finally(() => {
             this.pendingRequests.delete(toolCallId);
-        });
-    }
-
-    /**
-     * Add a pending request to the agent state.
-     */
-    protected addPendingRequestToState(toolCallId: string, toolName: string, input: unknown): void {
-        if (this.isPermissionRequestClaimed(toolCallId)) return;
-        this.recordPermissionRequestTrace(toolCallId, toolName, input);
-        this.requestStore.publishRequest({
-            requestId: toolCallId,
-            toolName,
-            toolInput: input,
-            createdAt: Date.now(),
+            this.requestsRetainedPastTurn.delete(toolCallId);
         });
     }
 
@@ -604,11 +548,9 @@ export abstract class BasePermissionHandler {
         completedRequest?: PermissionRequestCoordinatorCompletedRequest,
     ): void {
         if (this.isPermissionRequestClaimed(requestId)) return;
-        const pending = this.pendingRequests.get(requestId);
         const context = this.requestCoordinator.getResponseContext(requestId);
         if (!context) {
             this.pendingRequests.delete(requestId);
-            pending?.resolve(result);
             return;
         }
 
@@ -623,16 +565,12 @@ export abstract class BasePermissionHandler {
         );
     }
 
-    private rejectPendingPermissionRequest(requestId: string, error: Error): void {
-        this.pendingRequests.delete(requestId);
-        this.requestCoordinator.cancelRequest(requestId, error.message);
-    }
-
     private completePendingPermissionRequest(
         requestId: string,
         context: PermissionRequestCoordinatorContext,
         result: PermissionResult,
         completedRequest: PermissionRequestCoordinatorCompletedRequest,
+        onAdmitted?: () => void,
     ): boolean {
         const completed = this.requestCoordinator.completeResponse({
             context,
@@ -640,17 +578,19 @@ export abstract class BasePermissionHandler {
                 result,
                 completedRequest,
             },
+            onAdmitted,
         });
-        if (completed) {
-            this.pendingRequests.delete(requestId);
-        }
         return completed;
+    }
+
+    private ownsPersistedRequest(requestId: string): boolean {
+        return isExecutionRunPermissionRequestId(requestId) === (this.requestScope === 'execution_run');
     }
 
     cancelPendingRequest(requestId: string, reason: string): boolean {
         if (this.isPermissionRequestClaimed(requestId)) return false;
         const context = this.requestCoordinator.getResponseContext(requestId);
-        if (!context) return false;
+        if (!context || (context.correlation === 'agent_state' && !this.ownsPersistedRequest(requestId))) return false;
         return this.completePendingPermissionRequest(
             requestId,
             context,
@@ -660,25 +600,52 @@ export abstract class BasePermissionHandler {
     }
 
     /**
+     * Keep a pending request through the end of the turn that asked it, because the provider keeps waiting on it
+     * (a subagent's permission after the main turn ended). Stop, reset and failures still withdraw it.
+     */
+    retainPendingRequestPastTurn(requestId: string): boolean {
+        if (!this.pendingRequests.has(requestId)) return false;
+        this.requestsRetainedPastTurn.add(requestId);
+        return true;
+    }
+
+    /**
      * Reset state for new sessions.
      * This method is idempotent - safe to call multiple times.
      */
-    private cancelPendingRequests(params: Readonly<{ reason: string; decision?: 'abort' }>): void {
-        const pendingSnapshot = Array.from(this.pendingRequests.values());
-        this.pendingRequests.clear();
-        this.requestCoordinator.cancelAll(params.reason);
-        for (const pending of pendingSnapshot) {
-            if (pending.coordinatorManaged) continue;
-            try {
-                pending.reject(new Error(params.reason));
-            } catch (err) {
-                logger.debug(`${this.getLogPrefix()} Error rejecting legacy pending request:`, err);
+    private async cancelPendingRequests(params: Readonly<{ reason: string; keepRetainedPastTurn?: boolean }>): Promise<void> {
+        const keep = (requestId: string) => params.keepRetainedPastTurn === true && this.requestsRetainedPastTurn.has(requestId);
+        const pendingSnapshot = Array.from(this.pendingRequests.entries()).filter(([requestId]) => !keep(requestId));
+        const requests = this.session.getAgentStateSnapshot?.()?.requests ?? {};
+        const stateOnlyRequestIds = Object.keys(requests).filter((requestId) => (
+            !keep(requestId)
+            && this.ownsPersistedRequest(requestId)
+            && this.requestCoordinator.getResponseContext(requestId)?.correlation === 'agent_state'
+        ));
+        await Promise.all([
+            this.requestCoordinator.cancelAll(params.reason, keep),
+            ...(stateOnlyRequestIds.length > 0 ? [this.requestStore.cancelAllRequests({
+                reason: params.reason, decision: 'abort', requestIds: stateOnlyRequestIds,
+            })] : []),
+        ]);
+        for (const [requestId, pending] of pendingSnapshot) {
+            if (this.pendingRequests.get(requestId) === pending) {
+                this.pendingRequests.delete(requestId);
             }
         }
     }
 
-    async abortPendingRequestsAndFlush(reason: string = 'Aborted by user'): Promise<void> {
-        this.cancelPendingRequests({ reason, decision: 'abort' });
+    async abortPendingRequestsAndFlush(
+        reason: string = 'Aborted by user',
+        options?: Readonly<{ keepRetainedPastTurn?: boolean }>,
+    ): Promise<void> {
+        try {
+            await this.cancelPendingRequests({ reason, keepRetainedPastTurn: options?.keepRetainedPastTurn });
+        } catch (error) {
+            // The coordinator retains the exact detached cancellation for retry.
+            // A failed history write must not prevent the caller from stopping the provider.
+            logger.infoFile(`${this.getLogPrefix()} Stop request settlement admission failed; continuing provider abort`, error);
+        }
         try {
             await flushSessionWithinAbortBudget({
                 owner: this.session,
@@ -700,11 +667,14 @@ export abstract class BasePermissionHandler {
         this.isResetting = true;
 
         try {
-            this.cancelPendingRequests({ reason: 'Session reset' });
+            void this.cancelPendingRequests({ reason: 'Session reset' }).catch(() => {
+                logger.infoFile(`${this.getLogPrefix()} Reset request settlement admission failed`);
+            });
 
             this.allowedToolIdentifiers.clear();
-            this.unregisterPermissionRpcConsumer?.();
-            this.unregisterPermissionRpcConsumer = null;
+            this.requestsRetainedPastTurn.clear();
+            // A turn reset can be followed by another request on this handler.
+            // Keep its session RPC subscription; updateSession moves it when the session swaps.
             this.requestStore.dispose();
             logger.debug(`${this.getLogPrefix()} Permission handler reset`);
         } finally {

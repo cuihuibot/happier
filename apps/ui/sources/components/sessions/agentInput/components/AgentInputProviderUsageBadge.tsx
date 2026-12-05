@@ -1,3 +1,4 @@
+import { AgentInputProviderQuotaLabel } from './AgentInputProviderQuotaLabel';
 import * as React from 'react';
 import { Platform, Pressable, View } from 'react-native';
 import { StyleSheet } from 'react-native-unistyles';
@@ -7,18 +8,20 @@ import { Text } from '@/components/ui/text/Text';
 import { TokenUsageRing, type TokenUsageTone } from '@/components/sessions/usage';
 import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
-import type { ConnectedServiceQuotaGaugeViewModel } from '@/sync/domains/connectedServices/connectedServiceQuotaGauge';
+import {
+    resolveConnectedServiceSubscriptionStatusLabel,
+    resolveConnectedServiceSubscriptionStatusTone,
+} from '@/sync/domains/connectedServices/subscriptionStatus';
+import type {
+    ConnectedServiceQuotaGaugeViewModel,
+} from '@/sync/domains/connectedServices/connectedServiceQuotaGauge';
 
 import { AgentInputContentPopover } from './AgentInputContentPopover';
-
-type WebHoverablePressableState = Readonly<{
-    pressed: boolean;
-    hovered?: boolean;
-}>;
 
 type AgentInputProviderUsageBadgeProps = Readonly<{
     viewModel: ConnectedServiceQuotaGaugeViewModel;
     marginLeft?: number;
+    showLabels?: boolean;
     onRecoveryCreditPress?: () => void;
     recoveryCreditActionPending?: boolean;
 }>;
@@ -43,12 +46,31 @@ function areProviderUsageMeterRowsEqual(
             || leftRow.usedLimitSemantics !== rightRow.usedLimitSemantics
             || leftRow.usedLimitLabel !== rightRow.usedLimitLabel
             || leftRow.resetLabel !== rightRow.resetLabel
+            || leftRow.resetAtMs !== rightRow.resetAtMs
             || leftRow.tone !== rightRow.tone
         ) {
             return false;
         }
     }
     return true;
+}
+
+function areProviderUsageWindowRingsEqual(
+    left: ConnectedServiceQuotaGaugeViewModel['usageRings'],
+    right: ConnectedServiceQuotaGaugeViewModel['usageRings'],
+): boolean {
+    if (left === right) return true;
+    if (left.length !== right.length) return false;
+    return left.every((ring, index) => {
+        const other = right[index];
+        return !!other
+            && ring.label === other.label
+            && ring.meterId === other.meterId
+            && ring.usedPct === other.usedPct
+            && ring.ringValueLabel === other.ringValueLabel
+            && ring.valueLabel === other.valueLabel
+            && ring.tone === other.tone;
+    });
 }
 
 function areProviderUsageRecoveryCreditsEqual(
@@ -71,8 +93,7 @@ function areProviderUsageViewModelsEqual(
     const subscriptionEqual = leftSubscription === rightSubscription || (!!leftSubscription && !!rightSubscription
         && leftSubscription.summary === rightSubscription.summary
         && leftSubscription.period === rightSubscription.period
-        && leftSubscription.renewal === rightSubscription.renewal
-        && leftSubscription.renewalLabel === rightSubscription.renewalLabel
+        && leftSubscription.status === rightSubscription.status
         && leftSubscription.checkedLabel === rightSubscription.checkedLabel
         && leftSubscription.notice === rightSubscription.notice
         && leftSubscription.accessUntilLabel === rightSubscription.accessUntilLabel
@@ -84,6 +105,7 @@ function areProviderUsageViewModelsEqual(
         && left.usedPct === right.usedPct
         && left.valueLabel === right.valueLabel
         && left.ringValueLabel === right.ringValueLabel
+        && left.ringValueAccessibilityLabel === right.ringValueAccessibilityLabel
         && left.badgeLabel === right.badgeLabel
         && left.scopePrefix === right.scopePrefix
         && left.primaryValueSemantics === right.primaryValueSemantics
@@ -93,14 +115,16 @@ function areProviderUsageViewModelsEqual(
         && left.tone === right.tone
         && left.isStale === right.isStale
         && areProviderUsageRecoveryCreditsEqual(left.recoveryCreditSummary, right.recoveryCreditSummary)
-        && areProviderUsageMeterRowsEqual(left.allMeterRows, right.allMeterRows);
+        && areProviderUsageMeterRowsEqual(left.allMeterRows, right.allMeterRows)
+        && areProviderUsageWindowRingsEqual(left.usageRings, right.usageRings);
 }
 
 function areProviderUsageBadgePropsEqual(
     left: AgentInputProviderUsageBadgeProps,
     right: AgentInputProviderUsageBadgeProps,
 ): boolean {
-    return left.marginLeft === right.marginLeft
+    return left.showLabels === right.showLabels
+        && left.marginLeft === right.marginLeft
         && left.onRecoveryCreditPress === right.onRecoveryCreditPress
         && left.recoveryCreditActionPending === right.recoveryCreditActionPending
         && areProviderUsageViewModelsEqual(left.viewModel, right.viewModel);
@@ -122,12 +146,23 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
     props: AgentInputProviderUsageBadgeProps,
 ) {
     const styles = stylesheet;
+    const subscriptionTone = props.viewModel.subscription
+        ? resolveConnectedServiceSubscriptionStatusTone(props.viewModel.subscription.status) : null;
     const anchorRef = React.useRef<any>(null);
     const [isPinnedOpen, setIsPinnedOpen] = React.useState(false);
     const [isHovered, setIsHovered] = React.useState(false);
     const open = isPinnedOpen || isHovered;
+    const rings = props.viewModel.usageRings.length > 0
+        ? props.viewModel.usageRings
+        : [{ meterId: props.viewModel.effectiveMeter.meterId, label: props.viewModel.effectiveMeter.label,
+            usedPct: props.viewModel.usedPct, ringValueLabel: props.viewModel.ringValueLabel,
+            valueLabel: props.viewModel.valueLabel, tone: props.viewModel.tone }];
+    // Remaining-first, like the ring numbers. Extra rings are named so each one can be told apart.
+    const ringAccessibilityValues = rings.length === 1
+        ? [props.viewModel.badgeLabel]
+        : rings.map((ring) => `${ring.label} ${ring.valueLabel}`);
     const accessibilityLabel = t('agentInput.providerUsage.accessibilityLabel', {
-        value: props.viewModel.badgeLabel,
+        value: [props.viewModel.ringValueAccessibilityLabel, ...ringAccessibilityValues].filter(Boolean).join(', '),
     });
     const title = props.viewModel.providerDisplayName
         ? t('agentInput.providerUsage.titleForProvider', { provider: props.viewModel.providerDisplayName })
@@ -136,7 +171,7 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
 
     return (
         <>
-            <View testID="agent-input-provider-quota-badge">
+            <View testID="agent-input-provider-quota-badge" style={styles.badgeContainer}>
             <Pressable
                 ref={anchorRef}
                 testID="agent-input-provider-usage-badge"
@@ -148,24 +183,37 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
                 }}
                 onHoverIn={Platform.OS === 'web' ? () => setIsHovered(true) : undefined}
                 onHoverOut={Platform.OS === 'web' ? () => setIsHovered(false) : undefined}
-                style={(state) => {
-                    const hovered = (state as WebHoverablePressableState).hovered === true;
-                    return [
-                        styles.badge,
-                        { marginLeft: props.marginLeft ?? 0 },
-                        (state.pressed || hovered) ? styles.badgePressed : null,
-                    ];
-                }}
+                // Press feedback only: hovering opens the preview popover and must not resize the gauge.
+                style={(state) => [
+                    styles.badge,
+                    { marginLeft: props.marginLeft ?? 0 },
+                    state.pressed ? styles.badgePressed : null,
+                ]}
             >
-                <TokenUsageRing
-                    used={props.viewModel.usedPct}
-                    limit={100}
-                    label={accessibilityLabel}
-                    value={props.viewModel.ringValueLabel}
-                    tone={mapQuotaToneToTokenTone(props.viewModel.tone)}
-                    ringTestID="agent-input-provider-usage-ring"
-                    valueTestID="agent-input-provider-usage-value"
-                />
+                <View style={styles.windowRing}>
+                    {props.showLabels === true ? (
+                        <Text
+                            testID="agent-input-provider-usage-meter-label"
+                            style={styles.windowLabel}
+                            numberOfLines={1}
+                        >
+                            {rings.map(ring => ring.label).join(' / ')}
+                        </Text>
+                    ) : null}
+                    <TokenUsageRing
+                        measures="remaining"
+                        used={100 - rings[0].usedPct}
+                        limit={100}
+                        rings={rings.map(ring => ({
+                            used: 100 - ring.usedPct, limit: 100, tone: mapQuotaToneToTokenTone(ring.tone),
+                        }))}
+                        label={accessibilityLabel}
+                        value={props.viewModel.ringValueLabel}
+                        tone={mapQuotaToneToTokenTone(props.viewModel.tone)}
+                        ringTestID="agent-input-provider-usage-ring"
+                        valueTestID="agent-input-provider-usage-value"
+                    />
+                </View>
             </Pressable>
             </View>
 
@@ -178,7 +226,6 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
                 }}
                 maxWidthCap={360}
                 testID="agent-input-provider-usage-popover"
-                scrollEnabled={false}
                 content={(
                     <View style={styles.popoverContent}>
                         <Text style={styles.popoverTitle}>
@@ -196,9 +243,9 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
                                     <View style={styles.subscriptionStatus}>
                                         <View style={[
                                             styles.subscriptionStatusDot,
-                                            props.viewModel.subscription.renewal === 'on'
+                                            subscriptionTone === 'on'
                                                 ? styles.subscriptionStatusDotOn
-                                                : props.viewModel.subscription.renewal === 'off'
+                                                : subscriptionTone === 'off'
                                                     ? styles.subscriptionStatusDotOff
                                                     : styles.subscriptionStatusDotUnknown,
                                         ]} />
@@ -206,16 +253,18 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
                                             testID="agent-input-provider-usage-subscription:renewal"
                                             style={styles.subscriptionRenewal}
                                         >
-                                            {props.viewModel.subscription.renewalLabel}
+                                            {resolveConnectedServiceSubscriptionStatusLabel(props.viewModel.subscription.status)}
                                         </Text>
                                     </View>
                                 </View>
-                                <Text
-                                    testID="agent-input-provider-usage-subscription:summary"
-                                    style={styles.subscriptionSummary}
-                                >
-                                    {props.viewModel.subscription.summary}
-                                </Text>
+                                {props.viewModel.subscription.summary ? (
+                                    <Text
+                                        testID="agent-input-provider-usage-subscription:summary"
+                                        style={styles.subscriptionSummary}
+                                    >
+                                        {props.viewModel.subscription.summary}
+                                    </Text>
+                                ) : null}
                                 {props.viewModel.subscription.period ? (
                                     <Text style={styles.subscriptionMeta}>{props.viewModel.subscription.period}</Text>
                                 ) : null}
@@ -241,10 +290,15 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
                                         {row.label}
                                     </Text>
                                     <Text style={styles.meterRight} numberOfLines={1}>
-                                        {row.detailRightLabel}
+                                        <AgentInputProviderQuotaLabel
+                                            resetAtMs={row.resetAtMs}
+                                            remainingPct={row.remainingPct}
+                                            detailLabel={row.detailRightLabel}
+                                            presented={open}
+                                        />
                                     </Text>
                                 </View>
-                                <MeterBar
+                                {row.remainingPct !== null ? <MeterBar
                                     testID={`agent-input-provider-usage-meter-bar:${row.meterId}`}
                                     tone={mapGaugeToneToMeterTone(row.tone)}
                                     // Remaining-first fill: the adjacent label says "% left" and the
@@ -252,7 +306,7 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
                                     // (battery model; user decision 2026-07-10, reverting 5ad4d06be).
                                     fillFraction={row.remainingPct / 100}
                                     height={5}
-                                />
+                                /> : null}
                                 {row.usedLimitLabel ? (
                                     <Text style={styles.meterUsage}>
                                         {row.usedLimitLabel}
@@ -304,10 +358,15 @@ export const AgentInputProviderUsageBadge = React.memo(function AgentInputProvid
 }, areProviderUsageBadgePropsEqual);
 
 const stylesheet = StyleSheet.create((theme) => ({
+    badgeContainer: { flexShrink: 1, maxWidth: '100%' },
     badge: {
         position: 'relative',
-        width: 20,
-        height: 20,
+        flexDirection: 'row',
+        minWidth: 20,
+        minHeight: 20,
+        maxWidth: '100%',
+        flexWrap: 'wrap',
+        gap: 8,
         borderRadius: 999,
         justifyContent: 'center',
         alignItems: 'center',
@@ -315,6 +374,19 @@ const stylesheet = StyleSheet.create((theme) => ({
     badgePressed: {
         opacity: 0.9,
         transform: [{ scale: 0.96 }],
+    },
+    windowRing: {
+        maxWidth: '100%',
+        flexShrink: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+    },
+    windowLabel: {
+        minWidth: 0,
+        flexShrink: 1,
+        ...Typography.pillLabel(),
+        color: theme.colors.text.secondary,
     },
     popoverContent: {
         paddingHorizontal: 18,
@@ -346,6 +418,7 @@ const stylesheet = StyleSheet.create((theme) => ({
         alignItems: 'center',
         justifyContent: 'space-between',
         gap: 12,
+        marginBottom: 8,
     },
     subscriptionLabel: {
         fontSize: 10,
@@ -381,7 +454,6 @@ const stylesheet = StyleSheet.create((theme) => ({
     subscriptionSummary: {
         fontSize: 13,
         lineHeight: 18,
-        marginTop: 8,
         color: theme.colors.text.primary,
         ...Typography.default('semiBold'),
     },
@@ -433,6 +505,7 @@ const stylesheet = StyleSheet.create((theme) => ({
         flexDirection: 'row',
         alignItems: 'flex-start',
         gap: 6,
+        marginTop: 12,
         paddingTop: 12,
         borderTopWidth: 1,
         borderTopColor: theme.colors.border.subtle,

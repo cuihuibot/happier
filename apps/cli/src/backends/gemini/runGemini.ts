@@ -11,6 +11,7 @@ import os from 'node:os';
 import { resolve } from 'node:path';
 
 import { logger } from '@/ui/logger';
+import { isConditionalPendingSteerClaim } from '@happier-dev/protocol';
 import { resolveHasTTY } from '@/ui/tty/resolveHasTTY';
 import { Credentials } from '@/persistence';
 import { createSessionMetadata } from '@/agent/runtime/createSessionMetadata';
@@ -35,7 +36,6 @@ import { createSessionProviderInputConsumer } from '@/agent/runtime/sessionInput
 import type { SessionProviderInputConsumer } from '@/agent/runtime/sessionInput/types';
 import {
   resolveSessionPendingQueueDeliveryTiming,
-  resolveSessionPendingQueueMaxPopPerWake,
 } from '@/agent/runtime/sessionInput/pendingQueueDrainPolicy';
 import type { MessageBatch } from '@/agent/runtime/sessionInput/types';
 import { normalizePendingDeliveryLocalIds } from '@/agent/runtime/session/pendingDelivery/undeliverableProviderPrompt';
@@ -112,7 +112,6 @@ import type { ProviderEnforcedPermissionHandler } from '@/agent/permissions/Prov
 import { createProviderEnforcedPermissionHandler } from '@/agent/permissions/createProviderEnforcedPermissionHandler';
 import { parseSpecialCommand } from '@/cli/parsers/specialCommands';
 import { resolveGeminiQueuedPromptWithReplaySeed } from '@/backends/gemini/runtime/resolveGeminiQueuedPromptWithReplaySeed';
-import { formatGeminiPromptDebugSummary } from '@/backends/gemini/runtime/formatGeminiPromptDebugSummary';
 import { buildGeminiPromptForMessage } from '@/backends/gemini/utils/buildGeminiPromptForMessage';
 import { resolveGeminiSystemPromptText } from '@/backends/gemini/prompting/resolveGeminiSystemPromptText';
 import { resolveCliFeatureDecision } from '@/features/featureDecisionService';
@@ -191,7 +190,6 @@ export async function runGemini(opts: {
   //
 
   const accountSettings = opts.accountSettingsContext?.settings ?? null;
-  const pendingQueueDrainMaxPopPerWake = resolveSessionPendingQueueMaxPopPerWake(accountSettings);
   const permissionModeSeed = resolvePermissionModeSeedForAgentStart({
     agentId: 'gemini',
     explicitPermissionMode: opts.permissionMode,
@@ -252,6 +250,7 @@ export async function runGemini(opts: {
     state,
     existingSessionId: opts.existingSessionId,
     uiLogPrefix: '[gemini]',
+    terminalAgentLabel: 'gemini',
     startupMetadataOverrides: createStartupMetadataOverrides(opts),
     startupSideEffectsOrder: 'persist-first',
     allowOfflineStub: true,
@@ -299,6 +298,7 @@ export async function runGemini(opts: {
       credentials: opts.credentials,
       settings: opts.accountSettingsContext?.settings ?? null,
       profileId: session.getMetadataSnapshot()?.profileId ?? null,
+      sessionMetadata: session.getMetadataSnapshot(),
       baseOverride,
       executionRunsFeatureEnabled: resolveCliFeatureDecision({
         featureId: 'execution.runs',
@@ -413,21 +413,22 @@ export async function runGemini(opts: {
         reason,
       }) === true;
     };
-    if (
-      pendingProviderAction === 'steer'
-    ) {
-      if (!rejectPendingQueueInputBeforeProviderEffect('steering_unavailable') && deliveryInfo?.providerAcceptancePending !== true) {
-        const localIds = message.localId ? [message.localId] : [];
+    if (isConditionalPendingSteerClaim({
+      requestedAction: deliveryInfo?.pendingRequestedAction,
+      providerAction: pendingProviderAction,
+    })) {
+      if (!rejectPendingQueueInputBeforeProviderEffect('steering_unavailable')) {
         await session.blockPendingMessageDelivery?.({
-          localIds,
-          reason: 'steering_unavailable',
-          providerEffect: 'none',
+          localIds: message.localId ? [message.localId] : [],
+          reason: 'steering_unavailable', providerEffect: 'none',
         });
       }
       return;
     }
     const queueDeliveryOptions = {
-      ...(pendingProviderAction ? { pendingProviderAction } : {}),
+      providerPromptMeta: message.meta,
+      ...(pendingProviderAction ? { pendingProviderAction: pendingProviderAction === 'steer' ? 'send' as const : pendingProviderAction } : {}),
+      ...(deliveryInfo?.pendingRequestedAction ? { pendingRequestedAction: deliveryInfo.pendingRequestedAction } : {}),
       userMessageLocalId: message.localId ?? null,
       providerAcceptancePending: deliveryInfo?.providerAcceptancePending === true,
     };
@@ -505,8 +506,10 @@ export async function runGemini(opts: {
   //
 
   let abortController = new AbortController();
+  let explicitAbortPromise: Promise<boolean> | null = null;
   let shouldExit = false;
   let geminiBackend: GeminiBackendResult['backend'] | null = null;
+  const providerTurnEventSubscription: { unsubscribe: (() => void) | null } = { unsubscribe: null };
   let providerInputConsumer: SessionProviderInputConsumer<GeminiMode, string> | null = null;
   let providerInputAdmissionClosed = false;
   let providerInputDispatchDrain: Promise<void> = Promise.resolve();
@@ -526,45 +529,51 @@ export async function runGemini(opts: {
 
   const lastGeminiSessionIdPublished: { value: string | null } = { value: null };
 
-  async function handleAbort(): Promise<boolean> {
+  function handleAbort(): Promise<boolean> {
+    if (explicitAbortPromise) return explicitAbortPromise;
     if (!turnMessageState.thinking && !turnMessageState.isResponseInProgress) {
       logger.debug('[Gemini] Abort requested with no active turn; ignoring stale abort');
-      return false;
+      return Promise.resolve(false);
     }
 
-    logger.debug('[Gemini] Abort requested - stopping current task');
-    await permissionHandler.abortPendingRequestsAndFlush('Aborted by user');
-    await transcriptStream.flushAll({
-      reason: 'abort',
-      interruptedReason: 'abort-requested',
-    });
-    turnMessageState.thinking = false;
-    turnMessageState.isResponseInProgress = false;
-    session.keepAlive(false, 'remote');
-    
-    // Send turn_aborted event (like Codex) when abort is requested
-    session.sendAgentMessage('gemini', {
-      type: 'turn_aborted',
-      id: randomUUID(),
-    });
-    
-    // Reset diff processor
-    diffProcessor.reset();
-    
-    try {
-      abortController.abort();
-      messageQueue.reset();
-      if (geminiBackend && acpSessionId) {
-        await geminiBackend.cancel(acpSessionId);
+    explicitAbortPromise = (async () => {
+      logger.debug('[Gemini] Abort requested - stopping current task');
+      await permissionHandler.abortPendingRequestsAndFlush('Aborted by user');
+      await transcriptStream.flushAll({
+        reason: 'abort',
+        interruptedReason: 'abort-requested',
+      });
+      turnMessageState.thinking = false;
+      turnMessageState.isResponseInProgress = false;
+      session.keepAlive(false, 'remote');
+
+      // Send turn_aborted event (like Codex) when abort is requested
+      session.sendAgentMessage('gemini', {
+        type: 'turn_aborted',
+        id: randomUUID(),
+      });
+
+      // Reset diff processor
+      diffProcessor.reset();
+
+      try {
+        abortController.abort();
+        messageQueue.reset();
+        if (geminiBackend && acpSessionId) {
+          await geminiBackend.cancel(acpSessionId);
+        }
+        logger.debug('[Gemini] Abort completed - session remains active');
+        return true;
+      } catch (error) {
+        logger.debug('[Gemini] Error during abort:', error);
+        return false;
+      } finally {
+        abortController = new AbortController();
       }
-      logger.debug('[Gemini] Abort completed - session remains active');
-      return true;
-    } catch (error) {
-      logger.debug('[Gemini] Error during abort:', error);
-      return false;
-    } finally {
-      abortController = new AbortController();
-    }
+    })().finally(() => {
+      explicitAbortPromise = null;
+    });
+    return explicitAbortPromise;
   }
 
   let terminationHandlers: ReturnType<typeof registerRunnerTerminationHandlers> | null = null;
@@ -664,6 +673,8 @@ export async function runGemini(opts: {
 
         if (geminiBackend) {
           const backendToDispose = geminiBackend;
+          providerTurnEventSubscription.unsubscribe?.();
+          providerTurnEventSubscription.unsubscribe = null;
           await backendToDispose.dispose();
         }
 
@@ -715,6 +726,10 @@ export async function runGemini(opts: {
    * This function is called when backend is created or recreated
    */
   function setupGeminiMessageHandler(backend: GeminiBackendResult['backend']): void {
+    providerTurnEventSubscription.unsubscribe?.();
+    providerTurnEventSubscription.unsubscribe = backend.onProviderTurnEvent?.(() => {
+      session.sessionTurnLifecycle?.observeProviderTurnEvent();
+    }) ?? null;
     backend.onMessage(
       createGeminiBackendMessageHandler({
         session,
@@ -797,8 +812,10 @@ export async function runGemini(opts: {
 	        shouldAttemptPendingMaterialization: () => session.shouldAttemptPendingMaterialization?.() ?? true,
 	        reconcilePendingQueueState: (reconcileOpts) => session.reconcilePendingQueueState?.(reconcileOpts),
 	        waitForPendingEligibilityUpdate: (signal) => session.waitForPendingEligibilityUpdate(signal),
+	        ...(typeof session.waitForMetadataUpdate === 'function'
+	          ? { waitForMetadataUpdate: (signal?: AbortSignal) => session.waitForMetadataUpdate(signal) }
+	          : {}),
 	      },
-	      pendingDrainMaxPopPerWake: pendingQueueDrainMaxPopPerWake,
 	      resolvePendingQueueDeliveryTiming: () => resolveSessionPendingQueueDeliveryTiming(
 	        getActiveAccountSettingsSnapshot()?.settings ?? accountSettings,
 	      ),
@@ -811,6 +828,10 @@ export async function runGemini(opts: {
       await initializedSession.commitPendingFirstInputAfterRuntimeReady?.();
 
     while (!shouldExit) {
+      // ACP can settle the active response before cancellation finishes. Wait for the
+      // runner-owned abort to reset its signal before admitting another input or turn.
+      if (explicitAbortPromise) await explicitAbortPromise;
+      if (shouldExit) break;
       let message: MessageBatch<GeminiMode, string> | null = pending;
       pending = null;
 
@@ -857,6 +878,8 @@ export async function runGemini(opts: {
         // Dispose old backend and create new one with new model
         if (geminiBackend) {
           const backendToDispose = geminiBackend;
+          providerTurnEventSubscription.unsubscribe?.();
+          providerTurnEventSubscription.unsubscribe = null;
           await backendToDispose.dispose();
           geminiBackend = null;
         }
@@ -1059,17 +1082,10 @@ export async function runGemini(opts: {
         
         let promptToSend = message.message;
         
-        // Inject conversation history context if model was just changed
-        if (injectHistoryContext && conversationHistory.hasHistory()) {
-          const historyContext = conversationHistory.getContextForNewSession();
-          promptToSend = historyContext + promptToSend;
-          logger.debug(`[gemini] Injected conversation history context (${historyContext.length} chars)`);
-          // Don't clear history - keep accumulating for future model changes
-        }
-
         const replaySeedResolution = await resolveGeminiQueuedPromptWithReplaySeed({
           sessionClient: session,
           text: promptToSend,
+          meta: message.providerPromptMeta,
           localId: message.mode?.localId ?? null,
           replaySeedAllowed: message.mode?.replaySeedAllowed !== false,
           didBootstrap: didReplaySeedBootstrap,
@@ -1078,6 +1094,13 @@ export async function runGemini(opts: {
         promptToSend = replaySeedResolution.text;
         if (replaySeedResolution.seedApplied) {
           pendingReplaySeedSettlement = replaySeedResolution.settleReplaySeedOnProviderAcceptance;
+        }
+
+        // Restored history is host context, outside the current sender's message.
+        if (injectHistoryContext && conversationHistory.hasHistory()) {
+          const historyContext = conversationHistory.getContextForNewSession();
+          promptToSend = historyContext + promptToSend;
+          logger.debug(`[gemini] Injected conversation history context (${historyContext.length} chars)`);
         }
 
         if (shouldPrependAppendSystemPromptOnNextFreshSessionPrompt) {
@@ -1093,8 +1116,6 @@ export async function runGemini(opts: {
           shouldPrependAppendSystemPromptOnNextFreshSessionPrompt = builtPrompt.nextIsFirstMessage;
         }
 
-        logger.debug(formatGeminiPromptDebugSummary(promptToSend));
-
         const dispatchOutcome = await inputConsumer.runProviderInputDispatch({
           abortSignal: abortController.signal,
           dispatch: async () => {
@@ -1108,10 +1129,15 @@ export async function runGemini(opts: {
               prompt: promptToSend,
               messageBuffer,
               session,
-              onDebug: (msg) => logger.debug(msg),
+              onDebug: (msg, diagnostic) => {
+                if (diagnostic) {
+                  logger.debug(msg, diagnostic);
+                  return;
+                }
+                logger.debug(msg);
+              },
               maxRetries: 3,
               retryDelayMs: 2_000,
-              waitForResponseTimeoutMs: 120_000,
               onProviderPromptAccepted: confirmProviderAccepted,
               onProviderPromptAttemptStarted: () => {
                 didBeginProviderPromptAttempt = true;
@@ -1259,19 +1285,15 @@ export async function runGemini(opts: {
             session,
             error: turnFailureError,
             logPrefix: '[gemini]',
+            failedTurn: { sessionSeq: session.getLastObservedMessageSeq() },
           });
-          if (runtimeAuthResult?.recoveryReport?.handled !== true) {
+          if (!runtimeAuthResult) {
             await surfacePrimarySessionRuntimeIssue({
               provider: 'gemini',
               session,
               sessionSeq: session.getLastObservedMessageSeq(),
               cause: 'status_error',
-              error: runtimeAuthResult
-                ? Object.assign(
-                    turnFailureError instanceof Error ? turnFailureError : new Error(String(turnFailureError)),
-                    { runtimeAuthClassification: runtimeAuthResult.classification },
-                  )
-                : turnFailureError,
+              error: turnFailureError,
             });
           }
         }
@@ -1307,6 +1329,7 @@ export async function runGemini(opts: {
 
   } finally {
     terminationHandlers?.dispose();
+    if (explicitAbortPromise) await explicitAbortPromise;
     await closeProviderInputAdmission();
     // Clean up resources
     logger.debug('[gemini]: Final cleanup start');
@@ -1327,6 +1350,8 @@ export async function runGemini(opts: {
 
     if (geminiBackend) {
       const backendToDispose = geminiBackend;
+      providerTurnEventSubscription.unsubscribe?.();
+      providerTurnEventSubscription.unsubscribe = null;
       await backendToDispose.dispose();
     }
 

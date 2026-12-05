@@ -4,6 +4,7 @@ import type { ExecutionRunResumeHandle } from '@happier-dev/protocol';
 
 export type PermissionPolicy = 'no_tools' | 'read_only';
 export type Verbosity = 'short' | 'balanced';
+export type VoiceAssistantRole = 'chief_of_staff' | 'direct_assistant';
 
 export type VoiceAgentStartParams = Readonly<{
   agentId: AgentId;
@@ -17,6 +18,7 @@ export type VoiceAgentStartParams = Readonly<{
   initialContext: string;
   initialContextMode?: 'bootstrap' | 'first_turn';
   verbosity?: Verbosity;
+  role?: VoiceAssistantRole;
   resumeHandle?: ExecutionRunResumeHandle | null;
   disabledActionIds?: readonly string[];
   /**
@@ -112,6 +114,7 @@ export type VoiceAgentTurnStreamState = {
   cancelled: boolean;
   deltaHold: string;
   suppressActionDeltas: boolean;
+  replyFilter: Readonly<{ push: (delta: string) => string; flush: () => string }>;
 };
 
 export type VoiceAgentInstance = {
@@ -125,6 +128,7 @@ export type VoiceAgentInstance = {
   commitResumeSessionId: SessionId | null;
   permissionPolicy: PermissionPolicy;
   verbosity: Verbosity;
+  role: VoiceAssistantRole;
   chatModelId: string;
   commitModelId: string;
   initialContext: string;

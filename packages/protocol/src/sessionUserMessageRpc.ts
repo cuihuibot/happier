@@ -7,6 +7,7 @@ import {
 } from './mentionRefV1.js';
 import { PendingLocalIdSchema } from './sessionMessages/pendingLocalId.js';
 import { ExecutionRunCompletionV1Schema } from './structuredMessages/executionRunCompletionV1.js';
+import { lazySchema } from './lazySchema.js';
 
 export const SESSION_ATTACHMENT_UPLOAD_STRUCTURED_INPUT_PROVENANCE_KIND = 'sessionAttachmentUpload';
 
@@ -34,7 +35,7 @@ function hasUploadedAttachmentProvenance(value: unknown): boolean {
   return asRecord(value)?.kind === SESSION_ATTACHMENT_UPLOAD_STRUCTURED_INPUT_PROVENANCE_KIND;
 }
 
-function normalizeSessionAttachmentUploadPath(value: unknown): string | null {
+export function normalizeSessionAttachmentUploadPath(value: unknown): string | null {
   const path = readString(value);
   if (!path || path.includes('\0')) return null;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) return null;
@@ -74,25 +75,45 @@ function isImageAttachment(entry: MetadataRecord): boolean {
 }
 
 function readAttachmentEnvelope(value: MetadataRecord): MetadataRecord[] {
-  const happier = asRecord(value.happier);
+  const primary = asRecord(value.happier);
+  const happier = primary?.kind === 'attachments.v1' ? primary : asRecord(value.happierAttachments);
   if (happier?.kind !== 'attachments.v1') return [];
   const payload = asRecord(happier.payload);
   return asRecordArray(payload?.attachments);
 }
 
-export function readAttachmentEnvelopeLocalImagePaths(value: unknown): ReadonlySet<string> {
+export function readAttachmentEnvelopeUploads(value: unknown): readonly Readonly<{
+  path: string;
+  name: string | null;
+  isImage: boolean;
+  sha256: string | null;
+  sizeBytes: number | null;
+}>[] {
   const meta = asRecord(value);
+  if (!meta) return [];
+
+  return readAttachmentEnvelope(meta).flatMap((attachment) => {
+    const path = readString(attachment.path);
+    if (!path) return [];
+    const hash = readString(attachment.sha256);
+    const size = attachment.sizeBytes;
+    return [{
+      path,
+      name: readString(attachment.name),
+      isImage: isImageAttachment(attachment),
+      sha256: hash && /^[a-f0-9]{64}$/i.test(hash) ? hash.toLowerCase() : null,
+      sizeBytes: typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? size : null,
+    }];
+  });
+}
+
+export function readAttachmentEnvelopeLocalImagePaths(value: unknown): ReadonlySet<string> {
   const paths = new Set<string>();
-  if (!meta) return paths;
-
-  for (const attachment of readAttachmentEnvelope(meta)) {
-    if (!isImageAttachment(attachment)) continue;
-    const normalizedPath = normalizeSessionAttachmentUploadPath(attachment.path);
-    if (normalizedPath) {
-      paths.add(normalizedPath);
-    }
+  for (const upload of readAttachmentEnvelopeUploads(value)) {
+    if (!upload.isImage) continue;
+    const path = normalizeSessionAttachmentUploadPath(upload.path);
+    if (path) paths.add(path);
   }
-
   return paths;
 }
 
@@ -133,7 +154,7 @@ function sanitizeStructuredAttachments(
   return attachments;
 }
 
-export const HappierStructuredInputV1EnvelopeSchema = z.object({
+export const HappierStructuredInputV1EnvelopeSchema = lazySchema(() => z.object({
   v: z.literal(1).default(1),
   /**
    * The open, additive reference list (R-4). It carries every composer reference kind, so a
@@ -146,7 +167,7 @@ export const HappierStructuredInputV1EnvelopeSchema = z.object({
   imageInputs: z.array(z.record(z.string(), z.unknown())).optional(),
   attachments: z.array(z.record(z.string(), z.unknown())).optional(),
   executionRunCompletion: ExecutionRunCompletionV1Schema.optional(),
-}).passthrough();
+}).passthrough());
 export type HappierStructuredInputV1Envelope = z.infer<typeof HappierStructuredInputV1EnvelopeSchema>;
 
 export function sanitizeHappierStructuredInputV1(
@@ -334,31 +355,31 @@ export function sanitizeSessionUserMessageSendMeta(
   return meta;
 }
 
-export const SessionUserMessageSendMetaSchema = z
+export const SessionUserMessageSendMetaSchema = lazySchema(() => z
   .record(z.string(), z.unknown())
-  .transform((value) => sanitizeSessionUserMessageSendMeta(value));
+  .transform((value) => sanitizeSessionUserMessageSendMeta(value)));
 export type SessionUserMessageSendMeta = z.infer<typeof SessionUserMessageSendMetaSchema>;
 
-export const SessionUserMessageSendRequestSchema = z.object({
+export const SessionUserMessageSendRequestSchema = lazySchema(() => z.object({
   text: z.string().min(1),
   localId: PendingLocalIdSchema.optional(),
   meta: SessionUserMessageSendMetaSchema.default({}),
-}).passthrough();
+}).passthrough());
 export type SessionUserMessageSendRequest = z.infer<typeof SessionUserMessageSendRequestSchema>;
 
-const SessionUserMessageSendSuccessResponseSchema = z.object({
+const SessionUserMessageSendSuccessResponseSchema = lazySchema(() => z.object({
   ok: z.literal(true),
   providerAcceptancePending: z.boolean().optional(),
-}).passthrough();
+}).passthrough());
 
-const SessionUserMessageSendErrorResponseSchema = z.object({
+const SessionUserMessageSendErrorResponseSchema = lazySchema(() => z.object({
   ok: z.literal(false),
   error: z.string().min(1),
   errorCode: z.string().min(1),
-}).passthrough();
+}).passthrough());
 
-export const SessionUserMessageSendResponseSchema = z.union([
+export const SessionUserMessageSendResponseSchema = lazySchema(() => z.union([
   SessionUserMessageSendSuccessResponseSchema,
   SessionUserMessageSendErrorResponseSchema,
-]);
+]));
 export type SessionUserMessageSendResponse = z.infer<typeof SessionUserMessageSendResponseSchema>;

@@ -47,7 +47,7 @@
   "agents.AGENTS.opencode.whatItDoes.0": "OpenCode es el agente de programación en terminal de SST, y trae su propia capa de proveedores: lo apuntas a un modelo al que ya tienes acceso y él dirige ese modelo contra tu repositorio. `happier opencode` ejecuta el mismo binario con las mismas credenciales de `opencode auth`, en el mismo directorio.",
   "agents.AGENTS.opencode.whatItDoes.1": "Happier pone los dispositivos. Una sesión que arrancaste en una terminal en una habitación se puede leer y contestar desde un teléfono en otra, y la transcripción se cifra en tu ordenador antes de ir a ninguna parte.",
   "agents.AGENTS.opencode.faq.0.q": "¿Necesito tener ya OpenCode instalado?",
-  "agents.AGENTS.opencode.faq.0.a": "No necesariamente. Happier prefiere el `opencode` de tu PATH y puede instalar el paquete `opencode-ai` en su propio directorio si no hay ninguno. Tu instalación nunca se sustituye ni se actualiza a tus espaldas.",
+  "agents.AGENTS.opencode.faq.0.a": "No necesariamente. Happier prefiere el `opencode` de tu PATH y puede instalar el paquete `@opencode/cli` en su propio directorio si no hay ninguno. Tu instalación nunca se sustituye ni se actualiza a tus espaldas.",
   "agents.AGENTS.opencode.faq.1.q": "¿Cambia Happier con qué proveedor habla OpenCode?",
   "agents.AGENTS.opencode.faq.1.a": "No. OpenCode conserva su propia configuración de proveedores y sus propias credenciales; Happier lo arranca y lee la conversación. Si tienes varios proveedores configurados en `opencode auth`, eso sigue siendo lo que decide adónde va la petición.",
   "agents.AGENTS.opencode.faq.2.q": "¿Puedo autoalojar la parte que transporta mis sesiones?",
@@ -55,7 +55,7 @@
   "agents.AGENTS.opencode.faq.3.q": "¿Se sube mi código a algún sitio?",
   "agents.AGENTS.opencode.faq.3.a": "No. OpenCode se ejecuta en tu ordenador y lee ahí tu directorio de trabajo. Lo que cruza la red es la transcripción de la sesión, cifrada en tu dispositivo antes de salir — el relay guarda texto cifrado que no puede leer.",
   "agents.AGENTS.opencode.faq.4.q": "¿Qué dispositivos pueden abrir una sesión?",
-  "agents.AGENTS.opencode.faq.4.a": "iOS, Android, la app de escritorio en macOS, Windows y Linux, y app.happier.dev en un navegador. Todos inician sesión en la misma cuenta y ven la misma lista de sesiones.",
+  "agents.AGENTS.opencode.faq.4.a": "iOS, Android, la app de escritorio en macOS, Windows y Linux, y cloud.happier.dev en un navegador. Todos inician sesión en la misma cuenta y ven la misma lista de sesiones.",
 
   "agents.AGENTS.cursor.h1": "Ejecuta Cursor Agent CLI desde tu teléfono",
   "agents.AGENTS.cursor.standfirst": "Cursor distribuye un agente headless que no necesita la ventana del editor. Happier lo ejecuta en tu ordenador y pone la conversación en tu teléfono.",
@@ -91,7 +91,7 @@
   "agents.AGENTS.gemini.faq.3.q": "¿Puedo usarlo junto a un agente de otro proveedor?",
   "agents.AGENTS.gemini.faq.3.a": "Sí — de eso va tener una app y no una app por proveedor. Una sesión de Gemini y una sesión de cualquiera de los otros 12 aparecen en la misma lista y en el mismo teléfono.",
   "agents.AGENTS.gemini.faq.4.q": "¿Cuánto cuesta la parte de Happier?",
-  "agents.AGENTS.gemini.faq.4.a": "Nada, y no hay recuento de asientos. Todo — CLI, apps, relay — tiene licencia MIT. Google te factura Gemini exactamente igual que lo haría sin nosotros.",
+  "agents.AGENTS.gemini.faq.4.a": "Todas las funciones son gratuitas. Google te factura Gemini directamente.",
 
   "agents.AGENTS.copilot.h1": "GitHub Copilot CLI, manejado desde tu teléfono",
   "agents.AGENTS.copilot.standfirst": "El agente de línea de comandos de Copilot, ejecutándose en tu propio ordenador o en tu propia máquina de compilación, con la sesión en el bolsillo.",
@@ -107,7 +107,7 @@
   "agents.AGENTS.copilot.faq.2.q": "¿Puedo ejecutarlo en un servidor y usarlo desde mi portátil?",
   "agents.AGENTS.copilot.faq.2.a": "Sí. Instala la CLI de Happier en el ordenador que contiene el repositorio, arranca ahí la sesión y ábrela desde cualquier dispositivo con la sesión iniciada. En el extremo remoto no hace falta ninguna interfaz gráfica.",
   "agents.AGENTS.copilot.faq.3.q": "¿Necesito la app móvil?",
-  "agents.AGENTS.copilot.faq.3.a": "No. app.happier.dev es un cliente completo en el navegador, y la app de escritorio cubre macOS, Windows y Linux. Las apps móviles son para cuando lo que tienes en la mano no es el navegador.",
+  "agents.AGENTS.copilot.faq.3.a": "No. cloud.happier.dev es un cliente completo en el navegador, y la app de escritorio cubre macOS, Windows y Linux. Las apps móviles son para cuando lo que tienes en la mano no es el navegador.",
   "agents.AGENTS.copilot.faq.4.q": "¿Es Happier un producto de GitHub?",
   "agents.AGENTS.copilot.faq.4.a": "No. Happier es un proyecto de código abierto independiente con licencia MIT que ejecuta la CLI de GitHub como subproceso en tu ordenador. No está afiliado a GitHub y no revende Copilot.",
 
@@ -145,7 +145,7 @@
   "agents.AGENTS.kimi.faq.3.q": "¿Puedo añadir mis propios servidores MCP?",
   "agents.AGENTS.kimi.faq.3.a": "Sí. Los servidores MCP se definen una vez en Happier y se reutilizan entre agentes, máquinas y sesiones, con una vista previa de la superficie de herramientas efectiva antes de que arranque una sesión.",
   "agents.AGENTS.kimi.faq.4.q": "¿Hay algo de esto detrás de un muro de pago?",
-  "agents.AGENTS.kimi.faq.4.a": "No. Todos los clientes de Happier y el relay tienen licencia MIT y son gratuitos, sin recuento de asientos y sin funciones bloqueadas. La única factura es la que Moonshot ya te manda.",
+  "agents.AGENTS.kimi.faq.4.a": "Todas las funciones son gratuitas. Moonshot te factura Kimi directamente.",
 
   "agents.AGENTS.kilo.h1": "Kilo CLI en tu teléfono, tu portátil y tu navegador",
   "agents.AGENTS.kilo.standfirst": "Una app de código abierto para Kilo y los otros 12 agentes de programación de línea de comandos que puedas tener instalados.",
@@ -159,7 +159,7 @@
   "agents.AGENTS.kilo.faq.1.q": "¿Happier sustituye los ajustes propios de Kilo?",
   "agents.AGENTS.kilo.faq.1.a": "No. Kilo guarda su configuración donde Kilo la guarda. Lo que le pertenece a Happier es la capa de sesión que la rodea — permisos por defecto, servidores MCP, selección de motor — y eso está documentado en la página de Kilo de la documentación de Happier.",
   "agents.AGENTS.kilo.faq.2.q": "¿Puedo usar Kilo desde un navegador?",
-  "agents.AGENTS.kilo.faq.2.a": "Sí. app.happier.dev es un cliente completo, incluidos el explorador de archivos y la vista de diffs, así que un portátil bloqueado y sin nada instalado puede igualmente leer y dirigir una sesión que se ejecuta en otro sitio.",
+  "agents.AGENTS.kilo.faq.2.a": "Sí. cloud.happier.dev es un cliente completo, incluidos el explorador de archivos y la vista de diffs, así que un portátil bloqueado y sin nada instalado puede igualmente leer y dirigir una sesión que se ejecuta en otro sitio.",
   "agents.AGENTS.kilo.faq.3.q": "¿En qué se diferencia esto de entrar por SSH a una sesión de tmux?",
   "agents.AGENTS.kilo.faq.3.a": "No pretende sustituirlo. tmux sobre SSH está bien cuando tienes SSH y un teclado. Esto es para las veces en que tienes un teléfono y un hueco de 5 minutos: una interfaz táctil para aprobaciones, diffs e instrucciones de seguimiento en lugar de una terminal a la que tienes que hacer pinza para ampliar.",
   "agents.AGENTS.kilo.faq.4.q": "¿Quién puede ver mis sesiones?",
@@ -219,7 +219,7 @@
   "agents.AGENTS.pi.faq.3.q": "¿Puedo cambiar de modelo a mitad de sesión?",
   "agents.AGENTS.pi.faq.3.a": "Happier expone los modelos que informa el agente y le pide que cambie, en lugar de traer una lista propia. Que un cambio caiga en el turno actual o en el siguiente es comportamiento del agente, y la app te dice cuál de los dos es antes de que te comprometas.",
   "agents.AGENTS.pi.faq.4.q": "¿Funciona en un iPad?",
-  "agents.AGENTS.pi.faq.4.a": "Sí — la app de iOS funciona en iPad, y app.happier.dev funciona en Safari si prefieres no instalar nada. Las dos son clientes sobre la sesión que se ejecuta en tu ordenador.",
+  "agents.AGENTS.pi.faq.4.a": "Sí — la app de iOS funciona en iPad, y cloud.happier.dev funciona en Safari si prefieres no instalar nada. Las dos son clientes sobre la sesión que se ejecuta en tu ordenador.",
 
   "agents.AGENTS.grok.h1": "Grok Build CLI desde tu teléfono o tu escritorio",
   "agents.AGENTS.grok.standfirst": "La CLI de programación de xAI, ejecutándose en tu propio ordenador con tu propia cuenta de xAI. La integración de Happier es experimental, y esta página lo dice antes de que instales nada.",
@@ -267,7 +267,7 @@
   "agents.AGENT_META.grok.description": "La CLI de programación de xAI en tu ordenador, manejada desde cualquier dispositivo. La integración es experimental y esta página dice qué no soporta aún.",
 
   "agents.UNLISTED_AGENTS.customAcp": "El ACP personalizado no es una integración de proveedor, es la puerta para las que no hemos construido: cualquier CLI que hable el Agent Client Protocol se puede añadir como un backend propio. No hay página porque lo que puede hacer es lo que implemente tu CLI, y una página sobre eso sería una página sobre tu código. La documentación de Happier cubre la configuración.",
-  "agents.UPCOMING_AGENTS.antigravity.note": "La CLI Antigravity de Google llegará en la próxima versión — un backend alojado en terminal que funcionará con una credencial de Gemini. No está en la compilación que puedes instalar hoy.",
+  "agents.UPCOMING_AGENTS.antigravity.note": "Happier 0.2 ya ofrece compatibilidad experimental con Antigravity mediante el comando agy. La integración independiente de Antigravity para v0.3 sigue en desarrollo y no está en la versión actual. Consulta la documentación de Happier para configurar agy.",
   "agents.UPCOMING_AGENTS.ohMyPi.note": "oh-my-pi es una CLI distinta de Pi, con su propio binario y su propio repositorio de releases. Llega en la próxima versión como agente por derecho propio. Hasta que eso se publique, la página de Pi trata del binario pi, y nada en este sitio ejecuta omp.",
   "agents.UPCOMING_AGENTS.coderabbit.note": "CodeRabbit es una herramienta de revisión y no un agente de programación conversacional, así que incluso cuando llegue no habrá sesión que abrir en el teléfono — sería una ejecución de herramienta dentro de una.",
   "agents.UPCOMING_AGENTS.deepsec.note": "DeepSec es una ejecución de herramienta de escaneo de seguridad, en el mismo plano que CodeRabbit: sin conversación y sin sesión que llevar entre tus dispositivos. Se nombra aquí por completitud, no como algo que puedas usar."

@@ -5,12 +5,14 @@ import type { AgentBackend } from '@/agent/core';
 import type { PreflightSessionControlsProbeAdapter, PreflightSessionControlsProbeParams } from '@/capabilities/probes/preflightSessionControlsProbeAdapterTypes';
 import type { ProbedAgentMode } from '@/capabilities/probes/agentModesProbe';
 import { probeModelsFromAcpBackend, type ProbedAgentModel } from '@/capabilities/probes/agentModelsProbe';
+import { probeAcpCatalogs } from '@/capabilities/probes/probeAcpCatalogs';
 import {
   buildCursorSessionModesFromConfigOptions,
   buildCursorSessionModelsFromConfigOptions,
 } from '@/backends/cursor/acp/cursorModelConfig';
 import { CursorAcpBackend, createCursorBackend } from '@/backends/cursor/acp/backend';
 import { projectCursorAvailableModels } from '@/backends/cursor/acp/models';
+import { logger } from '@/ui/logger';
 import {
   mergeCursorCliModelsIntoAcpModels,
   probeCursorCliModels,
@@ -33,10 +35,12 @@ function buildCursorProbeEnv(accountSettings: Readonly<Record<string, unknown>> 
 function createCursorProbeBackend(params: PreflightSessionControlsProbeParams): CursorSessionControlsBackend {
   return createCursorBackend({
     cwd: params.cwd,
-    env: buildCursorProbeEnv(params.accountSettings),
+    env: {
+      ...(params.processEnv ?? process.env),
+      ...buildCursorProbeEnv(params.accountSettings),
+    },
     mcpServers: {},
     permissionMode: 'default',
-    parameterizedModelPicker: true,
     permissionHandler: {
       handleToolCall: async () => ({ decision: 'abort' }),
     },
@@ -63,13 +67,20 @@ async function startCursorProbeBackend(params: PreflightSessionControlsProbePara
 }
 
 async function probeCursorModelsRaw(params: PreflightSessionControlsProbeParams): Promise<ReadonlyArray<ProbedAgentModel> | null> {
-  const backend = await startCursorProbeBackend(params);
+  const backend = await startCursorProbeBackend(params).catch(() => {
+    logger.infoFile('[cursor] ACP model discovery failed; using the CLI catalog');
+    return null;
+  });
   try {
     const cliModels = await probeCursorCliModels({
       cwd: params.cwd,
       timeoutMs: params.timeoutMs,
-      processEnv: { ...process.env, ...buildCursorProbeEnv(params.accountSettings) },
+      processEnv: {
+        ...(params.processEnv ?? process.env),
+        ...buildCursorProbeEnv(params.accountSettings),
+      },
     }).catch(() => null);
+    if (!backend) return cliModels;
     const standardProjection = buildCursorSessionModelsFromConfigOptions(
       backend.getSessionConfigOptionsState?.() ?? null,
     );
@@ -86,7 +97,7 @@ async function probeCursorModelsRaw(params: PreflightSessionControlsProbeParams)
     }
     return cliModels ?? await probeModelsFromAcpBackend({ backend, timeoutMs: params.timeoutMs });
   } finally {
-    await backend.dispose().catch(() => {});
+    await backend?.dispose().catch(() => {});
   }
 }
 
@@ -111,8 +122,12 @@ async function probeCursorModesRaw(params: PreflightSessionControlsProbeParams):
 
 export const cursorPreflightSessionControlsProbeAdapter: PreflightSessionControlsProbeAdapter = {
   failureCacheStrategy: 'cooldown',
+  probeCatalogsRaw: (params) => probeAcpCatalogs({
+    ...params,
+    agentId: 'cursor',
+    processEnv: { ...(params.processEnv ?? process.env), ...buildCursorProbeEnv(params.accountSettings) },
+  }),
   probeModelsRaw: probeCursorModelsRaw,
-  cliModelsCommandArgs: ['models'],
   probeModesRaw: probeCursorModesRaw,
   probeConfigOptionsRaw: probeCursorConfigOptionsRaw,
 };

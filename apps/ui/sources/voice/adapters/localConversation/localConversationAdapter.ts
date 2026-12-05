@@ -1,18 +1,23 @@
 import {
   appendLocalVoiceAgentContextUpdate,
   abortLocalVoiceTurn,
+  connectLocalVoiceSessionMuted,
   getLocalVoiceState,
   subscribeLocalVoiceState,
   stopLocalVoiceSession,
   toggleLocalVoiceTurn,
 } from '@/voice/local/localVoiceEngine';
-import { sendVoiceTextTurn } from '@/voice/local/sendVoiceTextTurn';
+import { prepareVoiceTextTurn } from '@/voice/local/sendVoiceTextTurn';
 import { storage } from '@/sync/domains/state/storage';
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { voiceAgentSessions } from '@/voice/agent/voiceAgentSessions';
 import type { VoiceAdapterController, VoiceSessionMode, VoiceSessionSnapshot, VoiceSessionStatus } from '@/voice/session/types';
 import { voiceSessionBindingManager } from '@/voice/sessionBinding/voiceSessionBindingRuntime';
-import { createVoicePlaybackController } from '@/voice/runtime/VoicePlaybackController';
+import { applyVoiceSessionTargetSelection } from '@/voice/sessionBinding/applyVoiceSessionTargetSelection';
+import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSystemSessionLookup';
+import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
+import { getSessionName } from '@/utils/sessions/sessionUtils';
+import { localVoicePlaybackController } from '@/voice/runtime/VoicePlaybackController';
 
 function mapLocalStatus(status: any): { status: VoiceSessionStatus; mode: VoiceSessionMode } {
   switch (status) {
@@ -56,7 +61,7 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
       status: mapped.status,
       mode: mapped.mode,
       canStop: mapped.status !== 'disconnected',
-      ...(local.error ? { errorCode: local.error, errorMessage: local.error } : {}),
+      ...(local.error ? { errorCode: local.error, errorMessage: local.errorMessage ?? local.error } : {}),
     };
   };
 
@@ -72,12 +77,46 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
         controlSessionId: resolvedSessionId,
         requestedTargetSessionId: startSessionId || null,
       });
+      // The mic was pressed inside a specific coding session: make it the voice agent's action target.
+      const startSession = startSessionId ? (storage.getState() as any)?.sessions?.[startSessionId] : null;
+      if (
+        startSessionId
+        && startSessionId !== VOICE_AGENT_GLOBAL_SESSION_ID
+        && !isVoiceConversationSystemSessionMetadata(startSession?.metadata ?? null)
+      ) {
+        const previousTargetSessionId = useVoiceTargetStore.getState().primaryActionSessionId;
+        applyVoiceSessionTargetSelection({
+          controlSessionId: resolvedSessionId,
+          targetSessionId: startSessionId,
+          updateLastFocused: true,
+        });
+        if (previousTargetSessionId !== startSessionId) {
+          const name = startSession ? getSessionName({ id: startSessionId, metadata: startSession.metadata } as any) : startSessionId;
+          appendLocalVoiceAgentContextUpdate(
+            resolvedSessionId,
+            `The user started voice from the session "${name}" (sessionId ${startSessionId}). Treat it as the current target: "this session", status questions, and requests to send/do something refer to it unless the user names another session.`,
+          );
+        }
+      }
     }
     const snap = getSnapshot();
     if (snap.sessionId && snap.sessionId !== resolvedSessionId && snap.status !== 'disconnected') {
       await stopLocalVoiceSession();
     }
     await toggleLocalVoiceTurn(resolvedSessionId);
+  };
+
+  /** Agent mode only: a per-session voice has nothing to report until the user talks. */
+  const startMuted = async (_opts: Readonly<{ sessionId: string }>) => {
+    const settings: any = storage.getState().settings;
+    if ((settings?.voice?.adapters?.local_conversation?.conversationMode ?? 'direct_session') !== 'agent') return;
+    if (getSnapshot().status !== 'disconnected') return;
+    await voiceSessionBindingManager.ensureBound({
+      adapterId: id,
+      controlSessionId: VOICE_AGENT_GLOBAL_SESSION_ID,
+      requestedTargetSessionId: null,
+    });
+    await connectLocalVoiceSessionMuted(VOICE_AGENT_GLOBAL_SESSION_ID);
   };
 
   const start = async (opts: Readonly<{ sessionId: string; initialContext?: string }>) => {
@@ -98,24 +137,20 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
     appendLocalVoiceAgentContextUpdate(resolveConversationSessionId(opts.sessionId), opts.update);
   };
 
-  const sendTextTurn: NonNullable<VoiceAdapterController['sendTextTurn']> = async (opts) => {
+  const prepareTextTurn: NonNullable<VoiceAdapterController['prepareTextTurn']> = (opts) => {
     const settings: any = storage.getState().settings;
     const config = settings?.voice?.adapters?.local_conversation ?? {};
-    if ((config?.conversationMode ?? 'direct_session') !== 'agent') {
-      throw new Error('voice_session_native_send_only');
-    }
-
-    await sendVoiceTextTurn({
+    const dispatch = prepareVoiceTextTurn({
       sessionId: opts.controlSessionId,
-      settings,
-      userText: opts.text,
-      playbackController: createVoicePlaybackController(),
+      playbackController: localVoicePlaybackController,
       voiceAgentSessions,
-      durableDispatch: {
-        localId: opts.localId,
-        handoffMode: opts.handoffMode,
-      },
     });
+    return async (durableDispatch) => {
+      if ((config?.conversationMode ?? 'direct_session') !== 'agent') {
+        throw new Error('voice_session_native_send_only');
+      }
+      await dispatch({ settings, userText: opts.text, durableDispatch });
+    };
   };
 
   return {
@@ -123,9 +158,10 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
     start,
     stop,
     toggle,
+    startMuted,
     interrupt,
     sendContextUpdate,
-    sendTextTurn,
+    prepareTextTurn,
     getSnapshot,
     subscribe: (listener) => subscribeLocalVoiceState(listener),
   };

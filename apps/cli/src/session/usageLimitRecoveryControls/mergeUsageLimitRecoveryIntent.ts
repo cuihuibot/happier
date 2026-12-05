@@ -1,4 +1,5 @@
 import {
+  isSessionUsageLimitRecoveryStoppedByPolicy,
   SessionUsageLimitRecoveryV1Schema,
   type SessionUsageLimitRecoveryV1,
 } from '@happier-dev/protocol';
@@ -7,6 +8,10 @@ type UsageLimitRecoveryIdentity = Pick<
   SessionUsageLimitRecoveryV1,
   'issueFingerprint' | 'armedAtMs' | 'runtimeAuthRecoveryAttemptId'
 >;
+
+export function isPendingUsageLimitRecoveryStatus(status: SessionUsageLimitRecoveryV1['status']): boolean {
+  return status === 'armed' || status === 'waiting' || status === 'checking';
+}
 
 /**
  * Canonical lifecycle identity. Legacy/non-runtime records retain tuple identity,
@@ -100,12 +105,14 @@ export function mergeUsageLimitRecoveryRearm(
   };
 }
 
-/** Explicit user enable may reopen a user-cancelled attempt, but never an exhausted one. */
+/** Explicit user enable may reopen a cancelled or daemon-stopped attempt, but not one exhausted by its own backoff. */
 export function mergeUsageLimitRecoveryExplicitRearm(
   previous: SessionUsageLimitRecoveryV1 | null,
   next: SessionUsageLimitRecoveryV1,
 ): SessionUsageLimitRecoveryV1 {
-  if (previous?.status !== 'cancelled') return mergeUsageLimitRecoveryRearm(previous, next);
+  if (!previous || (previous.status !== 'cancelled' && !isSessionUsageLimitRecoveryStoppedByPolicy(previous))) {
+    return mergeUsageLimitRecoveryRearm(previous, next);
+  }
   return {
     ...next,
     armedAtMs: Math.max(next.armedAtMs, previous.armedAtMs + 1),
@@ -154,6 +161,11 @@ function compareUsageLimitRecoveryIntents(
     return statusTieRank[left.status] - statusTieRank[right.status];
   }
   if (left.attemptCount !== right.attemptCount) return left.attemptCount - right.attemptCount;
+  // A provider reset snapshot refines an untimed fallback within this lifecycle.
+  // Keep that evidence even when its precise reset is earlier than the fallback.
+  if ((left.resetAtMs === null) !== (right.resetAtMs === null)) {
+    return left.resetAtMs === null ? -1 : 1;
+  }
   const leftNextCheck = left.nextCheckAtMs ?? -1;
   const rightNextCheck = right.nextCheckAtMs ?? -1;
   if (leftNextCheck !== rightNextCheck) return leftNextCheck - rightNextCheck;

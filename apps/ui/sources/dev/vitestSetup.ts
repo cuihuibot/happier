@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { IDBFactory } from 'fake-indexeddb';
 import { afterAll, afterEach, beforeEach, vi } from 'vitest';
 
 import { installVitestRnShim } from './vitestRnShim';
@@ -271,6 +272,7 @@ vi.mock('react-native', async () => await import('./reactNativeStub'));
 // Provide a minimal in-memory implementation for tests.
 const localStorageBacking = new Map<string, string>();
 const sessionStorageBacking = new Map<string, string>();
+const indexedDbForTests = new IDBFactory();
 
 vi.mock('expo-notifications', async () => await import('./expoNotificationsStub'));
 
@@ -293,6 +295,11 @@ beforeEach(() => {
     // stable in-memory implementation for tests.
     vi.stubGlobal('localStorage', createMemoryStorage(localStorageBacking) as unknown as Storage);
     vi.stubGlobal('sessionStorage', createMemoryStorage(sessionStorageBacking) as unknown as Storage);
+    // The web runtime persists large records in IndexedDB. Install the genuine browser storage
+    // boundary once for every test rather than forcing each consumer suite to duplicate it.
+    // The factory remains stable for the worker because repository storage owns an in-memory
+    // compare-and-swap baseline; owner tests clear the records they materialize.
+    vi.stubGlobal('indexedDB', indexedDbForTests);
 
     if (process.env.HAPPIER_VITEST_FORBID_FETCH === '1') {
         vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -413,9 +420,12 @@ vi.mock('@/components/ui/icons/Icon', () => ({
 // runtime — without this, every component rendering a real icon fails to construct. Host-element
 // stand-ins keep the icon component in the tree while the leaf drawing primitives become
 // inspectable placeholders. A test needing different behaviour can still mock it locally.
-vi.mock('react-native-svg', () => {
+vi.mock('react-native-svg', async (importOriginal) => {
+    // Keep parsing and AST construction real; only native drawing views are SDK stand-ins.
+    const actual = await importOriginal<typeof import('react-native-svg')>();
     const host = (name: string) => name;
     return {
+        ...actual,
         default: host('Svg'), Svg: host('Svg'), SvgXml: host('SvgXml'),
         Path: host('Path'), G: host('G'), Circle: host('Circle'), Ellipse: host('Ellipse'),
         Rect: host('Rect'), Line: host('Line'), Polyline: host('Polyline'), Polygon: host('Polygon'),
@@ -668,6 +678,11 @@ vi.mock('react-native-unistyles', () => {
                     controlBackground: 'rgba(255, 255, 255, 0.96)',
                     controlBackgroundPressed: '#F2F2F7',
                 },
+            },
+            supporter: {
+                accent: '#B07C1C',
+                tint: 'rgba(212, 162, 58, 0.14)',
+                onTint: '#855A0B',
             },
 
             //

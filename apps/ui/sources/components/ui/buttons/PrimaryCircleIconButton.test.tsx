@@ -55,6 +55,27 @@ describe('PrimaryCircleIconButton', () => {
         expect(pressable.findByType('LinearGradient' as never).props.colors).toEqual(['#000', '#111']);
     });
 
+    it('layers the glyph above the gradient so an unpositioned web SVG is not painted under it', async () => {
+        const { PrimaryCircleIconButton } = await import('./PrimaryCircleIconButton');
+        const { Icon } = await import('@/components/ui/icons/Icon');
+        const screen = await renderScreen(<PrimaryCircleIconButton
+            testID="circle-button"
+            active
+            accessibilityLabel="Stop"
+            onPress={() => {}}
+        >
+            <Icon name="stop" size={16} weight="fill" color="#fff" />
+        </PrimaryCircleIconButton>);
+        const pressable = screen.findByTestId('circle-button');
+        if (!pressable) throw new Error('Expected primary circle icon button pressable to render');
+
+        const layers = pressable.children.filter((child): child is renderer.ReactTestInstance => typeof child !== 'string');
+        const glyphLayer = layers[layers.length - 1]!;
+        expect(glyphLayer.type).toBe('View');
+        expect(glyphLayer.props.style).toMatchObject({ position: 'relative' });
+        expect(glyphLayer.findByType(Icon)).toBeTruthy();
+    });
+
     it('does not emit raw text nodes under Pressable when icon children render as text on web', async () => {
         const { PrimaryCircleIconButton } = await import('./PrimaryCircleIconButton');
         let tree!: renderer.ReactTestRenderer;

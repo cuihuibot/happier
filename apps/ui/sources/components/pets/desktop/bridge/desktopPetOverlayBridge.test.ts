@@ -34,6 +34,7 @@ describe('desktopPetOverlayBridge', () => {
                 sessionId: 'session-1',
                 trayItems: [],
             },
+            voiceBar: null,
             policy: {
                 enabled: true,
                 alwaysOnTop: true,
@@ -102,6 +103,7 @@ describe('desktopPetOverlayBridge', () => {
         await bridge.resetDesktopPetOverlayPosition();
         await bridge.emitDesktopPetOverlayInteractionResult({ requestId: 'request-1', ok: true });
         await bridge.showMainWindowFromDesktopPetOverlay({ reason: 'mascot-click' });
+        await bridge.requestDesktopVoiceActionFromOverlay({ kind: 'primary' });
 
         expect(invokeTauriMock.mock.calls.map(([command]) => command)).toEqual([
             'desktop_pet_overlay_read_window_state',
@@ -115,7 +117,11 @@ describe('desktopPetOverlayBridge', () => {
             'desktop_pet_overlay_reset_position',
             'emit_desktop_pet_overlay_interaction_result',
             'desktop_pet_overlay_show_main_window',
+            'desktop_pet_overlay_request_voice_action',
         ]);
+        expect(invokeTauriMock).toHaveBeenCalledWith('desktop_pet_overlay_request_voice_action', {
+            payload: { kind: 'primary' },
+        });
         expect(invokeTauriMock).toHaveBeenCalledWith('desktop_pet_overlay_apply_drag_delta', {
             payload: {
                 pointerId: '9',

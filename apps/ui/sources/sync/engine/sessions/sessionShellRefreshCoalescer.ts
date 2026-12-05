@@ -10,45 +10,50 @@
  * trigger at floor expiry, which guarantees convergence for messages that
  * arrive while a refresh is already underway.
  */
-type SessionShellRefreshEntry = {
+type SessionLeadingTrailingEntry<Payload> = {
     lastTriggeredAtMs: number;
     trailingTimer: ReturnType<typeof setTimeout> | null;
+    latestPayload: Payload;
 };
 
-export type SessionShellRefreshCoalescer = Readonly<{
-    request: (sessionId: string) => void;
+export type SessionLeadingTrailingCoalescer<Payload, TriggerResult = void> = Readonly<{
+    request: (sessionId: string, payload: Payload) => TriggerResult | undefined;
+    drop: (sessionId: string) => void;
     reset: () => void;
 }>;
 
-export function createSessionShellRefreshCoalescer(params: Readonly<{
+export function createSessionLeadingTrailingCoalescer<Payload, TriggerResult = void>(params: Readonly<{
     floorMs: number;
-    trigger: (sessionId: string) => void;
-}>): SessionShellRefreshCoalescer {
-    const entries = new Map<string, SessionShellRefreshEntry>();
+    trigger: (sessionId: string, payload: Payload) => TriggerResult;
+}>): SessionLeadingTrailingCoalescer<Payload, TriggerResult> {
+    const entries = new Map<string, SessionLeadingTrailingEntry<Payload>>();
 
-    const triggerNow = (sessionId: string, entry: SessionShellRefreshEntry): void => {
+    const triggerNow = (sessionId: string, entry: SessionLeadingTrailingEntry<Payload>): TriggerResult => {
         entry.lastTriggeredAtMs = Date.now();
-        params.trigger(sessionId);
+        return params.trigger(sessionId, entry.latestPayload);
     };
 
     return {
-        request: (sessionId: string) => {
+        request: (sessionId: string, payload: Payload) => {
             const existing = entries.get(sessionId);
             if (!existing) {
-                const entry: SessionShellRefreshEntry = { lastTriggeredAtMs: 0, trailingTimer: null };
+                const entry: SessionLeadingTrailingEntry<Payload> = {
+                    lastTriggeredAtMs: 0,
+                    trailingTimer: null,
+                    latestPayload: payload,
+                };
                 entries.set(sessionId, entry);
-                triggerNow(sessionId, entry);
-                return;
+                return triggerNow(sessionId, entry);
             }
 
+            existing.latestPayload = payload;
             const elapsedMs = Date.now() - existing.lastTriggeredAtMs;
             if (elapsedMs >= params.floorMs) {
                 if (existing.trailingTimer) {
                     clearTimeout(existing.trailingTimer);
                     existing.trailingTimer = null;
                 }
-                triggerNow(sessionId, existing);
-                return;
+                return triggerNow(sessionId, existing);
             }
 
             if (existing.trailingTimer) return;
@@ -56,14 +61,41 @@ export function createSessionShellRefreshCoalescer(params: Readonly<{
                 existing.trailingTimer = null;
                 triggerNow(sessionId, existing);
             }, Math.max(0, params.floorMs - elapsedMs));
+            return undefined;
+        },
+        drop: (sessionId: string) => {
+            const entry = entries.get(sessionId);
+            if (entry?.trailingTimer) clearTimeout(entry.trailingTimer);
+            entries.delete(sessionId);
         },
         reset: () => {
             for (const entry of entries.values()) {
-                if (entry.trailingTimer) {
-                    clearTimeout(entry.trailingTimer);
-                }
+                if (entry.trailingTimer) clearTimeout(entry.trailingTimer);
             }
             entries.clear();
         },
+    };
+}
+
+export type SessionShellRefreshCoalescer = Readonly<{
+    request: (sessionId: string) => void;
+    drop: (sessionId: string) => void;
+    reset: () => void;
+}>;
+
+export function createSessionShellRefreshCoalescer(params: Readonly<{
+    floorMs: number;
+    trigger: (sessionId: string) => void;
+}>): SessionShellRefreshCoalescer {
+    const coalescer = createSessionLeadingTrailingCoalescer<undefined>({
+        floorMs: params.floorMs,
+        trigger: (sessionId) => params.trigger(sessionId),
+    });
+    return {
+        request: (sessionId) => {
+            coalescer.request(sessionId, undefined);
+        },
+        drop: coalescer.drop,
+        reset: coalescer.reset,
     };
 }

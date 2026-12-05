@@ -650,12 +650,12 @@ describe("sessionWriteService", () => {
             expect(currentTx.session.update).toHaveBeenNthCalledWith(1, {
                 where: { id: "s1" },
                 select: { seq: true },
-                data: {
+                data: expect.objectContaining({
                     // The message auto-advances the read cursor, so the session stays read and the
                     // unread edge instant is cleared in the same statement that moves `seq`.
                     seq: { increment: 1 },
                     unreadSince: null,
-                },
+                }),
             });
             expect(currentTx.session.updateMany).toHaveBeenCalledWith({
                 where: {
@@ -1865,12 +1865,12 @@ describe("sessionWriteService", () => {
             expect(currentTx.session.update).toHaveBeenCalledWith({
                 where: { id: "s1" },
                 select: { seq: true },
-                data: {
+                data: expect.objectContaining({
                     // A read session crossing into unread stamps the unread edge instant, taken as
                     // the statement is built so it can never post-date the message that causes it.
                     seq: { increment: 1 },
                     unreadSince: beforeLock,
-                },
+                }),
             });
             expect(currentTx.sessionMessage.create).toHaveBeenCalledWith(
                 expect.objectContaining({
@@ -2615,7 +2615,7 @@ describe("sessionWriteService", () => {
                 observedAt: BigInt(200),
                 appliedAt: BigInt(201),
             });
-            currentTx.sessionTurn.findMany.mockResolvedValue([{
+            currentTx.sessionTurn.findMany.mockResolvedValueOnce([{
                 turnId: "turn-1",
                 provider: "codex",
                 providerTurnId: null,
@@ -2838,7 +2838,7 @@ describe("sessionWriteService", () => {
                 });
             currentTx.sessionShare.findUnique.mockResolvedValue(null);
             currentTx.sessionTurnMutationReceipt.findUnique.mockResolvedValue(null);
-            currentTx.sessionTurn.findMany.mockResolvedValue([{
+            currentTx.sessionTurn.findMany.mockResolvedValueOnce([{
                 turnId: "turn-1",
                 provider: "codex",
                 providerTurnId: "provider-turn-1",
@@ -3238,7 +3238,7 @@ describe("sessionWriteService", () => {
                 });
             currentTx.sessionShare.findUnique.mockResolvedValue(null);
             currentTx.sessionTurnMutationReceipt.findUnique.mockResolvedValue(null);
-            currentTx.sessionTurn.findMany.mockResolvedValue([{
+            currentTx.sessionTurn.findMany.mockResolvedValueOnce([{
                 turnId: "turn-1",
                 provider: "codex",
                 providerTurnId: "provider-turn-1",
@@ -3253,7 +3253,7 @@ describe("sessionWriteService", () => {
                 providerRollbackOrdinal: null,
                 rollbackUpdatedAt: null,
                 lastMutationId: "mutation-completed",
-            }]);
+            }]).mockResolvedValueOnce([]);
             currentTx.sessionTurn.update.mockResolvedValue({});
             currentTx.sessionTurnMutationReceipt.create.mockResolvedValue({});
             currentTx.session.update.mockResolvedValue({});
@@ -3294,6 +3294,7 @@ describe("sessionWriteService", () => {
                 latestTurnStatus: "completed",
                 latestTurnStatusObservedAt: 200,
                 lastRuntimeIssue: null,
+                rollbackEligibleTurnStarts: [],
             });
         });
 

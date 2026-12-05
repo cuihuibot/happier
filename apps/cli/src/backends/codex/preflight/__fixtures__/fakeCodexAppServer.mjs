@@ -1,6 +1,12 @@
 import readline from 'node:readline';
-import { existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+if (process.env.HAPPIER_TEST_CATALOG_START_FILE) appendFileSync(process.env.HAPPIER_TEST_CATALOG_START_FILE, `${process.pid}\n`);
+if (process.env.HAPPIER_TEST_CATALOG_ENV_FILE) writeFileSync(process.env.HAPPIER_TEST_CATALOG_ENV_FILE, JSON.stringify({ HAPPIER_HOME_DIR: process.env.HAPPIER_HOME_DIR }));
+if (process.env.HAPPIER_TEST_CATALOG_SHUTDOWN_DELAY_MS) {
+  process.on('SIGTERM', () => setTimeout(() => process.exit(0), Number(process.env.HAPPIER_TEST_CATALOG_SHUTDOWN_DELAY_MS)));
+}
 
 const delayMs = Number.parseInt(process.env.HAPPIER_FAKE_CODEX_APP_SERVER_DELAY_MS ?? '', 10) || 600;
 
@@ -20,10 +26,18 @@ function handleInitialize(msg) {
 }
 
 function handleModelList(msg) {
+  if (process.env.HAPPIER_TEST_CONTROL_PROCESS_CAPTURE_FILE) {
+    writeFileSync(process.env.HAPPIER_TEST_CONTROL_PROCESS_CAPTURE_FILE, JSON.stringify({
+      cwd: process.cwd(),
+      rpcTimeoutMs: Number(process.env.HAPPIER_CODEX_APP_SERVER_RPC_TIMEOUT_MS),
+    }));
+  }
   if (process.env.HAPPIER_FAKE_CODEX_APP_SERVER_ENV_CAPTURE_FILE) {
     writeFileSync(process.env.HAPPIER_FAKE_CODEX_APP_SERVER_ENV_CAPTURE_FILE, JSON.stringify({
       CODEX_HOME: process.env.CODEX_HOME ?? null,
       CODEX_SQLITE_HOME: process.env.CODEX_SQLITE_HOME ?? null,
+      HAPPIER_FAKE_PROFILE_MARKER: process.env.HAPPIER_FAKE_PROFILE_MARKER ?? null,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
       CODEX_AUTH_FILE_PRESENT: typeof process.env.CODEX_HOME === 'string'
         ? existsSync(join(process.env.CODEX_HOME, 'auth.json'))
         : false,
@@ -80,6 +94,16 @@ rl.on('line', (line) => {
   const method = msg.method;
   if (method === 'initialized') return;
 
+  if (method === 'skills/list' && msg.id !== undefined) {
+    const respond = () => write({ id: msg.id, result: { data: [{ cwd: msg.params.cwds[0], skills: [{
+      name: 'review', path: `${msg.params.cwds[0]}/SKILL.md`, description: 'Review code', enabled: true,
+    }], errors: [] }] } });
+    const catalogDelayMs = Number(process.env.HAPPIER_TEST_CATALOG_DELAY_MS ?? 0);
+    if (catalogDelayMs > 0) setTimeout(respond, catalogDelayMs);
+    else respond();
+    return;
+  }
+
   if (method === 'initialize' && msg.id !== undefined) {
     handleInitialize(msg);
     return;
@@ -87,6 +111,11 @@ rl.on('line', (line) => {
 
   if (method === 'model/list' && msg.id !== undefined) {
     handleModelList(msg);
+    return;
+  }
+
+  if (method === 'config/read' && msg.id !== undefined && process.env.HAPPIER_TEST_CONFIGURED_MODEL) {
+    write({ id: msg.id, result: { config: { model: process.env.HAPPIER_TEST_CONFIGURED_MODEL } } });
     return;
   }
 

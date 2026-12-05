@@ -253,6 +253,29 @@ describe('bindClaudeUnifiedTerminalSession', () => {
     }
   });
 
+  it('cancels a provisional native resume barrier when startup is blocked before SessionStart', async () => {
+    const { binding, sessionTurnLifecycle } = createBinding();
+
+    await binding.recordProviderResumeStarted({ kind: 'resume_native', providerSessionId: 'claude-session-resume-1' });
+
+    await expect(binding.recordProviderStartupBlocked()).resolves.toBe(true);
+    expect(sessionTurnLifecycle.cancelTurn).toHaveBeenCalledTimes(1);
+    expect(sessionTurnLifecycle.completeTurn).not.toHaveBeenCalled();
+
+    await binding.sessionOptions.onProviderPromptStarted?.();
+    expect(sessionTurnLifecycle.beginTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not cancel a resume barrier after SessionStart confirms provider ownership', async () => {
+    const { binding, sessionTurnLifecycle } = createBinding();
+
+    await binding.recordProviderResumeStarted({ kind: 'resume_native', providerSessionId: 'claude-session-resume-1' });
+    binding.recordProviderResumeSessionStarted();
+
+    await expect(binding.recordProviderStartupBlocked()).resolves.toBe(false);
+    expect(sessionTurnLifecycle.cancelTurn).not.toHaveBeenCalled();
+  });
+
   it('retains a confirmed native resume barrier until the exact prompt terminal path settles it', async () => {
     vi.useFakeTimers();
     const { binding, sessionTurnLifecycle } = createBinding({ providerResumeIdleReleaseDelayMs: 800 });
@@ -382,7 +405,7 @@ describe('bindClaudeUnifiedTerminalSession', () => {
     expect(onPromptTurnStarted).not.toHaveBeenCalled();
   });
 
-  it('suppresses a steered prompt echo that arrives at turn end, beyond the fixed echo window', async () => {
+  it.each(['string', 'text-blocks'] as const)('suppresses a %s steered prompt echo at turn end without hiding a later native prompt', async (format) => {
     let nowMs = 1_000;
     const { binding, consumedMessages, observedMessages } = createBinding({ nowMs: () => nowMs });
 
@@ -398,10 +421,23 @@ describe('bindClaudeUnifiedTerminalSession', () => {
     // for the queued prompt only appears once the turn ends.
     nowMs = 120_000;
     await binding.sessionOptions.onReady?.();
-    binding.sessionOptions.onMessage?.(userMessage('steer the long turn', new Date(120_010).toISOString()));
+    const echo: RawJSONLines = {
+      ...userMessage('steer the long turn', new Date(120_010).toISOString()),
+      message: {
+        content: format === 'string'
+          ? 'steer the long turn'
+          : [{ type: 'text', text: 'steer the long turn' }],
+      },
+    };
+    await binding.sessionOptions.onMessage?.(echo);
 
     expect(observedMessages).toEqual([]);
     expect(consumedMessages).toEqual([expect.objectContaining({ type: 'user' })]);
+
+    const nativePrompt = { ...echo, uuid: 'later-native-prompt' };
+    await binding.sessionOptions.onMessage?.(nativePrompt);
+    expect(observedMessages).toEqual([nativePrompt]);
+    expect(consumedMessages).toEqual([echo]);
   });
 
   it('suppresses a steered prompt echo using the canonical prompt identity, not raw bytes', async () => {

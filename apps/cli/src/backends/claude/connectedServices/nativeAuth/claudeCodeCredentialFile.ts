@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import type { ConnectedServiceCredentialRecordV1 } from '@happier-dev/protocol';
@@ -10,7 +9,7 @@ import {
   classifyClaudeCodeCredentialHealth,
   type ClaudeCodeCredentialHealth,
 } from './claudeCodeCredentialHealth';
-import { readClaudeCodeMacOsKeychainCredentialWithMetadata } from './claudeCodeMacOsKeychain';
+import { readClaudeCodeMacOsKeychainDocument } from './claudeCodeMacOsKeychain';
 import {
   CLAUDE_CODE_REQUIRED_OAUTH_SCOPES,
   CLAUDE_CODE_SETUP_TOKEN_SCOPES,
@@ -23,11 +22,13 @@ import {
   computeClaudeCodeCredentialSafeTokenFingerprint,
   isExistingClaudeCodeCredentialNewer,
   readClaudeCodeCredentialFreshness,
+  readClaudeCodeCatalogSignIn,
   readClaudeCodeNativeCredentialPayload,
   readNumber,
   readObject,
   readOptionalString,
   readString,
+  type ClaudeCodeCatalogSignIn,
   type ClaudeCodeNativeCredentialPayload,
 } from './claudeCodeNativeCredentialPayload';
 
@@ -111,8 +112,9 @@ export function parseClaudeCodeCredentialFile(value: unknown): ClaudeCodeCredent
 
 export async function readClaudeCodeNativeCredentialFile(
   claudeConfigDir: string,
+  options?: Readonly<{ signal?: AbortSignal }>,
 ): Promise<ClaudeCodeNativeCredentialFileReadResult | null> {
-  return await readClaudeCodeNativeCredentialFilePath(resolveClaudeCodeCredentialsFilePath(claudeConfigDir));
+  return await readClaudeCodeNativeCredentialFilePath(resolveClaudeCodeCredentialsFilePath(claudeConfigDir), options);
 }
 
 export async function readClaudeCodeNativeCredential(params: Readonly<{
@@ -120,28 +122,10 @@ export async function readClaudeCodeNativeCredential(params: Readonly<{
   homeDir?: string | null | undefined;
   username?: string | null | undefined;
   diagnosticContext?: ClaudeCodeCredentialDiagnosticContext | undefined;
+  signal?: AbortSignal;
 }>): Promise<ClaudeCodeNativeCredentialReadResult | null> {
-  if (process.platform === 'darwin') {
-    const keychain = await readClaudeCodeMacOsKeychainCredentialWithMetadata({
-      claudeConfigDir: params.claudeConfigDir,
-      homeDir: params.homeDir,
-      username: params.username,
-    });
-    if (keychain) {
-      const result: ClaudeCodeNativeCredentialReadResult = {
-        payload: keychain.payload,
-        updatedAtMs: keychain.updatedAtMs ?? Date.now(),
-        source: 'macos_keychain',
-      };
-      logCredentialRead({
-        diagnosticContext: params.diagnosticContext,
-        result,
-      });
-      return result;
-    }
-  }
-  const file = await readClaudeCodeNativeCredentialFile(params.claudeConfigDir);
-  const result = file ? { ...file, source: 'file' as const } : null;
+  const read = await readClaudeCodeSecureStorage(params, readClaudeCodeNativeCredentialPayload);
+  const result = read ? { payload: read.value, updatedAtMs: read.updatedAtMs, source: read.source } : null;
   logCredentialRead({
     diagnosticContext: params.diagnosticContext,
     result,
@@ -149,21 +133,72 @@ export async function readClaudeCodeNativeCredential(params: Readonly<{
   return result;
 }
 
+/** Read the effective saved model-catalog sign-in from a single secure-storage document. */
+export async function readClaudeCodeNativeCatalogSignIn(params: Readonly<{
+  claudeConfigDir: string;
+  homeDir?: string | null | undefined;
+  signal?: AbortSignal;
+}>): Promise<ClaudeCodeCatalogSignIn | null> {
+  return (await readClaudeCodeSecureStorage(params, readClaudeCodeCatalogSignIn))?.value ?? null;
+}
+
+/**
+ * Read one projection of Claude Code's secure storage: the macOS keychain item first, then
+ * `<configDir>/.credentials.json`, which is where Claude Code keeps it on every other platform.
+ */
+async function readClaudeCodeSecureStorage<T>(
+  params: Readonly<{
+    claudeConfigDir: string;
+    homeDir?: string | null | undefined;
+    username?: string | null | undefined;
+    signal?: AbortSignal;
+  }>,
+  project: (document: unknown) => T | null,
+): Promise<Readonly<{ value: T; updatedAtMs: number; source: ClaudeCodeNativeCredentialReadSource }> | null> {
+  params.signal?.throwIfAborted();
+  if (process.platform === 'darwin') {
+    const keychain = await readClaudeCodeMacOsKeychainDocument({
+      claudeConfigDir: params.claudeConfigDir,
+      homeDir: params.homeDir,
+      username: params.username,
+      signal: params.signal,
+    });
+    const value = keychain ? project(keychain.document) : null;
+    if (keychain && value) {
+      return { value, updatedAtMs: keychain.updatedAtMs ?? Date.now(), source: 'macos_keychain' };
+    }
+  }
+  const file = await readClaudeCodeCredentialsDocumentFile(
+    resolveClaudeCodeCredentialsFilePath(params.claudeConfigDir),
+    { signal: params.signal },
+  );
+  const value = file ? project(file.document) : null;
+  return file && value ? { value, updatedAtMs: file.updatedAtMs, source: 'file' } : null;
+}
+
 async function readClaudeCodeNativeCredentialFilePath(
   credentialPath: string,
+  options?: Readonly<{ signal?: AbortSignal }>,
 ): Promise<ClaudeCodeNativeCredentialFileReadResult | null> {
+  const file = await readClaudeCodeCredentialsDocumentFile(credentialPath, options);
+  const payload = file ? readClaudeCodeNativeCredentialPayload(file.document) : null;
+  return file && payload ? { payload, updatedAtMs: file.updatedAtMs } : null;
+}
+
+async function readClaudeCodeCredentialsDocumentFile(
+  credentialPath: string,
+  options?: Readonly<{ signal?: AbortSignal }>,
+): Promise<Readonly<{ document: unknown; updatedAtMs: number }> | null> {
+  options?.signal?.throwIfAborted();
   try {
     const [contents, stats] = await Promise.all([
-      readFile(credentialPath, 'utf8'),
+      readFile(credentialPath, { encoding: 'utf8', signal: options?.signal }),
       stat(credentialPath),
     ]);
-    const payload = readClaudeCodeNativeCredentialPayload(JSON.parse(contents));
-    if (!payload) return null;
-    return {
-      payload,
-      updatedAtMs: stats.mtimeMs,
-    };
+    options?.signal?.throwIfAborted();
+    return { document: JSON.parse(contents) as unknown, updatedAtMs: stats.mtimeMs };
   } catch {
+    options?.signal?.throwIfAborted();
     return null;
   }
 }
@@ -343,7 +378,6 @@ async function writeClaudeCodeCredentialsFileUnchecked(params: Readonly<{
   claudeConfigDir: string;
   payload: ClaudeCodeNativeCredentialPayload;
 }>): Promise<'written' | 'unchanged'> {
-  const tempPath = join(params.claudeConfigDir, `.credentials.${randomUUID()}.tmp`);
   const payload = stripClaudeCodeCredentialFileRefreshToken(params.payload);
   const current = await readClaudeCodeNativeCredentialFilePath(params.credentialPath);
   if (
@@ -357,6 +391,10 @@ async function writeClaudeCodeCredentialsFileUnchecked(params: Readonly<{
     await repairClaudeCodeCredentialsFileMode(params.credentialPath);
     return 'unchanged';
   }
+  // The OS creates an invocation-owned scratch directory on the destination filesystem.
+  // Interrupted or otherwise colliding temp entries must not force replacement of the live home.
+  const tempDir = await mkdtemp(join(params.claudeConfigDir, '.credentials-'));
+  const tempPath = join(tempDir, 'credentials.json');
   try {
     await writeFile(tempPath, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
     if (process.platform !== 'win32') {
@@ -367,9 +405,8 @@ async function writeClaudeCodeCredentialsFileUnchecked(params: Readonly<{
       await chmod(params.credentialPath, 0o600);
     }
     return 'written';
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw error;
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
   }
 }
 

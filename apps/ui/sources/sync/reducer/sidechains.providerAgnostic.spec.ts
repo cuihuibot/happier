@@ -3,6 +3,79 @@ import { createReducer, reducer } from './reducer';
 import type { NormalizedMessage } from '../typesRaw';
 
 describe('sidechains (provider-agnostic)', () => {
+  it.each([
+    { withPermissionMirror: false, sidechainId: 'inner' },
+    { withPermissionMirror: true, sidechainId: 'inner' },
+    { withPermissionMirror: true, sidechainId: undefined },
+  ])('publishes the root when a nested sidechain tool finishes (permission mirror: $withPermissionMirror, scope: $sidechainId)', ({ withPermissionMirror, sidechainId }) => {
+    const state = createReducer();
+    const input = { prompt: 'Review synthetic files' };
+    if (withPermissionMirror) {
+      reducer(state, [], { requests: { inner: { tool: 'Task', arguments: input, createdAt: 900 } } });
+    }
+    function call(id: string, sidechainId?: string): NormalizedMessage {
+      return {
+        id: `message_${id}`, localId: null, createdAt: 1000,
+        role: 'agent', isSidechain: Boolean(sidechainId), sidechainId,
+        content: [{ type: 'tool-call', id, name: 'Task', input, description: null, uuid: id, parentUUID: null }],
+      };
+    }
+    const initial = reducer(state, [call('outer'), call('inner', 'outer'), call('leaf', 'inner')]);
+    const root = initial.messages.find((message) => message.kind === 'tool-call' && message.tool.id === 'outer');
+    if (!root || root.kind !== 'tool-call') throw new Error('Expected root Task');
+    expect(root.children[0]).toMatchObject({ kind: 'tool-call', tool: { id: 'inner' }, children: [{ tool: { id: 'leaf', state: 'running' } }] });
+
+    const result = { output: 'synthetic result' };
+    const updated = reducer(state, [{
+      id: 'leaf_result', localId: null, createdAt: 2000, role: 'agent', isSidechain: Boolean(sidechainId), sidechainId,
+      content: [{ type: 'tool-result', tool_use_id: 'leaf', content: result, is_error: false, uuid: 'leaf_result', parentUUID: sidechainId ? 'leaf' : null }],
+    }]);
+    const nextRoot = updated.messages.find((message) => message.id === root.id);
+    expect(nextRoot).toMatchObject({
+      kind: 'tool-call', children: [{ tool: { id: 'inner' }, children: [{ tool: { id: 'leaf', state: 'completed', result } }] }],
+    });
+    if (!nextRoot || nextRoot.kind !== 'tool-call') throw new Error('Expected updated root Task');
+    expect(nextRoot).not.toBe(root);
+    expect(nextRoot.tool.input).toBe(root.tool.input);
+    expect(root.children[0]).toMatchObject({ children: [{ tool: { state: 'running', result: undefined } }] });
+    expect(updated.messages.filter((message) => message.kind === 'tool-call')).toHaveLength(1);
+  });
+
+  it('publishes nested text through its actual owner while preserving permission mirror results', () => {
+    const state = createReducer();
+    const input = { prompt: 'Review synthetic files' };
+    reducer(state, [], { requests: { inner: { tool: 'Task', arguments: input, createdAt: 900 } } });
+    const calls: NormalizedMessage[] = ['outer', 'inner'].map((id) => ({
+      id: `message_${id}`, localId: null, createdAt: 1000, role: 'agent',
+      isSidechain: id === 'inner', sidechainId: id === 'inner' ? 'outer' : undefined,
+      content: [{ type: 'tool-call', id, name: 'Task', input, description: null, uuid: id, parentUUID: null }],
+    }));
+    const initial = reducer(state, calls);
+    const root = initial.messages.find((message) => message.kind === 'tool-call' && message.tool.id === 'outer');
+    if (!root || root.kind !== 'tool-call') throw new Error('Expected root Task');
+
+    const updated = reducer(state, [{
+      id: 'nested_text', localId: null, createdAt: 1500, role: 'agent', isSidechain: true, sidechainId: 'inner',
+      content: [{ type: 'text', text: 'Working inside inner', uuid: 'nested_text', parentUUID: null }],
+    }]);
+    expect(updated.messages.find((message) => message.id === root.id)).toMatchObject({
+      children: [{ tool: { id: 'inner' }, children: [{ kind: 'agent-text', text: 'Working inside inner' }] }],
+    });
+    expect(root.children[0]).toMatchObject({ children: [] });
+
+    const completed = reducer(state, [{
+      id: 'inner_result', localId: null, createdAt: 2000, role: 'agent', isSidechain: true, sidechainId: 'outer',
+      content: [{ type: 'tool-result', tool_use_id: 'inner', content: 'done', is_error: false, permissions: { result: 'approved', date: 2000 }, uuid: 'inner_result', parentUUID: 'inner' }],
+    }]);
+    expect(completed.messages.find((message) => message.id === root.id)).toMatchObject({
+      children: [{ tool: { id: 'inner', state: 'completed', result: 'done', permission: { status: 'approved' } } }],
+    });
+    expect(completed.messages.find((message) => message.id !== root.id)).toMatchObject({
+      realID: null, tool: { id: 'inner', state: 'completed', result: 'done', permission: { status: 'approved' } },
+    });
+    expect(completed.messages).toHaveLength(2);
+  });
+
   it('merges streaming sidechain text chunks when happierSidechainStreamKey is shared', () => {
     const state = createReducer();
 
@@ -704,6 +777,60 @@ describe('sidechains (provider-agnostic)', () => {
     const result2 = reducer(state, [sidechainToolResult]);
     const rootToolCalls2 = result2.messages.filter((m) => m.kind === 'tool-call');
     expect(rootToolCalls2.map((m: any) => m.tool?.name)).toEqual(['Task']);
+  });
+
+  it('does not recurse when a sidechain child message id matches the owning tool-call id', () => {
+    const state = createReducer();
+
+    const taskTool: NormalizedMessage = {
+      id: 'msg_task',
+      localId: null,
+      createdAt: 1000,
+      role: 'agent',
+      isSidechain: false,
+      content: [
+        {
+          type: 'tool-call',
+          id: 'tool_task_1',
+          name: 'Task',
+          input: { prompt: 'Search for files' },
+          description: null,
+          uuid: 'uuid_task',
+          parentUUID: null,
+        },
+      ],
+    };
+
+    const sidechainToolCall: NormalizedMessage = {
+      id: 'tool_task_1',
+      localId: null,
+      createdAt: 1100,
+      role: 'agent',
+      isSidechain: true,
+      sidechainId: 'tool_task_1',
+      content: [
+        {
+          type: 'tool-call',
+          id: 'tool_bash_1',
+          name: 'Bash',
+          input: { command: 'ls' },
+          description: 'List files',
+          uuid: 'uuid_sc_tool_call',
+          parentUUID: null,
+        },
+      ],
+    };
+
+    const result = reducer(state, [taskTool, sidechainToolCall]);
+    const toolMessage = result.messages.find((message) => message.kind === 'tool-call' && message.tool.name === 'Task');
+    if (!toolMessage || toolMessage.kind !== 'tool-call') throw new Error('Expected Task tool message');
+
+    expect(toolMessage.children).toHaveLength(1);
+    expect(toolMessage.children[0]).toMatchObject({
+      kind: 'tool-call',
+      tool: { id: 'tool_bash_1', name: 'Bash' },
+      children: [],
+    });
   });
 
   it('does not emit sidechain child thinking merges as root transcript messages', () => {

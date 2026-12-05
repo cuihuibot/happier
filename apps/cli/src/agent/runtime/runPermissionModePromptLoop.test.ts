@@ -4,7 +4,7 @@ import { createTestAcpRuntime as createAcpRuntime } from '@/testkit/backends/acp
 import type { AgentMessage } from '@/agent/core/AgentMessage';
 import { MessageQueue2 } from '@/agent/runtime/modeMessageQueue';
 import type { ApiSessionClient } from '@/api/session/sessionClient';
-import type { Metadata } from '@/api/types';
+import type { Metadata, UserMessage } from '@/api/types';
 import { createMutableApiSessionClientFixture } from '@/testkit/backends/sessionFixtures';
 import { createTestMetadata } from '@/testkit/backends/sessionMetadata';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
@@ -16,6 +16,13 @@ import { createFakeAcpRuntimeBackend } from '@/testkit/backends/acpRuntimeBacken
 import { createApprovedPermissionHandler } from '@/testkit/backends/permissionHandler';
 import { createSessionTurnLifecycle } from '@/agent/runtime/session/turn/lifecycle';
 import type { SessionTurnMutationV1 } from '@/api/session/mutations/sessionMutationTypes';
+import { createSessionProviderInputConsumer } from './sessionInput/SessionProviderInputConsumer';
+import { createPermissionModeQueueState } from './createPermissionModeQueueState';
+import { createProviderEnforcedPermissionHandler } from '@/agent/permissions/createProviderEnforcedPermissionHandler';
+import { createTurnAssistantPreviewTracker } from './turnAssistantPreviewTracker';
+import { resolveReadyNotificationAssistantText } from './readyNotificationAssistantText';
+import { createTurnAssistantTextSnapshotStore } from '@/api/session/turnAssistantTextSnapshot';
+import { configuration } from '@/configuration';
 
 type PromptLoopMetadata = Metadata & {
   replaySeedV1?: any;
@@ -61,6 +68,97 @@ async function waitForPromptLoopTick(): Promise<void> {
 }
 
 describe('runPermissionModePromptLoop', () => {
+  it.each(['host answer', ''])('keeps host ready text scoped when a successor is already active (host text: %s)', async (hostText) => {
+    const tracker = createTurnAssistantPreviewTracker();
+    const snapshots = createTurnAssistantTextSnapshotStore({ maxTextChars: configuration.readyNotificationAssistantTextMaxChars });
+    const session = createMutableApiSessionClientFixture({ overrides: {
+      beginTurnAssistantTextSnapshot: (params) => snapshots.beginTurn(params),
+      getTurnAssistantTextSnapshot: (params) => snapshots.getForTurn(params),
+      sendAgentMessageEphemeral: (_provider, body) => {
+        if (body.type === 'message') snapshots.observe({ text: body.message, source: 'ephemeral' });
+        return { accepted: true, epoch: 0 };
+      },
+    } });
+    const backend = createFakeAcpRuntimeBackend({ sendPrompt: async () => {
+      backend.emit({ type: 'status', status: 'running' });
+      if (hostText) backend.emit({ type: 'model-output', fullText: hostText, fullTextScope: 'segment' });
+      backend.emit({ type: 'status', status: 'idle', turnFinished: true });
+      backend.emit({ type: 'status', status: 'running' });
+      backend.emit({ type: 'model-output', fullText: 'successor answer', fullTextScope: 'segment' });
+      await expect.poll(() => tracker.getPreview()).toBe('successor answer');
+    } });
+    const permissionHandler = createProviderEnforcedPermissionHandler({ session, logPrefix: '[ready-test]' });
+    const runtime = createAcpRuntime({
+      provider: 'pi', directory: '/tmp', session, messageBuffer: new MessageBuffer(), mcpServers: {},
+      permissionHandler, turnAssistantPreviewTracker: tracker, onThinkingChange: () => {}, ensureBackend: async () => backend,
+    });
+    const queue = createModeQueue();
+    queue.push({ text: 'host prompt', localId: 'ready-host' }, { permissionMode: 'default' });
+    let shouldExit = false;
+    let readyText: string | null = null;
+    try {
+      await runPermissionModePromptLoop({
+        providerName: 'Pi', agentMessageType: 'pi', explicitPermissionMode: undefined,
+        session, messageQueue: queue, permissionHandler, runtime,
+        createOverrideSynchronizer: (isStarted) => createRuntimeOverrideSynchronizers({ session, runtime, isStarted }),
+        messageBuffer: new MessageBuffer(), shouldExit: () => shouldExit,
+        getAbortSignal: () => new AbortController().signal, keepAlive: () => {}, setThinking: () => {},
+        sendReady: (context) => {
+          readyText = resolveReadyNotificationAssistantText({
+            turnResult: context?.turnResult,
+            explicitAssistantText: tracker.getPreview(), session,
+            turnToken: context?.turnToken, startSeqExclusive: context?.startSeqExclusive,
+          });
+          shouldExit = true;
+        },
+        currentPermissionModeUpdatedAt: 0, setCurrentPermissionMode: () => {}, setCurrentPermissionModeUpdatedAt: () => {},
+        formatPromptErrorMessage: formatProviderPromptErrorMessage,
+      });
+      expect(readyText).toBe(hostText || null);
+    } finally {
+      backend.emit({ type: 'status', status: 'idle' });
+      await runtime.flushTurn();
+    }
+  });
+
+  it('restores saved permission intent before eager native attachment even when its timestamp was already read', async () => {
+    const session = createMutableApiSessionClientFixture<PromptLoopMetadata>({ overrides: { onUserMessage: () => undefined } });
+    session.__setMetadata(createPromptLoopMetadata({ permissionMode: 'read-only', permissionModeUpdatedAt: 77 }));
+    const state = createPermissionModeQueueState({ session, initialPermissionMode: 'yolo' });
+    const observedPermissions: Array<string | undefined> = [];
+    let shouldExit = false;
+    const permissionHandler = createProviderEnforcedPermissionHandler({ session, logPrefix: '[PermissionStartupTest]' });
+    permissionHandler.setPermissionMode('yolo');
+    expect(permissionHandler.getImmediateDecision('before-start', 'Edit', {})).toEqual({ decision: 'approved' });
+    const runtime = {
+      ...createRuntime(),
+      getSessionId: () => 'existing-native-session',
+      startOrLoad: async () => {
+        observedPermissions.push(state.getCurrentPermissionMode());
+        expect(permissionHandler.getImmediateDecision('after-start', 'Edit', {})).toBeNull();
+      },
+      setSessionMode: async () => undefined,
+      setSessionModel: async () => undefined,
+      setSessionConfigOption: async () => undefined,
+    };
+    await runPermissionModePromptLoop({
+      providerName: 'Test Provider', agentMessageType: 'qwen', explicitPermissionMode: undefined,
+      session, messageQueue: state.messageQueue, permissionHandler, runtime,
+      createOverrideSynchronizer: (isStarted) => createRuntimeOverrideSynchronizers({ session, runtime, isStarted }),
+      messageBuffer: new MessageBuffer(), shouldExit: () => shouldExit,
+      getAbortSignal: () => new AbortController().signal,
+      keepAlive: () => undefined, setThinking: () => undefined, sendReady: () => undefined,
+      currentPermissionModeUpdatedAt: state.getCurrentPermissionModeUpdatedAt(),
+      setCurrentPermissionMode: state.setCurrentPermissionMode,
+      setCurrentPermissionModeUpdatedAt: state.setCurrentPermissionModeUpdatedAt,
+      initialResumeId: 'existing-native-session', strictInitialResume: true, startRuntimeBeforeFirstPrompt: true,
+      onAfterStart: () => { shouldExit = true; },
+      formatPromptErrorMessage: String,
+    });
+    expect(observedPermissions).toEqual(['read-only']);
+    expect(state.getCurrentPermissionModeUpdatedAt()).toBe(77);
+  });
+
   it('applies replay seed exactly once to the first real user prompt', async () => {
     const session = createPromptLoopSession();
     session.__setMetadata({
@@ -87,8 +185,7 @@ describe('runPermissionModePromptLoop', () => {
     queue.push({
       text: 'hello',
       localId: 'local-1',
-      meta: { sessionWorkStateRequestV1: { refresh: true } },
-    } as any, { permissionMode: 'default' });
+    }, { permissionMode: 'default' }, { providerPromptMeta: { sessionWorkStateRequestV1: { refresh: true } } });
 
     let shouldExit = false;
     let readyCount = 0;
@@ -143,8 +240,7 @@ describe('runPermissionModePromptLoop', () => {
     queue.push({
       text: 'hello',
       localId: 'local-1',
-      meta: { sessionWorkStateRequestV1: { refresh: true } },
-    }, { permissionMode: 'default' });
+    }, { permissionMode: 'default' }, { providerPromptMeta: { sessionWorkStateRequestV1: { refresh: true } } });
 
     let shouldExit = false;
     const readySpy = vi.fn(() => {
@@ -466,6 +562,8 @@ describe('runPermissionModePromptLoop', () => {
 
     let shouldExit = false;
     const readySpy = vi.fn();
+    const syncFromMetadata = vi.fn();
+    const flushPendingAfterStart = vi.fn(async () => {});
     const onAfterStart = vi.fn(async () => {
       shouldExit = true;
     });
@@ -478,7 +576,7 @@ describe('runPermissionModePromptLoop', () => {
       messageQueue: queue,
       permissionHandler,
       runtime,
-      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      createOverrideSynchronizer: () => ({ syncFromMetadata, flushPendingAfterStart }),
       messageBuffer,
       shouldExit: () => shouldExit,
       getAbortSignal: () => new AbortController().signal,
@@ -495,6 +593,18 @@ describe('runPermissionModePromptLoop', () => {
 
     expect(runtime.startOrLoad).toHaveBeenCalledTimes(1);
     expect(runtime.startOrLoad).toHaveBeenCalledWith({});
+    expect(syncFromMetadata).toHaveBeenCalledTimes(3);
+    expect(flushPendingAfterStart).toHaveBeenCalledTimes(2);
+    const startupOrder = [
+      syncFromMetadata.mock.invocationCallOrder[0]!,
+      syncFromMetadata.mock.invocationCallOrder[1]!,
+      runtime.startOrLoad.mock.invocationCallOrder[0]!,
+      flushPendingAfterStart.mock.invocationCallOrder[0]!,
+      syncFromMetadata.mock.invocationCallOrder[2]!,
+      flushPendingAfterStart.mock.invocationCallOrder[1]!,
+      onAfterStart.mock.invocationCallOrder[0]!,
+    ];
+    expect(startupOrder).toEqual([...startupOrder].sort((a, b) => a - b));
     expect(onAfterStart).toHaveBeenCalledTimes(1);
     expect(runtime.sendPrompt).not.toHaveBeenCalled();
     expect(readySpy).not.toHaveBeenCalled();
@@ -564,8 +674,7 @@ describe('runPermissionModePromptLoop', () => {
     queue.push({
       text: 'hello',
       localId: 'local-1',
-      meta: { sessionWorkStateRequestV1: { refresh: true } },
-    }, { permissionMode: 'default' });
+    }, { permissionMode: 'default' }, { providerPromptMeta: { sessionWorkStateRequestV1: { refresh: true } } });
 
     let shouldExit = false;
     const readySpy = vi.fn(() => {
@@ -1132,6 +1241,8 @@ describe('runPermissionModePromptLoop', () => {
         explicitPermissionMode: undefined,
         session,
         messageQueue: queue,
+        // Match the standard runner: reuse its input consumer rather than letting the wrapper construct one.
+        inputConsumer: createSessionProviderInputConsumer({ messageQueue: queue, session }),
         permissionHandler,
         runtime,
         createOverrideSynchronizer: (isStarted) =>
@@ -1511,6 +1622,222 @@ describe('runPermissionModePromptLoop', () => {
     expect(updateMetadataSpy).not.toHaveBeenCalled();
   });
 
+  // A runtime whose provider process is the user's own terminal (Pi's native TUI) cannot be reset:
+  // a reset would re-adopt the same live session and only pretend to start fresh.
+  it('refuses /clear with a notice instead of resetting a runtime that cannot be reset', async () => {
+    const notices: string[] = [];
+    const session = createMutableApiSessionClientFixture({ overrides: {
+      sendAgentMessage: (_provider, body) => {
+        if (body.type === 'message') notices.push(body.message);
+      },
+    } });
+    const queue = createModeQueue();
+    const runtime = createRuntime();
+    const permissionHandler = { setPermissionMode: vi.fn(), reset: vi.fn() } as any;
+    queue.push({ text: '/clear', localId: 'local-clear' }, { permissionMode: 'default' });
+    let shouldExit = false;
+    const readySpy = vi.fn(() => { shouldExit = true; });
+
+    await runPermissionModePromptLoop({
+      providerName: 'Test Provider',
+      agentMessageType: 'qwen',
+      explicitPermissionMode: undefined,
+      session,
+      messageQueue: queue,
+      permissionHandler,
+      runtime,
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer: new MessageBuffer(),
+      shouldExit: () => shouldExit,
+      getAbortSignal: () => new AbortController().signal,
+      keepAlive: () => {},
+      setThinking: () => {},
+      sendReady: readySpy,
+      currentPermissionModeUpdatedAt: 0,
+      setCurrentPermissionMode: () => {},
+      setCurrentPermissionModeUpdatedAt: () => {},
+      formatPromptErrorMessage: (error) => `Error: ${String(error)}`,
+      describeUnavailableRuntimeReset: (cause) => `cannot reset (${cause})`,
+    });
+
+    expect(runtime.reset).not.toHaveBeenCalled();
+    expect(runtime.sendPrompt).not.toHaveBeenCalled();
+    expect(notices).toEqual(['cannot reset (clear)']);
+    expect(readySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a runtime that cannot be reset when queue settings change, with one notice', async () => {
+    const notices: string[] = [];
+    const session = createMutableApiSessionClientFixture({ overrides: {
+      sendAgentMessage: (_provider, body) => {
+        if (body.type === 'message') notices.push(body.message);
+      },
+    } });
+    const queue = createModeQueue();
+    const runtime = createRuntime();
+    const permissionHandler = { setPermissionMode: vi.fn(), reset: vi.fn() } as any;
+    queue.push({ text: 'first', localId: 'local-first' }, { permissionMode: 'default' });
+    queue.push({ text: 'second', localId: 'local-second' }, { permissionMode: 'read-only' });
+    queue.push({ text: 'third', localId: 'local-third' }, { permissionMode: 'read-only' });
+    let readyCount = 0;
+
+    await runPermissionModePromptLoop({
+      providerName: 'Test Provider',
+      agentMessageType: 'qwen',
+      explicitPermissionMode: undefined,
+      session,
+      messageQueue: queue,
+      permissionHandler,
+      runtime,
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer: new MessageBuffer(),
+      shouldExit: () => readyCount >= 2,
+      getAbortSignal: () => new AbortController().signal,
+      keepAlive: () => {},
+      setThinking: () => {},
+      sendReady: () => { readyCount += 1; },
+      currentPermissionModeUpdatedAt: 0,
+      setCurrentPermissionMode: () => {},
+      setCurrentPermissionModeUpdatedAt: () => {},
+      formatPromptErrorMessage: (error) => `Error: ${String(error)}`,
+      describeUnavailableRuntimeReset: (cause) => `cannot reset (${cause})`,
+    });
+
+    expect(runtime.reset).not.toHaveBeenCalled();
+    expect(runtime.startOrLoad).toHaveBeenCalledTimes(1);
+    expect(runtime.sendPrompt).toHaveBeenNthCalledWith(1, 'first');
+    expect(runtime.sendPrompt).toHaveBeenNthCalledWith(2, 'second\nthird');
+    expect(notices).toEqual(['cannot reset (settings_change)']);
+  });
+
+  it.each(['refresh', 'during launch'] as const)('uses the effective permission mode when intent changes %s', async (phase) => {
+    const initial = createPromptLoopMetadata({ permissionMode: 'default', permissionModeUpdatedAt: 10 });
+    const requested = createPromptLoopMetadata({ permissionMode: 'read-only', permissionModeUpdatedAt: 20 });
+    let onUserMessage: Parameters<ApiSessionClient['onUserMessage']>[0] | undefined;
+    const notices: string[] = [];
+    const session = createMutableApiSessionClientFixture({ metadata: initial, overrides: {
+      onUserMessage: (handler) => { onUserMessage = handler; },
+      sendAgentMessage: (_provider, body) => {
+        if (body.type === 'message') notices.push(body.message);
+      },
+    } });
+    session.refreshSessionSnapshotFromServerBestEffort = async () => {
+      if (phase === 'refresh') session.__setMetadata(requested);
+    };
+    const state = createPermissionModeQueueState({ session, initialPermissionMode: 'default' });
+    const runtime = createRuntime();
+    const permissionHandler = createProviderEnforcedPermissionHandler({ session, logPrefix: '[PermissionStartupTest]' });
+    const setPermissionMode = vi.spyOn(permissionHandler, 'setPermissionMode');
+    const expectedMode = phase === 'refresh' ? 'read-only' : 'default';
+    const launchModes: Array<string | undefined> = [];
+    runtime.startOrLoad.mockImplementation(async () => {
+      launchModes.push(state.getCurrentPermissionMode());
+      const message = {
+        role: 'user', content: { type: 'text', text: 'web prompt' },
+        localId: 'local-web', meta: { permissionMode: 'read-only' },
+      } satisfies UserMessage;
+      await onUserMessage?.(message);
+      launchModes.push(state.getCurrentPermissionMode());
+    });
+    let ready = false;
+
+    await runPermissionModePromptLoop({
+      ...state,
+      providerName: 'Test Provider',
+      agentMessageType: 'qwen',
+      explicitPermissionMode: undefined,
+      session,
+      permissionHandler,
+      runtime,
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer: new MessageBuffer(),
+      shouldExit: () => ready,
+      getAbortSignal: () => new AbortController().signal,
+      keepAlive: () => {},
+      setThinking: () => {},
+      sendReady: () => { ready = true; },
+      getCurrentPermissionMode: () => state.getCurrentPermissionMode() ?? 'default',
+      currentPermissionModeUpdatedAt: 10,
+      formatPromptErrorMessage: String,
+      startRuntimeBeforeFirstPrompt: true,
+      describeUnavailableRuntimeReset: (cause) => `cannot reset (${cause})`,
+    });
+
+    expect(launchModes).toEqual([expectedMode, expectedMode]);
+    expect(session.__getMetadata()?.permissionMode).toBe(expectedMode);
+    expect(setPermissionMode).toHaveBeenLastCalledWith(expectedMode);
+    expect(runtime.sendPrompt).toHaveBeenCalledWith('web prompt');
+    expect(runtime.reset).not.toHaveBeenCalled();
+    expect(notices).toEqual(phase === 'during launch' ? ['cannot reset (permission_change)'] : []);
+  });
+
+  it.each([['default', 'read-only'], ['read-only', 'default']] as const)(
+    'keeps eager launch mode %s and reports a refused request for %s once',
+    async (launchMode, requestedMode) => {
+      const notices: string[] = [];
+      const session = createMutableApiSessionClientFixture({ overrides: {
+        onUserMessage: () => {},
+        sendAgentMessage: (_provider, body) => {
+          if (body.type === 'message') notices.push(body.message);
+        },
+      } });
+      const { messageQueue: queue } = createPermissionModeQueueState({ session, initialPermissionMode: launchMode });
+      session.__setMetadata(createPromptLoopMetadata({ permissionMode: launchMode, permissionModeUpdatedAt: 10 }));
+      const runtime = createRuntime();
+      const permissionHandler = { setPermissionMode: vi.fn(), reset: vi.fn() } as any;
+      const modes = [
+        { permissionMode: launchMode },
+        { permissionMode: launchMode, appendSystemPrompt: 'Extra context' },
+        { permissionMode: requestedMode, appendSystemPrompt: 'Extra context' },
+        { permissionMode: requestedMode, appendSystemPrompt: 'Extra context' },
+        { permissionMode: launchMode, appendSystemPrompt: 'Extra context' },
+      ];
+      let ready = 0;
+      const noticesByPrompt: string[][] = [];
+      const enqueue = () => queue.push({ text: `web prompt ${ready}`, localId: `local-${ready}` }, modes[ready]!);
+      enqueue();
+      const launchConfig = { getCurrentPermissionMode: () => launchMode };
+
+      await runPermissionModePromptLoop({
+        ...launchConfig,
+        providerName: 'Test Provider',
+        agentMessageType: 'qwen',
+        explicitPermissionMode: launchMode,
+        session,
+        messageQueue: queue,
+        permissionHandler,
+        runtime,
+        createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+        messageBuffer: new MessageBuffer(),
+        shouldExit: () => ready === modes.length,
+        getAbortSignal: () => new AbortController().signal,
+        keepAlive: () => {},
+        setThinking: () => {},
+        sendReady: () => {
+          noticesByPrompt.push([...notices]);
+          if (++ready >= modes.length) return;
+          session.__setMetadata(createPromptLoopMetadata({
+            permissionMode: modes[ready]!.permissionMode,
+            permissionModeUpdatedAt: 10 + ready,
+          }));
+          enqueue();
+        },
+        currentPermissionModeUpdatedAt: 10,
+        setCurrentPermissionMode: () => {},
+        setCurrentPermissionModeUpdatedAt: () => {},
+        formatPromptErrorMessage: String,
+        startRuntimeBeforeFirstPrompt: true,
+        describeUnavailableRuntimeReset: (cause) => `cannot reset (${cause})`,
+      });
+
+      expect(noticesByPrompt[1]).toEqual(['cannot reset (settings_change)']);
+      expect(notices).toEqual(['cannot reset (settings_change)', 'cannot reset (permission_change)']);
+      expect(runtime.reset).not.toHaveBeenCalled();
+      expect(runtime.sendPrompt).toHaveBeenCalledTimes(modes.length);
+      expect(permissionHandler.setPermissionMode.mock.calls).toEqual([[launchMode]]);
+    },
+  );
+
   it('handles /compact through a runtime compaction hook without sending it as a normal prompt', async () => {
     const session = createPromptLoopSession();
     session.__setMetadata({
@@ -1614,6 +1941,113 @@ describe('runPermissionModePromptLoop', () => {
     expect(runtime.reset).toHaveBeenCalledTimes(1);
     expect(runtime.startOrLoad).toHaveBeenNthCalledWith(1, {});
     expect(runtime.startOrLoad).toHaveBeenNthCalledWith(2, { resumeId: 'resume-from-runtime', importHistory: false });
+  });
+
+  it.each([
+    { name: 'applies a permission-only change in the running session', appliesInPlace: true, secondMode: { permissionMode: 'yolo' } },
+    { name: 'restarts when the running session cannot take the permission change', appliesInPlace: false, secondMode: { permissionMode: 'yolo' } },
+    { name: 'restarts when the system prompt changes with the permission mode', appliesInPlace: true, secondMode: { permissionMode: 'yolo', appendSystemPrompt: 'Be brief.' } },
+  ] as const)('$name', async ({ appliesInPlace, secondMode }) => {
+    const session = createPromptLoopSession();
+    const queue = createModeQueue();
+    const runtime = Object.assign(createRuntime(), { applyPermissionModeInPlace: vi.fn(async () => appliesInPlace) });
+    const permissionHandler = { setPermissionMode: vi.fn(), reset: vi.fn() } as any;
+
+    queue.push({ text: 'first', localId: 'local-live-1' }, { permissionMode: 'default' });
+    queue.push({ text: 'second', localId: 'local-live-2' }, secondMode);
+
+    let readyCount = 0;
+    await runPermissionModePromptLoop({
+      providerName: 'Test Provider',
+      agentMessageType: 'qwen',
+      explicitPermissionMode: undefined,
+      session,
+      messageQueue: queue,
+      permissionHandler,
+      runtime,
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer: new MessageBuffer(),
+      shouldExit: () => readyCount >= 2,
+      getAbortSignal: () => new AbortController().signal,
+      keepAlive: () => {},
+      setThinking: () => {},
+      sendReady: () => { readyCount += 1; },
+      currentPermissionModeUpdatedAt: 0,
+      setCurrentPermissionMode: () => {},
+      setCurrentPermissionModeUpdatedAt: () => {},
+      formatPromptErrorMessage: (error) => `Error: ${String(error)}`,
+    });
+
+    const restarted = !appliesInPlace || 'appendSystemPrompt' in secondMode;
+    expect(runtime.sendPrompt).toHaveBeenNthCalledWith(2, expect.stringContaining('second'));
+    expect(runtime.reset).toHaveBeenCalledTimes(restarted ? 1 : 0);
+    expect(permissionHandler.reset).toHaveBeenCalledTimes(restarted ? 1 : 0);
+    expect(runtime.startOrLoad).toHaveBeenCalledTimes(restarted ? 2 : 1);
+    expect(permissionHandler.setPermissionMode).toHaveBeenLastCalledWith('yolo');
+  });
+
+  it.each([
+    { when: 'while its turn runs', duringTurn: true },
+    { when: 'between turns', duringTurn: false },
+  ])('applies a composer permission change to the running provider $when, without waiting for a prompt', async ({ duringTurn }) => {
+    const session = createMutableApiSessionClientFixture<PromptLoopMetadata>({ overrides: { onUserMessage: () => undefined } });
+    session.__setMetadata(createPromptLoopMetadata({ permissionMode: 'default', permissionModeUpdatedAt: 1 }));
+    const metadataWaiters: Array<(updated: boolean) => void> = [];
+    session.waitForMetadataUpdate = (signal?: AbortSignal) => new Promise<boolean>((resolve) => {
+      metadataWaiters.push(resolve);
+      signal?.addEventListener('abort', () => resolve(false), { once: true });
+    });
+    const publishComposerMode = () => {
+      session.__setMetadata(createPromptLoopMetadata({ permissionMode: 'yolo', permissionModeUpdatedAt: 2 }));
+      for (const notify of metadataWaiters.splice(0)) notify(true);
+    };
+    const state = createPermissionModeQueueState({ session, initialPermissionMode: 'default' });
+    const permissionHandler = createProviderEnforcedPermissionHandler({ session, logPrefix: '[LiveModeTest]' });
+    let releaseTurn = () => {};
+    let turnEnded = false;
+    const happierApprovalAtProviderApply: unknown[] = [];
+    const runtime = Object.assign(createRuntime(), {
+      sendPrompt: vi.fn(async () => {
+        if (duringTurn) await new Promise<void>((resolve) => { releaseTurn = resolve; });
+        turnEnded = true;
+      }),
+      applyPermissionModeInPlace: vi.fn(async () => {
+        happierApprovalAtProviderApply.push(permissionHandler.getImmediateDecision('probe', 'Edit', {})?.decision ?? null);
+        return true;
+      }),
+    });
+    state.messageQueue.push({ text: 'first', localId: 'local-live-mode-1' }, { permissionMode: 'default' });
+
+    const abort = new AbortController();
+    let shouldExit = false;
+    const loop = runPermissionModePromptLoop({
+      providerName: 'Test Provider', agentMessageType: 'qwen', explicitPermissionMode: undefined,
+      session, messageQueue: state.messageQueue, permissionHandler, runtime,
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer: new MessageBuffer(), shouldExit: () => shouldExit,
+      getAbortSignal: () => abort.signal, keepAlive: () => {}, setThinking: () => {}, sendReady: () => {},
+      currentPermissionModeUpdatedAt: state.getCurrentPermissionModeUpdatedAt(),
+      getCurrentPermissionMode: () => state.getCurrentPermissionMode() ?? 'default',
+      setCurrentPermissionMode: state.setCurrentPermissionMode,
+      setCurrentPermissionModeUpdatedAt: state.setCurrentPermissionModeUpdatedAt,
+      formatPromptErrorMessage: String,
+    });
+
+    await vi.waitFor(() => expect(runtime.sendPrompt).toHaveBeenCalledTimes(1));
+    if (!duringTurn) await vi.waitFor(() => expect(turnEnded && metadataWaiters.length > 0).toBe(true));
+    publishComposerMode();
+
+    await vi.waitFor(() => expect(runtime.applyPermissionModeInPlace).toHaveBeenCalledTimes(1));
+    expect(turnEnded).toBe(!duringTurn);
+    expect(happierApprovalAtProviderApply).toEqual(['approved']);
+    expect(state.getCurrentPermissionMode()).toBe('yolo');
+
+    shouldExit = true;
+    releaseTurn();
+    abort.abort();
+    await loop;
+    expect(runtime.sendPrompt).toHaveBeenCalledTimes(1);
+    expect(runtime.reset).not.toHaveBeenCalled();
   });
 
   it('drops vendor resume without transcript replay when permission settings change on a runtime that requires a fresh session', async () => {
@@ -1976,5 +2410,115 @@ describe('runPermissionModePromptLoop', () => {
     expect(runtime.startOrLoad).toHaveBeenCalledWith({ resumeId: 'resume-id', importHistory: false });
     expect(runtime.reset).toHaveBeenCalledTimes(1);
     expect(runtime.sendPrompt).not.toHaveBeenCalled();
+  });
+
+  it('performs exactly one load and never a fresh start when a fail-closed resume succeeds', async () => {
+    const session = createPromptLoopSession();
+    const queue = createModeQueue();
+    const runtime = createRuntime();
+    runtime.startOrLoad = vi.fn(async () => undefined);
+    const messageBuffer = new MessageBuffer();
+    const permissionHandler = {
+      setPermissionMode: vi.fn(),
+      reset: vi.fn(),
+    } as any;
+
+    queue.push({ text: 'hello', localId: 'local-8' }, { permissionMode: 'default' });
+
+    let shouldExit = false;
+    await (runPermissionModePromptLoop as unknown as (params: any) => Promise<void>)({
+      providerName: 'Test Provider',
+      agentMessageType: 'cursor',
+      explicitPermissionMode: undefined,
+      session,
+      messageQueue: queue,
+      permissionHandler,
+      runtime,
+      createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+      messageBuffer,
+      shouldExit: () => shouldExit,
+      getAbortSignal: () => new AbortController().signal,
+      keepAlive: () => {},
+      setThinking: () => {},
+      sendReady: () => {
+        shouldExit = true;
+      },
+      currentPermissionModeUpdatedAt: 0,
+      setCurrentPermissionMode: () => {},
+      setCurrentPermissionModeUpdatedAt: () => {},
+      initialResumeId: 'resume-id',
+      failClosedOnResumeFailure: true,
+      formatPromptErrorMessage: (caught: unknown) => `Error: ${String(caught)}`,
+    });
+
+    expect(runtime.startOrLoad).toHaveBeenCalledTimes(1);
+    expect(runtime.startOrLoad).toHaveBeenCalledWith({ resumeId: 'resume-id', importHistory: false });
+    expect(runtime.reset).not.toHaveBeenCalled();
+    expect(runtime.sendPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not wait before exiting when shutdown aborted the input wait', async () => {
+    // Only the timers are faked, so a retry delay that is started here can never finish on its own.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const session = createPromptLoopSession();
+      session.waitForPendingEligibilityUpdate = vi.fn(
+        (signal?: AbortSignal) =>
+          new Promise<boolean>((resolve) => {
+            signal?.addEventListener('abort', () => resolve(false), { once: true });
+          }),
+      );
+      const queue = createModeQueue();
+      const runtime = createRuntime();
+      const messageBuffer = new MessageBuffer();
+      const permissionHandler = {
+        setPermissionMode: vi.fn(),
+        reset: vi.fn(),
+      } as any;
+
+      const abortController = new AbortController();
+      let shouldExit = false;
+      let exited = false;
+      const loopPromise = (runPermissionModePromptLoop as unknown as (params: any) => Promise<void>)({
+        providerName: 'Test Provider',
+        agentMessageType: 'cursor',
+        explicitPermissionMode: undefined,
+        session,
+        messageQueue: queue,
+        permissionHandler,
+        runtime,
+        createOverrideSynchronizer: () => ({ syncFromMetadata: () => {}, flushPendingAfterStart: async () => {} }),
+        messageBuffer,
+        shouldExit: () => shouldExit,
+        getAbortSignal: () => abortController.signal,
+        keepAlive: () => {},
+        setThinking: () => {},
+        sendReady: () => {},
+        currentPermissionModeUpdatedAt: 0,
+        setCurrentPermissionMode: () => {},
+        setCurrentPermissionModeUpdatedAt: () => {},
+        formatPromptErrorMessage: (caught: unknown) => `Error: ${String(caught)}`,
+      }).then(() => {
+        exited = true;
+      });
+
+      // The loop parks in its input wait with nothing queued.
+      for (let index = 0; index < 10; index += 1) {
+        await waitForPromptLoopTick();
+      }
+      expect(exited).toBe(false);
+
+      // Shutdown: exit is requested first, then the wait is aborted, so the wait answers `null` while exiting.
+      shouldExit = true;
+      abortController.abort();
+      for (let index = 0; index < 10 && !exited; index += 1) {
+        await waitForPromptLoopTick();
+      }
+
+      expect(exited).toBe(true);
+      await loopPromise;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { isVoiceConversationSystemSessionMetadata } from '@/voice/sessionBinding/voiceConversationSystemSessionLookup';
 import {
   formatNewMessages,
   formatUserActionRequest,
@@ -20,6 +21,7 @@ import { resolveEffectiveVoiceTargetState } from '@/voice/context/resolveEffecti
 import { getVoiceContextFormatterPrefs } from '@/voice/context/voiceContextPrefs';
 import { useVoiceContextSeenStore } from '@/voice/runtime/voiceContextSeenStore';
 import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
+import { notifyVoiceProactiveSessionChanged, resetVoiceProactiveUpdates } from '@/voice/runtime/voiceProactiveUpdatesRuntime';
 import { resolveVoiceSessionUpdatePolicy, type VoiceSessionUpdatePolicy } from '@/voice/runtime/voiceUpdatePolicy';
 import type { AgentRequestKind } from '@/utils/sessions/permissions/permissionPromptPolicy';
 
@@ -34,6 +36,11 @@ interface SessionMetadata {
   path?: string;
   machineId?: string;
   [key: string]: any;
+}
+
+function isHiddenVoiceConversationSession(sessionId: string): boolean {
+  const metadata = (storage.getState() as any)?.sessions?.[sessionId]?.metadata ?? null;
+  return isVoiceConversationSystemSessionMetadata(metadata);
 }
 
 function resolvePolicy(sessionId: string): VoiceSessionUpdatePolicy {
@@ -157,6 +164,7 @@ function shouldInterruptForAssistantReply(
 
 export const voiceHooks = {
   onSessionOnline(sessionId: string, metadata?: SessionMetadata) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_SESSION_STATUS) return;
     if (resolvePolicy(sessionId).level === 'none') return;
 
@@ -166,6 +174,7 @@ export const voiceHooks = {
   },
 
   onSessionOffline(sessionId: string, metadata?: SessionMetadata) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_SESSION_STATUS) return;
     if (resolvePolicy(sessionId).level === 'none') return;
 
@@ -176,6 +185,8 @@ export const voiceHooks = {
 
   onSessionFocus(sessionId: string, metadata?: SessionMetadata) {
     if (VOICE_CONFIG.DISABLE_SESSION_FOCUS) return;
+    // Never let the hidden voice conversation session become a voice action target.
+    if (isVoiceConversationSystemSessionMetadata(metadata ?? (storage.getState() as any)?.sessions?.[sessionId]?.metadata ?? null)) return;
     useVoiceTargetStore.getState().setLastFocusedSessionId(sessionId);
 
     // This is used as an activity signal; it does not override the active target.
@@ -185,6 +196,7 @@ export const voiceHooks = {
   },
 
   onAgentRequest(sessionId: string, requestId: string, requestKind: AgentRequestKind, toolName: string, toolArgs: any) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_PERMISSION_REQUESTS) return;
     if (!readVoicePrivacySettings(storage.getState().settings).sharePermissionRequests) return;
 
@@ -199,9 +211,11 @@ export const voiceHooks = {
         ? formatUserActionRequest(sessionId, requestId, toolName, toolArgs, getVoiceContextPrefs(sessionId))
         : formatPermissionRequest(sessionId, requestId, toolName, toolArgs, getVoiceContextPrefs(sessionId)),
     );
+    notifyVoiceProactiveSessionChanged(sessionId);
   },
 
   onMessages(sessionId: string, messages: Message[]) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_MESSAGES) return;
     const policy = resolvePolicy(sessionId);
     const level = policy.level;
@@ -251,6 +265,7 @@ export const voiceHooks = {
       console.log('🎤 Voice session started for:', sessionId);
     }
     useVoiceContextSeenStore.getState().clearShownSessions();
+    resetVoiceProactiveUpdates();
     const state: any = storage.getState();
     const normalized = String(sessionId ?? '').trim();
 
@@ -280,6 +295,7 @@ export const voiceHooks = {
   },
 
   onReady(sessionId: string, messages?: Message[]) {
+    if (isHiddenVoiceConversationSession(sessionId)) return;
     if (VOICE_CONFIG.DISABLE_READY_EVENTS) return;
 
     reportSession(sessionId);
@@ -287,6 +303,7 @@ export const voiceHooks = {
       ? messages
       : readStoredSessionMessages(storage.getState(), sessionId);
     reportInterruptingUpdate(sessionId, formatReadyEvent(sessionId, recentMessages, getVoiceContextPrefs(sessionId)));
+    notifyVoiceProactiveSessionChanged(sessionId);
   },
 
   onVoiceStopped() {
@@ -295,5 +312,6 @@ export const voiceHooks = {
       console.log('🎤 Voice session stopped');
     }
     useVoiceContextSeenStore.getState().clearShownSessions();
+    resetVoiceProactiveUpdates();
   },
 };

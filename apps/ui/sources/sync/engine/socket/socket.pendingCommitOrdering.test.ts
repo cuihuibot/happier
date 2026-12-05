@@ -9,7 +9,7 @@ import { registerSessionRealtimeTranscriptConsumer } from '@/sync/runtime/sessio
 import { Encryption } from '@/sync/encryption/encryption';
 import { upsertServerProfile } from '@/sync/domains/server/serverProfiles';
 import { fetchAndApplyPendingMessagesV2 } from '@/sync/engine/pending/pendingQueueV2';
-import { handleUpdateContainer } from './socket';
+import { handleUpdateContainer, retireSessionSocketState } from './socket';
 
 /**
  * The pending -> committed handover ACROSS THE SOCKET, which is where its two halves actually race.
@@ -63,6 +63,19 @@ function durableServerPendingRow(): PendingMessage {
         updatedAt: 1_000,
         source: 'server_pending',
         pendingDeliveryStatus: 'server_delivering',
+        text: 'hello',
+        rawRecord: { role: 'user', content: { type: 'text', text: 'hello' } },
+    } as PendingMessage;
+}
+
+function localOutboundPendingRow(): PendingMessage {
+    return {
+        id: LOCAL_ID,
+        localId: LOCAL_ID,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        source: 'local_outbound',
+        deliveryStatus: 'accepted',
         text: 'hello',
         rawRecord: { role: 'user', content: { type: 'text', text: 'hello' } },
     } as PendingMessage;
@@ -123,6 +136,7 @@ function buildBaseParams(overrides: Partial<Omit<HandleUpdateContainerParams, 'u
             initializeMachines: vi.fn(async () => {}),
         } as unknown as HandleUpdateContainerParams['encryption'],
         artifactDataKeys: new Map(),
+        retireSession: retireSessionSocketState,
         applySessions: vi.fn(),
         fetchSessions: vi.fn(),
         applyMessages: (sessionId: string, messages: any) => storage.getState().applyMessages(sessionId, messages),
@@ -201,7 +215,8 @@ describe('socket pending -> committed ordering', () => {
 
     it('does not retire the pending row before the committed twin it is the receipt for', async () => {
         const framesWithoutTheUtterance = armSession({ enabled: false, windowMs: 0 });
-        const params = buildBaseParams();
+        const onPendingQueueSettled = vi.fn();
+        const params = buildBaseParams({ onPendingQueueSettled });
 
         // The socket dispatches handlers without awaiting the previous one.
         const committing = handleUpdateContainer({
@@ -214,6 +229,7 @@ describe('socket pending -> committed ordering', () => {
         expect(framesWithoutTheUtterance).toEqual([]);
         expect(storage.getState().sessionPending[SESSION_ID]?.messages ?? []).toHaveLength(0);
         expect(carriesTheUtterance(storage.getState())).toBe(true);
+        expect(onPendingQueueSettled).not.toHaveBeenCalled();
     });
 
     it('materializes messages queued in the apply coalescer before retiring the pending rows', async () => {
@@ -309,6 +325,40 @@ describe('socket pending -> committed ordering', () => {
         expect(carriesTheUtterance(storage.getState())).toBe(true);
     });
 
+    it('publishes a queued settlement version before an older pending snapshot can finish', async () => {
+        armSession({ enabled: false, windowMs: 0 });
+        const params = buildBaseParams({ applySessions: (sessions) => storage.getState().applySessions(sessions) });
+        const server = upsertServerProfile({ serverUrl: 'https://crossover.example.test', name: 'Crossover' });
+        const encryption = await Encryption.create(new Uint8Array(32).fill(6));
+        vi.useFakeTimers();
+        try {
+            // The first session apply opens the window; the settlement behind it would be queued.
+            await handleUpdateContainer({ ...params, updateData: buildPendingChangedUpdate({ seq: 2, pendingCount: 1, pendingVersion: 3 }) });
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => { release = resolve; });
+            const oldRefresh = fetchAndApplyPendingMessagesV2({
+                sessionId: SESSION_ID, encryption,
+                outboxScope: { serverId: server.id, accountId: 'account' }, isOutboxScopeCurrent: () => true,
+                request: async () => {
+                    await gate;
+                    return Response.json({ pending: [{
+                        localId: LOCAL_ID, status: 'queued', deliveryState: 'delivering', position: 0,
+                        content: { t: 'plain', v: { role: 'user', content: { type: 'text', text: 'hello' } } },
+                        createdAt: 1_000, updatedAt: 1_000, discardedAt: null, discardedReason: null,
+                    }] });
+                },
+            });
+            await handleUpdateContainer({ ...params, updateData: buildEmptyQueueUpdate(3) });
+            release();
+            await oldRefresh;
+            expect(storage.getState().sessionPending[SESSION_ID]?.messages ?? []).toEqual([]);
+            expect(storage.getState().sessions[SESSION_ID]?.pendingVersion).toBe(4);
+        } finally {
+            await vi.runOnlyPendingTimersAsync();
+            vi.useRealTimers();
+        }
+    });
+
     it('still retires the pending rows when no message materialization is in flight', async () => {
         armSession({ enabled: false, windowMs: 0 });
         const params = buildBaseParams();
@@ -316,5 +366,18 @@ describe('socket pending -> committed ordering', () => {
         await handleUpdateContainer({ ...params, updateData: buildEmptyQueueUpdate(2) });
 
         expect(storage.getState().sessionPending[SESSION_ID]?.messages ?? []).toHaveLength(0);
+    });
+
+    it('requests transcript reconciliation when an empty queue receipt leaves a local projection without its committed twin', async () => {
+        armSession({ enabled: false, windowMs: 0 });
+        storage.getState().removePendingMessage(SESSION_ID, LOCAL_ID);
+        storage.getState().upsertPendingMessage(SESSION_ID, localOutboundPendingRow());
+        const onPendingQueueSettled = vi.fn();
+        const params = buildBaseParams({ onPendingQueueSettled });
+
+        await handleUpdateContainer({ ...params, updateData: buildEmptyQueueUpdate(2) });
+
+        expect(onPendingQueueSettled).toHaveBeenCalledWith(SESSION_ID);
+        expect(storage.getState().sessionPending[SESSION_ID]?.messages ?? []).toHaveLength(1);
     });
 });

@@ -34,7 +34,7 @@ describe('collectCodexSessionRolloutFiles', () => {
       'utf8',
     );
     await writeFile(
-      join(dayDir, `rollout-2026-02-14T12-45-10-${remoteSessionId}.jsonl`),
+      join(dayDir, `rollout-2026-02-14T12-45-10-${remoteSessionId}.jsonl.zst`),
       '{"event":"two"}\n',
       'utf8',
     );
@@ -48,11 +48,11 @@ describe('collectCodexSessionRolloutFiles', () => {
       return actual.readdir(dir, options as any);
     });
 
-    const files = await collectCodexSessionRolloutFiles({ codexHome, remoteSessionId });
+    const files = await collectCodexSessionRolloutFiles({ codexHome, remoteSessionId, includeCompressed: true });
 
     expect(files.map((file) => file.fileRelPath)).toEqual([
       `sessions/2026/02/14/rollout-2026-02-14T08-28-05-${remoteSessionId}.jsonl`,
-      `sessions/2026/02/14/rollout-2026-02-14T12-45-10-${remoteSessionId}.jsonl`,
+      `sessions/2026/02/14/rollout-2026-02-14T12-45-10-${remoteSessionId}.jsonl.zst`,
     ]);
   });
 
@@ -72,5 +72,46 @@ describe('collectCodexSessionRolloutFiles', () => {
     expect(files.map((file) => file.fileRelPath)).toEqual([
       `sessions/custom/tree/rollout-2026-02-14T08-28-05-${remoteSessionId}.jsonl`,
     ]);
+  });
+
+  it('does not treat a filename containing the id as a rollout for that id', async () => {
+    const codexHome = await mkdtemp(join(tmpdir(), 'happier-codex-rollout-exact-match-'));
+    const remoteSessionId = 'legacy-session-id';
+    const sessionsDir = join(codexHome, 'sessions');
+    await mkdir(sessionsDir, { recursive: true });
+    const target = join(sessionsDir, `rollout-2026-02-14T08-28-05-${remoteSessionId}.jsonl`);
+    const decoy = join(sessionsDir, `rollout-2026-02-14T08-28-06-other-${remoteSessionId}-suffix.jsonl`);
+    await writeFile(target, '{"event":"target"}\n', 'utf8');
+    await writeFile(decoy, '{"event":"decoy"}\n', 'utf8');
+
+    const files = await collectCodexSessionRolloutFiles({ codexHome, remoteSessionId });
+
+    expect(files.map((file) => file.filePath)).toEqual([target]);
+  });
+
+  it('collects a rollout by its metadata id when the filename uses an opaque suffix', async () => {
+    const codexHome = await mkdtemp(join(tmpdir(), 'happier-codex-rollout-metadata-id-'));
+    const metadataId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const sessionsDir = join(codexHome, 'sessions', 'custom');
+    await mkdir(sessionsDir, { recursive: true });
+    const target = join(sessionsDir, 'rollout-2026-02-14T08-28-05-legacy-session-id.jsonl');
+    await writeFile(target, JSON.stringify({ type: 'session_meta', payload: { id: metadataId } }) + '\n{"event":"target"}\n', 'utf8');
+
+    const files = await collectCodexSessionRolloutFiles({ codexHome, remoteSessionId: metadataId });
+
+    expect(files.map((file) => file.filePath)).toEqual([target]);
+  });
+
+  it('matches UUID rollout identities case-insensitively', async () => {
+    const codexHome = await mkdtemp(join(tmpdir(), 'happier-codex-rollout-uuid-case-'));
+    const metadataId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const sessionsDir = join(codexHome, 'sessions');
+    await mkdir(sessionsDir, { recursive: true });
+    const target = join(sessionsDir, `rollout-2026-02-14T08-28-05-${metadataId}.jsonl`);
+    await writeFile(target, '{"event":"target"}\n', 'utf8');
+
+    const files = await collectCodexSessionRolloutFiles({ codexHome, remoteSessionId: metadataId.toUpperCase() });
+
+    expect(files.map((file) => file.filePath)).toEqual([target]);
   });
 });

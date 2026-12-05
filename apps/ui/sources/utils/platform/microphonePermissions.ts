@@ -3,6 +3,9 @@ import { Modal } from '@/modal';
 import { AudioModule } from 'expo-audio';
 import { t } from '@/text';
 import { ensureVoiceForegroundAudioMode } from '@/voice/runtime/voiceAudioMode';
+import { invokeTauri, isTauriDesktop } from '@/utils/platform/tauri';
+
+const MACOS_MICROPHONE_PRIVACY_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
 
 export interface MicrophonePermissionResult {
   granted: boolean;
@@ -85,7 +88,20 @@ export function showMicrophonePermissionDeniedAlert(canAskAgain: boolean = false
     ? t('modals.microphoneAccessRequiredRequestPermission')
     : t('modals.microphoneAccessRequiredEnableInSettings');
 
-  if (Platform.OS === 'web') {
+  if (Platform.OS === 'web' && isTauriDesktop()) {
+    // The desktop app has no browser site settings; macOS privacy settings own microphone access.
+    Modal.alert(title, t('modals.microphoneAccessRequiredDesktopInstructions'), [
+      { text: t('common.cancel'), style: 'cancel' },
+      {
+        text: t('modals.openSettings'),
+        onPress: () => {
+          invokeTauri('plugin:opener|open_url', { url: MACOS_MICROPHONE_PRIVACY_SETTINGS_URL }).catch(() => {
+            console.error('Could not open macOS microphone privacy settings');
+          });
+        },
+      },
+    ]);
+  } else if (Platform.OS === 'web') {
     // Web: Show browser-specific instructions
     Modal.alert(
       title,

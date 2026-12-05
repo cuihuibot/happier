@@ -1,4 +1,5 @@
 import { basename, join, win32 as win32Path } from 'node:path';
+import { validateDesktopBundleId } from '@happier-dev/cli-common/firstPartyRuntime';
 
 import { getReleaseRingCatalogEntry, type PublicReleaseRingId } from '@happier-dev/release-runtime/releaseRings';
 import { isServerIdFilesystemSafe } from '@/server/serverId';
@@ -8,11 +9,59 @@ import {
 } from '@/settings/copilotSdkExperimentSettings';
 
 import { buildLaunchAgentPlistXml, buildLaunchdPath } from './darwin';
-import { buildServicePath, planServiceAction, renderSystemdServiceUnit, renderWindowsScheduledTaskWrapperPs1 } from '@happier-dev/cli-common/service';
+import { resolveDaemonWindowsServiceLauncherInstallSpec } from './windowsServiceLauncher';
+import { buildServicePath, planServiceAction, renderSystemdServiceUnit, renderWindowsScheduledTaskWrapperPs1, type PlannedCopy, type PlannedCommand, type PlannedRemoval, resolveServiceBackend } from '@happier-dev/cli-common/service';
 
 export type DaemonServicePlatform = 'darwin' | 'linux' | 'win32';
 export type DaemonServiceMode = 'user' | 'system';
 export type DaemonServiceTargetMode = 'pinned' | 'default-following';
+
+/**
+ * Whether the installed background service starts itself at login.
+ *
+ * - `at-login` (default, unchanged behaviour): launchd `RunAtLoad`, a systemd
+ *   `enable`d unit, a Windows current-user logon trigger.
+ * - `on-demand`: the service stays installed and startable, but nothing starts
+ *   it at login — the daemon runs only while something asks for it (the desktop
+ *   app, or `happier service start`).
+ */
+export type DaemonServiceAutostartMode = 'at-login' | 'on-demand';
+
+/** Definition-embedded record of the mode, so an installed service reports it back. */
+export const DAEMON_SERVICE_AUTOSTART_ENV_KEY = 'HAPPIER_DAEMON_SERVICE_AUTOSTART';
+
+/**
+ * Who manages an installed service. `desktop`: the desktop app created it (for example "connect to
+ * this relay too") and may change or remove it. `null`: no marker — the user installed it, and the
+ * app leaves it alone. Requested on `service install` through the same-named env key and recorded
+ * in the definition itself, so every later rewrite keeps it.
+ */
+export type DaemonServiceManagedBy = 'desktop';
+export const DAEMON_SERVICE_MANAGED_BY_ENV_KEY = 'HAPPIER_DAEMON_SERVICE_MANAGED_BY';
+
+/** `null` for an absent value; throws for anything but `desktop`, so a typo never installs a user-owned service silently. */
+export function parseDaemonServiceManagedBy(raw: string | null | undefined): DaemonServiceManagedBy | null {
+  const value = String(raw ?? '').trim();
+  if (!value) return null;
+  if (value === 'desktop') return 'desktop';
+  throw new Error(`invalid ${DAEMON_SERVICE_MANAGED_BY_ENV_KEY}: ${value} (expected "desktop")`);
+}
+
+/**
+ * R16 — the desktop app that installed a service (its macOS bundle identifier), so System Settings ›
+ * Login Items attributes the LaunchAgent to that app (`AssociatedBundleIdentifiers`). The desktop
+ * passes it on every `service install` it performs (default-following or pinned); only `install`
+ * reads it, a terminal install without it names no app, and it is recorded in the definition so
+ * every later rewrite keeps it. It never changes who manages the service (`managedBy`).
+ */
+export const DAEMON_SERVICE_BUNDLE_ID_ENV_KEY = 'HAPPIER_DAEMON_SERVICE_BUNDLE_ID';
+
+/** `null` for an absent value; throws for anything that is not a reverse-DNS bundle identifier. */
+export function parseDaemonServiceBundleId(raw: string | null | undefined): string | null {
+  const value = String(raw ?? '').trim();
+  if (!value) return null;
+  return validateDesktopBundleId(value);
+}
 
 export type DaemonServicePlannedFile = Readonly<{
   path: string;
@@ -20,21 +69,19 @@ export type DaemonServicePlannedFile = Readonly<{
   mode: number;
 }>;
 
-export type DaemonServicePlannedCommand = Readonly<{
-  cmd: string;
-  args: readonly string[];
-  ignoreFailure?: boolean;
-}>;
+export type DaemonServicePlannedCommand = PlannedCommand & Readonly<{ ignoreFailure?: boolean }>;
 
 export type DaemonServiceInstallPlan = Readonly<{
   platform: DaemonServicePlatform;
   files: DaemonServicePlannedFile[];
+  copies?: PlannedCopy[];
   commands: DaemonServicePlannedCommand[];
 }>;
 
 export type DaemonServiceUninstallPlan = Readonly<{
   platform: DaemonServicePlatform;
   filesToRemove: string[];
+  removals?: PlannedRemoval[];
   commands: DaemonServicePlannedCommand[];
 }>;
 
@@ -247,6 +294,23 @@ export function planDaemonServiceInstall(params: Readonly<{
   systemUser?: string;
   channel?: PublicReleaseRingId;
   targetMode?: DaemonServiceTargetMode;
+  autostart?: DaemonServiceAutostartMode;
+  /** Recorded in the definition when set; see `DaemonServiceManagedBy`. */
+  managedBy?: DaemonServiceManagedBy | null;
+  /** See `DAEMON_SERVICE_BUNDLE_ID_ENV_KEY`. */
+  bundleId?: string | null;
+  /**
+   * Set by the install choke point when the only difference from the installed definition is the
+   * autostart mode. Linux then applies the login trigger (`enable`/`disable`) and leaves the
+   * running daemon alone, because its trigger is an enable symlink outside the unit — restarting
+   * a daemon for a preference change would drop what the user is using.
+   *
+   * launchd and Windows have no equivalent: their trigger lives inside the definition
+   * (`RunAtLoad`) or the registered task, so applying it means `bootout` + `bootstrap` +
+   * `kickstart -k` / re-creating and re-running the task, which restarts the daemon either way.
+   * The flag is therefore ignored on those platforms.
+   */
+  autostartTriggerChangeOnly?: boolean;
   darwinInstallMode?: 'rebootstrap' | 'kickstart';
   instanceId: string;
   activeServerId?: string | null;
@@ -264,11 +328,13 @@ export function planDaemonServiceInstall(params: Readonly<{
    * (installer, expected-definition comparison and start/restart drift
    * refresh) derives the same environment and cannot silently erase it.
    */
-  copilotSdkExperiment: CopilotSdkExperimentSettings | null;
+  /** Cuihui Copilot SDK flight; omitted or null keeps the ACP default (no SDK service env). */
+  copilotSdkExperiment?: CopilotSdkExperimentSettings | null;
 }>): DaemonServiceInstallPlan {
   const instanceId = sanitizeServiceInstanceId(params.instanceId);
   const channel: PublicReleaseRingId = params.channel ?? 'stable';
   const targetMode: DaemonServiceTargetMode = params.targetMode ?? 'pinned';
+  const autostart: DaemonServiceAutostartMode = params.autostart ?? 'at-login';
   const activeServerId = resolvePinnedActiveServerId({
     targetMode,
     activeServerId: params.activeServerId,
@@ -285,16 +351,28 @@ export function planDaemonServiceInstall(params: Readonly<{
   const unitLabel = resolveDaemonServiceSystemdUnitLabel(instanceId, channel, targetMode);
   const unitName = resolveDaemonServiceSystemdUnitName(instanceId, channel, targetMode);
   const programArgs = buildDaemonServiceProgramArgs({ nodePath: params.nodePath, entryPath: params.entryPath });
+  // Present only when the desktop performed (or first performed) this install; a terminal install
+  // never names an app. Independent of `managedBy`, which scopes the desktop's lifecycle control.
+  const bundleId = params.bundleId ?? null;
   const baseEnv: Record<string, string> = {
     HAPPIER_HOME_DIR: params.happierHomeDir,
     HAPPIER_PUBLIC_RELEASE_CHANNEL: publicReleaseChannel,
     HAPPIER_DAEMON_STARTUP_SOURCE: 'background-service',
     HAPPIER_DAEMON_SERVICE_LABEL: label,
     HAPPIER_DAEMON_SERVICE_TARGET_MODE: targetMode,
+    // Recorded in the definition itself so the installed service reports which
+    // mode it was installed with. Without it a mode switch on an already
+    // installed service is invisible to the definition-convergence check in
+    // `installDaemonService` on Linux/Windows, where the login trigger lives
+    // outside the definition file (systemd enable symlink, scheduled-task
+    // trigger) — the switch would silently no-op.
+    [DAEMON_SERVICE_AUTOSTART_ENV_KEY]: autostart,
+    ...(params.managedBy ? { [DAEMON_SERVICE_MANAGED_BY_ENV_KEY]: params.managedBy } : {}),
+    ...(bundleId ? { [DAEMON_SERVICE_BUNDLE_ID_ENV_KEY]: bundleId } : {}),
     HAPPIER_NO_BROWSER_OPEN: '1',
     HAPPIER_DAEMON_WAIT_FOR_AUTH: '1',
     HAPPIER_DAEMON_WAIT_FOR_AUTH_TIMEOUT_MS: '0',
-    ...buildCopilotSdkExperimentServiceEnv(params.copilotSdkExperiment),
+    ...buildCopilotSdkExperimentServiceEnv(params.copilotSdkExperiment ?? null),
   };
   const pinnedTargetEnv: Record<string, string> = targetMode === 'default-following'
     ? {}
@@ -324,6 +402,19 @@ export function planDaemonServiceInstall(params: Readonly<{
       stderrPath,
       abandonProcessGroup: true,
       workingDirectory: '/tmp',
+      // The login trigger. `launchctl enable` below is launchd's allow-flag,
+      // not a login trigger: it must stay so that `bootstrap` still succeeds
+      // after an uninstall (which runs `launchctl disable`) and so an
+      // on-demand service remains startable.
+      runAtLoad: autostart === 'at-login',
+      ...(bundleId ? { associatedBundleIdentifiers: [bundleId] } : {}),
+      // `KeepAlive{SuccessfulExit:false}` cannot ride along in on-demand mode:
+      // launchd.plist(5) states that SuccessfulExit "implies that RunAtLoad is set
+      // to true, since the job needs to run at least once before we can get an exit
+      // status", so it would re-arm at login exactly the trigger `runAtLoad: false`
+      // just removed. The cost is deliberate: an on-demand daemon is not relaunched
+      // after a crash, which is what "runs only while something asks for it" means.
+      keepAliveOnFailure: autostart === 'at-login',
     });
 
     const uid = params.uid;
@@ -384,7 +475,10 @@ export function planDaemonServiceInstall(params: Readonly<{
       definitionPath: wrapperPath,
       definitionContents: wrapper,
       taskName,
-      persistent: true,
+      windowsLauncher: resolveDaemonWindowsServiceLauncherInstallSpec(),
+      // cli-common registers the current user's interactive task, with a scoped logon
+      // trigger only at login. On-demand has no trigger; install still runs it now.
+      persistent: autostart === 'at-login',
     });
 
     const commands: DaemonServicePlannedCommand[] = [];
@@ -399,6 +493,7 @@ export function planDaemonServiceInstall(params: Readonly<{
     return {
       platform: 'win32',
       files: [{ path: wrapperPath, content: wrapper, mode: 0o644 }],
+      copies: basePlan.copies,
       commands,
     };
   }
@@ -438,8 +533,18 @@ export function planDaemonServiceInstall(params: Readonly<{
       ignoreFailure: true,
     });
   }
-  commands.push({ cmd: 'systemctl', args: [...prefix, 'enable', unitName] });
-  commands.push({ cmd: 'systemctl', args: [...prefix, 'restart', unitName] });
+  // `disable` (without `--now`) removes any previously installed login trigger
+  // while leaving a running unit alone, so switching modes does not drop the
+  // daemon the user is currently using. `restart` below applies the new
+  // definition — and is skipped entirely when the mode is the only thing that
+  // changed, because then there is no new definition to apply.
+  commands.push({
+    cmd: 'systemctl',
+    args: [...prefix, autostart === 'at-login' ? 'enable' : 'disable', unitName],
+  });
+  if (params.autostartTriggerChangeOnly !== true) {
+    commands.push({ cmd: 'systemctl', args: [...prefix, 'restart', unitName] });
+  }
 
   return {
     platform: 'linux',
@@ -462,37 +567,31 @@ export function planDaemonServiceUninstall(params: Readonly<{
   const instanceId = sanitizeServiceInstanceId(params.instanceId);
   const channel: PublicReleaseRingId = params.channel ?? 'stable';
   const targetMode: DaemonServiceTargetMode = params.targetMode ?? 'pinned';
-  const label = resolveDaemonServiceLaunchdLabel(instanceId, channel, targetMode);
-  const unitLabel = resolveDaemonServiceSystemdUnitLabel(instanceId, channel, targetMode);
-  const unitName = resolveDaemonServiceSystemdUnitName(instanceId, channel, targetMode);
   const installedPath = String(params.installedPath ?? '').trim() || null;
+
+  // Platform lifecycle and deletion ordering are owned by cli-common, including legacy jobs.
+  function finish(candidatePaths: string[]): DaemonServiceUninstallPlan {
+    const filesToRemove = [...new Set(installedPath ? [installedPath] : candidatePaths)];
+    const commands: PlannedCommand[] = [];
+    const removals: PlannedRemoval[] = [];
+    for (const path of filesToRemove) {
+      const pathApi = params.platform === 'win32' ? win32Path : { basename };
+      const extension = params.platform === 'win32' ? '.ps1' : params.platform === 'darwin' ? '.plist' : '.service';
+      const serviceLabel = pathApi.basename(path, extension);
+      const plan = planServiceAction({
+        backend: resolveServiceBackend({ platform: params.platform, mode: params.mode }),
+        action: 'uninstall', label: serviceLabel, definitionPath: path,
+        taskName: `Happier\\${serviceLabel}`, uid: params.uid,
+      });
+      const offset = commands.length;
+      commands.push(...plan.commands);
+      removals.push(...(plan.removals ?? []).map((removal) => ({ ...removal, beforeCommandIndex: offset + removal.beforeCommandIndex })));
+    }
+    return { platform: params.platform, filesToRemove, commands, removals };
+  }
 
   if (params.platform === 'darwin') {
     const plistPath = installedPath || resolveLaunchAgentPlistPath({ userHomeDir: params.userHomeDir, instanceId, channel, targetMode });
-    const installedLabel = installedPath && plistPath.endsWith('.plist')
-      ? basename(plistPath, '.plist')
-      : label;
-    const uid = params.uid;
-    const commands: DaemonServicePlannedCommand[] = [];
-    if (typeof uid === 'number' && uid > 0) {
-      commands.push({ cmd: 'launchctl', args: ['bootout', `gui/${uid}/${installedLabel}`] });
-      commands.push({ cmd: 'launchctl', args: ['disable', `gui/${uid}/${installedLabel}`] });
-      if (shouldApplyLegacyChannelScopedDefaultFollowingCleanup({ channel, targetMode })) {
-        const legacyIdentitySegment = resolveLegacyChannelScopedDefaultFollowingIdentitySegment(channel);
-        const legacyLabel = legacyIdentitySegment
-          ? `${DAEMON_SERVICE_LAUNCHD_LABEL_PREFIX}.${legacyIdentitySegment}`
-          : null;
-        if (legacyLabel && legacyLabel !== installedLabel) {
-          commands.push({ cmd: 'launchctl', args: ['bootout', `gui/${uid}/${legacyLabel}`], ignoreFailure: true });
-          commands.push({ cmd: 'launchctl', args: ['disable', `gui/${uid}/${legacyLabel}`], ignoreFailure: true });
-        }
-      }
-      if (shouldApplyRawLegacyDefaultFollowingCleanup({ targetMode })) {
-        commands.push({ cmd: 'launchctl', args: ['bootout', `gui/${uid}/${LEGACY_DAEMON_SERVICE_LAUNCHD_LABEL}`] });
-        commands.push({ cmd: 'launchctl', args: ['disable', `gui/${uid}/${LEGACY_DAEMON_SERVICE_LAUNCHD_LABEL}`] });
-      }
-    }
-
     const filesToRemove = [
       plistPath,
       ...(shouldApplyLegacyChannelScopedDefaultFollowingCleanup({ channel, targetMode })
@@ -510,7 +609,7 @@ export function planDaemonServiceUninstall(params: Readonly<{
         ? [join(params.userHomeDir, 'Library', 'LaunchAgents', `${LEGACY_DAEMON_SERVICE_LAUNCHD_LABEL}.plist`)]
         : []),
     ];
-    return { platform: 'darwin', filesToRemove, commands };
+    return finish(filesToRemove);
   }
 
   if (params.platform === 'win32') {
@@ -519,33 +618,6 @@ export function planDaemonServiceUninstall(params: Readonly<{
       throw new Error('happierHomeDir is required for Windows service uninstall');
     }
     const wrapperPath = installedPath || resolveWindowsDaemonWrapperPath({ happierHomeDir, instanceId, channel, targetMode });
-    const installedUnitLabel = basename(wrapperPath, '.ps1');
-    const taskName = `Happier\\${installedUnitLabel}`;
-    const plan = planServiceAction({
-      backend: 'schtasks-user',
-      action: 'uninstall',
-      label: unitLabel,
-      definitionPath: wrapperPath,
-      taskName,
-      persistent: true,
-    });
-    const commands: DaemonServicePlannedCommand[] = [];
-    if (shouldApplyLegacyChannelScopedDefaultFollowingCleanup({ channel, targetMode })) {
-      const legacyIdentitySegment = resolveLegacyChannelScopedDefaultFollowingIdentitySegment(channel);
-      const legacyUnitLabel = legacyIdentitySegment
-        ? `${DAEMON_SERVICE_SYSTEMD_UNIT_PREFIX}.${legacyIdentitySegment}`
-        : null;
-      if (legacyUnitLabel && legacyUnitLabel !== installedUnitLabel) {
-        commands.push({ cmd: 'schtasks', args: ['/End', '/TN', `Happier\\${legacyUnitLabel}`], ignoreFailure: true });
-        commands.push({ cmd: 'schtasks', args: ['/Delete', '/F', '/TN', `Happier\\${legacyUnitLabel}`], ignoreFailure: true });
-      }
-    }
-    if (shouldApplyRawLegacyDefaultFollowingCleanup({ targetMode })) {
-      const legacyUnitLabel = DAEMON_SERVICE_SYSTEMD_UNIT_PREFIX;
-      commands.push({ cmd: 'schtasks', args: ['/End', '/TN', `Happier\\${legacyUnitLabel}`] });
-      commands.push({ cmd: 'schtasks', args: ['/Delete', '/F', '/TN', `Happier\\${legacyUnitLabel}`] });
-    }
-    commands.push(...plan.commands.map((c) => ({ cmd: c.cmd, args: c.args })));
     const filesToRemove = [wrapperPath];
     if (shouldApplyLegacyChannelScopedDefaultFollowingCleanup({ channel, targetMode })) {
       const legacyIdentitySegment = resolveLegacyChannelScopedDefaultFollowingIdentitySegment(channel);
@@ -559,19 +631,13 @@ export function planDaemonServiceUninstall(params: Readonly<{
     if (shouldApplyRawLegacyDefaultFollowingCleanup({ targetMode })) {
       filesToRemove.push(win32Path.join(happierHomeDir, 'services', `${DAEMON_SERVICE_SYSTEMD_UNIT_PREFIX}.ps1`));
     }
-    return {
-      platform: 'win32',
-      filesToRemove,
-      commands,
-    };
+    return finish(filesToRemove);
   }
 
   const mode: DaemonServiceMode = params.mode === 'system' ? 'system' : 'user';
-  const prefix = mode === 'system' ? [] : ['--user'];
   const unitPath = installedPath || (mode === 'system'
     ? resolveSystemdSystemUnitPath({ instanceId, channel, targetMode })
     : resolveSystemdUserUnitPath({ userHomeDir: params.userHomeDir, instanceId, channel, targetMode }));
-  const installedUnitName = basename(unitPath);
   const legacyScopedDefaultUnitName = shouldApplyLegacyChannelScopedDefaultFollowingCleanup({ channel, targetMode })
     ? (() => {
         const legacyIdentitySegment = resolveLegacyChannelScopedDefaultFollowingIdentitySegment(channel);
@@ -586,49 +652,13 @@ export function planDaemonServiceUninstall(params: Readonly<{
   const legacyUnitPath = mode === 'system'
     ? join('/etc', 'systemd', 'system', LEGACY_DAEMON_SERVICE_SYSTEMD_UNIT_NAME)
     : join(params.userHomeDir, '.config', 'systemd', 'user', LEGACY_DAEMON_SERVICE_SYSTEMD_UNIT_NAME);
-  return {
-    platform: 'linux',
-    filesToRemove: [
-      unitPath,
-      ...(legacyScopedDefaultUnitPath && legacyScopedDefaultUnitPath !== unitPath ? [legacyScopedDefaultUnitPath] : []),
-      ...(shouldApplyRawLegacyDefaultFollowingCleanup({ targetMode })
-        ? [legacyUnitPath]
-        : []),
-    ],
-    commands: [
-      { cmd: 'systemctl', args: [...prefix, 'disable', '--now', installedUnitName] },
-      { cmd: 'systemctl', args: [...prefix, 'stop', installedUnitName] },
-      ...(legacyScopedDefaultUnitName && legacyScopedDefaultUnitName !== installedUnitName
-        ? [
-            {
-              cmd: 'systemctl',
-              args: [...prefix, 'disable', '--now', legacyScopedDefaultUnitName],
-              ignoreFailure: true,
-            },
-            {
-              cmd: 'systemctl',
-              args: [...prefix, 'stop', legacyScopedDefaultUnitName],
-              ignoreFailure: true,
-            },
-          ]
-        : []),
-      ...(shouldApplyRawLegacyDefaultFollowingCleanup({ targetMode })
-        ? [
-            {
-              cmd: 'systemctl',
-              args: [...prefix, 'disable', '--now', LEGACY_DAEMON_SERVICE_SYSTEMD_UNIT_NAME],
-              ignoreFailure: true,
-            },
-            {
-              cmd: 'systemctl',
-              args: [...prefix, 'stop', LEGACY_DAEMON_SERVICE_SYSTEMD_UNIT_NAME],
-              ignoreFailure: true,
-            },
-          ]
-        : []),
-      { cmd: 'systemctl', args: [...prefix, 'daemon-reload'] },
-    ],
-  };
+  return finish([
+    unitPath,
+    ...(legacyScopedDefaultUnitPath && legacyScopedDefaultUnitPath !== unitPath ? [legacyScopedDefaultUnitPath] : []),
+    ...(shouldApplyRawLegacyDefaultFollowingCleanup({ targetMode })
+      ? [legacyUnitPath]
+      : []),
+  ]);
 }
 
 export type DaemonServiceLifecycleAction = 'start' | 'stop' | 'restart' | 'status';

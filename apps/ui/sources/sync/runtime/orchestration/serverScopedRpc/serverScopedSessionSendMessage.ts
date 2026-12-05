@@ -10,11 +10,13 @@ import { randomUUID } from '@/platform/randomUUID';
 import { selectSessionPendingRequestedAction } from '@/sync/domains/session/control/submitMode';
 import { getServerFeaturesSnapshot } from '@/sync/api/capabilities/serverFeaturesClient';
 import {
+  isCurrentPendingInputServerWireMode,
   resolvePendingInputServerWireMode,
   type PendingInputServerWireMode,
 } from '@/sync/engine/pending/pendingInputServerWireContract';
 
 import { createSessionRequestForResolvedServerScope } from './createSessionRequestWithServerScope';
+import { DEFAULT_SERVER_SCOPED_RPC_TIMEOUT_MS } from './serverScopedRpcTypes';
 
 type ScopedSessionEncryptionLike = Readonly<{
   encryptRawRecord: (record: RawRecord) => Promise<string>;
@@ -63,7 +65,7 @@ function resolveWireRequestedAction(params: Readonly<{
   wireMode: PendingInputServerWireMode;
 }>): import('@happier-dev/protocol').PendingRequestedActionV1 {
   return params.providerDeliveryIntent === 'first_turn'
-    && params.wireMode !== 'pending_input_v1'
+    && !isCurrentPendingInputServerWireMode(params.wireMode)
     ? { v: 1, kind: 'enqueue' }
     : params.requestedAction;
 }
@@ -140,14 +142,13 @@ export function createServerScopedSessionSendMessage(deps?: Partial<ServerScoped
       return { ok: false, errorCode: 'invalid_parameters', error: 'invalid_parameters' };
     }
 
-    const timeoutMs = typeof args.timeoutMs === 'number' && args.timeoutMs > 0 ? args.timeoutMs : 30_000;
+    const timeoutMs = typeof args.timeoutMs === 'number' && args.timeoutMs > 0 ? args.timeoutMs : DEFAULT_SERVER_SCOPED_RPC_TIMEOUT_MS;
     const context = await d.resolveContext({ serverId: args.serverId, timeoutMs });
     const session = d.getSession(sessionId);
     const requestedAction = args.requestedAction ?? selectSessionPendingRequestedAction({
         session,
         firstTurn: args.providerDeliveryIntent === 'first_turn',
         timingOverride: args.providerDeliveryIntent === 'immediate' ? 'send_now' : undefined,
-        sessionInactiveResumePolicy: storage.getState().settings.sessionInactiveResumePolicy,
       });
 
     const completeProviderRequiredDelivery = async (result: Readonly<{

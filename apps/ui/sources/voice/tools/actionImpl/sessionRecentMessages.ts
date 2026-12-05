@@ -3,6 +3,7 @@ import { storage } from '@/sync/domains/state/storage';
 import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
 
 import {
+  resolveWithin,
   clampInt,
   compareSessionKeyDesc,
   formatCursorKey,
@@ -10,7 +11,15 @@ import {
   resolveVoiceUpdatesPrefs,
   shouldIncludeAfterCursor,
   toRoleAndText,
+  VOICE_MESSAGE_LOAD_TIMEOUT_MS,
 } from './shared';
+
+export type SessionTranscriptLoadDeps = Readonly<{
+  /** Fetches messages newer than the loaded transcript. */
+  refreshMessages?: (sessionId: string) => Promise<void>;
+  /** Loads the next older transcript page into storage. */
+  loadOlderMessages?: (sessionId: string) => Promise<Readonly<{ loaded: number; hasMore: boolean }>>;
+}>;
 
 export async function getSessionRecentMessagesForVoiceTool(params: Readonly<{
   sessionId: string;
@@ -20,8 +29,8 @@ export async function getSessionRecentMessagesForVoiceTool(params: Readonly<{
   includeUser?: boolean;
   includeAssistant?: boolean;
   maxCharsPerMessage?: number | null;
-}>): Promise<
-  | Readonly<{ ok: true; sessionId: string; messages: readonly any[]; nextCursor: string | null }>
+}>, deps: SessionTranscriptLoadDeps = {}): Promise<
+  | Readonly<{ ok: true; sessionId: string; messages: readonly any[]; nextCursor: string | null; hasMore: boolean }>
   | Readonly<{ ok: false; errorCode: string; errorMessage: string }>
 > {
   const state: any = storage.getState();
@@ -45,10 +54,12 @@ export async function getSessionRecentMessagesForVoiceTool(params: Readonly<{
   const includeAssistant = params.includeAssistant ?? true;
   const includeUser = params.includeUser ?? true;
 
-  const messages = readStoredSessionMessages(state, requestedSessionId);
   const beforeCursor = parseCursorKey(cursor);
+  if (!beforeCursor && deps.refreshMessages) {
+    await resolveWithin(deps.refreshMessages(requestedSessionId), VOICE_MESSAGE_LOAD_TIMEOUT_MS);
+  }
 
-  const filtered = messages
+  const readMatchingMessages = () => readStoredSessionMessages(storage.getState(), requestedSessionId)
     .filter((m) => m && typeof m === 'object')
     .map((message) => ({
       message,
@@ -67,6 +78,16 @@ export async function getSessionRecentMessagesForVoiceTool(params: Readonly<{
     .filter(({ key }) => (beforeCursor == null ? true : shouldIncludeAfterCursor(key, beforeCursor)))
     .slice(0)
     .sort((left, right) => compareSessionKeyDesc(left.key, right.key));
+
+  let filtered = readMatchingMessages();
+  let olderHistoryMayExist = Boolean(deps.loadOlderMessages);
+  while (filtered.length <= limit && deps.loadOlderMessages) {
+    const older = await resolveWithin(deps.loadOlderMessages(requestedSessionId), VOICE_MESSAGE_LOAD_TIMEOUT_MS);
+    if (!older) break;
+    olderHistoryMayExist = older.hasMore;
+    filtered = readMatchingMessages();
+    if (older.loaded === 0 || !older.hasMore) break;
+  }
 
   const page = filtered.slice(0, limit).slice(0).reverse();
   const outMessages = page.flatMap(({ message }) => {
@@ -87,5 +108,11 @@ export async function getSessionRecentMessagesForVoiceTool(params: Readonly<{
         id: String(outMessages[0]?.id ?? ''),
       })
     : null;
-  return { ok: true, sessionId: requestedSessionId, messages: outMessages, nextCursor };
+  return {
+    ok: true,
+    sessionId: requestedSessionId,
+    messages: outMessages,
+    nextCursor,
+    hasMore: filtered.length > limit || (outMessages.length > 0 && olderHistoryMayExist),
+  };
 }

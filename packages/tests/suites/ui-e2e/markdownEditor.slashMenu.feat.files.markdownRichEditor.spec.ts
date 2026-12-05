@@ -19,6 +19,7 @@ import {
   openMarkdownFileInRichEditor,
   saveOpenFileDetails,
 } from '../../src/testkit/uiE2e/markdownRichEditorFlow';
+import { appendBrowserDiagnostics } from '../../src/testkit/uiE2e/browserDiagnostics';
 
 const run = createRunDirs({ runLabel: 'ui-e2e' });
 
@@ -65,9 +66,6 @@ test.describe('UI e2e: markdown rich editor slash menu', () => {
       extraEnv: {
         HAPPIER_BUILD_FEATURES_DENY: 'sharing.contentKeys',
         HAPPIER_FEATURE_AUTH_LOGIN__KEY_CHALLENGE_ENABLED: '1',
-        HAPPIER_PRESENCE_SESSION_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_MACHINE_TIMEOUT_MS: '60000',
-        HAPPIER_PRESENCE_TIMEOUT_TICK_MS: '1000',
         HAPPIER_E2E_PROVIDER_SKIP_SERVER_SHARED_DEPS_BUILD: '1',
         HAPPIER_E2E_PROVIDER_SKIP_SERVER_GENERATE: '1',
         HAPPIER_E2E_PROVIDER_USE_SERVER_SOURCE_ENTRYPOINT: '1',
@@ -96,7 +94,7 @@ test.describe('UI e2e: markdown rich editor slash menu', () => {
   test('inserts heading and bullet blocks from the rich editor slash menu and saves markdown', async ({
     page,
   }) => {
-    test.setTimeout(600_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     const browserDiagnostics = collectBrowserDiagnostics({ page });
@@ -159,7 +157,7 @@ test.describe('UI e2e: markdown rich editor slash menu', () => {
         .poll(async () => await readFile(absoluteFilePath, 'utf8'), { timeout: 60_000 })
         .toContain('- Bullet by E2E');
     } catch (error) {
-      throw new Error(`${String(error)}\n\n${browserDiagnostics()}`);
+      throw appendBrowserDiagnostics(error, browserDiagnostics());
     }
   });
 });

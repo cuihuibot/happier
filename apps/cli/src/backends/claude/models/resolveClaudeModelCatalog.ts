@@ -3,11 +3,12 @@ import {
   providers,
   type AgentModelDescriptor,
 } from '@happier-dev/agents';
-import type { ConnectedServiceBindingsV1 } from '@happier-dev/protocol';
+import { parseBooleanEnv, type ConnectedServiceBindingsV1 } from '@happier-dev/protocol';
 
 import { buildDiscoveredClaudeModelDescriptor } from './deriveDiscoveredClaudeModel';
 import { fetchAnthropicModels, type AnthropicModelEntry } from './fetchAnthropicModels';
 import type { Credentials } from '@/persistence';
+import type { CatalogProbeLifecycle, RegisterNativeCatalogCleanup } from '@/capabilities/probes/catalogProbeLifecycle';
 import {
   resolveClaudeModelProbeTarget,
 } from './resolveClaudeModelProbeTarget';
@@ -77,6 +78,8 @@ function buildAuthoritativeDynamicCatalog(entries: readonly AnthropicModelEntry[
 export type ClaudeModelCatalogResolution = Readonly<{
   models: readonly AgentModelDescriptor[];
   source: 'dynamic' | 'static';
+  observedAt?: number;
+  refreshError?: boolean;
 }>;
 
 type CatalogCacheEntry = Readonly<{ resolution: ClaudeModelCatalogResolution; expiresAtMs: number }>;
@@ -125,60 +128,99 @@ function trimCatalogEntries(protectedKey: string): void {
   }
 }
 
-export type ResolveClaudeModelCatalogParams = Readonly<{
-  timeoutMs: number;
+export type ResolveClaudeModelCatalogParams = CatalogProbeLifecycle & Readonly<{
+  cwd?: string;
+  onNativeCleanup?: RegisterNativeCatalogCleanup;
+  bypassCache?: boolean;
   connectedServices?: ConnectedServiceBindingsV1 | null;
   credentials?: Credentials | null;
   accountSettings?: Readonly<Record<string, unknown>> | null;
   profileId?: string | null;
+  processEnv?: NodeJS.ProcessEnv;
   nowMs?: () => number;
 }>;
+
+function isClaudeDynamicModelProbeEnabled(params: ResolveClaudeModelCatalogParams): boolean {
+  if (params.accountSettings?.claudeDynamicModelProbeEnabled === false) return false;
+  const processEnv = params.processEnv ?? process.env;
+  return parseBooleanEnv(processEnv.HAPPIER_CLAUDE_DYNAMIC_MODEL_PROBE_ENABLED, true);
+}
 
 /**
  * The models this account can run. A successful Models API response owns membership; static rows
  * enrich matching returned ids. The curated catalog is used only until the first success, after
- * which a failed refresh keeps the last successful dynamic snapshot. Never throws.
+ * which a failed refresh keeps the last successful dynamic snapshot. Caller cancellation propagates.
  */
 export async function resolveClaudeModelCatalogResolution(
   params: ResolveClaudeModelCatalogParams,
 ): Promise<ClaudeModelCatalogResolution> {
+  if (!isClaudeDynamicModelProbeEnabled(params)) {
+    return { models: resolveStaticClaudeModels(), source: 'static', refreshError: false };
+  }
+
+  params.signal?.throwIfAborted();
+  const deadlineAt = params.deadlineAt ?? Date.now() + params.timeoutMs;
   const nowMs = params.nowMs ?? (() => Date.now());
   // Resolving the target first is what lets the cache key carry the credential identity. It is env
-  // reads plus at most one local credential-file read — cheap next to the network fetch it guards,
-  // and this runs at session start and on model change, not on a hot path.
+  // reads, a native credential read, or the configured user helper. Helper and HTTP phases share
+  // one containing deadline, including when the helper rotates a short-lived credential.
   const target = await resolveClaudeModelProbeTarget({
+    cwd: params.cwd,
+    timeoutMs: params.timeoutMs,
+    deadlineAt,
+    signal: params.signal,
+    onNativeCleanup: params.onNativeCleanup,
     connectedServices: params.connectedServices,
     credentials: params.credentials,
     accountSettings: params.accountSettings,
     profileId: params.profileId,
+    processEnv: params.processEnv,
   });
+
+  params.signal?.throwIfAborted();
 
   // No resolvable credential is an absence of identity, not an identity of its own. Caching under a
   // placeholder key would let one unreadable credential file evict a valid catalog for the whole
   // failure TTL, so degrade to the curated catalog for this call only and leave the cache untouched.
-  if (!target) return { models: resolveStaticClaudeModels(), source: 'static' };
+  if (!target) return { models: resolveStaticClaudeModels(), source: 'static', refreshError: true };
 
   const cacheKey = target.cacheIdentity;
   const cached = catalogCache.get(cacheKey);
-  if (cached && cached.expiresAtMs > nowMs()) return cached.resolution;
+  if (!params.bypassCache && cached && cached.expiresAtMs > nowMs()) return cached.resolution;
 
-  const inFlight = inFlightCatalogResolutions.get(cacheKey);
+  // A caller-owned cancellation cannot abort or inherit another caller's work.
+  const shareWork = !params.signal;
+  const inFlight = shareWork ? inFlightCatalogResolutions.get(cacheKey) : undefined;
   if (inFlight) return await inFlight;
 
   const resolution = (async () => {
     const entries = await fetchAnthropicModels({
       ...(target.credential.kind === 'api_key' ? { apiKey: target.credential.value } : {}),
       ...(target.credential.kind === 'bearer' ? { accessToken: target.credential.value } : {}),
+      ...(target.credential.kind === 'api_key_helper' ? { apiKeyHelperValue: target.credential.value } : {}),
+      ...(target.credential.kind === 'gateway_login'
+        ? {
+            gatewayLogin: {
+              accessToken: target.credential.value,
+              tlsCertificateSha256: target.credential.tlsCertificateSha256,
+            },
+          }
+        : {}),
       ...(target.baseUrl ? { baseUrl: target.baseUrl } : {}),
       timeoutMs: params.timeoutMs,
+      deadlineAt,
+      signal: params.signal,
     });
+    params.signal?.throwIfAborted();
 
-    const resolution: ClaudeModelCatalogResolution = entries !== null
-      ? { models: buildAuthoritativeDynamicCatalog(entries), source: 'dynamic' }
-      : cached?.resolution.source === 'dynamic'
-        ? cached.resolution
-        : { models: resolveStaticClaudeModels(), source: 'static' };
     const resolvedAtMs = nowMs();
+    // Another independently cancellable caller may have published a success while we waited.
+    const previousResolution = catalogCache.get(cacheKey)?.resolution ?? cached?.resolution;
+    const resolution: ClaudeModelCatalogResolution = entries !== null
+      ? { models: buildAuthoritativeDynamicCatalog(entries), source: 'dynamic', observedAt: resolvedAtMs }
+      : previousResolution?.source === 'dynamic'
+        ? { ...previousResolution, refreshError: true }
+        : { models: resolveStaticClaudeModels(), source: 'static', refreshError: true };
     pruneCatalogEntries(resolvedAtMs, cacheKey);
     // Refresh insertion order so the bounded cache removes the least recently resolved identity.
     catalogCache.delete(cacheKey);
@@ -190,11 +232,11 @@ export async function resolveClaudeModelCatalogResolution(
     return resolution;
   })();
 
-  inFlightCatalogResolutions.set(cacheKey, resolution);
+  if (shareWork) inFlightCatalogResolutions.set(cacheKey, resolution);
   try {
     return await resolution;
   } finally {
-    inFlightCatalogResolutions.delete(cacheKey);
+    if (shareWork) inFlightCatalogResolutions.delete(cacheKey);
   }
 }
 
@@ -211,7 +253,10 @@ export async function resolveClaudeModelCatalog(
  * not in the static effort table.
  */
 export function resolveClaudeEffortLevelsFromModelDescriptor(
-  model: AgentModelDescriptor | null | undefined,
+  model: Readonly<{ modelOptions?: ReadonlyArray<Readonly<{
+    id: string;
+    options?: ReadonlyArray<Readonly<{ value: unknown }>>;
+  }>> }> | null | undefined,
 ): readonly string[] {
   const control = model?.modelOptions?.find((option) => option.id === 'reasoning_effort');
   if (!control || !Array.isArray(control.options)) return [];

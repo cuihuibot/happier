@@ -24,6 +24,8 @@ export type SessionSubagent = Readonly<{
     id: string;
     kind: SessionSubagentKind;
     status: SessionSubagentStatus;
+    /** Current work, separate from a retained execution-run handle's lifecycle. */
+    isActive?: boolean;
     display: Readonly<{
         title: string;
         subtitle?: string;
@@ -61,4 +63,6 @@ export type SessionSubagentActiveExecutionRunState = Readonly<{
     display?: ExecutionRunDisplay;
     nativeSelection?: ExecutionRunPublicState['nativeSelection'];
     backendTarget?: BackendTargetRefV1;
+    runClass?: string | null;
+    turnInFlight?: boolean | null;
 }>;

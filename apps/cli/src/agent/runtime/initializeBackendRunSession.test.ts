@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   createBackendRunRuntimeActivityLifecycle,
@@ -12,6 +12,7 @@ import type {
   SessionRuntimeActivitySnapshotPublisher,
 } from '@/session/runtimeActivity/types'
 import { createDeferred } from '@/testkit/async/deferred'
+import { HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY } from '@/daemon/spawn/pendingFirstInput'
 
 function createSessionStub(overrides: Partial<ApiSessionClient> = {}): ApiSessionClient {
   return {
@@ -35,6 +36,9 @@ function createSessionResponse(id: string, metadata: Metadata, state: AgentState
 }
 
 describe('initializeBackendRunSession', () => {
+  beforeEach(() => vi.stubEnv(HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY, undefined))
+  afterEach(() => vi.unstubAllEnvs())
+
   it('configures an attached session before reporting it to the daemon', async () => {
     const metadata = { terminal: { mode: 'tmux' } } as unknown as Metadata
     const state = { controlledByUser: false } as AgentState
@@ -737,6 +741,7 @@ describe('initializeBackendRunSession', () => {
         text: 'Commit me through Pending.',
         localId: 'spawn-first:stable-nonce',
         meta: { model: 'opus', profileId: 'profile-work', source: 'ui', sentFrom: 'cli' },
+        requestedAction: { v: 1, kind: 'send_now' },
       })
       expect(events).toEqual(['pending-committed', 'daemon-report'])
       expect(process.env.HAPPIER_DAEMON_PENDING_FIRST_INPUT).toBeUndefined()
@@ -789,6 +794,7 @@ describe('initializeBackendRunSession', () => {
         text: 'Commit after runtime readiness.',
         localId: 'spawn-first:runtime-ready',
         meta: { source: 'ui', sentFrom: 'cli' },
+        requestedAction: { v: 1, kind: 'send_now' },
       })
       expect(process.env.HAPPIER_DAEMON_PENDING_FIRST_INPUT).toBeUndefined()
     } finally {

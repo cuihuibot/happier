@@ -1,5 +1,9 @@
-import type { MachineDisplayRenderable } from '../../domains/machines/machineDisplayRenderable';
-import type { SessionListViewItem } from '../../domains/session/listing/sessionListViewData';
+import { buildMachineDisplayRenderableFromMachine, type MachineDisplayRenderable } from '../../domains/machines/machineDisplayRenderable';
+import { resolveSessionListCacheServerId } from '../../domains/session/listing/sessionListPresentation';
+import {
+    resolveSessionListDateGroupingAt,
+    type SessionListViewItem,
+} from '../../domains/session/listing/sessionListViewData';
 import {
     didSessionListRenderableEmbeddedListRowFieldsChange,
     didSessionListRenderableStructuralFieldsChange,
@@ -34,6 +38,7 @@ import {
 
 type SessionListRenderableCommitSettings = Readonly<{
     groupInactiveSessionsByProject?: boolean;
+    sessionListGroupGitWorktreesV1?: boolean;
     sessionListActiveGroupingV1?: 'project' | 'date';
     sessionListInactiveGroupingV1?: 'project' | 'date';
     sessionListSectionModeV1?: 'activity' | 'single';
@@ -57,6 +62,7 @@ export type SessionListRenderableCommitState = Readonly<{
     sessionListViewDataByServerId: Record<string, SessionListViewItem[] | null>;
     machines: Record<string, Machine>;
     machineDisplayById: Record<string, MachineDisplayRenderable>;
+    machineListByServerId?: Record<string, Machine[] | null>;
     settings: SessionListRenderableCommitSettings;
     getProjectForSession?: (sessionId: string) => ProjectLookupResult;
 }>;
@@ -121,7 +127,10 @@ export function didSessionListRenderableListViewFieldsChangeForSettings(
     if (didSessionListRenderableStructuralFieldsChange(previous, next)) {
         return true;
     }
-    if (!previous || previous.updatedAt === next.updatedAt) {
+    if (!previous) {
+        return true;
+    }
+    if (resolveSessionListDateGroupingAt(previous) === resolveSessionListDateGroupingAt(next)) {
         return false;
     }
     return isSessionListDateGroupingForRenderable(previous, settings)
@@ -169,6 +178,7 @@ export function buildSessionListViewDataForRenderableState(
         machineRecords: state.machines,
         serverId: options?.serverId,
         groupInactiveSessionsByProject: state.settings.groupInactiveSessionsByProject === true,
+        groupGitWorktreesByRepository: state.settings.sessionListGroupGitWorktreesV1,
         activeGroupingV1: state.settings.sessionListActiveGroupingV1,
         inactiveGroupingV1: state.settings.sessionListInactiveGroupingV1,
         sectionModeV1: state.settings.sessionListSectionModeV1,
@@ -177,34 +187,53 @@ export function buildSessionListViewDataForRenderableState(
     });
 }
 
-export type SessionListRenderableReplacementOptions = Readonly<{
-    /**
-     * The response reached the end of the listing from its head, so every unarchived row
-     * it omits is genuinely gone rather than merely unreached. Absent or `false` keeps the
-     * paginated behavior: only the range the response covers is replaced.
-     */
-    coversEntireList?: boolean;
-}>;
+export function buildSessionListViewDataForCachedServer(
+    state: SessionListRenderableCommitState,
+    serverId: string,
+    renderables?: Record<string, SessionListRenderableSession>,
+): SessionListViewItem[] | null {
+    const cacheServerId = resolveSessionListCacheServerId(state.sessionListViewDataByServerId, serverId);
+    const cachedRows = cacheServerId ? state.sessionListViewDataByServerId[cacheServerId] : null;
+    if (!cachedRows) return null;
+    const sessions: Record<string, SessionListRenderableSession> = renderables ?? {};
+    if (!renderables) {
+        for (const row of cachedRows) {
+            if (row.type === 'session') sessions[row.session.id] = row.session;
+        }
+    }
+    const machines: Record<string, Machine> = {};
+    const machineDisplayById: Record<string, MachineDisplayRenderable> = {};
+    for (const machine of state.machineListByServerId?.[cacheServerId ?? serverId] ?? []) {
+        machines[machine.id] = machine;
+        machineDisplayById[machine.id] = buildMachineDisplayRenderableFromMachine(machine);
+    }
+    return buildSessionListViewDataForRenderableState({
+        ...state,
+        sessions: {},
+        sessionListRenderables: sessions,
+        machines,
+        machineDisplayById,
+        getProjectForSession: undefined,
+    }, { serverId });
+}
 
 export function planSessionListRenderableReplacementCommit(input: Readonly<{
     state: SessionListRenderableCommitState;
     incomingRenderables: ReadonlyArray<SessionListRenderableSession>;
-    /** See {@link SessionListRenderableReplacementOptions.coversEntireList}. */
-    coversEntireList?: boolean;
+    coversWholeList?: boolean;
 }>): SessionListRenderableStoreUpdatePlan {
-    // An incomplete response with no rows covers no range at all, so it is no evidence that
-    // the known-good list is gone. It commits through the merge planner, which adds nothing
-    // and removes nothing while still initializing an uninitialized list view.
-    if (input.coversEntireList !== true && input.incomingRenderables.length === 0) {
+    // An empty partial response covers no ordered range. Reuse the merge planner so
+    // retained rows survive; only proven whole-list coverage can evict every row.
+    if (input.coversWholeList !== true && input.incomingRenderables.length === 0) {
         return planSessionListRenderableMergeCommit(input);
     }
     return planSessionListRenderableReplacement({
         previousRenderables: input.state.sessionListRenderables ?? {},
         incomingRenderables: input.incomingRenderables,
         // A replacement response replaces the range it covers, not the whole store: rows
-        // the user paged in below that range survive the refresh. A complete response
-        // covers everything, so it carries no window at all.
-        removalWindow: input.coversEntireList === true
+        // the user paged in below that range survive the refresh. A response with no further
+        // page covers the whole list, so every row it omits is gone (archived or deleted).
+        removalWindow: input.coversWholeList
             ? null
             : resolveSessionListRenderableRemovalWindow(input.incomingRenderables),
         isSessionListViewDataUninitialized: input.state.sessionListViewData === null,
@@ -292,11 +321,18 @@ export function applySessionListRenderableCommitPlan<S extends SessionListRender
             })
             : input.state.sessionListViewData;
     const cacheServerId = targetServerId ?? activeServerId;
-    const previousCachedSessionListViewData = cacheServerId
-        ? input.state.sessionListViewDataByServerId[cacheServerId] ?? null
+    const previousCacheServerId = cacheServerId
+        ? resolveSessionListCacheServerId(input.state.sessionListViewDataByServerId, cacheServerId)
         : null;
+    const previousCachedSessionListViewData = previousCacheServerId
+        ? input.state.sessionListViewDataByServerId[previousCacheServerId] ?? null
+        : null;
+    const canReuseUpdatedActiveViewForCache = shouldUpdateActiveView
+        && previousCachedSessionListViewData === input.state.sessionListViewData;
     const refreshedCachedSessionListViewData = input.plan.needsSessionListViewDataRebuild
         ? rebuiltSessionListViewData
+        : canReuseUpdatedActiveViewForCache
+            ? sessionListViewData
         : refreshSessionListViewDataRowsForRenderables({
             sessionListViewData: previousCachedSessionListViewData,
             renderables: input.plan.nextRenderables,

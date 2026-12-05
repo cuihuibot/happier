@@ -6,6 +6,8 @@ import {
     normalizePathForComparison,
     resolvePathForComparison,
 } from '@/utils/path/normalizePathForComparison';
+import { parseCodexRolloutFilename } from '../utils/codexSessionFiles';
+import { canDecodeCompressedCodexRollouts, isCompressedCodexRollout, readCompressedCodexRollout } from '../rollout/openCompressedCodexRollout';
 
 export type CodexSessionMetaPayload = {
     id?: string;
@@ -26,12 +28,6 @@ type ScanOptions = {
 };
 
 const CODEX_SESSION_META_CLOCK_SKEW_MS = 2_000;
-
-function parseResumeIdFromRolloutFilename(filePath: string): string | null {
-    const name = basename(filePath);
-    const match = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(name);
-    return match ? match[1] : null;
-}
 
 function parseRolloutTimestampFromFilename(filePath: string): number | null {
     const name = basename(filePath);
@@ -132,7 +128,26 @@ async function collectRolloutFiles(opts: ScanOptions): Promise<RolloutFileEntry[
 }
 
 async function readFirstLine(filePath: string): Promise<string | null> {
-    const maxProbeBytes = 64 * 1024;
+    if (isCompressedCodexRollout(filePath)) {
+        if (!canDecodeCompressedCodexRollouts) return null;
+        try {
+            const decoder = new StringDecoder('utf8');
+            const parts: string[] = [];
+            for await (const chunk of readCompressedCodexRollout(filePath)) {
+                const text = decoder.write(chunk);
+                const newline = text.indexOf('\n');
+                if (newline >= 0) {
+                    parts.push(text.slice(0, newline));
+                    return parts.join('').trim() || null;
+                }
+                parts.push(text);
+            }
+            parts.push(decoder.end());
+            return parts.join('').trim() || null;
+        } catch {
+            return null;
+        }
+    }
     const chunkBytes = 4 * 1024;
     try {
         const fh = await open(filePath, 'r');
@@ -140,37 +155,27 @@ async function readFirstLine(filePath: string): Promise<string | null> {
             const decoder = new StringDecoder('utf8');
             const chunk = Buffer.allocUnsafe(chunkBytes);
             let readOffset = 0;
-            let text = '';
-            let sawEof = false;
+            const parts: string[] = [];
 
-            while (readOffset < maxProbeBytes) {
-                const bytesToRead = Math.min(chunk.byteLength, maxProbeBytes - readOffset);
-                const res = await fh.read(chunk, 0, bytesToRead, readOffset);
-                if (res.bytesRead <= 0) {
-                    sawEof = true;
-                    break;
-                }
+            // session_meta includes full base instructions; its first record has no vendor size cap.
+            // Stop at its newline so even a large transcript only needs its metadata head.
+            while (true) {
+                const res = await fh.read(chunk, 0, chunk.byteLength, readOffset);
+                if (res.bytesRead <= 0) break;
                 readOffset += res.bytesRead;
-                text += decoder.write(chunk.subarray(0, res.bytesRead));
+                const text = decoder.write(chunk.subarray(0, res.bytesRead));
                 const idx = text.indexOf('\n');
                 if (idx !== -1) {
-                    const line = text.slice(0, idx).trim();
+                    parts.push(text.slice(0, idx));
+                    const line = parts.join('').trim();
                     return line.length > 0 ? line : null;
                 }
-                if (res.bytesRead < bytesToRead) {
-                    sawEof = true;
-                    break;
-                }
+                parts.push(text);
+                if (res.bytesRead < chunk.byteLength) break;
             }
 
-            text += decoder.end();
-            const idx = text.indexOf('\n');
-            if (idx !== -1) {
-                const line = text.slice(0, idx).trim();
-                return line.length > 0 ? line : null;
-            }
-            if (!sawEof && readOffset >= maxProbeBytes) return null;
-            const line = text.trim();
+            parts.push(decoder.end());
+            const line = parts.join('').trim();
             return line.length > 0 ? line : null;
         } finally {
             await fh.close();
@@ -180,19 +185,36 @@ async function readFirstLine(filePath: string): Promise<string | null> {
     }
 }
 
-export async function readCodexSessionMetaFromRollout(filePath: string): Promise<CodexSessionMetaPayload | null> {
+type CodexRolloutHead =
+    | Readonly<{ kind: 'session-meta'; metadata: CodexSessionMetaPayload }>
+    | Readonly<{ kind: 'legacy-prefix' }>;
+
+export async function readCodexRolloutHead(filePath: string): Promise<CodexRolloutHead | null> {
     const line = await readFirstLine(filePath);
     if (!line) return null;
     try {
-        const parsed = JSON.parse(line) as any;
-        if (!parsed || typeof parsed !== 'object') return null;
-        if (parsed.type !== 'session_meta') return null;
-        const payload = parsed.payload;
-        if (!payload || typeof payload !== 'object') return null;
-        return payload as CodexSessionMetaPayload;
+        const parsed: unknown = JSON.parse(line);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const record = parsed as Record<string, unknown>;
+        const payload = record.payload;
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+        if (record.type === 'session_meta') return { kind: 'session-meta', metadata: payload as CodexSessionMetaPayload };
+        // Legacy rollouts can start with an event before the metadata. Paginated rollouts begin
+        // with SessionMeta at ordinal zero and record an ordinal on following lines.
+        if (record.ordinal === undefined && typeof record.timestamp === 'string'
+            && (record.type === 'response_item' || record.type === 'event_msg'
+                || record.type === 'turn_context' || record.type === 'compacted')) {
+            return { kind: 'legacy-prefix' };
+        }
+        return null;
     } catch {
         return null;
     }
+}
+
+export async function readCodexSessionMetaFromRollout(filePath: string): Promise<CodexSessionMetaPayload | null> {
+    const head = await readCodexRolloutHead(filePath);
+    return head?.kind === 'session-meta' ? head.metadata : null;
 }
 
 export function scoreCodexRolloutCandidate(opts: {
@@ -245,7 +267,7 @@ export async function discoverCodexRolloutFileOnce(opts: {
             for (const entry of matches) {
                 const sessionMeta = await readCodexSessionMetaFromRollout(entry.filePath);
                 if (sessionMeta) return { filePath: entry.filePath, sessionMeta };
-                const idFromName = parseResumeIdFromRolloutFilename(entry.filePath);
+                const idFromName = parseCodexRolloutFilename(entry.filePath)?.threadId ?? null;
                 if (idFromName) {
                     return {
                         filePath: entry.filePath,
@@ -265,7 +287,7 @@ export async function discoverCodexRolloutFileOnce(opts: {
     for (const entry of files) {
         const sessionMeta = await readCodexSessionMetaFromRollout(entry.filePath);
         if (!sessionMeta) {
-            const idFromName = parseResumeIdFromRolloutFilename(entry.filePath);
+            const idFromName = parseCodexRolloutFilename(entry.filePath)?.threadId ?? null;
             if (!idFromName) continue;
             if (entry.mtimeMs < opts.startedAtMs - CODEX_SESSION_META_CLOCK_SKEW_MS) continue;
             const fallbackMeta: CodexSessionMetaPayload = {

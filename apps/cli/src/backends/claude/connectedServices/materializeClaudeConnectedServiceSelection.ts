@@ -5,18 +5,15 @@ import type {
   ConnectedServiceCredentialRecordV1,
   ConnectedServiceId,
 } from '@happier-dev/protocol';
+import { ConnectedServiceAuthGroupPolicyV1Schema } from '@happier-dev/protocol';
 
 import type { ConnectedServicesMaterializationDiagnostic } from '@/daemon/connectedServices/materialize/providerMaterializerTypes';
 import type { ConnectedServicesProviderMaterializerInput } from '@/daemon/connectedServices/materialize/providerMaterializerTypes';
 import type { ConnectedServiceResolvedSelection } from '@/daemon/connectedServices/materialize/materializeConnectedServicesForSpawn';
 
 import { resolveConfiguredClaudeConfigDir } from '@/backends/claude/utils/resolveConfiguredClaudeConfigDir';
+import { CLAUDE_AUTO_CONTINUE_AT_USAGE_LIMIT_ENV_KEY, CLAUDE_NATIVE_CONFIG_DIR_ENV_KEY } from '@/backends/claude/utils/resolveClaudeLaunchSettingsOverlay';
 import { materializeClaudeAnthropicApiKeyAuth } from './materializeClaudeAnthropicApiKeyAuth';
-import {
-  buildClaudeConnectedServiceHomeProvenance,
-  matchesClaudeConnectedServiceHomeProvenance,
-  readClaudeConnectedServiceHomeProvenance,
-} from './claudeConnectedServiceHomeProvenance';
 import {
   materializeClaudeSubscriptionNativeAuthHome,
   type ClaudeSubscriptionNativeAuthIdentityDiagnostic,
@@ -37,13 +34,6 @@ export type ClaudeConnectedServiceSelectionMaterialization = Readonly<{
   identityDiagnostic?: ClaudeSubscriptionNativeAuthIdentityDiagnostic;
 }>;
 
-function withClaudeConfigDir(processEnv: NodeJS.ProcessEnv, claudeConfigDir: string): NodeJS.ProcessEnv {
-  return {
-    ...processEnv,
-    CLAUDE_CONFIG_DIR: claudeConfigDir,
-  };
-}
-
 function withoutClaudeConfigDirOverrides(processEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const nextEnv = { ...processEnv };
   delete nextEnv.CLAUDE_CONFIG_DIR;
@@ -62,28 +52,17 @@ function isClaudeManagedConnectedServiceConfigDir(params: Readonly<{
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-async function resolveClaudeAuthoritativeSourceEnv(params: Readonly<{
+function resolveClaudeConfigurationSourceEnv(params: Readonly<{
   activeServerDir: string;
   processEnv: NodeJS.ProcessEnv;
   targetClaudeConfigDir: string;
-  record: ConnectedServiceCredentialRecordV1;
-  selectionDescriptor: ClaudeSubscriptionNativeAuthSelectionDescriptor;
-}>): Promise<NodeJS.ProcessEnv> {
-  const expectedProvenance = buildClaudeConnectedServiceHomeProvenance({
-    record: params.record,
-    selectionDescriptor: params.selectionDescriptor,
-  });
-  if (
-    matchesClaudeConnectedServiceHomeProvenance(
-      expectedProvenance,
-      await readClaudeConnectedServiceHomeProvenance(params.targetClaudeConfigDir),
-    )
-  ) {
-    return withClaudeConfigDir(
-      withoutClaudeConfigDirOverrides(params.processEnv),
-      params.targetClaudeConfigDir,
-    );
+}>): NodeJS.ProcessEnv {
+  const nativeConfigDir = params.processEnv[CLAUDE_NATIVE_CONFIG_DIR_ENV_KEY]?.trim();
+  if (nativeConfigDir) {
+    return { ...params.processEnv, CLAUDE_CONFIG_DIR: nativeConfigDir };
   }
+  // Credential provenance governs auth preservation, not configuration freshness. Always
+  // reconcile from the configured native home, never an earlier materialized copy of it.
   const configuredClaudeConfigDir = resolveConfiguredClaudeConfigDir({ env: params.processEnv });
   if (
     resolve(configuredClaudeConfigDir) === resolve(params.targetClaudeConfigDir)
@@ -147,6 +126,7 @@ function dedupeDiagnostics<T extends Readonly<{
 
 export async function materializeClaudeConnectedServiceSelection(params: Readonly<{
   activeServerDir: string;
+  probeConfigDir?: string;
   serviceId: ClaudeConnectedServiceMaterializationServiceId;
   record: ConnectedServiceCredentialRecordV1;
   fallbackProfileId: string;
@@ -156,15 +136,30 @@ export async function materializeClaudeConnectedServiceSelection(params: Readonl
   sessionDirectory?: string | null;
   vendorResumeId?: string | null;
   candidatePersistedSessionFile?: string | null;
+  sessionStateMode?: 'existing';
   validateGroupMutationCurrentness?: ConnectedServicesProviderMaterializerInput['validateGroupMutationCurrentness'];
 }>): Promise<ClaudeConnectedServiceSelectionMaterialization | null> {
-  const claudeConfigDir = resolveClaudeConnectedServiceStableConfigDir({
+  const claudeConfigDir = params.probeConfigDir ?? resolveClaudeConnectedServiceStableConfigDir({
     activeServerDir: params.activeServerDir,
     serviceId: params.serviceId,
     fallbackProfileId: params.fallbackProfileId,
     selection: params.selection ?? null,
   });
   if (!claudeConfigDir) return null;
+  const nativeSourceEnv = resolveClaudeConfigurationSourceEnv({
+    activeServerDir: params.activeServerDir,
+    processEnv: params.processEnv,
+    targetClaudeConfigDir: claudeConfigDir,
+  });
+  const nativeLaunchEnv = {
+    [CLAUDE_NATIVE_CONFIG_DIR_ENV_KEY]: resolveConfiguredClaudeConfigDir({ env: nativeSourceEnv }),
+  };
+  const poolPolicy = params.selection?.kind === 'group'
+    ? ConnectedServiceAuthGroupPolicyV1Schema.parse(params.selection.policy ?? {})
+    : null;
+  const poolLaunchEnv: Record<string, string> = poolPolicy
+    ? { [CLAUDE_AUTO_CONTINUE_AT_USAGE_LIMIT_ENV_KEY]: poolPolicy.claudeCodeAutoContinueAtUsageLimit === true ? '1' : '0' }
+    : {};
 
   if (params.serviceId === 'claude-subscription') {
     const selectionDescriptor = buildClaudeSubscriptionNativeAuthSelectionDescriptor({
@@ -173,7 +168,7 @@ export async function materializeClaudeConnectedServiceSelection(params: Readonl
     });
     let groupSourceEnv: NodeJS.ProcessEnv | null = null;
     let groupSourceDiagnostics: readonly ConnectedServicesMaterializationDiagnostic[] = [];
-    if (selectionDescriptor.kind === 'group') {
+    if (selectionDescriptor.kind === 'group' && !params.probeConfigDir) {
       const profileClaudeConfigDir = resolveClaudeConnectedServiceStableConfigDir({
         activeServerDir: params.activeServerDir,
         serviceId: params.serviceId,
@@ -194,17 +189,16 @@ export async function materializeClaudeConnectedServiceSelection(params: Readonl
         const canonicalProfileMaterialized = await materializeClaudeSubscriptionNativeAuthHome({
           record: params.record,
           targetClaudeConfigDir: profileClaudeConfigDir,
-          sourceEnv: await resolveClaudeAuthoritativeSourceEnv({
+          sourceEnv: resolveClaudeConfigurationSourceEnv({
             activeServerDir: params.activeServerDir,
             processEnv: params.processEnv,
             targetClaudeConfigDir: profileClaudeConfigDir,
-            record: params.record,
-            selectionDescriptor: canonicalProfileSelectionDescriptor,
           }),
           accountSettings: params.accountSettings ?? null,
           sessionDirectory: params.sessionDirectory ?? null,
           vendorResumeId: params.vendorResumeId ?? null,
           candidatePersistedSessionFile: params.candidatePersistedSessionFile ?? null,
+          sessionStateMode: params.sessionStateMode,
           selectionDescriptor: canonicalProfileSelectionDescriptor,
           validateGroupMutationCurrentness: params.validateGroupMutationCurrentness,
         });
@@ -214,7 +208,7 @@ export async function materializeClaudeConnectedServiceSelection(params: Readonl
           || hasBlockingDiagnostics(canonicalProfileMaterialized.diagnostics)
         ) {
           return {
-            env: { CLAUDE_CONFIG_DIR: claudeConfigDir },
+            env: { CLAUDE_CONFIG_DIR: claudeConfigDir, ...nativeLaunchEnv },
             targetMaterializedRoot: claudeConfigDir,
             diagnostics: canonicalProfileMaterialized.diagnostics,
             identityDiagnostic: canonicalProfileMaterialized.identityDiagnostic,
@@ -226,12 +220,10 @@ export async function materializeClaudeConnectedServiceSelection(params: Readonl
         };
       }
     }
-    const sourceEnv = groupSourceEnv ?? await resolveClaudeAuthoritativeSourceEnv({
+    const sourceEnv = groupSourceEnv ?? resolveClaudeConfigurationSourceEnv({
       activeServerDir: params.activeServerDir,
       processEnv: params.processEnv,
       targetClaudeConfigDir: claudeConfigDir,
-      record: params.record,
-      selectionDescriptor,
     });
     const materialized = await materializeClaudeSubscriptionNativeAuthHome({
       record: params.record,
@@ -241,30 +233,33 @@ export async function materializeClaudeConnectedServiceSelection(params: Readonl
       sessionDirectory: params.sessionDirectory ?? null,
       vendorResumeId: params.vendorResumeId ?? null,
       candidatePersistedSessionFile: params.candidatePersistedSessionFile ?? null,
+      sessionStateMode: params.sessionStateMode,
       selectionDescriptor,
       validateGroupMutationCurrentness: params.validateGroupMutationCurrentness,
     });
     return {
-      env: materialized.env,
+      env: { ...materialized.env, ...poolLaunchEnv, ...nativeLaunchEnv },
       targetMaterializedRoot: claudeConfigDir,
       diagnostics: dedupeDiagnostics([...groupSourceDiagnostics, ...materialized.diagnostics]),
       identityDiagnostic: materialized.identityDiagnostic,
     };
   }
 
-  const syncResult = await syncClaudeConnectedServiceHome({
-    sourceEnv: params.processEnv,
+  const diagnostics = params.sessionStateMode === 'existing' ? [] : (await syncClaudeConnectedServiceHome({
+    sourceEnv: nativeSourceEnv,
     targetDir: claudeConfigDir,
     accountSettings: params.accountSettings ?? null,
     sessionDirectory: params.sessionDirectory ?? null,
-  });
+  })).diagnostics;
   const materialized = materializeClaudeAnthropicApiKeyAuth({ record: params.record });
   return {
     env: {
       ...materialized.env,
+      ...poolLaunchEnv,
+      ...nativeLaunchEnv,
       CLAUDE_CONFIG_DIR: claudeConfigDir,
     },
     targetMaterializedRoot: claudeConfigDir,
-    diagnostics: syncResult.diagnostics,
+    diagnostics,
   };
 }

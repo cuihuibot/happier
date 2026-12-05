@@ -1,3 +1,4 @@
+import { normalizeSessionMessageContentForStorage } from "@/app/session/normalizeSessionMessageContentForStorage";
 import { markSessionParticipantsChanged, type SessionParticipantCursor } from "@/app/session/changeTracking/markSessionParticipantsChanged";
 import { db } from "@/storage/db";
 import { inTx, type Tx } from "@/storage/inTx";
@@ -46,13 +47,14 @@ import {
     applySessionTurnMutationToTurns,
     type SessionTurnNoOpReason,
 } from "./turns/applySessionTurnMutation";
-import type { PrimaryTurnMaterializedProjection } from "./turns/materializePrimaryTurnProjection";
+import { buildPrimaryTurnProjectionWriteData, type PrimaryTurnMaterializedProjection } from "./turns/materializePrimaryTurnProjection";
 import {
     parseStoredSessionTurnMutationReceipt,
     parseStoredSessionTurns,
     type SessionTurnStoredRow,
 } from "./turns/parseSessionTurnState";
 import { hasCurrentSessionScopedMachineAccessInTx } from "@/app/api/socket/sessionScopedBinding";
+import { loadSessionRollbackEligibleTurnStartsInTx } from "./turns/sessionRollbackEligibilityProjection";
 
 type ParticipantCursor = SessionParticipantCursor;
 
@@ -187,7 +189,7 @@ export function resolveReadyProjectionEventType(params: Readonly<{
         : undefined;
 }
 
-function selectSessionActivityBadgeInputs() {
+export function selectSessionActivityBadgeInputs() {
     return {
         seq: true,
         // Not a badge input: `resolveSessionUnreadSinceWrite` decides the edge against the *stored*
@@ -571,6 +573,7 @@ export type ReassertSessionLatestTurnStatusResult =
         lastRuntimeIssue: SessionRuntimeIssueV1 | null;
         participantCursors: ParticipantCursor[];
         badgeAttentionChanged: boolean;
+        rollbackEligibleTurnStarts?: number[];
     }
     | { ok: false; error: "invalid-params" | "forbidden" | "session-not-found" | "internal" };
 
@@ -743,6 +746,12 @@ export async function applySessionTurnMutationInTx(params: Readonly<{
         turns,
         appliedAt: Date.now(),
     });
+    // Historical bookkeeping cannot select a new current turn or erase the
+    // cutover's freshness frontier. Only a changed current turn republishes it.
+    const updatesCurrentTurn = decision.apply && decision.changedTurn.turnId === decision.latestTurnId;
+    const materialized = updatesCurrentTurn
+        ? decision.materialized
+        : readMaterializedProjectionFromSession(params.session);
 
     if (decision.apply) {
         const existingRow = turnRows.find((row) => row.turnId === decision.changedTurn.turnId);
@@ -761,22 +770,17 @@ export async function applySessionTurnMutationInTx(params: Readonly<{
                 },
             });
         }
+    }
 
+    if (updatesCurrentTurn) {
         await params.tx.session.update({
             where: { id: params.sessionId },
             data: {
-                latestTurnId: decision.materialized.latestTurnId,
-                latestTurnStatus: decision.materialized.latestTurnStatus,
-                latestTurnStatusObservedAt: decision.materialized.latestTurnStatusObservedAt === null
-                    ? null
-                    : BigInt(decision.materialized.latestTurnStatusObservedAt),
-                lastRuntimeIssue: decision.materialized.lastRuntimeIssue === null
-                    ? null
-                    : JSON.stringify(decision.materialized.lastRuntimeIssue),
+                ...buildPrimaryTurnProjectionWriteData(materialized),
                 // `latestTurnStatus = 'failed'` is an attention arm, so this statement moves the
                 // session into or out of attention — and nothing here has to say so:
                 // `Session.needsAttention` is generated from this very column.
-                ...buildLegacyThinkingProjectionWriteData(decision.materialized),
+                ...buildLegacyThinkingProjectionWriteData(materialized),
             },
         });
     }
@@ -811,8 +815,8 @@ export async function applySessionTurnMutationInTx(params: Readonly<{
             toSessionActivityBadgeInputs(params.session),
             {
                 ...toSessionActivityBadgeInputs(params.session),
-                latestTurnStatus: decision.materialized.latestTurnStatus,
-                lastRuntimeIssue: decision.materialized.lastRuntimeIssue,
+                latestTurnStatus: materialized.latestTurnStatus,
+                lastRuntimeIssue: materialized.lastRuntimeIssue,
             },
         )
         : false;
@@ -821,10 +825,7 @@ export async function applySessionTurnMutationInTx(params: Readonly<{
         didApply: decision.apply,
         ...(!decision.apply ? { reason: decision.reason } : {}),
         receipt: decision.receipt,
-        latestTurnId: decision.materialized.latestTurnId,
-        latestTurnStatus: decision.materialized.latestTurnStatus,
-        latestTurnStatusObservedAt: decision.materialized.latestTurnStatusObservedAt,
-        lastRuntimeIssue: decision.materialized.lastRuntimeIssue,
+        ...materialized,
         participantCursors,
         badgeAttentionChanged,
     };
@@ -986,18 +987,21 @@ export async function createSessionMessage(
         return { ok: false, error: "invalid-params" };
     }
 
-    const content = "content" in params ? params.content : ciphertext ? ({ t: "encrypted", c: ciphertext } satisfies PrismaJson.SessionMessageContent) : null;
+    const rawContent = "content" in params ? params.content : ciphertext ? ({ t: "encrypted", c: ciphertext } satisfies PrismaJson.SessionMessageContent) : null;
 
-    if (!sessionId || !actorUserId || !content) {
+    if (!sessionId || !actorUserId || !rawContent) {
         return { ok: false, error: "invalid-params" };
     }
 
-    if (content.t === "encrypted" && (!content.c || typeof content.c !== "string")) {
+    if (rawContent.t === "encrypted" && (!rawContent.c || typeof rawContent.c !== "string")) {
         return { ok: false, error: "invalid-params" };
     }
-    if (content.t === "plain" && !("v" in content)) {
+    if (rawContent.t === "plain" && !("v" in rawContent)) {
         return { ok: false, error: "invalid-params" };
     }
+
+    const content = normalizeSessionMessageContentForStorage(rawContent);
+    if (!content) return { ok: false, error: "invalid-params" };
 
     const resolveRoleForStorageMode = (storageMode: "e2ee" | "plain") =>
         resolveSessionMessageRole({
@@ -1219,6 +1223,7 @@ export async function createSessionMessage(
                 select: { seq: true },
                 data: {
                     seq: { increment: 1 },
+                    cloudCopyLeftAt: null,
                     ...resolveSessionUnreadSinceWrite({
                         stored: { unreadSince: beforeBadgeInputs?.unreadSince ?? null },
                         after: toSessionUnreadInputs(normalizedBeforeBadgeInputs, {
@@ -1834,6 +1839,17 @@ async function applySessionTurnMutationWithOwnerAccess(params: {
             markParticipants: true,
         });
 
+        const rollbackEligibleTurnStarts = result.didApply
+            && (
+                params.sessionTurnMutation.action === "mark_rollback_eligible"
+                || params.sessionTurnMutation.action === "mark_rolled_back"
+            )
+            ? await loadSessionRollbackEligibleTurnStartsInTx(
+                tx,
+                params.sessionTurnMutation.sessionId,
+            )
+            : undefined;
+
         return {
             ok: true,
             didApply: result.didApply,
@@ -1845,6 +1861,7 @@ async function applySessionTurnMutationWithOwnerAccess(params: {
             lastRuntimeIssue: result.lastRuntimeIssue,
             participantCursors: result.participantCursors,
             badgeAttentionChanged: result.badgeAttentionChanged,
+            ...(rollbackEligibleTurnStarts !== undefined ? { rollbackEligibleTurnStarts } : {}),
         };
     });
 }
@@ -1932,6 +1949,133 @@ export async function updateSessionReadCursor(params: {
     };
 }
 
+async function applySessionReadCursorOperationInTx(params: Readonly<{
+    tx: Tx;
+    actorUserId: string;
+    sessionId: string;
+    operation: SessionReadCursorOperation;
+    initialSessionSeq?: number;
+    latestMainMessageSeq?: number | null;
+}>): Promise<ApplySessionReadCursorOperationResult> {
+    const access = await ensureSessionEditAccess(params.tx, {
+        actorUserId: params.actorUserId,
+        sessionId: params.sessionId,
+    });
+    if (!access.ok) {
+        return { ok: false, error: access.error };
+    }
+
+    const session = await params.tx.session.findUnique({
+        where: { id: params.sessionId },
+        select: selectSessionActivityBadgeInputs(),
+    });
+    if (!session) {
+        return { ok: false, error: "session-not-found" };
+    }
+
+    const finalSessionSeq = normalizeReadSeq(session.seq) ?? 0;
+    const conservativeMainMessageSeq = params.operation.kind === "mark-unread"
+        && typeof params.initialSessionSeq === "number"
+        && finalSessionSeq > params.initialSessionSeq
+        ? finalSessionSeq
+        : params.latestMainMessageSeq ?? null;
+    const readableSessionSeq = params.operation.kind === "mark-unread" && session.lastViewedSessionSeq !== null
+        ? resolveManualUnreadReadableSessionSeq(conservativeMainMessageSeq, session)
+        : undefined;
+    const resolved = resolveSessionReadCursorOperation({
+        sessionSeq: session.seq,
+        readableSessionSeq,
+        currentLastViewedSessionSeq: session.lastViewedSessionSeq,
+        operation: params.operation,
+    });
+    const nextCursor = resolved.nextLastViewedSessionSeq;
+    if (!resolved.didChange || typeof nextCursor !== "number") {
+        return {
+            ok: true,
+            lastViewedSessionSeq: nextCursor,
+            participantCursors: [],
+            badgeAttentionChanged: false,
+            didChange: false,
+            readState: resolved.readState,
+        };
+    }
+
+    const { count } = await params.tx.session.updateMany({
+        where: params.operation.kind === "mark-unread"
+            ? {
+                id: params.sessionId,
+                lastViewedSessionSeq: { gt: nextCursor },
+            }
+            : {
+                id: params.sessionId,
+                OR: [{ lastViewedSessionSeq: { lt: nextCursor } }, { lastViewedSessionSeq: null }],
+            },
+        data: {
+            lastViewedSessionSeq: nextCursor,
+            ...resolveSessionUnreadSinceWrite({
+                stored: session,
+                after: toSessionUnreadInputs(session, { lastViewedSessionSeq: nextCursor }),
+                now: new Date(),
+            }),
+        },
+    });
+
+    if (count === 0) {
+        const fresh = await params.tx.session.findUnique({
+            where: { id: params.sessionId },
+            select: {
+                seq: true,
+                lastViewedSessionSeq: true,
+            },
+        });
+        if (!fresh) {
+            return { ok: false, error: "session-not-found" };
+        }
+        const readStateSeq = params.operation.kind === "mark-unread" && typeof readableSessionSeq === "number"
+            ? readableSessionSeq
+            : fresh.seq;
+        return {
+            ok: true,
+            lastViewedSessionSeq: fresh.lastViewedSessionSeq ?? null,
+            participantCursors: [],
+            badgeAttentionChanged: false,
+            didChange: false,
+            readState: resolveSessionReadState(readStateSeq, fresh.lastViewedSessionSeq),
+        };
+    }
+
+    const participantCursors = await markSessionParticipantsChanged({
+        tx: params.tx,
+        sessionId: params.sessionId,
+    });
+    return {
+        ok: true,
+        lastViewedSessionSeq: nextCursor,
+        participantCursors,
+        badgeAttentionChanged: didSessionActivityBadgeContributionChange(
+            toSessionActivityBadgeInputs(session),
+            {
+                ...toSessionActivityBadgeInputs(session),
+                lastViewedSessionSeq: nextCursor,
+            },
+        ),
+        didChange: true,
+        readState: resolved.readState,
+    };
+}
+
+/** Applies the canonical mark-read mutation inside a caller-owned transaction. */
+export async function markSessionReadInTx(params: Readonly<{
+    tx: Tx;
+    actorUserId: string;
+    sessionId: string;
+}>): Promise<ApplySessionReadCursorOperationResult> {
+    return await applySessionReadCursorOperationInTx({
+        ...params,
+        operation: { kind: "mark-read" },
+    });
+}
+
 export async function applySessionReadCursorOperation(params: {
     actorUserId: string;
     sessionId: string;
@@ -1966,107 +2110,14 @@ export async function applySessionReadCursorOperation(params: {
             latestMainMessageSeq = await findLatestUnreadAffectingMainTranscriptMessageSeq(sessionId);
         }
 
-        return await inTx(async (tx) => {
-            const access = await ensureSessionEditAccess(tx, { actorUserId, sessionId });
-            if (!access.ok) {
-                return { ok: false, error: access.error };
-            }
-
-            const session = await tx.session.findUnique({
-                where: { id: sessionId },
-                select: selectSessionActivityBadgeInputs(),
-            });
-            if (!session) {
-                return { ok: false, error: "session-not-found" };
-            }
-
-            const finalSessionSeq = normalizeReadSeq(session.seq) ?? 0;
-            const conservativeMainMessageSeq = operation.kind === "mark-unread"
-                && typeof initialSessionSeq === "number"
-                && finalSessionSeq > initialSessionSeq
-                ? finalSessionSeq
-                : latestMainMessageSeq ?? null;
-            const readableSessionSeq = operation.kind === "mark-unread" && session.lastViewedSessionSeq !== null
-                ? resolveManualUnreadReadableSessionSeq(conservativeMainMessageSeq, session)
-                : undefined;
-            const resolved = resolveSessionReadCursorOperation({
-                sessionSeq: session.seq,
-                readableSessionSeq,
-                currentLastViewedSessionSeq: session.lastViewedSessionSeq,
-                operation,
-            });
-            const nextCursor = resolved.nextLastViewedSessionSeq;
-            if (!resolved.didChange || typeof nextCursor !== "number") {
-                return {
-                    ok: true,
-                    lastViewedSessionSeq: nextCursor,
-                    participantCursors: [],
-                    badgeAttentionChanged: false,
-                    didChange: false,
-                    readState: resolved.readState,
-                };
-            }
-
-            const { count } = await tx.session.updateMany({
-                where: operation.kind === "mark-unread"
-                    ? {
-                        id: sessionId,
-                        lastViewedSessionSeq: { gt: nextCursor },
-                    }
-                    : {
-                        id: sessionId,
-                        OR: [{ lastViewedSessionSeq: { lt: nextCursor } }, { lastViewedSessionSeq: null }],
-                    },
-                data: {
-                    lastViewedSessionSeq: nextCursor,
-                    ...resolveSessionUnreadSinceWrite({
-                        stored: session,
-                        after: toSessionUnreadInputs(session, { lastViewedSessionSeq: nextCursor }),
-                        now: new Date(),
-                    }),
-                },
-            });
-
-            if (count === 0) {
-                const fresh = await tx.session.findUnique({
-                    where: { id: sessionId },
-                    select: {
-                        seq: true,
-                        lastViewedSessionSeq: true,
-                    },
-                });
-                if (!fresh) {
-                    return { ok: false, error: "session-not-found" };
-                }
-                const readStateSeq = operation.kind === "mark-unread" && typeof readableSessionSeq === "number"
-                    ? readableSessionSeq
-                    : fresh.seq;
-                return {
-                    ok: true,
-                    lastViewedSessionSeq: fresh.lastViewedSessionSeq ?? null,
-                    participantCursors: [],
-                    badgeAttentionChanged: false,
-                    didChange: false,
-                    readState: resolveSessionReadState(readStateSeq, fresh.lastViewedSessionSeq),
-                };
-            }
-
-            const participantCursors = await markSessionParticipantsChanged({ tx, sessionId });
-            return {
-                ok: true,
-                lastViewedSessionSeq: nextCursor,
-                participantCursors,
-                badgeAttentionChanged: didSessionActivityBadgeContributionChange(
-                    toSessionActivityBadgeInputs(session),
-                    {
-                        ...toSessionActivityBadgeInputs(session),
-                        lastViewedSessionSeq: nextCursor,
-                    },
-                ),
-                didChange: true,
-                readState: resolved.readState,
-            };
-        });
+        return await inTx(async (tx) => await applySessionReadCursorOperationInTx({
+            tx,
+            actorUserId,
+            sessionId,
+            operation,
+            initialSessionSeq,
+            latestMainMessageSeq,
+        }));
     } catch {
         return { ok: false, error: "internal" };
     }

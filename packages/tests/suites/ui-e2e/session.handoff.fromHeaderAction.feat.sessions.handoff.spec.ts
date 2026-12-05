@@ -279,7 +279,7 @@ test.describe('ui e2e: session handoff from header action menu via direct peer',
   });
 
   test('hands off a Claude session to a second online machine and updates the session machine binding', async ({ page }) => {
-    test.setTimeout(540_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     const fakeClaudePath = fakeClaudeFixturePath();
@@ -476,7 +476,7 @@ test.describe('ui e2e: session handoff from header action menu via forced server
   });
 
   test('hands off a Claude session to a second online machine and updates the session machine binding', async ({ page }) => {
-    test.setTimeout(540_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     const fakeClaudePath = fakeClaudeFixturePath();
@@ -669,7 +669,7 @@ test.describe('ui e2e: session handoff pre-acceptance failure from header action
   });
 
   test('fails closed when the target runner is rejected before acceptance', async ({ page }) => {
-    test.setTimeout(540_000);
+    test.setTimeout(180_000);
     if (!server || !uiBaseUrl) throw new Error('missing server/ui fixtures');
 
     const fakeClaudePath = fakeClaudeFixturePath();
@@ -778,10 +778,11 @@ test.describe('ui e2e: session handoff pre-acceptance failure from header action
     await expect(page.getByTestId('web-modal-confirm')).toHaveCount(1, { timeout: 60_000 });
     await page.getByTestId('web-modal-confirm').click();
 
-    await expect(page.getByText('Session handoff failed', { exact: true })).toHaveCount(1, { timeout: 180_000 });
-    await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(1, { timeout: 60_000 });
+    const failureDialog = page.getByRole('dialog', { name: 'Session handoff failed', exact: true });
+    await expect(failureDialog).toBeVisible({ timeout: 180_000 });
+    await expect(failureDialog.getByRole('button', { name: 'Retry', exact: true })).toBeVisible({ timeout: 60_000 });
     await expect(page.getByTestId('session-handoff-recovery-modal')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await failureDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
 
     await waitForSessionInfoMachineTarget({
       page,

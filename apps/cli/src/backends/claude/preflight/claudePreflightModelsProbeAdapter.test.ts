@@ -1,3 +1,8 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { z } from 'zod';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectedServiceCredentialRecordV1 } from '@happier-dev/protocol';
 
@@ -11,13 +16,11 @@ const {
   fetchAnthropicModelsMock,
   getConnectedServiceCredentialPlainMock,
   probeClaudeInstalledRuntimeCapabilitiesMock,
-  readClaudeCodeNativeCredentialMock,
 } = vi.hoisted(() => ({
   createConnectedServiceCredentialApiMock: vi.fn(),
   fetchAnthropicModelsMock: vi.fn<(...args: unknown[]) => Promise<AnthropicModelEntry[] | null>>(),
   getConnectedServiceCredentialPlainMock: vi.fn(),
   probeClaudeInstalledRuntimeCapabilitiesMock: vi.fn(),
-  readClaudeCodeNativeCredentialMock: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 }));
 
 vi.mock('@/api/connectedServices/connectedServiceCredentialApi', async (importOriginal) => {
@@ -28,11 +31,6 @@ vi.mock('@/api/connectedServices/connectedServiceCredentialApi', async (importOr
 vi.mock('@/backends/claude/models/fetchAnthropicModels', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/backends/claude/models/fetchAnthropicModels')>();
   return { ...actual, fetchAnthropicModels: fetchAnthropicModelsMock };
-});
-
-vi.mock('@/backends/claude/connectedServices/nativeAuth/claudeCodeCredentialFile', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/backends/claude/connectedServices/nativeAuth/claudeCodeCredentialFile')>();
-  return { ...actual, readClaudeCodeNativeCredential: readClaudeCodeNativeCredentialMock };
 });
 
 vi.mock('@/backends/claude/sessionControls/probeClaudeInstalledRuntimeCapabilities', async (importOriginal) => {
@@ -47,6 +45,7 @@ import { claudePreflightModelsProbeAdapter } from './claudePreflightModelsProbeA
 import { resetClaudeModelCatalogCacheForTests } from '@/backends/claude/models/resolveClaudeModelCatalog';
 
 const envKeys = [
+  'CLAUDE_CONFIG_DIR',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_OAUTH_TOKEN',
@@ -54,6 +53,7 @@ const envKeys = [
   'ANTHROPIC_BASE_URL',
 ] as const;
 let envScope = createEnvKeyScope(envKeys);
+let claudeConfigDir: string;
 const probeCredentials: Credentials = {
   token: 'account-token',
   encryption: { type: 'legacy', secret: new Uint8Array(32).fill(5) },
@@ -130,16 +130,27 @@ function fullEffort(): AnthropicModelEntry['capabilities'] {
   };
 }
 
+async function writeNativeToken(): Promise<void> {
+  await writeFile(join(claudeConfigDir, '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { accessToken: 'sk-ant-oat01-disk', scopes: [] },
+  }));
+}
+
 async function runProbe() {
-  return claudePreflightModelsProbeAdapter.probeModelsRaw?.({
+  const raw = await claudePreflightModelsProbeAdapter.probeModelsRaw?.({
     cwd: '/tmp',
     timeoutMs: 1_500,
     backendTarget: undefined,
     accountSettings: null,
-  }) as Promise<Array<Record<string, unknown>> | null>;
+  });
+  return z.object({
+    availableModels: z.array(z.record(z.string(), z.unknown())),
+    source: z.enum(['dynamic', 'static']),
+    refreshError: z.boolean().optional(),
+  }).parse(raw);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   resetClaudeModelCatalogCacheForTests();
   fetchAnthropicModelsMock.mockReset();
   getConnectedServiceCredentialPlainMock.mockReset();
@@ -152,20 +163,52 @@ beforeEach(() => {
     listConnectedServiceAuthGroups: async () => [],
     getConnectedServiceAuthGroup: async () => null,
   });
-  readClaudeCodeNativeCredentialMock.mockReset();
-  readClaudeCodeNativeCredentialMock.mockResolvedValue(null);
   probeClaudeInstalledRuntimeCapabilitiesMock.mockReset();
   probeClaudeInstalledRuntimeCapabilitiesMock.mockResolvedValue({ supportsEffort: true, supportsUltracode: true });
   envScope.restore();
   envScope = createEnvKeyScope(envKeys);
+  for (const key of envKeys) delete process.env[key];
+  claudeConfigDir = await mkdtemp(join(tmpdir(), 'happier-claude-preflight-'));
+  process.env.CLAUDE_CONFIG_DIR = claudeConfigDir;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await rm(claudeConfigDir, { recursive: true, force: true });
   envScope.restore();
   envScope = createEnvKeyScope(envKeys);
 });
 
 describe('claudePreflightModelsProbeAdapter', () => {
+  it('uses the effective preflight environment for account and installed-runtime discovery', async () => {
+    fetchAnthropicModelsMock.mockResolvedValue([
+      { id: 'claude-opus-9', displayName: 'Opus 9', capabilities: fullEffort() },
+    ]);
+    const processEnv = {
+      ...process.env,
+      ANTHROPIC_API_KEY: 'profile-api-key',
+      HAPPIER_CLAUDE_PATH: '/profile/claude',
+    };
+
+    const raw = await claudePreflightModelsProbeAdapter.probeModelsRaw?.({
+      cwd: '/tmp',
+      timeoutMs: 1_500,
+      backendTarget: undefined,
+      accountSettings: null,
+      processEnv,
+    });
+
+    expect(raw).toMatchObject({ source: 'dynamic', availableModels: expect.any(Array), observedAt: expect.any(Number) });
+    expect(fetchAnthropicModelsMock).toHaveBeenCalledWith(expect.objectContaining({
+      apiKey: 'profile-api-key',
+    }));
+    expect(probeClaudeInstalledRuntimeCapabilitiesMock).toHaveBeenCalledWith({
+      cwd: '/tmp',
+      timeoutMs: 1_500,
+      deadlineAt: expect.any(Number),
+      processEnv,
+    });
+  });
+
   it('projects authoritative returned membership with API facts and curated matching-row enrichment', async () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-key';
     fetchAnthropicModelsMock.mockResolvedValue([
@@ -181,14 +224,14 @@ describe('claudePreflightModelsProbeAdapter', () => {
 
     expect(fetchAnthropicModelsMock).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'sk-ant-key' }));
 
-    expect(raw.map((model) => model.id)).toEqual([
+    expect(raw.availableModels.map((model) => model.id)).toEqual([
       'claude-opus-5',
       'claude-opus-4-5-20251101',
       'claude-opus-9',
     ]);
 
     // Matching curated rows keep curated presentation while API capabilities own effort facts.
-    const opus5 = raw.find((m) => m.id === 'claude-opus-5');
+    const opus5 = raw.availableModels.find((m) => m.id === 'claude-opus-5');
     const opus5Effort = (opus5?.modelOptions as Array<Record<string, unknown>> | undefined)
       ?.find((o) => o.id === 'reasoning_effort');
     expect(opus5?.name).toBe('Opus 5');
@@ -198,12 +241,12 @@ describe('claudePreflightModelsProbeAdapter', () => {
     ]));
 
     // Discovered model appears with derived options + context window.
-    const opus9 = raw.find((m) => m.id === 'claude-opus-9');
+    const opus9 = raw.availableModels.find((m) => m.id === 'claude-opus-9');
     expect(opus9?.name).toBe('Opus 9');
     expect(opus9?.contextWindowTokens).toBe(1_000_000);
     expect((opus9?.modelOptions as Array<Record<string, unknown>> | undefined)?.some((o) => o.id === 'reasoning_effort')).toBe(true);
 
-    const dated = raw.find((m) => m.id === 'claude-opus-4-5-20251101');
+    const dated = raw.availableModels.find((m) => m.id === 'claude-opus-4-5-20251101');
     expect(dated).toEqual(expect.objectContaining({
       id: 'claude-opus-4-5-20251101',
       name: 'Opus 4.5',
@@ -212,26 +255,20 @@ describe('claudePreflightModelsProbeAdapter', () => {
   });
 
   it('resolves the on-disk Claude credentials when no env token is set', async () => {
-    readClaudeCodeNativeCredentialMock.mockResolvedValue({
-      payload: { claudeAiOauth: { accessToken: 'sk-ant-oat01-disk', scopes: [] } },
-      updatedAtMs: 0,
-      source: 'file',
-    });
+    await writeNativeToken();
     fetchAnthropicModelsMock.mockResolvedValue([{ id: 'claude-opus-9', displayName: 'Opus 9' }]);
 
     const raw = await runProbe();
     if (!raw) throw new Error('expected model list');
 
     expect(fetchAnthropicModelsMock).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'sk-ant-oat01-disk' }));
-    expect(raw.some((m) => m.id === 'claude-opus-9')).toBe(true);
+    expect(raw.availableModels.some((m) => m.id === 'claude-opus-9')).toBe(true);
   });
 
-  it('returns null when no credential is available', async () => {
-    readClaudeCodeNativeCredentialMock.mockResolvedValue(null);
-
+  it('returns observable static fallback when no credential is available', async () => {
     const raw = await runProbe();
 
-    expect(raw).toBeNull();
+    expect(raw).toMatchObject({ source: 'static', refreshError: true });
     expect(fetchAnthropicModelsMock).not.toHaveBeenCalled();
   });
 
@@ -248,12 +285,12 @@ describe('claudePreflightModelsProbeAdapter', () => {
     const raw = await runProbe();
     if (!raw) throw new Error('expected model list');
 
-    for (const model of raw) {
+    for (const model of raw.availableModels) {
       const optionIds = (model.modelOptions as Array<Record<string, unknown>> | undefined)
         ?.map((option) => option.id) ?? [];
       expect(optionIds).not.toContain('ultracode');
     }
-    const opus9Options = raw.find((model) => model.id === 'claude-opus-9')
+    const opus9Options = raw.availableModels.find((model) => model.id === 'claude-opus-9')
       ?.modelOptions as Array<Record<string, unknown>> | undefined;
     expect(opus9Options?.some((option) => option.id === 'reasoning_effort')).toBe(true);
   });
@@ -273,25 +310,17 @@ describe('claudePreflightModelsProbeAdapter', () => {
 
   it('never sends the on-disk Claude credential to a non-Anthropic base url', async () => {
     process.env.ANTHROPIC_BASE_URL = 'https://api.deepseek.com/anthropic';
-    readClaudeCodeNativeCredentialMock.mockResolvedValue({
-      payload: { claudeAiOauth: { accessToken: 'sk-ant-oat01-disk', scopes: [] } },
-      updatedAtMs: 0,
-      source: 'file',
-    });
+    await writeNativeToken();
 
     const raw = await runProbe();
 
-    expect(raw).toBeNull();
+    expect(raw).toMatchObject({ source: 'static', refreshError: true });
     expect(fetchAnthropicModelsMock).not.toHaveBeenCalled();
   });
 
   it('still uses the on-disk Claude credential when the base url is Anthropic', async () => {
     process.env.ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
-    readClaudeCodeNativeCredentialMock.mockResolvedValue({
-      payload: { claudeAiOauth: { accessToken: 'sk-ant-oat01-disk', scopes: [] } },
-      updatedAtMs: 0,
-      source: 'file',
-    });
+    await writeNativeToken();
     fetchAnthropicModelsMock.mockResolvedValue([{ id: 'claude-opus-9', displayName: 'Opus 9' }]);
 
     const raw = await runProbe();
@@ -314,7 +343,7 @@ describe('claudePreflightModelsProbeAdapter', () => {
     const raw = await runProbe();
     if (!raw) throw new Error('expected authoritative model list');
 
-    expect(raw.map((model) => model.id)).toEqual([
+    expect(raw.availableModels.map((model) => model.id)).toEqual([
       'claude-opus-9',
       'claude-3-5-sonnet-20241022',
       'claude-3-5-sonnet-20240620',
@@ -349,7 +378,6 @@ describe('claudePreflightModelsProbeAdapter', () => {
     expect(fetchAnthropicModelsMock).toHaveBeenCalledWith(expect.objectContaining({
       accessToken: 'sk-ant-oat01-profile',
     }));
-    expect(readClaudeCodeNativeCredentialMock).not.toHaveBeenCalled();
   });
 
   it('ignores ambient env auth when the session is bound to a Claude subscription account', async () => {
@@ -415,12 +443,12 @@ describe('claudePreflightModelsProbeAdapter', () => {
     }));
   });
 
-  it('returns null when the models fetch fails', async () => {
+  it('returns observable static fallback when the models fetch fails', async () => {
     process.env.ANTHROPIC_API_KEY = 'sk-ant-key';
     fetchAnthropicModelsMock.mockResolvedValue(null);
 
     const raw = await runProbe();
 
-    expect(raw).toBeNull();
+    expect(raw).toMatchObject({ source: 'static', refreshError: true });
   });
 });

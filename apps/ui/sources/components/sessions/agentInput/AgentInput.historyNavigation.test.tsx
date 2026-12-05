@@ -130,6 +130,7 @@ vi.mock('@/hooks/session/useUserMessageHistory', () => ({
     warmup: (...args: any[]) => mocks.historyWarmup(...args),
     isBrowsing: (...args: any[]) => mocks.historyIsBrowsing(...args),
     hasRetainedSession: (...args: any[]) => mocks.historyHasRetainedSession(...args),
+    readPosition: () => null,
     pause: (...args: any[]) => mocks.historyPause(...args),
     };
   },
@@ -145,7 +146,7 @@ vi.mock('@/agents/catalog/catalog', () => ({
   getAgentCore: () => ({ displayNameKey: 'agents.codex', toolRendering: { hideUnknownToolsByDefault: false } }),
     getAgentBehavior: (agentId: string) => ({
         sessionUsage: {
-            supportsExactContextUsageBadge: agentId !== 'codex' && agentId !== 'gemini',
+            contextUsageBadge: agentId === 'gemini' ? 'hidden' : agentId === 'codex' ? 'reportedOnly' : 'derived',
         },
     }),
 }));
@@ -332,6 +333,46 @@ describe('AgentInput (history navigation)', () => {
     });
   });
 
+  it('recalls prompts across Sessions in a new-session composer, which has no Session of its own', async () => {
+    const { AgentInput } = await import('./AgentInput');
+    const screen = await renderScreen(
+      React.createElement(AgentInput, {
+        value: '',
+        placeholder: 'p',
+        onChangeText: mocks.onChangeText,
+        onSend: mocks.onSend,
+        autocompleteKinds: [],
+        autocompleteSuggestions: async () => [],
+      }),
+    );
+
+    expect(mocks.historyHookArgs.at(-1)).toEqual({ scope: 'global', sessionId: null });
+    await screen.unmount();
+  });
+
+  it('sends the other way round on the new-session send key', async () => {
+    const { AgentInput } = await import('./AgentInput');
+    const screen = await renderScreen(
+      React.createElement(AgentInput, {
+        value: 'first prompt',
+        placeholder: 'p',
+        onChangeText: mocks.onChangeText,
+        onSend: mocks.onSend,
+        newSessionAfterSendMode: 'open',
+        autocompleteKinds: [],
+        autocompleteSuggestions: async () => [],
+      }),
+    );
+    const input = screen.root.findByProps({ testID: 'new-session-composer-input' });
+
+    await act(async () => {
+      expect(input.props.onKeyPress({ key: 'Enter', metaKey: true, shiftKey: true, platformOS: 'web', webPlatform: 'MacIntel' })).toBe(true);
+    });
+
+    expect(mocks.onSend).toHaveBeenCalledWith(expect.objectContaining({ afterSend: 'startAnother' }));
+    await screen.unmount();
+  });
+
   it('sends on Enter when there are sendable attachments (web enter-to-send)', async () => {
     const { AgentInput } = await import('./AgentInput');
     const screen = await renderScreen(
@@ -460,6 +501,30 @@ describe('AgentInput (history navigation)', () => {
     expect(mocks.historyReset).not.toHaveBeenCalled();
   });
 
+  it.each(['agent_queue', 'server_pending'] as const)('uses the resolved %s alternative for a typed draft', async (alternateSendMode) => {
+    const { AgentInput } = await import('./AgentInput');
+    const screen = await renderScreen(<AgentInput sessionId="s1" value="draft" placeholder="p"
+      onChangeText={mocks.onChangeText} onSend={mocks.onSend} alternateSendMode={alternateSendMode}
+      autocompleteKinds={[]} autocompleteSuggestions={async () => []} />);
+    await act(async () => { findMultiTextInput(screen).props.onKeyPress?.({ key: 'Enter', metaKey: true,
+      platformOS: 'web', webPlatform: 'MacIntel' }); });
+    expect(mocks.onSend).toHaveBeenCalledExactlyOnceWith({ deliveryIntent: alternateSendMode });
+    await screen.unmount();
+  });
+
+  it.each([false, true])('sends the next queued message from an empty composer (interrupt=%s)', async (shiftKey) => {
+    const { AgentInput } = await import('./AgentInput');
+    const screen = await renderScreen(<AgentInput sessionId="s1" value="" placeholder="p"
+      onChangeText={mocks.onChangeText} onSend={mocks.onSend} canSendNextQueued
+      alternateSendMode="server_pending" autocompleteKinds={[]} autocompleteSuggestions={async () => []} />);
+    await act(async () => { findMultiTextInput(screen).props.onKeyPress?.({ key: 'Enter', metaKey: true, shiftKey,
+      platformOS: 'web', webPlatform: 'MacIntel' }); });
+    expect(mocks.onSend).toHaveBeenCalledExactlyOnceWith({ deliveryIntent: shiftKey ? 'interrupt' : 'agent_queue', sendNextQueued: true });
+    expect(mocks.onChangeText).not.toHaveBeenCalled();
+    expect(mocks.historyReset).not.toHaveBeenCalled();
+    await screen.unmount();
+  });
+
   it('uses immediate-send bypass on Cmd+Enter (web)', async () => {
     const { AgentInput } = await import('./AgentInput');
     const screen = await renderScreen(
@@ -492,7 +557,7 @@ describe('AgentInput (history navigation)', () => {
 
     expect(handled).toBe(true);
     expect(mocks.onSend).toHaveBeenCalledTimes(1);
-    expect(mocks.onSend).toHaveBeenCalledWith({ forceImmediate: true });
+    expect(mocks.onSend).toHaveBeenCalledWith({ deliveryIntent: 'agent_queue' });
   });
 
   it('uses immediate-send bypass on Ctrl+Enter for non-Apple web platforms', async () => {
@@ -527,7 +592,7 @@ describe('AgentInput (history navigation)', () => {
 
     expect(handled).toBe(true);
     expect(mocks.onSend).toHaveBeenCalledTimes(1);
-    expect(mocks.onSend).toHaveBeenCalledWith({ forceImmediate: true });
+    expect(mocks.onSend).toHaveBeenCalledWith({ deliveryIntent: 'agent_queue' });
   });
 
   it('uses the configured immediate-send shortcut instead of hardcoded Mod+Enter', async () => {
@@ -580,10 +645,21 @@ describe('AgentInput (history navigation)', () => {
 
     expect(handled).toBe(true);
     expect(mocks.onSend).toHaveBeenCalledTimes(1);
-    expect(mocks.onSend).toHaveBeenCalledWith({ forceImmediate: true });
+    expect(mocks.onSend).toHaveBeenCalledWith({ deliveryIntent: 'agent_queue' });
   });
 
-  it('sends to the pending queue intent with the configured pending-send shortcut', async () => {
+  it('preserves an explicitly rebound queue command', async () => {
+    localSettingState.values.keyboardShortcutOverridesV1 = { 'composer.sendPending': [{ binding: 'Alt+Enter' }] };
+    const { AgentInput } = await import('./AgentInput');
+    const screen = await renderScreen(<AgentInput sessionId="s1" value="draft" placeholder="p"
+      onChangeText={mocks.onChangeText} onSend={mocks.onSend} autocompleteKinds={[]} autocompleteSuggestions={async () => []} />);
+    await act(async () => { findMultiTextInput(screen).props.onKeyPress?.({ key: 'Enter', altKey: true,
+      platformOS: 'web', webPlatform: 'MacIntel' }); });
+    expect(mocks.onSend).toHaveBeenCalledExactlyOnceWith({ deliveryIntent: 'server_pending' });
+    await screen.unmount();
+  });
+
+  it('interrupts with Mod+Shift+Enter', async () => {
     const { AgentInput } = await import('./AgentInput');
     const screen = await renderScreen(
       <AgentInput
@@ -616,7 +692,7 @@ describe('AgentInput (history navigation)', () => {
 
     expect(handled).toBe(true);
     expect(mocks.onSend).toHaveBeenCalledTimes(1);
-    expect(mocks.onSend).toHaveBeenCalledWith({ deliveryIntent: 'server_pending' });
+    expect(mocks.onSend).toHaveBeenCalledWith({ deliveryIntent: 'interrupt' });
   });
 
   it('does not treat Ctrl+Enter as immediate-send on Apple web platforms', async () => {
@@ -746,6 +822,35 @@ describe('AgentInput (history navigation)', () => {
     expect(handled).toBe(true);
     expect(mocks.historyMoveUp).toHaveBeenCalledWith('draft');
     expect(mocks.onChangeText).toHaveBeenCalledWith('previous message');
+  });
+
+  it('does not let history replace the text of a disabled composer', async () => {
+    mocks.historyMoveUp.mockReturnValue('previous message');
+
+    const { AgentInput } = await import('./AgentInput');
+    const screen = await renderScreen(<AgentInput
+          value="locked prompt"
+          onChangeText={mocks.onChangeText}
+          placeholder="p"
+          onSend={mocks.onSend}
+          autocompleteKinds={[]}
+          autocompleteSuggestions={async () => []}
+          sessionId="s1"
+          metadata={null}
+          disabled
+          showAbortButton={false}
+        />);
+
+    const input = findMultiTextInput(screen);
+    await act(async () => {
+      input.props.onStateChange?.({ text: 'locked prompt', selection: { start: 0, end: 0 } });
+    });
+
+    await act(async () => {
+      input.props.onKeyPress?.({ key: 'ArrowUp', shiftKey: false });
+    });
+
+    expect(mocks.onChangeText).not.toHaveBeenCalledWith('previous message');
   });
 
   it('uses live key event selection so ArrowUp at the real input start enters history immediately', async () => {

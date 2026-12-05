@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { EventMessage } from '@/agent/core/AgentMessage';
 import type { SessionConfigOption } from '@/agent/acp/AcpBackend';
@@ -142,7 +142,7 @@ describe('createAcpRuntime (session models)', () => {
     });
   });
 
-  it('attaches ACP model_config options to models derived from config options', async () => {
+  it('attaches ACP model_config options only to the observed model derived from config options', async () => {
     const backend = createFakeAcpRuntimeBackend();
     const { session, getMetadata } = createSessionClientWithMetadata({
       initialMetadata: createTestMetadata(),
@@ -228,19 +228,6 @@ describe('createAcpRuntime (session models)', () => {
       {
         id: 'gpt-5.5',
         name: 'GPT-5.5',
-        modelOptions: [
-          {
-            id: 'fast',
-            name: 'Fast',
-            category: 'model_config',
-            type: 'select',
-            currentValue: 'true',
-            options: [
-              { value: 'false', name: 'Off' },
-              { value: 'true', name: 'Fast' },
-            ],
-          },
-        ],
       },
     ]);
   });
@@ -310,6 +297,91 @@ describe('createAcpRuntime (session models)', () => {
         modelOptions: [expect.objectContaining({ id: 'reasoning_effort' })],
       }],
     });
+  });
+
+
+  it('flattens grouped model and effort choices while preserving the selected option value', async () => {
+    const backend = createFakeAcpRuntimeBackend();
+    const { session, getMetadata } = createSessionClientWithMetadata({ initialMetadata: createTestMetadata() });
+    const runtime = createAcpRuntime({
+      provider: 'copilot', directory: '/tmp', session, messageBuffer: new MessageBuffer(),
+      mcpServers: {}, permissionHandler: createApprovedPermissionHandler(),
+      onThinkingChange: () => {}, ensureBackend: async () => backend,
+    });
+    await runtime.startOrLoad({ resumeId: null });
+    backend.emit({ type: 'event', name: 'config_options_state', payload: { configOptions: [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'model-b', options: [
+        { group: 'vendor', name: 'Vendor', options: [{ value: 'model-a', name: 'A' }, { value: 'model-b', name: 'B' }] },
+      ] },
+      { id: 'reasoning_effort', name: 'Thinking', type: 'select', currentValue: 'high', options: [
+        { group: 'compute', name: 'Compute', options: [{ value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+      ] },
+    ] } });
+    expect(getMetadata().sessionModelsV1).toMatchObject({ currentModelId: 'model-b', availableModels: [
+      { id: 'model-a', name: 'A' },
+      { id: 'model-b', name: 'B', modelOptions: [{ id: 'reasoning_effort', currentValue: 'high', options: [
+        { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' },
+      ] }] },
+    ] });
+    expect(getMetadata().sessionModelsV1?.availableModels.map((model) => model.id)).toEqual(['model-a', 'model-b']);
+  });
+
+  it('preserves independently discovered model controls across current config updates', async () => {
+    const effort = {
+      id: 'reasoning_effort', name: 'Thinking', category: 'thought_level', type: 'select',
+      currentValue: 'high', options: [{ value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }],
+    };
+    const otherEffort = {
+      ...effort, currentValue: 'medium', options: [{ value: 'medium', name: 'Medium' }],
+    };
+    const backend = createFakeAcpRuntimeBackend();
+    const { session, getMetadata } = createSessionClientWithMetadata({
+      initialMetadata: createTestMetadata({ sessionModelsV1: {
+        v: 1, provider: 'copilot', updatedAt: 1, currentModelId: 'model-a',
+        availableModels: [
+          { id: 'model-a', name: 'A', modelOptions: [effort] },
+          { id: 'model-b', name: 'B', modelOptions: [otherEffort] },
+          { id: 'removed-model', name: 'Removed', modelOptions: [effort] },
+        ],
+      } }),
+    });
+    const runtime = createAcpRuntime({
+      provider: 'copilot', directory: '/tmp', session, messageBuffer: new MessageBuffer(),
+      mcpServers: {}, permissionHandler: createApprovedPermissionHandler(),
+      onThinkingChange: () => {}, ensureBackend: async () => backend,
+    });
+    await runtime.startOrLoad({ resumeId: null });
+    for (const currentValue of ['medium', 'high', null, 'high', 'empty']) {
+      const previousUpdatedAt = getMetadata().sessionModelsV1?.updatedAt;
+      backend.emit({ type: 'event', name: 'config_options_update', payload: { configOptions: currentValue === 'empty' ? [] : [
+        { id: 'model', name: 'Model', type: 'select', currentValue: 'model-a', options: [
+          { value: 'model-a', name: 'A' }, { value: 'model-b', name: 'B' },
+        ] },
+        ...(currentValue === null ? [] : [{ ...effort, currentValue }]),
+      ] } });
+      expect(getMetadata().sessionModelsV1?.availableModels).toEqual([
+        { id: 'model-a', name: 'A', ...(currentValue === null || currentValue === 'empty' ? {} : { modelOptions: [{ ...effort, currentValue }] }) },
+        { id: 'model-b', name: 'B', modelOptions: [otherEffort] },
+      ]);
+      if (currentValue === 'empty') expect(getMetadata().sessionModelsV1?.updatedAt).toBe(previousUpdatedAt);
+    }
+    backend.emit({ type: 'event', name: 'session_models_state', payload: {
+      currentModelId: 'model-c', availableModels: [{ id: 'model-c', name: 'C', modelOptions: [otherEffort] }],
+    } });
+    expect(getMetadata().sessionModelsV1?.availableModels).toEqual([
+      { id: 'model-c', name: 'C', modelOptions: [otherEffort] },
+    ]);
+    backend.emit({ type: 'event', name: 'config_options_update', payload: { configOptions: [
+      { id: 'model', name: 'Model', type: 'select', currentValue: 'model-c', options: [{ value: 'model-c', name: 'C' }] },
+      { ...effort, currentValue: 'medium' },
+    ] } });
+    expect(getMetadata().sessionModelsV1?.availableModels).toEqual([
+      { id: 'model-c', name: 'C', modelOptions: [{ ...effort, currentValue: 'medium' }] },
+    ]);
+    backend.emit({ type: 'event', name: 'config_options_update', payload: { configOptions: [
+      { id: 'model', name: 'Model', type: 'select', currentValue: 'model-c', options: [] },
+    ] } });
+    expect(getMetadata().sessionModelsV1?.availableModels).toEqual([]);
   });
 
   it('delegates setSessionModel to the backend when supported', async () => {
@@ -622,6 +694,87 @@ describe('createAcpRuntime (session models)', () => {
     await runtime.setSessionModel('model-b');
 
     expect(lastSetConfig).toEqual({ sessionId: 'sess_main', configId: 'model', value: 'model-b' });
+  });
+
+  it.each([
+    { advertised: true, expected: { configId: 'model', value: 'model-b' }, setModel: null },
+    { advertised: false, expected: null, setModel: 'model-b' },
+  ])('applies a config-option model provider through set_model when the session does not advertise a model option (advertised: $advertised)', async ({ advertised, expected, setModel }) => {
+    let lastSetConfig: { configId: string; value: unknown } | null = null;
+    let lastSetModel: string | null = null;
+    const backend = Object.assign(createFakeAcpRuntimeBackend({
+      async setSessionConfigOption(_sessionId: string, configId: string, value: unknown) {
+        lastSetConfig = { configId, value };
+      },
+      async setSessionModel(_sessionId: string, modelId: string) {
+        lastSetModel = modelId;
+      },
+    }), {
+      // An older agy only lists legacy models; it has no `model` config option.
+      getSessionConfigOptionsState: () => advertised ? [{
+        id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'model-a',
+        options: [{ value: 'model-a', name: 'Model A' }, { value: 'model-b', name: 'Model B' }],
+      }] : [],
+    });
+    const runtime = createAcpRuntime({
+      provider: 'agy',
+      directory: '/tmp',
+      session: createBasicSessionClient(),
+      messageBuffer: new MessageBuffer(),
+      mcpServers: {},
+      permissionHandler: createApprovedPermissionHandler(),
+      onThinkingChange: () => {},
+      ensureBackend: async () => backend,
+    });
+
+    await runtime.startOrLoad({ resumeId: null });
+    await runtime.setSessionModel('model-b');
+
+    expect(lastSetConfig).toEqual(expected);
+    expect(lastSetModel).toBe(setModel);
+  });
+
+  it('does not issue a fallback while a slow session/set_model request is still pending', async () => {
+    vi.useFakeTimers();
+    const previousTimeout = process.env.HAPPIER_ACP_SESSION_CONTROL_TIMEOUT_MS;
+    process.env.HAPPIER_ACP_SESSION_CONTROL_TIMEOUT_MS = '1';
+    let resolveModel!: () => void;
+    let settled = false;
+    const setSessionConfigOption = vi.fn(async () => undefined);
+    const backend = createFakeAcpRuntimeBackend({
+      setSessionConfigOption,
+      setSessionModel: async () => await new Promise<void>((resolve) => {
+        resolveModel = resolve;
+      }),
+    });
+    const runtime = createAcpRuntime({
+      provider: 'codex',
+      directory: '/tmp',
+      session: createBasicSessionClient(),
+      messageBuffer: new MessageBuffer(),
+      mcpServers: {},
+      permissionHandler: createApprovedPermissionHandler(),
+      onThinkingChange: () => {},
+      ensureBackend: async () => backend,
+    });
+
+    try {
+      await runtime.startOrLoad({ resumeId: null });
+      const pending = runtime.setSessionModel('model-b').then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(settled).toBe(false);
+      expect(setSessionConfigOption).not.toHaveBeenCalled();
+
+      resolveModel();
+      await pending;
+    } finally {
+      vi.useRealTimers();
+      if (previousTimeout === undefined) delete process.env.HAPPIER_ACP_SESSION_CONTROL_TIMEOUT_MS;
+      else process.env.HAPPIER_ACP_SESSION_CONTROL_TIMEOUT_MS = previousTimeout;
+    }
   });
 
   it('surfaces session/set_model errors when the provider declares no config-option fallback', async () => {

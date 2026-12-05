@@ -39,6 +39,7 @@ import {
 } from './sessionMutationOutboxFailureHandling';
 import { withSessionMutationDeliverySlot } from './sessionMutationDeliveryLimiter';
 import type {
+    AgentStateRequestSettlementMutationV1,
     QueuedSessionMutation,
     RuntimeActivitySnapshotMutationV1,
     SessionTurnMutationV1,
@@ -103,6 +104,7 @@ export type RuntimeActivitySnapshotTail = Readonly<{
 }>;
 
 export type SessionMutationOutbox = Readonly<{
+    enqueueAgentStateRequestSettlement(mutation: AgentStateRequestSettlementMutationV1): Promise<SessionMutationEnqueueResult>;
     enqueueSessionTurn(mutation: SessionTurnMutationV1): Promise<void>;
     enqueueTranscriptMessage(mutation: TranscriptMessageAppendMutationV1): Promise<Readonly<{
         persisted: boolean;
@@ -135,6 +137,8 @@ export type CreateSessionMutationOutboxParams = Readonly<{
     sessionId: string;
     getSocket: () => SessionMutationSocket;
     requestReconnect: (reason: string) => void;
+    onSessionTurnDelivered?: (mutation: SessionTurnMutationV1) => void;
+    deliverAgentStateRequestSettlement?: (mutation: AgentStateRequestSettlementMutationV1) => Promise<SessionMutationDeliveryOutcome>;
 }>;
 
 export type CreateSessionMutationJournalParams = Readonly<{
@@ -145,6 +149,8 @@ export type CreateSessionMutationJournalParams = Readonly<{
     token: string;
     getSocket: () => SessionMutationSocket;
     requestReconnect: (reason: string) => void;
+    onSessionTurnDelivered?: (mutation: SessionTurnMutationV1) => void;
+    deliverAgentStateRequestSettlement?: (mutation: AgentStateRequestSettlementMutationV1) => Promise<SessionMutationDeliveryOutcome>;
     deliverRuntimeActivitySnapshot?: (
         mutation: RuntimeActivitySnapshotMutationV1,
     ) => Promise<SessionMutationDeliveryOutcome>;
@@ -233,6 +239,13 @@ export function createSessionMutationJournal(params: CreateSessionMutationJourna
             custody: params.custody,
             paths: params.paths,
             admission: params.admission,
+            deliverAgentStateRequestSettlement: async (mutation) => {
+                const capable = new Map([...handles].filter(([, handle]) => handle.deliverAgentStateRequestSettlement));
+                if (capable.size === 0) throw new Error('Request settlement delivery unavailable');
+                const handle = selectActiveOutboxHandle(capable);
+                if (!handle.deliverAgentStateRequestSettlement) throw new Error('Request settlement delivery unavailable');
+                return await handle.deliverAgentStateRequestSettlement(mutation);
+            },
             deliverRuntimeActivitySnapshot: async (mutation) => {
                 const candidateHandles = [...handles.values()].filter((handle) => (
                     handle.deliverRuntimeActivitySnapshot !== undefined
@@ -250,6 +263,20 @@ export function createSessionMutationJournal(params: CreateSessionMutationJourna
                 return await selected.deliverRuntimeActivitySnapshot(mutation);
             },
             getSocket: () => selectActiveOutboxHandle(handles).getSocket(),
+            onSessionTurnDelivered: (mutation) => {
+                for (const handle of handles.values()) {
+                    try {
+                        handle.onSessionTurnDelivered?.(mutation);
+                    } catch (error) {
+                        logger.infoFile('[API] Session turn delivery observer failed after publication', {
+                            sessionId: params.sessionId,
+                            turnId: mutation.turnId,
+                            mutationId: mutation.mutationId,
+                            error: serializeAxiosErrorForLog(error),
+                        });
+                    }
+                }
+            },
             requestReconnect: (reason) => {
                 for (const handle of handles.values()) {
                     try {
@@ -302,6 +329,10 @@ export function createSessionMutationJournal(params: CreateSessionMutationJourna
     };
 
     return {
+        enqueueAgentStateRequestSettlement: async (mutation) => await enqueueIfOpen(
+            () => sharedEntry.outbox.enqueueAgentStateRequestSettlement(mutation),
+            { persisted: false, delivered: false },
+        ),
         enqueueSessionTurn: async (mutation) => {
             await enqueueIfOpen(
                 () => sharedEntry.outbox.enqueueSessionTurn(mutation),
@@ -675,7 +706,7 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
             await recoverDeadLetteredAuthoritativeMutations();
         })
         .catch((error) => {
-            logger.debug('[API] Failed to load durable session mutation outbox', {
+            logger.infoFile('[API] Failed to load durable session mutation outbox', {
                 sessionId: params.sessionId,
                 error: serializeAxiosErrorForLog(error),
             });
@@ -715,10 +746,38 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
         retryTimer = null;
     }
 
+    // When the next flush can act on a queued mutation, or null when none is deliverable.
+    // Follows flush(): parked turns and unsupported Activity snapshots wait for the server
+    // contract, and every non-Activity mutation waits behind the first one still queued, so
+    // only that head's retry time counts, not the never-attempted mutations behind it.
+    function resolveNextActionableAttemptAt(now: number): number | null {
+        let nextAttemptAt: number | null = null;
+        let orderedHeadSeen = false;
+        for (const mutation of mutations) {
+            if (isSessionTurnMutationParkedForReleasedServer(mutation, sessionSyncPendingInputServerContract)) {
+                continue;
+            }
+            if (mutation.kind === 'runtime_activity_snapshot') {
+                if (
+                    !runtimeActivitySnapshotInitialized
+                    || !supportsRuntimeActivityV2(sessionSyncPendingInputServerContract)
+                ) {
+                    continue;
+                }
+            } else {
+                if (orderedHeadSeen) continue;
+                orderedHeadSeen = true;
+            }
+            const attemptAt = mutation.nextAttemptAt || now;
+            nextAttemptAt = nextAttemptAt === null ? attemptAt : Math.min(nextAttemptAt, attemptAt);
+        }
+        return nextAttemptAt;
+    }
+
     function scheduleRetry(minimumDelayMs = 0): void {
         if (closed || retryTimer || mutations.length === 0) return;
         const now = Date.now();
-        const nextAttemptAt = Math.min(...mutations.map((mutation) => mutation.nextAttemptAt || now));
+        const nextAttemptAt = resolveNextActionableAttemptAt(now) ?? now;
         const delayMs = Math.max(minimumDelayMs, 0, nextAttemptAt - now);
         retryTimer = setTimeout(() => {
             retryTimer = null;
@@ -733,6 +792,12 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
     }
 
     async function deliver(mutation: QueuedSessionMutation): Promise<SessionMutationDeliveryOutcome> {
+        if (mutation.kind === 'agent_state_request_settlement') {
+            if (!params.deliverAgentStateRequestSettlement) {
+                return { status: 'retryable', reason: 'request_settlement_delivery_unavailable' };
+            }
+            return await params.deliverAgentStateRequestSettlement(mutation.payload);
+        }
         if (mutation.kind === 'session_turn') {
             const result = await deliverSessionTurnMutation({
                 token: params.token,
@@ -820,7 +885,7 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
                 advanceInFlightBatch(nextIndex);
             };
             for (let index = 0; index < batch.length; index += 1) {
-                const mutation = batch[index];
+                let mutation = batch[index];
                 if (isSessionTurnMutationParkedForReleasedServer(
                     mutation,
                     sessionSyncPendingInputServerContract,
@@ -881,6 +946,8 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
                     didChange = true;
                     continue;
                 }
+                mutation = parsedMutation.mutation;
+                batch[index] = mutation;
                 if (
                     reason !== 'flush'
                     && mutation.kind === 'transcript_message_append'
@@ -903,6 +970,9 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
                 try {
                     const outcome = await withSessionMutationDeliverySlot(() => deliver(mutation));
                     if (outcome.status === 'delivered' || outcome.status === 'ignored_lossy') {
+                        if (mutation.kind === 'session_turn' && outcome.status === 'delivered') {
+                            params.onSessionTurnDelivered?.(mutation.payload);
+                        }
                         const exactSettlement = mutation.kind === 'runtime_activity_snapshot'
                             && outcome.status === 'delivered'
                             && outcome.runtimeActivityEvidence
@@ -979,7 +1049,9 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
                         didChange = true;
                         break;
                     }
-                    logger.debug('[API] Durable session mutation delivery failed', {
+                    const reportDeliveryFailure = mutation.kind === 'agent_state_request_settlement'
+                        ? logger.infoFile.bind(logger) : logger.debug.bind(logger);
+                    reportDeliveryFailure('[API] Durable session mutation delivery failed', {
                         sessionId: params.sessionId,
                         mutationKind: mutation.kind,
                         mutationId: mutation.mutationId,
@@ -1059,20 +1131,7 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
             ) {
                 publishRuntimeActivityTail({ custody: null, settlement: null });
             }
-            const hasDeliverableMutation = mutations.some((mutation) => (
-                !isSessionTurnMutationParkedForReleasedServer(
-                    mutation,
-                    sessionSyncPendingInputServerContract,
-                )
-                && (
-                    mutation.kind !== 'runtime_activity_snapshot'
-                    || (
-                        runtimeActivitySnapshotInitialized
-                        && supportsRuntimeActivityV2(sessionSyncPendingInputServerContract)
-                    )
-                )
-            ));
-            if (!closed && hasDeliverableMutation) {
+            if (!closed && resolveNextActionableAttemptAt(Date.now()) !== null) {
                 if (shouldRequestReconnect) {
                     params.requestReconnect(reason);
                 }
@@ -1191,6 +1250,13 @@ function createSessionMutationOutboxInstance(params: CreateSessionMutationJourna
     });
 
     return {
+        async enqueueAgentStateRequestSettlement(mutation) {
+            if (mutation.sessionId !== params.sessionId) throw new Error('Request settlement sessionId must match journal');
+            return await enqueue({
+                kind: 'agent_state_request_settlement', mutationId: mutation.mutationId,
+                payload: mutation, createdAt: Date.now(), attempts: 0, nextAttemptAt: 0,
+            });
+        },
         async enqueueSessionTurn(mutation) {
             return await enqueue(createQueuedSessionTurn(mutation), {
                 awaitFlush: mutation.action === 'fail' || mutation.action === 'cancel',

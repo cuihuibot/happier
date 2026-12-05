@@ -1,7 +1,7 @@
 /**
  * OpenCode CLI Entry Point
  *
- * Runs the OpenCode agent through Happier CLI using ACP.
+ * Runs the OpenCode agent through Happier CLI using the selected server-native or ACP backend.
  */
 
 import type { PermissionMode } from '@/api/types';
@@ -12,9 +12,7 @@ import { formatProviderPromptErrorMessage } from '@/agent/runtime/formatProvider
 import { runStandardAcpProvider, type StandardAcpProviderConfig, type StandardAcpProviderRunOptions } from '@/agent/runtime/runStandardAcpProvider';
 import { updateAgentStateBestEffort } from '@/api/session/sessionWritesBestEffort';
 
-import { OpenCodeTerminalDisplay } from '@/backends/opencode/ui/OpenCodeTerminalDisplay';
-
-import { maybeUpdateOpenCodeSessionIdMetadata } from './utils/opencodeSessionIdMetadata';
+import { maybeUpdateOpenCodeSessionIdMetadata, type OpenCodeSessionMetadataPublicationState } from './utils/opencodeSessionIdMetadata';
 import { createOpenCodeAcpRuntime } from './acp/runtime';
 import {
   isLoopbackManagedOpenCodeBaseUrl,
@@ -23,53 +21,70 @@ import {
 import { createOpenCodeServerRuntime } from './server/runtime';
 import { createOpenCodeSharedLocalControl } from './localControl/createOpenCodeSharedLocalControl';
 import { resolveOpenCodeLocalControlSupport } from './localControl/resolveOpenCodeLocalControlSupport';
+import { resolveOpenCodeBackendModeFromEnv } from './backendMode';
+import { hasHostedAttachedTerminalPresentation } from '@/agent/localControl/createAttachedTerminalSupervisor';
 
-function resolveOpenCodeBackendModeFromEnv(): 'server' | 'acp' {
-  const raw = typeof process.env.HAPPIER_OPENCODE_BACKEND_MODE === 'string'
-    ? process.env.HAPPIER_OPENCODE_BACKEND_MODE.trim().toLowerCase()
-    : '';
-  if (raw === 'acp') return 'acp';
-  return 'server';
-}
-
-export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
+type OpenCodeRunOptions = StandardAcpProviderRunOptions & {
   credentials: Credentials;
   permissionMode?: PermissionMode;
   startingMode?: 'local' | 'remote';
-}): Promise<void> {
-  const lastPublishedOpenCodeSessionMetadata = {
+};
+
+export async function runOpenCode(opts: OpenCodeRunOptions): Promise<void> {
+  await runStandardAcpProvider(opts, createOpenCodeProviderConfig(opts));
+}
+
+export function createOpenCodeProviderConfig(opts: OpenCodeRunOptions): StandardAcpProviderConfig {
+  const lastPublishedOpenCodeSessionMetadata: OpenCodeSessionMetadataPublicationState = {
     sessionId: null as string | null,
     backendMode: null as 'server' | 'acp' | null,
     serverBaseUrl: null as string | null,
     serverBaseUrlExplicit: false,
   };
-  const backendMode = resolveOpenCodeBackendModeFromEnv();
+  const backendMode = resolveOpenCodeBackendModeFromEnv(process.env);
+  const hasHostedTerminal = backendMode === 'server' && hasHostedAttachedTerminalPresentation(opts.terminalRuntime);
+  let serverRuntime: ReturnType<typeof createOpenCodeServerRuntime> | null = null;
   let currentSession: Parameters<NonNullable<StandardAcpProviderConfig['onAfterStart']>>[0]['session'] | null = null;
   let currentRuntime: Parameters<NonNullable<StandardAcpProviderConfig['onAfterStart']>>[0]['runtime'] | null = null;
+  let prepareLocalAttachment: (() => Promise<boolean>) | null = null;
+  let unregisterAttachPreparation: (() => void) | null = null;
   let mountRemoteUi = (): void => undefined;
   let unmountRemoteUi = async (): Promise<void> => undefined;
   const localControl = createOpenCodeSharedLocalControl({
     support: resolveOpenCodeLocalControlSupport({
       backendMode,
       hasTTY: process.stdout.isTTY && process.stdin.isTTY,
+      hasHostedTerminal,
     }),
     startingMode: opts.startingMode ?? (opts.startedBy === 'terminal' && backendMode === 'server' ? 'local' : 'remote'),
+    terminalRuntime: opts.terminalRuntime,
     getSession: () => currentSession,
     getSessionId: () => currentRuntime?.getSessionId() ?? null,
+    prepareAttachment: async () => prepareLocalAttachment ? await prepareLocalAttachment() : false,
     getDirectory: () => currentSession?.getMetadataSnapshot()?.path ?? process.cwd(),
-    getServerBaseUrl: async () => {
+    getServerTarget: async () => {
+      const selected = currentRuntime === serverRuntime ? serverRuntime?.getManagedServerIdentity() : null;
+      if (selected) return { baseUrl: selected.baseUrl,
+        ...(selected.launchEnvFingerprint ? { managedServerLaunchFingerprint: selected.launchEnvFingerprint } : {}) };
       const raw = typeof process.env.HAPPIER_OPENCODE_SERVER_URL === 'string'
         ? process.env.HAPPIER_OPENCODE_SERVER_URL.trim()
         : '';
-      if (raw) return raw;
+      if (raw) return { baseUrl: raw };
       const managed = await readSharedManagedOpenCodeServerStateBestEffort().catch(() => null);
-      return managed?.baseUrl && isLoopbackManagedOpenCodeBaseUrl(managed.baseUrl) ? managed.baseUrl : null;
+      return managed?.baseUrl && isLoopbackManagedOpenCodeBaseUrl(managed.baseUrl) ? { baseUrl: managed.baseUrl } : null;
     },
     mountRemoteUi: () => mountRemoteUi(),
     unmountRemoteUi: () => unmountRemoteUi(),
   });
 
-  await runStandardAcpProvider(opts, {
+  const registerAttachPreparation = (session: NonNullable<typeof currentSession>): void => {
+    unregisterAttachPreparation?.();
+    unregisterAttachPreparation = backendMode === 'server'
+      ? session.registerSessionRuntimeControls?.({ prepareProviderCliAttach: localControl.prepareProviderCliAttach }) ?? null
+      : null;
+  };
+
+  return {
     flavor: 'opencode',
     backendDisplayName: 'OpenCode',
     uiLogPrefix: '[OpenCode]',
@@ -78,7 +93,8 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
     agentMessageType: 'opencode',
     startRuntimeBeforeFirstPrompt: backendMode === 'server',
     machineMetadata: initialMachineMetadata,
-    terminalDisplay: OpenCodeTerminalDisplay,
+    terminalHostOwner: hasHostedTerminal ? 'runtime' : 'startup',
+    loadTerminalDisplay: async () => (await import('@/backends/opencode/ui/OpenCodeTerminalDisplay')).OpenCodeTerminalDisplay,
     resolveRuntimeDirectory: ({ session, metadata }) => session.getMetadataSnapshot()?.path ?? metadata.path,
     resolveKeepAliveMode: localControl.resolveKeepAliveMode,
     shouldRenderTerminalDisplay: () => localControl.shouldRenderTerminalDisplay(),
@@ -86,7 +102,7 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
       mountRemoteUi = controller.mount;
       unmountRemoteUi = controller.unmount;
     },
-    createRuntime: ({ directory, machineId, session, messageBuffer, mcpServers, permissionHandler, setThinking, getPermissionMode, memoryRecallGuidanceEnabled, processEnv, pendingQueueDrainMaxPopPerWake, providerInputConsumer }) => {
+    createRuntime: ({ directory, machineId, session, messageBuffer, mcpServers, permissionHandler, setThinking, getPermissionMode, memoryRecallGuidanceEnabled, processEnv, providerInputConsumer }) => {
       if (backendMode === 'acp') {
         return createOpenCodeAcpRuntime({
           directory,
@@ -99,12 +115,11 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
           memoryRecallGuidanceEnabled,
           getPermissionMode,
           processEnv,
-          pendingQueueDrainMaxPopPerWake,
           providerInputConsumer,
         });
       }
 
-      return createOpenCodeServerRuntime({
+      serverRuntime = createOpenCodeServerRuntime({
         directory,
         session,
         messageBuffer,
@@ -117,12 +132,13 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
         pendingQueue: {
           drainPending: (drainOpts) => providerInputConsumer.drainPending(drainOpts),
           drainAfterStartOrLoad: true,
-          maxPopPerWake: pendingQueueDrainMaxPopPerWake,
         },
       });
+      return serverRuntime;
     },
     onSessionSwap: async ({ session }) => {
       currentSession = session;
+      registerAttachPreparation(session);
       await localControl.onSessionSwap(session);
     },
     onAttachMetadataSnapshotError: (error) => {
@@ -131,11 +147,14 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
     onAttachMetadataSnapshotMissing: () => {
       logger.debug('[opencode] Failed to fetch session metadata snapshot before attach startup update; continuing without metadata write (non-fatal)');
     },
-    onAfterStart: ({ session, runtime }) => {
+    onAfterStart: ({ session, runtime, initialControlsApplied, prepareLocalAttachment: prepare }) => {
       currentSession = session;
       currentRuntime = runtime;
-      void localControl.onAfterStart().catch((error) => {
-        logger.debug('[opencode] Failed to start local control attachment (non-fatal)', error);
+      prepareLocalAttachment = prepare;
+      registerAttachPreparation(session);
+      if (!initialControlsApplied) logger.infoFile('[opencode] native_attachment_controls_not_applied');
+      void localControl.onAfterStart({ canAttach: initialControlsApplied }).catch(() => {
+        logger.infoFile('[opencode] native_attachment_start_failed');
       });
       const openCodeSessionId = runtime.getSessionId();
       if (!openCodeSessionId) return;
@@ -166,7 +185,7 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
         }
 
         // If runtime was reset/restarted while we were waiting for metadata, do not publish stale ids.
-        if (runtime.getSessionId() !== openCodeSessionId) {
+        if (runtime.getSessionId() !== openCodeSessionId || currentRuntime !== runtime || currentSession !== session) {
           logger.debug('[opencode] Runtime session changed before opencodeSessionId publish; skipping stale publish (non-fatal)');
           return;
         }
@@ -176,6 +195,9 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
           backendMode,
           serverBaseUrl: process.env.HAPPIER_OPENCODE_SERVER_URL ?? null,
           serverBaseUrlExplicit: process.env.HAPPIER_OPENCODE_SERVER_URL_EXPLICIT ?? null,
+          // Only the actual provider factory's selected client owns managed affinity.
+          managedServerLaunchFingerprint: runtime === serverRuntime
+            ? serverRuntime?.getManagedServerIdentity()?.launchEnvFingerprint ?? null : null,
           transcriptStorage: process.env.HAPPIER_TRANSCRIPT_STORAGE === 'direct' ? 'direct' : 'persisted',
           updateHappySessionMetadata: (updater) => session.updateMetadata(updater),
           lastPublished: lastPublishedOpenCodeSessionMetadata,
@@ -186,14 +208,19 @@ export async function runOpenCode(opts: StandardAcpProviderRunOptions & {
     },
     onAfterReset: () => {
       currentRuntime = null;
+      // The runner restarts this same runtime; reset already releases its selected client.
+      prepareLocalAttachment = null;
       lastPublishedOpenCodeSessionMetadata.sessionId = null;
       lastPublishedOpenCodeSessionMetadata.backendMode = null;
       lastPublishedOpenCodeSessionMetadata.serverBaseUrl = null;
       lastPublishedOpenCodeSessionMetadata.serverBaseUrlExplicit = false;
+      lastPublishedOpenCodeSessionMetadata.managedServerLaunchFingerprint = null;
     },
     onDispose: async () => {
+      unregisterAttachPreparation?.();
+      unregisterAttachPreparation = null;
       await localControl.dispose();
     },
     formatPromptErrorMessage: formatProviderPromptErrorMessage,
-  });
+  };
 }

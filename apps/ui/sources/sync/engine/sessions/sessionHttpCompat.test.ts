@@ -1,4 +1,4 @@
-import { V2SessionRecordSchema } from '@happier-dev/protocol';
+import { V2SessionRecordSchema, withConnectedServiceReaderSupport } from '@happier-dev/protocol';
 import { describe, expect, it, vi } from 'vitest';
 
 import { fetchSessionListPageCompat, parseCompatSessionByIdResponse } from './sessionHttpCompat';
@@ -41,6 +41,115 @@ function v2ListRequest(rows: readonly Record<string, unknown>[]) {
 }
 
 describe('fetchSessionListPageCompat', () => {
+    it('keeps a near-boundary ID in a required-only overflow request when it cannot fit the account query', async () => {
+        const url = new URL('/v2/sessions?limit=50&requiredOnly=true', 'https://example.test');
+        url.searchParams.set('requiredSessionIds', JSON.stringify(['']));
+        const overhead = `GET ${withConnectedServiceReaderSupport(url.pathname + url.search)} HTTP/1.1\r\n`.length;
+        const id = 'x'.repeat(8 * 1024 - overhead);
+        const paths: string[] = [];
+        const page = await fetchSessionListPageCompat({
+            request: async (path) => {
+                paths.push(path);
+                const ids: string[] = JSON.parse(new URL(path, 'https://example.test').searchParams.get('requiredSessionIds') ?? '[]');
+                return jsonResponse({ sessions: ids.map((id) => rawSessionRow({ id })), hasNext: false, nextCursor: null });
+            },
+            token: 'token',
+            sessionListPath: '/v2/sessions?includeActive=true&includeAttention=true',
+            limit: 50,
+            requiredSessionIds: [id],
+        });
+        expect(page.sessions.map((row) => row.id)).toEqual([id]);
+        expect(paths).toHaveLength(2);
+        for (const path of paths) {
+            expect(`GET ${withConnectedServiceReaderSupport(path)} HTTP/1.1\r\n`.length).toBeLessThanOrEqual(8 * 1024);
+        }
+    });
+
+    it('reports an ID that cannot fit any request instead of silently truncating it', async () => {
+        const request = vi.fn();
+        await expect(fetchSessionListPageCompat({
+            request,
+            token: 'token',
+            limit: 50,
+            requiredOnly: true,
+            requiredSessionIds: ['x'.repeat(8 * 1024)],
+        })).rejects.toThrow(/request-line limit/);
+        expect(request).not.toHaveBeenCalled();
+    });
+
+    it.each(['some', 'all'] as const)('splits required rows by the request-line budget without re-requesting %s IDs already supplied by account families', async (initialCoverage) => {
+        const serverUrl = `https://example.test/self-hosted/${'prefix'.repeat(40)}`;
+        const requiredSessionIds = Array.from({ length: 315 }, (_, index) => `session_${String(index).padStart(4, '0')}_${'x'.repeat(12)}`);
+        const initiallyIncludedIds = initialCoverage === 'all' ? requiredSessionIds : requiredSessionIds.slice(250, 270);
+        const requestedPaths: string[] = [];
+        const request = async (path: string) => {
+            requestedPaths.push(path);
+            const query = new URL(path, 'https://example.test').searchParams;
+            const requiredIds: string[] = JSON.parse(query.get('requiredSessionIds') ?? '[]');
+            return jsonResponse({
+                sessions: [
+                    ...(query.get('requiredOnly') === 'true' ? [] : [
+                        rawSessionRow({ id: 'page-row' }),
+                        ...initiallyIncludedIds.map((id) => rawSessionRow({ id })),
+                    ]),
+                    ...requiredIds.map((id) => rawSessionRow({ id })),
+                ],
+                nextCursor: query.get('requiredOnly') === 'true' ? null : 'page-2',
+                hasNext: query.get('requiredOnly') !== 'true',
+                includedActive: query.get('includeActive') === 'true',
+            });
+        };
+
+        const page = await fetchSessionListPageCompat({
+            request,
+            token: 'token',
+            sessionListPath: '/v2/sessions?includeActive=true&includeAttention=true',
+            serverUrl,
+            limit: 50,
+            requiredSessionIds,
+        });
+
+        expect(new Set(page.sessions.map((row) => row.id))).toEqual(new Set(['page-row', ...requiredSessionIds]));
+        expect(page.sessions).toHaveLength(requiredSessionIds.length + 1);
+        expect(page).toMatchObject({ nextCursor: 'page-2', hasNext: true, includedActiveRows: true });
+        if (initialCoverage === 'all') expect(requestedPaths).toHaveLength(1);
+        else expect(requestedPaths.length).toBeGreaterThan(1);
+        for (const [index, path] of requestedPaths.entries()) {
+            const requestUrl = new URL(withConnectedServiceReaderSupport(serverUrl + path));
+            expect(`GET ${requestUrl.pathname}${requestUrl.search} HTTP/1.1\r\n`.length).toBeLessThanOrEqual(8 * 1024);
+            const query = new URL(path, 'https://example.test').searchParams;
+            if (index === 0) expect(query.get('includeActive')).toBe('true');
+            else {
+                expect(query.get('requiredOnly')).toBe('true');
+                expect(query.has('includeActive')).toBe(false);
+                expect(query.has('includeAttention')).toBe(false);
+                expect(query.has('cursor')).toBe(false);
+                const requestedIds: string[] = JSON.parse(query.get('requiredSessionIds') ?? '[]');
+                expect(requestedIds.filter((id) => initiallyIncludedIds.includes(id))).toEqual([]);
+            }
+        }
+    });
+
+    it('filters required-only rows from a server that ignores the new query and does not borrow account pagination', async () => {
+        const requiredSessionIds = Array.from({ length: 315 }, (_, index) => `session_${String(index).padStart(4, '0')}_${'x'.repeat(12)}`);
+        const request = vi.fn(async () => jsonResponse({
+            sessions: [rawSessionRow({ id: 'unrelated' }), ...requiredSessionIds.map((id) => rawSessionRow({ id }))],
+            nextCursor: 'ordinary-page-2',
+            hasNext: true,
+        }));
+        const page = await fetchSessionListPageCompat({
+            request,
+            token: 'token',
+            limit: 50,
+            requiredSessionIds: ['omitted', ...requiredSessionIds],
+            requiredOnly: true,
+        });
+
+        expect(page.sessions.map((row) => row.id)).toEqual(requiredSessionIds);
+        expect(page).toMatchObject({ nextCursor: null, hasNext: false });
+        expect(request).toHaveBeenCalledTimes(1);
+    });
+
     it('does not reinterpret incomplete session-row projections as current activity', async () => {
         const request = vi.fn(async (path: string) => {
             if (path === '/v2/sessions?limit=50') {
@@ -165,6 +274,14 @@ describe('session record coercion carries the server-materialized unread entry f
         expect(parsed?.session.unreadSince).toBe(UNREAD_SINCE_MS);
     });
 
+    it('normalizes a nullable rollback projection to absence', () => {
+        const parsed = parseCompatSessionByIdResponse({
+            session: rawSessionRow({ rollbackEligibleTurnStarts: null }),
+        });
+
+        expect(parsed?.session.rollbackEligibleTurnStarts).toBeUndefined();
+    });
+
     it('coerces a row from a server that does not send unreadSince to null', async () => {
         const request = v2ListRequest([rawSessionRow()]);
 
@@ -187,13 +304,48 @@ describe('session record coercion carries the server-materialized unread entry f
         expect(page.sessions[0]?.unreadSince).toBeNull();
     });
 
-    it('KEYSTONE: rebuilds a carrier for every field the protocol record schema declares', async () => {
+    it('normalizes a legacy null rollback eligibility projection to absent', () => {
+        const current = parseCompatSessionByIdResponse({
+            session: rawSessionRow({ rollbackEligibleTurnStarts: [1, 3] }),
+        });
+        const parsed = parseCompatSessionByIdResponse({
+            session: rawSessionRow({ rollbackEligibleTurnStarts: null }),
+        });
+
+        expect(current?.session.rollbackEligibleTurnStarts).toEqual([1, 3]);
+        expect(parsed?.session.rollbackEligibleTurnStarts).toBeUndefined();
+    });
+
+    it.each([0, 1])('carries a supplied detail-only no-effect count of %i', (pendingBlockedNoEffectCount) => {
+        const parsed = parseCompatSessionByIdResponse({
+            session: rawSessionRow({ pendingBlockedNoEffectCount }),
+        });
+
+        expect(parsed?.session.pendingBlockedNoEffectCount).toBe(pendingBlockedNoEffectCount);
+    });
+
+    it('keeps an absent detail-only no-effect count absent in list and legacy detail records', async () => {
+        const page = await fetchSessionListPageCompat({ request: v2ListRequest([rawSessionRow()]), token: 'token', limit: 50 });
+        const detail = parseCompatSessionByIdResponse({ session: rawSessionRow() });
+
+        expect(page.sessions[0]).not.toHaveProperty('pendingBlockedNoEffectCount');
+        expect(detail?.session).not.toHaveProperty('pendingBlockedNoEffectCount');
+    });
+
+    it.each([-1, 0.5, '1', Number.MAX_SAFE_INTEGER + 1])('omits an invalid detail-only no-effect count: %j', (pendingBlockedNoEffectCount) => {
+        const parsed = parseCompatSessionByIdResponse({ session: rawSessionRow({ pendingBlockedNoEffectCount }) });
+
+        expect(parsed?.session.id).toBe('s1');
+        expect(parsed?.session).not.toHaveProperty('pendingBlockedNoEffectCount');
+    });
+
+    it('KEYSTONE: rebuilds a detail carrier for every field the protocol record schema declares', () => {
         // The record rebuild is an allow-list, so a newly declared protocol field
         // is silently dropped unless a carrier is added here too — the exact way
         // `unreadSince` was lost. Deriving the expectation from the schema shape
         // makes that class of omission fail instead of pass.
         const declaredFields = Object.keys(V2SessionRecordSchema.shape);
-        const request = v2ListRequest([rawSessionRow({
+        const parsed = parseCompatSessionByIdResponse({ session: rawSessionRow({
             meaningfulActivityAt: 25,
             archivedAt: null,
             encryptionMode: 'plain',
@@ -207,20 +359,29 @@ describe('session record coercion carries the server-materialized unread entry f
             thinkingAt: 0,
             pendingCount: 0,
             pendingBlockedCount: 0,
+            pendingBlockedNoEffectCount: 0,
             pendingVersion: 1,
+            pendingActivationAuthorization: {
+                status: 'waiting',
+                requestId: 'activation-1',
+                requestedAt: 28,
+            },
             share: { accessLevel: 'edit', canApprovePermissions: true },
             latestTurnId: 't1',
             latestTurnStatus: 'completed',
             latestTurnStatusObservedAt: 27,
             lastRuntimeIssue: null,
-        })]);
-
-        const page = await fetchSessionListPageCompat({ request, token: 'token', limit: 50 });
-        const coerced = page.sessions[0];
+        }) });
+        const coerced = parsed?.session;
 
         expect(coerced).toBeDefined();
         expect(declaredFields.length).toBeGreaterThan(20);
         const missing = declaredFields.filter((field) => !(field in (coerced as Record<string, unknown>)));
         expect(missing).toEqual([]);
+        expect(coerced?.pendingActivationAuthorization).toEqual({
+            status: 'waiting',
+            requestId: 'activation-1',
+            requestedAt: 28,
+        });
     });
 });
