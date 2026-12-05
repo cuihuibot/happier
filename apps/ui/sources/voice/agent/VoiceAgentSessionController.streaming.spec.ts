@@ -1514,4 +1514,43 @@ describe('VoiceAgentSessionController (streaming)', () => {
 
     expect(startTurnStream).toHaveBeenCalledWith(expect.objectContaining({ resume: true }));
   });
+
+  it('stops waiting for a turn whose stream start never answers', async () => {
+    setVoiceControllerState({ voice: { streaming: { turnStreamTimeoutMs: 1_800_000 } } });
+    startTurnStream.mockImplementationOnce(() => new Promise(() => {}));
+    const controller = createVoiceAgentSessionController();
+
+    const turn = controller.sendTurn('s1', 'hello');
+    const settled = expect(turn).rejects.toThrow('voice_turn_stalled');
+    await vi.advanceTimersByTimeAsync(180_000);
+
+    await settled;
+  });
+
+  it('ends a stream that never finishes at its limit, without hanging on its cancellation', async () => {
+    setVoiceControllerState({ voice: { streaming: { turnStreamTimeoutMs: 180_000 } } });
+    readTurnStream.mockImplementation(async () => ({ streamId: 'stream-1', events: [], nextCursor: 0, done: false }));
+    cancelTurnStream.mockImplementationOnce(() => new Promise(() => {}) as any);
+    const controller = createVoiceAgentSessionController();
+
+    const turn = controller.sendTurn('s1', 'hello');
+    const settled = expect(turn).rejects.toThrow('stream_timeout');
+    await vi.advanceTimersByTimeAsync(181_000);
+
+    await settled;
+    expect(cancelTurnStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the user cancel a turn whose stream start never answers', async () => {
+    startTurnStream.mockImplementationOnce(() => new Promise(() => {}));
+    const controller = createVoiceAgentSessionController();
+    const abort = new AbortController();
+
+    const turn = controller.sendTurn('s1', 'hello', { signal: abort.signal });
+    const settled = expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    abort.abort();
+
+    await settled;
+  });
 });
