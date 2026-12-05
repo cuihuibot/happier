@@ -34,6 +34,7 @@ describe('desktopPetOverlayBridge', () => {
                 sessionId: 'session-1',
                 trayItems: [],
             },
+            voiceBar: null,
             policy: {
                 enabled: true,
                 alwaysOnTop: true,

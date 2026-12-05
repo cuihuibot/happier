@@ -164,7 +164,7 @@ describe('useDesktopVoiceBar', () => {
     expect(bar.current?.window.height).toBeGreaterThan(56);
 
     await act(async () => { useDesktopVoiceBarStore.getState().dismissNotification('s2:9'); });
-    expect(bar.current?.model?.notifications.items.map((item) => item.key)).toEqual(['s1:7']);
+    expect(bar.current?.model?.notifications.items.map((item: { key: string }) => item.key)).toEqual(['s1:7']);
     expect(bar.current?.model?.notifications.unreadCount).toBe(0);
   });
 
