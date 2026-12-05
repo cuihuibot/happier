@@ -26,6 +26,8 @@ export function composeVoiceProactiveBriefText(brief: Readonly<{
   const parts = [spoken];
   if (brief.lastResult) parts.push(`What it said: ${clip(brief.lastResult, MAX_CONTEXT_CHARS)}`);
   parts.push(`The options are ${options.join('; ')}${more > 0 ? `; and ${more} more` : ''}.`);
-  parts.push('Recommend the one you think is best and mention the others in a few words.');
+  parts.push(
+    'Say every option by its label. Recommend one only if what the session said makes one clearly better, and say why in a few words. Do not ask the user what the options mean.',
+  );
   return parts.join(' ');
 }
