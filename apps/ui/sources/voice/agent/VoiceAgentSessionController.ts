@@ -29,6 +29,7 @@ import {
 } from '@/voice/agent/voiceAgentRunState';
 import { streamVoiceAgentTurn } from '@/voice/agent/streamVoiceAgentTurn';
 import { buildVoiceAgentTurnPayload } from '@/voice/agent/buildVoiceAgentTurnPayload';
+import { describeVoiceDiagnosticError, voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
 
 function resolveExecutionRunBackendId(run: Readonly<Record<string, unknown>> | null | undefined): string | null {
   const backendIdRaw = typeof run?.backendId === 'string' ? run.backendId.trim() : '';
@@ -172,10 +173,16 @@ export function createVoiceAgentSessionController(): VoiceAgentSessionController
 
     const init = initVoiceAgentHandle(sessionId);
     voiceAgentInitBySessionId.set(sessionId, init);
+    const startedAt = Date.now();
+    voiceDiagnostic('agent.handle.init', { sessionId });
     try {
       const handle = await init;
       voiceAgentBySessionId.set(sessionId, handle);
+      voiceDiagnostic('agent.handle.ready', { sessionId, rpcSessionId: handle.rpcSessionId, ms: Date.now() - startedAt });
       return handle;
+    } catch (error) {
+      voiceDiagnostic('agent.handle.failed', { sessionId, ms: Date.now() - startedAt, error: describeVoiceDiagnosticError(error) });
+      throw error;
     } finally {
       voiceAgentInitBySessionId.delete(sessionId);
     }
