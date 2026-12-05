@@ -447,14 +447,17 @@ async function loadRecentVoiceHomeConversations(target: Readonly<{ machineId: st
     .slice(0, VOICE_CONVERSATION_REUSE_CANDIDATES)
     .filter((row) => !state.sessions?.[row.id]);
   await Promise.all(missing.map(async (row) => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelTimer = () => {};
     try {
       await Promise.race([
         Promise.resolve(sync.ensureSessionVisibleForMessageRoute(row.id, { forceRefresh: true })).catch(() => undefined),
-        new Promise((resolve) => { timer = setTimeout(resolve, VOICE_CONVERSATION_HYDRATE_TIMEOUT_MS); }),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(() => resolve(), VOICE_CONVERSATION_HYDRATE_TIMEOUT_MS);
+          cancelTimer = () => clearTimeout(timer);
+        }),
       ]);
     } finally {
-      if (timer) clearTimeout(timer);
+      cancelTimer();
     }
   }));
 }

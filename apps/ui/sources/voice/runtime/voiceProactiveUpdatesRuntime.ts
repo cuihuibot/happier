@@ -28,11 +28,17 @@ function readProactiveLevel(): VoiceProactiveLevel {
 const SESSION_LOAD_TIMEOUT_MS = 20_000;
 
 async function settleWithin(task: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let cancelTimer = () => {};
   try {
-    await Promise.race([task.catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]);
+    await Promise.race([
+      task.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(() => resolve(), ms);
+        cancelTimer = () => clearTimeout(timer);
+      }),
+    ]);
   } finally {
-    if (timer) clearTimeout(timer);
+    cancelTimer();
   }
 }
 
