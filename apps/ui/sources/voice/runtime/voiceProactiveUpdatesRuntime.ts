@@ -1,4 +1,5 @@
 import { storage } from '@/sync/domains/state/storage';
+import { sync } from '@/sync/sync';
 import { resolveActiveLocalVoiceAgentBinding } from '@/voice/context/resolveActiveLocalVoiceAgentBinding';
 import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getLocalVoiceState, subscribeLocalVoiceState } from '@/voice/local/localVoiceState';
@@ -24,7 +25,12 @@ function readProactiveLevel(): VoiceProactiveLevel {
 }
 
 async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null> {
-  const brief = await getSessionBriefForVoiceTool({ sessionId });
+  // Sessions you are not looking at may not have their newest reply loaded yet; without it the options it
+  // waits on are unknown and the update would not be announced until the session is opened.
+  const brief = await getSessionBriefForVoiceTool(
+    { sessionId },
+    { ensureMessagesLoaded: (id) => sync.refreshSessionMessages(id) },
+  );
   if (!brief.ok) return null;
   return {
     sessionId: brief.sessionId,
