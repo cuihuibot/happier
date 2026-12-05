@@ -1,6 +1,7 @@
 import { storage } from '@/sync/domains/state/storage';
 import { resolveActiveLocalVoiceAgentBinding } from '@/voice/context/resolveActiveLocalVoiceAgentBinding';
 import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
+import { getLocalVoiceState, subscribeLocalVoiceState } from '@/voice/local/localVoiceState';
 import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
 
 import { composeVoiceProactiveBriefText } from './voiceProactiveBriefText';
@@ -46,12 +47,29 @@ function isUserOrAssistantBusy(): boolean {
 }
 
 let announcer: VoiceProactiveAnnouncer | null = null;
+let voiceStartedAt: number | null = null;
+let voiceStartWatcher: (() => void) | null = null;
+
+/** A local voice call is live while it has a session id; remember when the current one started. */
+function watchVoiceCallStart(): void {
+  if (voiceStartWatcher) return;
+  let previousSessionId = getLocalVoiceState().sessionId;
+  if (previousSessionId) voiceStartedAt = Date.now();
+  voiceStartWatcher = subscribeLocalVoiceState(() => {
+    const sessionId = getLocalVoiceState().sessionId;
+    if (sessionId && !previousSessionId) voiceStartedAt = Date.now();
+    previousSessionId = sessionId;
+  });
+}
+
+watchVoiceCallStart();
 
 export function notifyVoiceProactiveSessionChanged(sessionId: string): void {
   if (readProactiveLevel() === 'off') return;
   announcer ??= createVoiceProactiveAnnouncer({
     getLevel: readProactiveLevel,
     isBusy: isUserOrAssistantBusy,
+    getVoiceStartedAt: () => voiceStartedAt,
     readBrief,
     speak,
   });

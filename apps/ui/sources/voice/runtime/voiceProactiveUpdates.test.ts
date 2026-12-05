@@ -11,10 +11,15 @@ type Harness = ReturnType<typeof createHarness>;
 function createHarness(initial: { level?: VoiceProactiveLevel } = {}) {
   const briefs = new Map<string, VoiceProactiveBrief>();
   const spoken: string[] = [];
-  const state = { level: initial.level ?? ('needs_you_and_errors' as VoiceProactiveLevel), busy: false };
+  const state = {
+    level: initial.level ?? ('needs_you_and_errors' as VoiceProactiveLevel),
+    busy: false,
+    voiceStartedAt: null as number | null,
+  };
   const announcer = createVoiceProactiveAnnouncer({
     getLevel: () => state.level,
     isBusy: () => state.busy,
+    getVoiceStartedAt: () => state.voiceStartedAt,
     readBrief: async (sessionId) => briefs.get(sessionId) ?? null,
     speak: (text) => {
       spoken.push(text);
@@ -147,6 +152,39 @@ describe('createVoiceProactiveAnnouncer', () => {
     h.announcer.notifySessionChanged('old');
     await flush(h, 60_000);
     expect(h.spoken).toEqual(['new result']);
+  });
+
+  it('keeps checking a session that is still finishing, and announces it once it waits on you', async () => {
+    const h = createHarness();
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'working', spoken: 'still working' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    expect(h.spoken).toEqual([]);
+
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', spoken: 'Revit is waiting on you.' }));
+    await flush(h, 3_000);
+    expect(h.spoken).toEqual(['Revit is waiting on you.']);
+  });
+
+  it('stops checking a session that keeps working', async () => {
+    const h = createHarness();
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'working' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h, 120_000);
+
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', spoken: 'late' }));
+    await flush(h, 60_000);
+    expect(h.spoken).toEqual([]);
+  });
+
+  it('does not announce what a session said before voice was turned on', async () => {
+    const h = createHarness();
+    await flush(h, 24 * 60 * 60_000);
+    h.state.voiceStartedAt = Date.now();
+    h.briefs.set('old', brief({ sessionId: 'old', state: 'needs_you', spoken: 'yesterday', changedAt: Date.now() - 17 * 60 * 60_000 }));
+    h.announcer.notifySessionChanged('old');
+    await flush(h);
+    expect(h.spoken).toEqual([]);
   });
 
   it('rate limits to one utterance per 20 seconds and merges what arrives in between', async () => {
