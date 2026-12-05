@@ -25,11 +25,15 @@ function readProactiveLevel(): VoiceProactiveLevel {
 }
 
 async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null> {
-  // Sessions you are not looking at may not have their newest reply loaded yet; without it the options it
-  // waits on are unknown and the update would not be announced until the session is opened.
+  // A session you have not opened is only a list row: load its record and newest reply, as the voice
+  // assistant's own session brief does. Otherwise the options it waits on are unknown and the update is
+  // not announced until the session is opened.
   const brief = await getSessionBriefForVoiceTool(
     { sessionId },
-    { ensureMessagesLoaded: (id) => sync.refreshSessionMessages(id) },
+    {
+      ensureSessionHydrated: async (id) => { await sync.ensureSessionVisibleForMessageRoute(id, { forceRefresh: true }); },
+      ensureMessagesLoaded: (id) => sync.refreshSessionMessages(id),
+    },
   );
   if (!brief.ok) return null;
   return {

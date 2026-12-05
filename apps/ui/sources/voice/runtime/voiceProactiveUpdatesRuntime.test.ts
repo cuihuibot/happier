@@ -2,11 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   refreshSessionMessages: vi.fn(async (_sessionId: string) => {}),
+  ensureSessionVisibleForMessageRoute: vi.fn(async (_sessionId: string, _options?: unknown) => {}),
   getSessionBriefForVoiceTool: vi.fn(),
   sendTextUpdate: vi.fn(async (_text: string) => {}),
 }));
 
-vi.mock('@/sync/sync', () => ({ sync: { refreshSessionMessages: mocks.refreshSessionMessages } }));
+vi.mock('@/sync/sync', () => ({
+  sync: {
+    refreshSessionMessages: mocks.refreshSessionMessages,
+    ensureSessionVisibleForMessageRoute: mocks.ensureSessionVisibleForMessageRoute,
+  },
+}));
 vi.mock('@/sync/domains/state/storage', () => ({
   storage: {
     getState: () => ({
@@ -31,8 +37,9 @@ describe('voice proactive updates runtime', () => {
     vi.clearAllMocks();
   });
 
-  it('loads the newest messages of a session in the background before reading what it waits on', async () => {
+  it('loads a session that was never opened, and its newest messages, before reading what it waits on', async () => {
     mocks.getSessionBriefForVoiceTool.mockImplementation(async (_params, deps) => {
+      await deps?.ensureSessionHydrated?.('s1');
       await deps?.ensureMessagesLoaded?.('s1');
       return {
         ok: true,
@@ -52,6 +59,7 @@ describe('voice proactive updates runtime', () => {
     notifyVoiceProactiveSessionChanged('s1');
     await vi.waitFor(() => expect(mocks.sendTextUpdate).toHaveBeenCalledTimes(1));
 
+    expect(mocks.ensureSessionVisibleForMessageRoute).toHaveBeenCalledWith('s1', { forceRefresh: true });
     expect(mocks.refreshSessionMessages).toHaveBeenCalledWith('s1');
     expect(mocks.sendTextUpdate.mock.calls[0]?.[0]).toContain('Session voice-fix is waiting on you.');
   });
