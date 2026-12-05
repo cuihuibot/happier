@@ -24,17 +24,31 @@ function readProactiveLevel(): VoiceProactiveLevel {
   return level === 'off' || level === 'all' ? level : 'needs_you_and_errors';
 }
 
+/** Generous: announcing is not urgent, and the first load of a long transcript can take several seconds. */
+const SESSION_LOAD_TIMEOUT_MS = 20_000;
+
+async function settleWithin(task: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([task.catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * A session you have not opened is only a list row: load its record, then its newest reply. The voice brief
+ * tool waits at most 1.5 s, which is right while the user waits for an answer but too short for a long
+ * transcript's first load; the reply and its options would be missing and the update never announced.
+ */
+async function loadSessionForBrief(sessionId: string): Promise<void> {
+  await settleWithin(sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }), SESSION_LOAD_TIMEOUT_MS);
+  await settleWithin(sync.refreshSessionMessages(sessionId), SESSION_LOAD_TIMEOUT_MS);
+}
+
 async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null> {
-  // A session you have not opened is only a list row: load its record and newest reply, as the voice
-  // assistant's own session brief does. Otherwise the options it waits on are unknown and the update is
-  // not announced until the session is opened.
-  const brief = await getSessionBriefForVoiceTool(
-    { sessionId },
-    {
-      ensureSessionHydrated: async (id) => { await sync.ensureSessionVisibleForMessageRoute(id, { forceRefresh: true }); },
-      ensureMessagesLoaded: (id) => sync.refreshSessionMessages(id),
-    },
-  );
+  await loadSessionForBrief(sessionId);
+  const brief = await getSessionBriefForVoiceTool({ sessionId });
   if (!brief.ok) return null;
   return {
     sessionId: brief.sessionId,

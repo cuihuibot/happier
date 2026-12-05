@@ -37,27 +37,28 @@ describe('voice proactive updates runtime', () => {
     vi.clearAllMocks();
   });
 
-  it('loads a session that was never opened, and its newest messages, before reading what it waits on', async () => {
-    mocks.getSessionBriefForVoiceTool.mockImplementation(async (_params, deps) => {
-      await deps?.ensureSessionHydrated?.('s1');
-      await deps?.ensureMessagesLoaded?.('s1');
-      return {
-        ok: true,
-        sessionId: 's1',
-        title: 'Session voice-fix',
-        state: 'needs_you',
-        spoken: 'Session voice-fix is waiting on you.',
-        lastResult: 'Done.',
-        options: [{ label: 'Merge', description: null }],
-        pendingPermission: null,
-        lastError: null,
-        latestMessage: { role: 'assistant', text: 'Done.', createdAt: Date.now() },
-      };
+  it('waits for a slow first load of a never-opened session before reading what it waits on', async () => {
+    let loaded = false;
+    mocks.refreshSessionMessages.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      loaded = true;
     });
+    mocks.getSessionBriefForVoiceTool.mockImplementation(async () => ({
+      ok: true,
+      sessionId: 's1',
+      title: 'Session voice-fix',
+      state: loaded ? 'needs_you' : 'done_unreviewed',
+      spoken: 'Session voice-fix is waiting on you.',
+      lastResult: 'Done.',
+      options: loaded ? [{ label: 'Merge', description: null }] : [],
+      pendingPermission: null,
+      lastError: null,
+      latestMessage: { role: 'assistant', text: 'Done.', createdAt: Date.now() },
+    }));
     const { notifyVoiceProactiveSessionChanged } = await import('./voiceProactiveUpdatesRuntime');
 
     notifyVoiceProactiveSessionChanged('s1');
-    await vi.waitFor(() => expect(mocks.sendTextUpdate).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(mocks.sendTextUpdate).toHaveBeenCalledTimes(1), { timeout: 5_000 });
 
     expect(mocks.ensureSessionVisibleForMessageRoute).toHaveBeenCalledWith('s1', { forceRefresh: true });
     expect(mocks.refreshSessionMessages).toHaveBeenCalledWith('s1');
