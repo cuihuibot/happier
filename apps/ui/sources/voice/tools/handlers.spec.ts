@@ -1128,6 +1128,55 @@ describe('voice tool handlers', () => {
     expect(JSON.parse(result)).toMatchObject({ ok: true, sessionId: 's1', requestId: 'req_question_after_force_refresh' });
   });
 
+  it('answers options at the end of a session reply by sending the chosen option, when no question request is pending', async () => {
+    state.sessions.s1.agentState.requests = {};
+    state.sessions.s2.agentState.requests = {};
+    state.sessions.sys_voice.agentState.requests = {};
+    state.sessions.s1.thinking = false;
+    state.sessionMessages.s1.messages = [
+      { kind: 'user-text', id: 'u1', localId: null, createdAt: 1, text: 'check it' },
+      {
+        kind: 'agent-text',
+        id: 'a1',
+        localId: null,
+        createdAt: 2,
+        text: 'Fixed and installed.\n\n<options>\n<option>It announced this reply — working now</option>\n<option>Still silent — add diagnostic logging</option>\n</options>',
+      },
+    ];
+    sendSessionMessageWithServerScope.mockResolvedValue({ ok: true });
+
+    const { createVoiceToolHandlers } = await import('./handlers');
+    const tools = createVoiceToolHandlers({ resolveSessionId: (explicit) => (explicit ? (explicit as any) : 's1') });
+
+    const result = await (tools as any).answerUserActionRequest({
+      sessionId: 's1',
+      answers: [{ question: 'It announced this reply — working now', values: ['it announced this reply — working now'] }],
+    });
+
+    expect(JSON.parse(result)).toMatchObject({ ok: true, sessionId: 's1', status: 'sent' });
+    expect(sendSessionMessageWithServerScope).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 's1', message: 'It announced this reply — working now' }),
+    );
+  });
+
+  it('explains how to answer reply options when the answer matches none of them', async () => {
+    state.sessions.s1.agentState.requests = {};
+    state.sessions.s2.agentState.requests = {};
+    state.sessions.sys_voice.agentState.requests = {};
+    state.sessionMessages.s1.messages = [
+      { kind: 'agent-text', id: 'a1', localId: null, createdAt: 2, text: 'Pick one.\n\n<options>\n<option>Merge</option>\n<option>Wait</option>\n</options>' },
+    ];
+
+    const { createVoiceToolHandlers } = await import('./handlers');
+    const tools = createVoiceToolHandlers({ resolveSessionId: (explicit) => (explicit ? (explicit as any) : 's1') });
+
+    const result = JSON.parse(await (tools as any).answerUserActionRequest({ sessionId: 's1', answers: [{ question: 'q', values: ['Ship it'] }] }));
+
+    expect(result).toMatchObject({ ok: false, errorCode: 'no_permission_request', sessionId: 's1' });
+    expect(result.errorMessage).toContain('sendSessionMessage');
+    expect(sendSessionMessageWithServerScope).not.toHaveBeenCalled();
+  });
+
   it('loads a session that is not hydrated yet before sending to it', async () => {
     sendSessionMessageWithServerScope.mockResolvedValue({ ok: true });
     ensureSessionVisibleForMessageRoute.mockImplementation(async (sessionId: string) => {
