@@ -9014,6 +9014,8 @@ settingsSession: {
             activityFeedAutoExpandOnStartSubtitle: 'Expand the activity feed automatically when voice starts',
             showSystemNotices: 'Show system notices',
             showSystemNoticesSubtitle: 'Show the full instructions sent to the voice assistant for session updates. Off shows them as a short note.',
+            startOnLaunch: 'Start voice when Happier opens',
+            startOnLaunchSubtitle: 'Starts the voice assistant with the mic off on this computer, so it can tell you about session updates. Tap the mic to talk.',
             scopeTitle: 'Default voice scope',
             scopeSubtitle: 'Choose whether voice is treated as global (account-scoped) or session-scoped by default.',
             scopeGlobal: 'Global (account)',

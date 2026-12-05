@@ -8092,6 +8092,8 @@ settingsSession: {
             activityFeedAutoExpandOnStartSubtitle: '語音開始時自動展開活動流',
             showSystemNotices: '顯示系統通知',
             showSystemNoticesSubtitle: '顯示為工作階段更新傳送給語音助理的完整指示。關閉時以簡短備註顯示。',
+            startOnLaunch: '開啟 Happier 時啟動語音',
+            startOnLaunchSubtitle: '在這台電腦上以麥克風關閉的狀態啟動語音助理，以便告訴你工作階段的更新。點按麥克風即可說話。',
             scopeTitle: '預設語音範圍',
             scopeSubtitle: '選擇預設將語音視為全域（帳號）或會話範圍。',
             scopeGlobal: '全域（帳號）',

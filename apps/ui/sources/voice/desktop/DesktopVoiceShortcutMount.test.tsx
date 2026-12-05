@@ -8,10 +8,17 @@ const tauri = vi.hoisted(() => ({
   invoke: vi.fn(async (_command: string, _args?: Record<string, unknown>) => ({ enabled: true })),
   listeners: new Map<string, (payload: unknown) => void>(),
 }));
-const voiceState = vi.hoisted(() => ({ providerId: 'local_conversation' as string, feature: true }));
+const voiceState = vi.hoisted(() => ({
+  providerId: 'local_conversation' as string,
+  conversationMode: 'agent' as string,
+  feature: true,
+  startOnLaunch: false,
+  settingsVersion: 7 as number | null,
+}));
 const toggleLocalVoiceTurn = vi.hoisted(() => vi.fn(async (_sessionId: string) => {}));
 const manager = vi.hoisted(() => ({
   toggle: vi.fn(async (_sessionId: string) => {}),
+  startMuted: vi.fn(async (_sessionId: string) => {}),
   getSnapshot: vi.fn(() => ({ adapterId: 'local_conversation', sessionId: 'voice-1', status: 'connected', mode: 'idle', canStop: true })),
 }));
 
@@ -28,7 +35,11 @@ vi.mock('@/components/pets/desktop/runtime/isDesktopPetOverlayWindowContext', ()
 }));
 vi.mock('@/hooks/server/useFeatureEnabled', () => ({ useFeatureEnabled: () => voiceState.feature }));
 vi.mock('@/sync/domains/state/storage', () => ({
-  useSetting: (key: string) => (key === 'voice' ? { providerId: voiceState.providerId } : null),
+  storage: (selector: (state: { settingsVersion: number | null }) => unknown) => selector({ settingsVersion: voiceState.settingsVersion }),
+  useSetting: (key: string) => (key === 'voice'
+    ? { providerId: voiceState.providerId, adapters: { local_conversation: { conversationMode: voiceState.conversationMode } } }
+    : null),
+  useLocalSetting: (key: string) => (key === 'desktopVoiceStartOnLaunch' ? voiceState.startOnLaunch : null),
 }));
 vi.mock('@/voice/local/localVoiceEngine', () => ({ toggleLocalVoiceTurn }));
 const setAccelerator = vi.hoisted(() => vi.fn());
@@ -49,7 +60,12 @@ describe('DesktopVoiceShortcutMount', () => {
     tauri.listeners.clear();
     toggleLocalVoiceTurn.mockClear();
     voiceState.providerId = 'local_conversation';
+    voiceState.conversationMode = 'agent';
     voiceState.feature = true;
+    voiceState.startOnLaunch = false;
+    voiceState.settingsVersion = 7;
+    manager.startMuted.mockClear();
+    vi.resetModules();
   });
 
   it('registers the system shortcut while voice is on and turns a key press into a voice turn', async () => {
@@ -86,6 +102,37 @@ describe('DesktopVoiceShortcutMount', () => {
     await flush();
 
     expect(tauri.invoke).not.toHaveBeenCalledWith('desktop_set_voice_shortcut_enabled', { enabled: true });
+    await screen.unmount();
+  });
+
+  it('starts the voice assistant with the mic off once per launch, after account settings load', async () => {
+    voiceState.startOnLaunch = true;
+    voiceState.settingsVersion = null;
+    const { DesktopVoiceShortcutMount } = await import('./DesktopVoiceShortcutMount');
+    const first = await renderScreen(<DesktopVoiceShortcutMount />);
+    await flush();
+    expect(manager.startMuted).not.toHaveBeenCalled();
+    await first.unmount();
+
+    voiceState.settingsVersion = 7;
+    const second = await renderScreen(<DesktopVoiceShortcutMount />);
+    await flush();
+    expect(manager.startMuted).toHaveBeenCalledTimes(1);
+    expect(manager.startMuted).toHaveBeenCalledWith('');
+    await second.unmount();
+
+    const third = await renderScreen(<DesktopVoiceShortcutMount />);
+    await flush();
+    expect(manager.startMuted).toHaveBeenCalledTimes(1);
+    expect(toggleLocalVoiceTurn).not.toHaveBeenCalled();
+    await third.unmount();
+  });
+
+  it('does not start voice at launch when the setting is off', async () => {
+    const { DesktopVoiceShortcutMount } = await import('./DesktopVoiceShortcutMount');
+    const screen = await renderScreen(<DesktopVoiceShortcutMount />);
+    await flush();
+    expect(manager.startMuted).not.toHaveBeenCalled();
     await screen.unmount();
   });
 });

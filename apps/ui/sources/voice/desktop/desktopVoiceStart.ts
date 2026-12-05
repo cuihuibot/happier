@@ -28,3 +28,18 @@ export async function startDesktopVoice(voice: DesktopVoiceSettings): Promise<vo
   if (startSessionId === null) return;
   await voiceSessionManager.toggle(startSessionId === VOICE_AGENT_GLOBAL_SESSION_ID ? '' : startSessionId);
 }
+
+/** At launch, the local voice assistant comes up with the mic off so it can report session updates. */
+export function shouldStartDesktopVoiceOnLaunch(params: Readonly<{
+  voiceFeatureEnabled: boolean;
+  accountSettingsLoaded: boolean;
+  startOnLaunch: boolean;
+  voice: DesktopVoiceSettings;
+}>): boolean {
+  if (!params.voiceFeatureEnabled || !params.accountSettingsLoaded || !params.startOnLaunch) return false;
+  return params.voice?.providerId === 'local_conversation' && isGlobalDesktopVoice(params.voice);
+}
+
+export async function startDesktopVoiceMuted(): Promise<void> {
+  await voiceSessionManager.startMuted('');
+}

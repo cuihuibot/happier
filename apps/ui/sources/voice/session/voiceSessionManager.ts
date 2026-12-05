@@ -3,6 +3,8 @@ import { getVoiceSessionSnapshot, setVoiceSessionSnapshot } from './voiceSession
 
 export type VoiceSessionManager = Readonly<{
   toggle: (sessionId: string) => Promise<void>;
+  /** Connects with the mic off while voice is disconnected; no-op otherwise. */
+  startMuted: (sessionId: string) => Promise<void>;
   stop: (sessionId: string) => Promise<void>;
   interrupt: (sessionId: string) => Promise<void>;
   sendContextUpdate: (sessionId: string, update: string) => void;
@@ -60,6 +62,17 @@ export function createVoiceSessionManager(deps: Readonly<{
     }
   };
 
+  const startMuted = async (sessionId: string) => {
+    if (getVoiceSessionSnapshot().status !== 'disconnected') return;
+    const adapter = resolveActiveAdapter();
+    if (!adapter?.startMuted) return;
+    try {
+      await adapter.startMuted({ sessionId });
+    } finally {
+      refreshFromAdapter(adapter);
+    }
+  };
+
   const stop = async (sessionId: string) => {
     const snap = getVoiceSessionSnapshot();
     if (snap.status === 'disconnected') return;
@@ -107,6 +120,7 @@ export function createVoiceSessionManager(deps: Readonly<{
 
   return {
     toggle,
+    startMuted,
     stop,
     interrupt,
     sendContextUpdate,

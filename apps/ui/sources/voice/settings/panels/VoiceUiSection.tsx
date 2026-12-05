@@ -9,6 +9,8 @@ import { DropdownMenu } from '@/components/ui/forms/dropdown/DropdownMenu';
 import type { VoiceSettings } from '@/sync/domains/settings/voiceSettings';
 import { t } from '@/text';
 import { Icon } from '@/components/ui/icons/Icon';
+import { useLocalSettingMutable } from '@/sync/domains/state/storage';
+import { isTauriDesktop } from '@/utils/platform/tauri';
 
 export function VoiceUiSection(props: {
   voice: VoiceSettings;
@@ -17,6 +19,7 @@ export function VoiceUiSection(props: {
 }) {
   const { theme } = useUnistyles();
   const ui = props.voice.ui;
+  const [startOnLaunch, setStartOnLaunch] = useLocalSettingMutable('desktopVoiceStartOnLaunch');
   const [openMenu, setOpenMenu] = React.useState<
     | null
     | 'scopeDefault'
@@ -60,6 +63,14 @@ export function VoiceUiSection(props: {
                 onValueChange={(v) => setUi({ activityFeedAutoExpandOnStart: v })}
               />
             }
+          />
+        ) : null}
+
+        {isTauriDesktop() ? (
+          <Item
+            title={t('settingsVoice.ui.startOnLaunch')}
+            subtitle={t('settingsVoice.ui.startOnLaunchSubtitle')}
+            rightElement={<Switch value={startOnLaunch === true} onValueChange={setStartOnLaunch} />}
           />
         ) : null}
 

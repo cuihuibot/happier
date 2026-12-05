@@ -9557,6 +9557,8 @@ settingsSession: {
       activityFeedAutoExpandOnStartSubtitle: "Expandir o feed automaticamente quando a voz iniciar",
       showSystemNotices: "Mostrar avisos do sistema",
       showSystemNoticesSubtitle: "Mostra as instruções completas enviadas ao assistente de voz para atualizações de sessão. Desativado mostra-as como uma nota curta.",
+      startOnLaunch: "Iniciar a voz ao abrir o Happier",
+      startOnLaunchSubtitle: "Inicia o assistente de voz com o microfone desligado neste computador para avisar sobre atualizações das sessões. Toque no microfone para falar.",
       scopeTitle: "Escopo padrao da voz",
       scopeSubtitle: "Escolha se a voz e global (conta) ou por sessao por padrao.",
       scopeGlobal: "Global (conta)",

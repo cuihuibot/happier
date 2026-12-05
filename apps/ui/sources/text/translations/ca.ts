@@ -8932,6 +8932,8 @@ settingsSession: {
             activityFeedAutoExpandOnStartSubtitle: 'Expandeix el feed automaticament quan la veu s\'inicia',
             showSystemNotices: 'Mostra els avisos del sistema',
             showSystemNoticesSubtitle: 'Mostra les instruccions completes enviades a l\'assistent de veu per a les actualitzacions de sessió. Desactivat les mostra com una nota breu.',
+            startOnLaunch: 'Inicia la veu quan s\'obre Happier',
+            startOnLaunchSubtitle: 'Inicia l\'assistent de veu amb el micròfon apagat en aquest ordinador perquè t\'informi de les actualitzacions de sessions. Toca el micròfon per parlar.',
             scopeTitle: 'Abast predeterminat de veu',
             scopeSubtitle: 'Tria si la veu es global (compte) o per sessio per defecte.',
             scopeGlobal: 'Global (compte)',
