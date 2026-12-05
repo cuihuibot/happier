@@ -40,35 +40,11 @@ export async function buildAccountLinkResponse(
     return encryptBox(plaintext, recipientPublicKey);
 }
 
-/**
- * Cuihui customization (account-link key families): an untagged 32-byte payload is what released
- * approvers send, but released data-key approvers sent their content data key there rather than a
- * legacy recovery secret. The bytes are indistinguishable, so receivers must prove the key family
- * against account evidence before storing them (`resolveAccountLinkCredentials`). This registry
- * carries the raw untagged bytes from the decoder to that check without changing the decoded
- * credential shape; tagged payloads name their family and are never registered.
- */
-const untaggedAccountLinkPayloads = new WeakMap<AuthCredentials, Uint8Array>();
-
-/** The raw untagged payload behind credentials decoded from a released-format account link, if any. */
-export function readUntaggedAccountLinkPayload(credentials: AuthCredentials): Uint8Array | null {
-    return untaggedAccountLinkPayloads.get(credentials) ?? null;
-}
-
-/** Test seam: marks credentials as decoded from an untagged released-format payload. */
-export function rememberUntaggedAccountLinkPayload(credentials: AuthCredentials, payload: Uint8Array): void {
-    untaggedAccountLinkPayloads.set(credentials, payload.slice());
-}
-
 export function openAccountLinkResponse(payload: Uint8Array, recipientSecretKey: Uint8Array, token: string): AuthCredentials | null {
     const plaintext = decryptBox(payload, recipientSecretKey);
     if (!plaintext) return null;
-    // Released account links seal exactly 32 untagged key bytes whose family the sender does not state.
-    if (plaintext.length === 32) {
-        const credentials: AuthCredentials = { token, secret: encodeBase64(plaintext, 'base64url') };
-        rememberUntaggedAccountLinkPayload(credentials, plaintext);
-        return credentials;
-    }
+    // Released account links seal exactly the 32-byte legacy recovery secret.
+    if (plaintext.length === 32) return { token, secret: encodeBase64(plaintext, 'base64url') };
     if (!ACCOUNT_LINK_MAGIC.every((byte, index) => plaintext[index] === byte)) return null;
     const tag = plaintext[ACCOUNT_LINK_MAGIC.length];
     const keys = plaintext.slice(ACCOUNT_LINK_MAGIC.length + 1);

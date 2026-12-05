@@ -31,6 +31,19 @@ were taken from upstream and their local copies removed. The same branch then
 merges the desktop voice work (`poc/voice-on-custom-merge`), which carries the
 opaque-CLI-version spawn fix and desktop microphone entitlements; the desktop
 `Entitlements.plist` keeps the Bun JIT entitlement that bundled `hsetup` needs.
+
+Decisions recorded on December 5, 2026 for this integration:
+
+- Archived sessions follow upstream: a complete session-list refresh drops
+  archived rows from the cached list, and the Archived screen loads them from
+  the server when opened. No customization is kept for this.
+- Account-link key families follow upstream: the fork's receiver-side key-family
+  proof for untagged 32-byte links (`9382a2f0ebf`, `72e5536af3b`) is removed.
+  Upstream receivers read an untagged payload as a legacy recovery secret, and
+  upstream senders tag every variant and refuse to send a data key untagged. The
+  remaining risk is a data-key account approving a link from a build released
+  before tagged variants; update approving devices before linking.
+
 This note is not a release, deployment or acceptance claim.
 
 ## Maintained behavior

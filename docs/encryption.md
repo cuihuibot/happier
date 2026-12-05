@@ -749,49 +749,8 @@ first. Plain Accounts retain their genuine historical key custody and token-only
 pairing behavior. These checks establish authority at the current read; they do
 not introduce a new ordering or revocation protocol for concurrent mode changes.
 
-## Account-link key families
-
-Account linking transfers key material from an already-authenticated approver to a receiving
-client. Released approvers seal exactly 32 raw untagged bytes: a legacy master recovery secret, or
-— for approvers that hold only a content data key — that data key. The two cases are
-byte-indistinguishable. Updated approvers use the tagged credential-variant format described under
-[Credential variants](#credential-variants-development) when the receiver advertises
-`supportsCredentialVariants`; tagged payloads name their family and need no further proof.
-
-The customization fork keeps receiver-side proof for the untagged released format, because an old
-data-key approver can still send its data key as 32 untagged bytes:
-
-- `openAccountLinkResponse` decodes untagged bytes as before and records the raw payload for the
-  receiving view; it does not change the decoded credential shape.
-- Before storing credentials, the receiver reads its own account settings envelope with the token it
-  just obtained and tries to open it under each candidate interpretation. The account-scoped machine
-  key is derived differently per family — the raw bytes for a content data key, and
-  `SHA-512(deriveKey(secret, 'Happy EnCoder', ['content']))[0..32]` for a legacy master secret — so a
-  successful secretbox authentication identifies the family cryptographically rather than by
-  guessing.
-- Exactly one candidate opening the envelope resolves the family. Any other outcome refuses: a
-  candidate rejected by the account evidence, ambiguous evidence, unreadable or malformed evidence,
-  and an account that exposes no readable encrypted settings envelope at all.
-- Absent evidence is a refusal, not a default. An account with no readable encrypted settings has
-  not thereby proven that it holds no encrypted machines, sessions, or other account-scoped records,
-  and it does not fix the family that later writes will be sealed under.
-
-This is a deliberate compatibility limitation for the untagged path only. An account that exposes no
-readable encrypted settings envelope cannot complete an untagged account-link transfer and must use
-an updated approver (tagged variants) or a flow that establishes its key family directly. The
-receiving client refuses visibly, with an actionable message, and stores nothing: no credential is
-persisted, no writer is initialized, and no account state is mutated.
-
-Storing the wrong family is not a recoverable mistake at rest: a content data key stored as a legacy
-master secret derives a different content key pair, so every account-scoped record silently fails to
-decrypt while pairing itself appears to succeed. Resolving the family before the credential is
-persisted keeps that failure out of storage.
-
 ## Implementation references
 - Client crypto: `apps/cli/src/api/encryption.ts`
-- Account-link key-family resolution: `apps/ui/sources/auth/flows/accountLinkPayload.ts`,
-  `apps/ui/sources/auth/flows/resolveAccountLinkCredentials.ts`
-- Account-scoped key derivation: `packages/protocol/src/crypto/accountScopedCipher.ts`
 - Session message format: `apps/cli/src/api/types.ts`
 - Server message ingestion: `apps/server/sources/app/api/socket/sessionUpdateHandler.ts`
 - Artifact/KV routes: `apps/server/sources/app/api/routes/artifactsRoutes.ts`, `apps/server/sources/app/kv/kvMutate.ts`
