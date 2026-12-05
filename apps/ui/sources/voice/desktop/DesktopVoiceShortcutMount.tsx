@@ -40,7 +40,8 @@ function DesktopVoiceLaunchStart(): null {
   const voiceFeatureEnabled = useFeatureEnabled('voice');
   const startOnLaunch = useLocalSetting('desktopVoiceStartOnLaunch') === true;
   const accountSettingsLoaded = storage((state) => state.settingsVersion != null);
-  const shouldStart = shouldStartDesktopVoiceOnLaunch({ voiceFeatureEnabled, accountSettingsLoaded, startOnLaunch, voice });
+  const sessionsReady = storage((state) => state.isDataReady === true);
+  const shouldStart = shouldStartDesktopVoiceOnLaunch({ voiceFeatureEnabled, accountSettingsLoaded, sessionsReady, startOnLaunch, voice });
 
   React.useEffect(() => {
     if (!shouldStart || launchStartDone) return;

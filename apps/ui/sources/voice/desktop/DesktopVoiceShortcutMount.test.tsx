@@ -14,6 +14,7 @@ const voiceState = vi.hoisted(() => ({
   feature: true,
   startOnLaunch: false,
   settingsVersion: 7 as number | null,
+  isDataReady: true,
 }));
 const toggleLocalVoiceTurn = vi.hoisted(() => vi.fn(async (_sessionId: string) => {}));
 const manager = vi.hoisted(() => ({
@@ -35,7 +36,8 @@ vi.mock('@/components/pets/desktop/runtime/isDesktopPetOverlayWindowContext', ()
 }));
 vi.mock('@/hooks/server/useFeatureEnabled', () => ({ useFeatureEnabled: () => voiceState.feature }));
 vi.mock('@/sync/domains/state/storage', () => ({
-  storage: (selector: (state: { settingsVersion: number | null }) => unknown) => selector({ settingsVersion: voiceState.settingsVersion }),
+  storage: (selector: (state: { settingsVersion: number | null; isDataReady: boolean }) => unknown) =>
+    selector({ settingsVersion: voiceState.settingsVersion, isDataReady: voiceState.isDataReady }),
   useSetting: (key: string) => (key === 'voice'
     ? { providerId: voiceState.providerId, adapters: { local_conversation: { conversationMode: voiceState.conversationMode } } }
     : null),
@@ -64,7 +66,9 @@ describe('DesktopVoiceShortcutMount', () => {
     voiceState.feature = true;
     voiceState.startOnLaunch = false;
     voiceState.settingsVersion = 7;
+    voiceState.isDataReady = true;
     manager.startMuted.mockClear();
+    manager.getSnapshot.mockImplementation(() => ({ adapterId: 'local_conversation', sessionId: 'voice-1', status: 'connected', mode: 'idle', canStop: true }));
     vi.resetModules();
   });
 
@@ -108,6 +112,9 @@ describe('DesktopVoiceShortcutMount', () => {
   it('starts the voice assistant with the mic off once per launch, after account settings load', async () => {
     voiceState.startOnLaunch = true;
     voiceState.settingsVersion = null;
+    let connected = false;
+    manager.getSnapshot.mockImplementation(() => ({ status: connected ? 'connected' : 'disconnected' }) as any);
+    manager.startMuted.mockImplementation(async () => { connected = true; });
     const { DesktopVoiceShortcutMount } = await import('./DesktopVoiceShortcutMount');
     const first = await renderScreen(<DesktopVoiceShortcutMount />);
     await flush();
@@ -134,5 +141,30 @@ describe('DesktopVoiceShortcutMount', () => {
     await flush();
     expect(manager.startMuted).not.toHaveBeenCalled();
     await screen.unmount();
+  });
+
+  it('retries the launch start until voice connects', async () => {
+    vi.useFakeTimers();
+    try {
+      voiceState.startOnLaunch = true;
+      let connected = false;
+      manager.getSnapshot.mockImplementation(() => ({
+        adapterId: connected ? 'local_conversation' : null,
+        sessionId: connected ? 'voice-1' : null,
+        status: connected ? 'connected' : 'disconnected',
+        mode: 'idle',
+        canStop: connected,
+      }) as any);
+      manager.startMuted.mockImplementationOnce(async () => { throw new Error('sessions not synced yet'); });
+      manager.startMuted.mockImplementationOnce(async () => { connected = true; });
+      const { DesktopVoiceShortcutMount } = await import('./DesktopVoiceShortcutMount');
+      const screen = await renderScreen(<DesktopVoiceShortcutMount />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+
+      expect(manager.startMuted).toHaveBeenCalledTimes(2);
+      await screen.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
