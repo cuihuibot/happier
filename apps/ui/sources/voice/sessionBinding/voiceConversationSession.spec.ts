@@ -6,6 +6,7 @@ type TestState = {
   settings: any;
   machines: Record<string, any>;
   sessions: Record<string, any>;
+  sessionListRenderables?: Record<string, any>;
   getProjectForSession?: (sessionId: string) => { key?: { machineId?: string; path?: string } } | null;
 };
 
@@ -14,6 +15,7 @@ const machineSpawnNewSession = vi.fn();
 const refreshSessions = vi.fn();
 const patchSessionMetadataWithRetry = vi.fn();
 const ensureSessionVisibleForMessageRoute = vi.fn();
+const sessionStop = vi.fn();
 
 vi.mock('@/agents/registry/registryCore', () => ({
   isAgentId: (value: unknown) => typeof value === 'string' && value.trim().length > 0,
@@ -51,6 +53,10 @@ vi.mock('@/sync/sync', () => ({
   },
 }));
 
+vi.mock('@/sync/ops/sessions', () => ({
+  sessionStop: (...args: any[]) => sessionStop(...args),
+}));
+
 vi.mock('@/utils/sessions/machineUtils', () => ({
   isMachineOnline: () => true,
 }));
@@ -71,6 +77,8 @@ describe('ensureVoiceConversationSessionForVoiceHome', () => {
     refreshSessions.mockReset();
     patchSessionMetadataWithRetry.mockReset();
     ensureSessionVisibleForMessageRoute.mockReset();
+    sessionStop.mockReset();
+    sessionStop.mockResolvedValue({ success: true });
 
     state = {
       settings: {
@@ -127,6 +135,56 @@ describe('ensureVoiceConversationSessionForVoiceHome', () => {
       const session = state.sessions[sessionId];
       session.metadata = applyPatch(session.metadata ?? {});
     });
+  });
+
+  const voiceHome = '/Users/test/.happier/voice-agent';
+
+  function listRow(id: string, updatedAt: number, overrides: Record<string, any> = {}) {
+    return { id, active: true, updatedAt, metadata: { machineId: 'machine-1', path: voiceHome, hiddenSystemSession: true }, ...overrides };
+  }
+
+  async function voiceConversationMetadata() {
+    const { buildSystemSessionMetadataV1 } = await import('@happier-dev/protocol');
+    const { writeVoiceConversationScopeMetadata } = await import('./voiceConversationScopeMetadata');
+    return writeVoiceConversationScopeMetadata(
+      { ...buildSystemSessionMetadataV1({ key: 'voice_conversation', hidden: true }), machineId: 'machine-1', path: voiceHome },
+      { kind: 'voice_home' },
+    );
+  }
+
+  it('reuses the voice conversation listed from before a restart instead of starting another', async () => {
+    const metadata = await voiceConversationMetadata();
+    state.sessionListRenderables = { older: listRow('older', 5), newest: listRow('newest', 9) };
+    ensureSessionVisibleForMessageRoute.mockImplementation(async (sessionId: string) => {
+      state.sessions[sessionId] = { id: sessionId, active: true, updatedAt: state.sessionListRenderables![sessionId].updatedAt, metadata };
+    });
+    const { ensureVoiceConversationSessionForVoiceHome } = await import('./voiceConversationSession');
+
+    await expect(ensureVoiceConversationSessionForVoiceHome()).resolves.toBe('newest');
+
+    expect(machineSpawnNewSession).not.toHaveBeenCalled();
+    expect(ensureSessionVisibleForMessageRoute).toHaveBeenCalledWith('newest', { forceRefresh: true });
+  });
+
+  it('stops the other voice conversations still running on that machine', async () => {
+    const metadata = await voiceConversationMetadata();
+    state.sessionListRenderables = {
+      keep: listRow('keep', 9),
+      leftover1: listRow('leftover1', 7),
+      leftover2: listRow('leftover2', 3),
+      stopped: listRow('stopped', 2, { active: false }),
+      otherDir: listRow('otherDir', 4, { metadata: { machineId: 'machine-1', path: '/Users/test/project', hiddenSystemSession: true } }),
+      userSession: listRow('userSession', 6, { metadata: { machineId: 'machine-1', path: voiceHome, hiddenSystemSession: false } }),
+    };
+    ensureSessionVisibleForMessageRoute.mockImplementation(async (sessionId: string) => {
+      state.sessions[sessionId] = { id: sessionId, active: true, updatedAt: state.sessionListRenderables![sessionId].updatedAt, metadata };
+    });
+    const { ensureVoiceConversationSessionForVoiceHome } = await import('./voiceConversationSession');
+
+    await expect(ensureVoiceConversationSessionForVoiceHome()).resolves.toBe('keep');
+    await vi.waitFor(() => expect(sessionStop).toHaveBeenCalledTimes(2));
+
+    expect(sessionStop.mock.calls.map(([id]) => id).sort()).toEqual(['leftover1', 'leftover2']);
   });
 
   it('spawns on the preferred machine when auto mode has no active voice target session', async () => {
