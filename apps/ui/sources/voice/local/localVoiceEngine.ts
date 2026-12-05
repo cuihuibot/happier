@@ -703,6 +703,71 @@ export async function abortLocalVoiceTurn(sessionId: string): Promise<void> {
   }
 }
 
+function prewarmLocalVoiceAgentOnConnect(sessionId: string, params: Readonly<{ settings: any; config: any }>): void {
+  const { config } = params;
+  if (config?.conversationMode !== 'agent' || config?.agent?.prewarmOnConnect !== true) return;
+  const playbackEpoch = playbackController.captureEpoch();
+
+  fireAndForget(
+    (async () => {
+      const networkTimeoutMs = resolveVoiceNetworkTimeoutMs(config?.networkTimeoutMs, 15_000);
+      const welcomeMode = config?.agent?.welcome?.mode === 'on_first_turn' ? 'on_first_turn' : 'immediate';
+      const welcomeEnabled = config?.agent?.welcome?.enabled === true;
+      const canSpeakWelcome = config?.tts?.autoSpeakReplies !== false;
+
+      if (welcomeEnabled && welcomeMode === 'immediate' && canSpeakWelcome) {
+        const assistantText = await voiceAgentSessions.ensureRunningAndMaybeWelcome(sessionId).catch(() => null);
+        const text = typeof assistantText === 'string' ? assistantText.trim() : '';
+        if (text) {
+          voiceActivityController.appendAssistantText(sessionId, 'local_conversation', text);
+          if (!playbackController.isEpochCurrent(playbackEpoch)) return;
+          // The welcome plays while the mic is already being armed for the first turn. It only
+          // owns the status when nothing else does, and hands it back when it finishes.
+          let welcomeOwnsSpeakingStatus = false;
+          await speakAssistantText({
+            text,
+            settings: params.settings,
+            networkTimeoutMs,
+            registerPlaybackStopper: playbackController.registerStopper,
+            onSpeaking: () => {
+              const state = getLocalVoiceState();
+              if (state.status !== 'idle' || state.sessionId !== sessionId) return;
+              welcomeOwnsSpeakingStatus = true;
+              patchLocalVoiceState({ status: 'speaking' });
+            },
+          });
+          const state = getLocalVoiceState();
+          if (welcomeOwnsSpeakingStatus && state.status === 'speaking' && state.sessionId === sessionId) {
+            patchLocalVoiceState({ status: 'idle' });
+          }
+        }
+        return;
+      }
+
+      await voiceAgentSessions.ensureRunning(sessionId);
+    })().catch((error) => {
+      if (isUnsupportedVoiceAgentPrewarmError(error)) return;
+      throw error;
+    }),
+    { tag: 'localVoiceEngine.prewarmLocalVoiceAgentOnConnect' },
+  );
+}
+
+/**
+ * Connects voice without opening the mic: the assistant can give live updates, and the user turns the mic
+ * on with the primary control. Does nothing when voice is already on or a realtime call is active.
+ */
+export async function connectLocalVoiceSessionMuted(sessionId: string): Promise<void> {
+  const realtimeStatus = (storage.getState() as any)?.realtimeStatus;
+  if (realtimeStatus === 'connected' || realtimeStatus === 'connecting') return;
+  if (getLocalVoiceState().sessionId || inFlight) return;
+  const settings = storage.getState().settings as any;
+  const { config } = resolveLocalVoiceAdapterSettings(settings);
+  if (isVoiceAgentTargetUnsupported(sessionId, config)) return;
+  patchLocalVoiceState({ status: 'idle', sessionId, error: null });
+  prewarmLocalVoiceAgentOnConnect(sessionId, { settings, config });
+}
+
 export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
   const realtimeStatus = (storage.getState() as any)?.realtimeStatus;
   if (realtimeStatus === 'connected' || realtimeStatus === 'connecting') {
@@ -727,55 +792,6 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
   }
 
   const current = getLocalVoiceState();
-  const prewarmLocalVoiceAgentOnConnect = (params: Readonly<{ settings: any; config: any }>): void => {
-    const { config } = params;
-    if (config?.conversationMode !== 'agent' || config?.agent?.prewarmOnConnect !== true) return;
-    const playbackEpoch = playbackController.captureEpoch();
-
-    fireAndForget(
-      (async () => {
-        const networkTimeoutMs = resolveVoiceNetworkTimeoutMs(config?.networkTimeoutMs, 15_000);
-        const welcomeMode = config?.agent?.welcome?.mode === 'on_first_turn' ? 'on_first_turn' : 'immediate';
-        const welcomeEnabled = config?.agent?.welcome?.enabled === true;
-        const canSpeakWelcome = config?.tts?.autoSpeakReplies !== false;
-
-        if (welcomeEnabled && welcomeMode === 'immediate' && canSpeakWelcome) {
-          const assistantText = await voiceAgentSessions.ensureRunningAndMaybeWelcome(sessionId).catch(() => null);
-          const text = typeof assistantText === 'string' ? assistantText.trim() : '';
-          if (text) {
-            voiceActivityController.appendAssistantText(sessionId, 'local_conversation', text);
-            if (!playbackController.isEpochCurrent(playbackEpoch)) return;
-            // The welcome plays while the mic is already being armed for the first turn. It only
-            // owns the status when nothing else does, and hands it back when it finishes.
-            let welcomeOwnsSpeakingStatus = false;
-            await speakAssistantText({
-              text,
-              settings: params.settings,
-              networkTimeoutMs,
-              registerPlaybackStopper: playbackController.registerStopper,
-              onSpeaking: () => {
-                const state = getLocalVoiceState();
-                if (state.status !== 'idle' || state.sessionId !== sessionId) return;
-                welcomeOwnsSpeakingStatus = true;
-                patchLocalVoiceState({ status: 'speaking' });
-              },
-            });
-            const state = getLocalVoiceState();
-            if (welcomeOwnsSpeakingStatus && state.status === 'speaking' && state.sessionId === sessionId) {
-              patchLocalVoiceState({ status: 'idle' });
-            }
-          }
-          return;
-        }
-
-        await voiceAgentSessions.ensureRunning(sessionId);
-      })().catch((error) => {
-        if (isUnsupportedVoiceAgentPrewarmError(error)) return;
-        throw error;
-      }),
-      { tag: 'localVoiceEngine.prewarmLocalVoiceAgentOnConnect' },
-    );
-  };
 
   if (current.status === 'speaking') {
     if (current.sessionId !== sessionId) {
@@ -807,7 +823,7 @@ export async function toggleLocalVoiceTurn(sessionId: string): Promise<void> {
       });
       return;
     }
-    prewarmLocalVoiceAgentOnConnect({ settings, config });
+    prewarmLocalVoiceAgentOnConnect(sessionId, { settings, config });
     const sttProvider = resolveLocalSttProvider(settings);
     const useDeviceStt = sttProvider === 'device';
     const useSherpaStt = sttProvider === 'local_neural';

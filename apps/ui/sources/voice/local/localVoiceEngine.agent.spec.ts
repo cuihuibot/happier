@@ -1080,6 +1080,49 @@ describe('local voice engine agent behavior', () => {
         expect(daemonVoiceAgentStart).toHaveBeenCalledTimes(1);
     });
 
+    it('connects with the mic off: the voice agent starts but nothing records', async () => {
+        const storage = await getStorage();
+        const voice = storage.getState().settings.voice;
+        storage.__setState({
+            settings: {
+                ...storage.getState().settings,
+                voice: {
+                    ...voice,
+                    providerId: 'local_conversation',
+                    adapters: {
+                        ...voice.adapters,
+                        local_conversation: {
+                            ...voice.adapters.local_conversation,
+                            conversationMode: 'agent',
+                            stt: { ...voice.adapters.local_conversation.stt, baseUrl: 'http://localhost:8000' },
+                            tts: { ...voice.adapters.local_conversation.tts, autoSpeakReplies: false },
+                            agent: { ...voice.adapters.local_conversation.agent, backend: 'daemon', prewarmOnConnect: true },
+                            handsFree: { ...voice.adapters.local_conversation.handsFree, enabled: true },
+                        },
+                    },
+                },
+            },
+            sessions: {
+                ...storage.getState().sessions,
+                s1: { id: 's1', active: true, presence: 'online', modelMode: 'default', metadata: { flavor: 'claude' } },
+            },
+        });
+        daemonVoiceAgentStart.mockResolvedValueOnce({ voiceAgentId: 'va1' });
+
+        const { connectLocalVoiceSessionMuted, getLocalVoiceState, isLocalVoiceAgentActive } = localVoiceEngine;
+        await connectLocalVoiceSessionMuted('s1');
+        await flushMicrotasks(4000);
+
+        expect(getLocalVoiceState()).toMatchObject({ status: 'idle', sessionId: 's1', error: null });
+        expect(isLocalVoiceAgentActive('s1')).toBe(true);
+        expect(daemonVoiceAgentStart).toHaveBeenCalledTimes(1);
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+
+        await connectLocalVoiceSessionMuted('s1');
+        await flushMicrotasks(400);
+        expect(daemonVoiceAgentStart).toHaveBeenCalledTimes(1);
+    });
+
     it('suppresses expected daemon-unavailable prewarm errors while still starting the local recording flow', async () => {
         const storage = await getStorage();
         storage.__setState({

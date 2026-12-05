@@ -1,6 +1,7 @@
 import {
   appendLocalVoiceAgentContextUpdate,
   abortLocalVoiceTurn,
+  connectLocalVoiceSessionMuted,
   getLocalVoiceState,
   subscribeLocalVoiceState,
   stopLocalVoiceSession,
@@ -105,6 +106,19 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
     await toggleLocalVoiceTurn(resolvedSessionId);
   };
 
+  /** Agent mode only: a per-session voice has nothing to report until the user talks. */
+  const startMuted = async (_opts: Readonly<{ sessionId: string }>) => {
+    const settings: any = storage.getState().settings;
+    if ((settings?.voice?.adapters?.local_conversation?.conversationMode ?? 'direct_session') !== 'agent') return;
+    if (getSnapshot().status !== 'disconnected') return;
+    await voiceSessionBindingManager.ensureBound({
+      adapterId: id,
+      controlSessionId: VOICE_AGENT_GLOBAL_SESSION_ID,
+      requestedTargetSessionId: null,
+    });
+    await connectLocalVoiceSessionMuted(VOICE_AGENT_GLOBAL_SESSION_ID);
+  };
+
   const start = async (opts: Readonly<{ sessionId: string; initialContext?: string }>) => {
     const snap = getSnapshot();
     if (snap.status !== 'disconnected') return;
@@ -144,6 +158,7 @@ export function createLocalConversationVoiceAdapter(): VoiceAdapterController {
     start,
     stop,
     toggle,
+    startMuted,
     interrupt,
     sendContextUpdate,
     prepareTextTurn,

@@ -9031,6 +9031,8 @@ settingsSession: {
             activityFeedAutoExpandOnStartSubtitle: 'Déplier automatiquement le flux d’activité quand la voix démarre',
             showSystemNotices: 'Afficher les notifications système',
             showSystemNoticesSubtitle: 'Affiche les instructions complètes envoyées à l\'assistant vocal pour les mises à jour de session. Désactivé, elles apparaissent comme une courte note.',
+            startOnLaunch: 'Démarrer la voix à l\'ouverture de Happier',
+            startOnLaunchSubtitle: 'Démarre l\'assistant vocal micro coupé sur cet ordinateur pour qu\'il t\'informe des mises à jour des sessions. Touche le micro pour parler.',
             scopeTitle: 'Portée vocale par défaut',
             scopeSubtitle: 'Choisis si la voix est traitée comme globale (liée au compte) ou liée à la session par défaut.',
             scopeGlobal: 'Globale (compte)',

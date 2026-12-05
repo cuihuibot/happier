@@ -18,6 +18,8 @@ export type VoiceAdapterController = Readonly<{
   start: (opts: Readonly<{ sessionId: string; initialContext?: string }>) => Promise<void>;
   stop: (opts: Readonly<{ sessionId: string }>) => Promise<void>;
   toggle: (opts: Readonly<{ sessionId: string }>) => Promise<void>;
+  /** Connects for live updates with the mic off; adapters without a mic-off state omit it. */
+  startMuted?: (opts: Readonly<{ sessionId: string }>) => Promise<void>;
   interrupt: (opts: Readonly<{ sessionId: string }>) => Promise<void>;
   sendContextUpdate: (opts: Readonly<{ sessionId: string; update: string }>) => void;
   /** Captures submission intent now; the returned dispatch performs effects after durable admission. */

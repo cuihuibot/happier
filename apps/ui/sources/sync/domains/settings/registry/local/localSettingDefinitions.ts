@@ -461,6 +461,13 @@ export const LOCAL_SETTING_DEFINITIONS = defineSettingDefinitions({
         storageScope: 'local',
         analytics: { trackCurrentState: true, trackChanges: true, valueKind: 'enum', privacy: 'safe', identityScope: 'device_user' },
     },
+    desktopVoiceStartOnLaunch: {
+        schema: z.boolean(),
+        default: true,
+        description: 'Start the desktop voice assistant with the mic off when Happier opens on this device',
+        storageScope: 'local',
+        analytics: { trackCurrentState: true, trackChanges: true, valueKind: 'boolean', privacy: 'safe', identityScope: 'device_user' },
+    },
     desktopPetOverlayAnchor: {
         schema: DesktopPetOverlayAnchorSchema,
         default: 'bottomRight',

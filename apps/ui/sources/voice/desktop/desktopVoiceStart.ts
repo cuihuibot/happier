@@ -28,3 +28,29 @@ export async function startDesktopVoice(voice: DesktopVoiceSettings): Promise<vo
   if (startSessionId === null) return;
   await voiceSessionManager.toggle(startSessionId === VOICE_AGENT_GLOBAL_SESSION_ID ? '' : startSessionId);
 }
+
+/** At launch, the local voice assistant comes up with the mic off so it can report session updates. */
+export function shouldStartDesktopVoiceOnLaunch(params: Readonly<{
+  voiceFeatureEnabled: boolean;
+  accountSettingsLoaded: boolean;
+  /** Binding the voice conversation needs the synced session list. */
+  sessionsReady: boolean;
+  startOnLaunch: boolean;
+  voice: DesktopVoiceSettings;
+}>): boolean {
+  if (!params.voiceFeatureEnabled || !params.accountSettingsLoaded || !params.sessionsReady || !params.startOnLaunch) return false;
+  return params.voice?.providerId === 'local_conversation' && isGlobalDesktopVoice(params.voice);
+}
+
+const LAUNCH_START_ATTEMPTS = 5;
+const LAUNCH_START_RETRY_MS = 4_000;
+
+/** Right after launch the server may not be reachable yet; retry until voice connects or the user turned it on. */
+export async function startDesktopVoiceMuted(): Promise<void> {
+  for (let attempt = 1; attempt <= LAUNCH_START_ATTEMPTS; attempt += 1) {
+    if (voiceSessionManager.getSnapshot().status !== 'disconnected') return;
+    await voiceSessionManager.startMuted('').catch(() => undefined);
+    if (voiceSessionManager.getSnapshot().status !== 'disconnected') return;
+    if (attempt < LAUNCH_START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, LAUNCH_START_RETRY_MS));
+  }
+}

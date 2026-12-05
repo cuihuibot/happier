@@ -9044,6 +9044,8 @@ settingsSession: {
             activityFeedAutoExpandOnStartSubtitle: 'Den Aktivitäts-Feed automatisch ausklappen, wenn Voice startet',
             showSystemNotices: 'Systemhinweise anzeigen',
             showSystemNoticesSubtitle: 'Zeigt die vollständigen Anweisungen an den Sprachassistenten für Sitzungs-Updates. Aus zeigt sie als kurze Notiz.',
+            startOnLaunch: 'Voice beim Öffnen von Happier starten',
+            startOnLaunchSubtitle: 'Startet den Sprachassistenten auf diesem Computer mit ausgeschaltetem Mikrofon, damit er dir Sitzungs-Updates mitteilt. Tippe aufs Mikrofon, um zu sprechen.',
             scopeTitle: 'Standard-Geltungsbereich für Voice',
             scopeSubtitle: 'Lege fest, ob Voice standardmäßig global (kontoweit) oder pro Session gilt.',
             scopeGlobal: 'Global (Konto)',

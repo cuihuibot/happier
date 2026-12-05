@@ -18,6 +18,8 @@ export type VoiceProactiveAnnouncerDeps = Readonly<{
   /** True while the user is talking or the assistant is mid-turn; updates wait for the next pause. */
   isBusy: () => boolean;
   readBrief: (sessionId: string) => Promise<VoiceProactiveBrief | null>;
+  /** When the voice call started; results from before it are old news. Defaults to the announcer's creation. */
+  getVoiceStartedAt?: () => number | null;
   speak: (text: string) => void;
   now?: () => number;
 }>;
@@ -30,6 +32,9 @@ export type VoiceProactiveAnnouncer = Readonly<{
 export const VOICE_PROACTIVE_MIN_INTERVAL_MS = 20_000;
 /** Results older than this when updates start are old news: focusing or reloading a session must not re-read them. */
 export const VOICE_PROACTIVE_STALE_BEFORE_START_MS = 60_000;
+/** A finish can arrive just before the session's working flag clears; re-check it for a while instead of dropping it. */
+const SETTLE_RECHECK_MS = 2_000;
+const SETTLE_RECHECK_LIMIT = 15;
 const BUSY_RETRY_MS = 1_500;
 const MAX_DETAILED_ITEMS = 2;
 const MAX_FINISHED_NAMES = 3;
@@ -61,7 +66,25 @@ function composeUtterance(briefs: readonly VoiceProactiveBrief[]): string {
 
 export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps): VoiceProactiveAnnouncer {
   const now = deps.now ?? Date.now;
-  const staleBefore = now() - VOICE_PROACTIVE_STALE_BEFORE_START_MS;
+  const createdAt = now();
+  const staleBefore = () => (deps.getVoiceStartedAt?.() ?? createdAt) - VOICE_PROACTIVE_STALE_BEFORE_START_MS;
+  const settleChecksBySession = new Map<string, number>();
+  const settleTimers = new Set<ReturnType<typeof setTimeout>>();
+  const recheckWhileWorking = (sessionId: string) => {
+    const checks = (settleChecksBySession.get(sessionId) ?? 0) + 1;
+    if (checks > SETTLE_RECHECK_LIMIT) {
+      settleChecksBySession.delete(sessionId);
+      return;
+    }
+    settleChecksBySession.set(sessionId, checks);
+    const timer = setTimeout(() => {
+      settleTimers.delete(timer);
+      if (disposed || !settleChecksBySession.has(sessionId)) return;
+      pending.add(sessionId);
+      schedule(0);
+    }, SETTLE_RECHECK_MS);
+    settleTimers.add(timer);
+  };
   const pending = new Set<string>();
   const announcedSignatureBySession = new Map<string, string>();
   let lastSpokenAt: number | null = null;
@@ -106,12 +129,14 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
       const level = deps.getLevel();
       const fresh: VoiceProactiveBrief[] = [];
       for (const b of briefs) {
+        if (b.state === 'working') recheckWhileWorking(b.sessionId);
+        else settleChecksBySession.delete(b.sessionId);
         if (!isAnnounceable(b.state, level)) {
           if (b.state === 'working' || b.state === 'idle') announcedSignatureBySession.delete(b.sessionId);
           continue;
         }
         if (announcedSignatureBySession.get(b.sessionId) === b.signature) continue;
-        if (typeof b.changedAt === 'number' && b.changedAt < staleBefore) {
+        if (typeof b.changedAt === 'number' && b.changedAt < staleBefore()) {
           announcedSignatureBySession.set(b.sessionId, b.signature);
           continue;
         }
@@ -135,6 +160,8 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
   return {
     notifySessionChanged(sessionId) {
       if (disposed || !sessionId) return;
+      // A fresh change restarts the settle window.
+      settleChecksBySession.delete(sessionId);
       pending.add(sessionId);
       schedule(0);
     },
@@ -143,6 +170,9 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
       pending.clear();
       if (timer) clearTimeout(timer);
       timer = null;
+      for (const settleTimer of settleTimers) clearTimeout(settleTimer);
+      settleTimers.clear();
+      settleChecksBySession.clear();
     },
   };
 }

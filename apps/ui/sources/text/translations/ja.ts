@@ -9746,6 +9746,8 @@ settingsSession: {
       activityFeedAutoExpandOnStartSubtitle: "音声開始時にフィードを自動で展開します",
       showSystemNotices: "システム通知を表示",
       showSystemNoticesSubtitle: "セッション更新のために音声アシスタントへ送られる指示全文を表示します。オフの場合は短いメモとして表示します。",
+      startOnLaunch: "Happier 起動時に音声を開始",
+      startOnLaunchSubtitle: "このコンピュータでマイクをオフにした状態で音声アシスタントを起動し、セッションの更新を知らせます。話すときはマイクをタップします。",
       scopeTitle: "デフォルトの音声スコープ",
       scopeSubtitle: "デフォルトで音声をグローバル（アカウント）にするか、セッションに紐づけるかを選択します。",
       scopeGlobal: "グローバル（アカウント）",

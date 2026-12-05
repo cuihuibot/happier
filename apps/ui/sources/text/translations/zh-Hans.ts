@@ -9224,6 +9224,8 @@ settingsSession: {
       activityFeedAutoExpandOnStartSubtitle: "语音开始时自动展开活动流",
       showSystemNotices: "显示系统通知",
       showSystemNoticesSubtitle: "显示为会话更新发送给语音助手的完整指令。关闭时以简短备注显示。",
+      startOnLaunch: "打开 Happier 时启动语音",
+      startOnLaunchSubtitle: "在这台电脑上以麦克风关闭的状态启动语音助手，以便告诉你会话的更新。点按麦克风即可说话。",
       scopeTitle: "默认语音范围",
       scopeSubtitle: "选择默认将语音视为全局（账号）或会话范围。",
       scopeGlobal: "全局（账号）",

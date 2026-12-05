@@ -9504,6 +9504,8 @@ settingsSession: {
       activityFeedAutoExpandOnStartSubtitle: "Rozwijaj feed automatycznie po starcie glosu",
       showSystemNotices: "Pokazuj powiadomienia systemowe",
       showSystemNoticesSubtitle: "Pokazuje pełne instrukcje wysyłane do asystenta głosowego przy aktualizacjach sesji. Wyłączone pokazuje je jako krótką notatkę.",
+      startOnLaunch: "Uruchamiaj głos przy otwarciu Happier",
+      startOnLaunchSubtitle: "Uruchamia asystenta głosowego z wyłączonym mikrofonem na tym komputerze, aby informował o aktualizacjach sesji. Stuknij mikrofon, aby mówić.",
       scopeTitle: "Domyslny zakres glosu",
       scopeSubtitle: "Wybierz, czy glos jest globalny (konto) czy sesyjny domyslnie.",
       scopeGlobal: "Globalny (konto)",

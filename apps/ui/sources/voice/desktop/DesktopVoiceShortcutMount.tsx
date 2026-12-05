@@ -3,14 +3,19 @@ import { Platform } from 'react-native';
 
 import { isDesktopPetOverlayWindowContext } from '@/components/pets/desktop/runtime/isDesktopPetOverlayWindowContext';
 import { useFeatureEnabled } from '@/hooks/server/useFeatureEnabled';
-import { useSetting } from '@/sync/domains/state/storage';
+import { storage, useLocalSetting, useSetting } from '@/sync/domains/state/storage';
 import { invokeTauri, isTauriDesktop, listenTauriEvent } from '@/utils/platform/tauri';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { toggleLocalVoiceTurn } from '@/voice/local/localVoiceEngine';
 import { voiceSessionManager } from '@/voice/session/voiceSession';
 
 import { createDesktopVoiceShortcutController } from './desktopVoiceShortcutController';
-import { startDesktopVoice, type DesktopVoiceSettings } from './desktopVoiceStart';
+import {
+  shouldStartDesktopVoiceOnLaunch,
+  startDesktopVoice,
+  startDesktopVoiceMuted,
+  type DesktopVoiceSettings,
+} from './desktopVoiceStart';
 import { setDesktopVoiceShortcutAccelerator } from './useDesktopVoiceBar';
 
 export const DESKTOP_VOICE_SHORTCUT_COMMAND = 'desktop_set_voice_shortcut_enabled';
@@ -18,7 +23,33 @@ export const DESKTOP_VOICE_SHORTCUT_EVENT = 'desktop_voice_shortcut';
 
 export function DesktopVoiceShortcutMount(): React.ReactElement | null {
   if (Platform.OS !== 'web' || !isTauriDesktop() || isDesktopPetOverlayWindowContext()) return null;
-  return <DesktopVoiceShortcutRuntime />;
+  return (
+    <>
+      <DesktopVoiceShortcutRuntime />
+      <DesktopVoiceLaunchStart />
+    </>
+  );
+}
+
+// Once per app launch: ending voice afterwards must not bring it back on the next settings change.
+let launchStartDone = false;
+
+/** Brings the voice assistant up with the mic off when Happier opens, for live session updates. */
+function DesktopVoiceLaunchStart(): null {
+  const voice = useSetting('voice') as DesktopVoiceSettings;
+  const voiceFeatureEnabled = useFeatureEnabled('voice');
+  const startOnLaunch = useLocalSetting('desktopVoiceStartOnLaunch') === true;
+  const accountSettingsLoaded = storage((state) => state.settingsVersion != null);
+  const sessionsReady = storage((state) => state.isDataReady === true);
+  const shouldStart = shouldStartDesktopVoiceOnLaunch({ voiceFeatureEnabled, accountSettingsLoaded, sessionsReady, startOnLaunch, voice });
+
+  React.useEffect(() => {
+    if (!shouldStart || launchStartDone) return;
+    launchStartDone = true;
+    fireAndForget(startDesktopVoiceMuted(), { tag: 'DesktopVoiceLaunchStart' });
+  }, [shouldStart]);
+
+  return null;
 }
 
 function DesktopVoiceShortcutRuntime(): null {
