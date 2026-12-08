@@ -19,6 +19,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       response: { commands, models: [], agents: [] }
     } }) + '\n');
   }
+  if (message.type === 'control_request' && message.request.subtype === 'get_context_usage') {
+    const skillFrontmatter = JSON.parse(process.env.HAPPIER_E2E_CONTEXT_SKILLS || '[]');
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: {
+      subtype: 'success', request_id: message.request_id,
+      response: { skills: { totalSkills: skillFrontmatter.length, includedSkills: skillFrontmatter.length, tokens: 0, skillFrontmatter } }
+    } }) + '\n');
+  }
   if (message.type === 'user') {
     process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'fixture-session',
       result: 'command accepted', is_error: false, duration_ms: 1, duration_api_ms: 0, num_turns: 1,

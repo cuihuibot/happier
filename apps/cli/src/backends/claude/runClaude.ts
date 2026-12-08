@@ -82,6 +82,7 @@ import { createClaudeStartupSpec, type ClaudeStartupArtifacts } from '@/backends
 import type { DeferredApiSessionTarget } from '@/agent/runtime/startup/DeferredApiSessionClient';
 import { resolveRunnerMcpServers } from '@/mcp/runtime/resolveRunnerMcpServers';
 import { registerSessionHandlers } from '@/rpc/handlers/registerSessionHandlers';
+import { createClaudeSessionSkillCatalog } from '@/backends/claude/skills/claudeSessionSkillCatalog';
 import {
     createBackendRunRuntimeActivityLifecycle,
     initializeBackendRunSession,
@@ -1645,6 +1646,7 @@ async function runClaudeLocalFastStart(credentials: Credentials, options: StartO
         permissionRequestTimeoutMs: localPermissionBridgeWaitIndefinitely ? null : localPermissionBridgeTimeoutMs,
     };
 
+    const claudeSessionSkillCatalog = createClaudeSessionSkillCatalog();
     const startupSpec = createClaudeStartupSpec({
         deps: {
             registerRpcHandlers: ({ artifacts }) => {
@@ -1666,6 +1668,15 @@ async function runClaudeLocalFastStart(credentials: Credentials, options: StartO
                                 artifacts.deferredSession.enqueueSessionUserMessage(request),
                         }),
                         wakePendingMaterialization: () => artifacts.deferredSession.wakePendingMaterialization(),
+                        listSkills: async (catalogOptions) => await claudeSessionSkillCatalog.list({
+                            cwd: catalogOptions?.cwd ?? workingDirectory,
+                            accountSettings: options.accountSettings ?? null,
+                        }),
+                        readSkill: async (readOptions) => await claudeSessionSkillCatalog.read({
+                            cwd: readOptions.cwd ?? workingDirectory,
+                            accountSettings: options.accountSettings ?? null,
+                            path: readOptions.path,
+                        }),
                     },
                 });
                 userMessageHandlerReady = true;

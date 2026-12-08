@@ -3,10 +3,11 @@ import * as React from 'react';
 import { createDeferred, flushHookEffects, renderHook } from '@/dev/testkit';
 
 const machineRpc = vi.hoisted(() => vi.fn());
+const storageSessions = vi.hoisted((): Record<string, unknown> => ({}));
 
 vi.mock('@/sync/domains/state/storage', async () => {
     const { installStorageModuleStub } = await import('@/dev/testkit/mocks/storage');
-    return installStorageModuleStub({ storage: { getState: () => ({ sessions: {} }) } })();
+    return installStorageModuleStub({ storage: { getState: () => ({ sessions: storageSessions }) } })();
 });
 
 // The machine transport is the external daemon boundary; catalog parsing and capability
@@ -150,5 +151,18 @@ describe('pre-session composer catalog snapshot', () => {
             pending.resolve({ ok: true, result: nativeCatalogs });
             await hook.unmount();
         }
+    });
+});
+
+describe('session composer skill mentions', () => {
+    const skill = { id: 'claude:projectSettings:review', name: 'review', origin: 'vendor', backendId: 'claude' };
+
+    it('offers no skill mentions from a catalog the provider marks non-mentionable', async () => {
+        const { readComposerSuggestionCatalogs } = await import('./composerSuggestionCatalogs');
+        storageSessions['s-claude'] = { metadata: { sessionSkillCatalogV1: { skills: [skill], mentionable: false } } };
+        storageSessions['s-codex'] = { metadata: { sessionSkillCatalogV1: { skills: [skill] } } };
+
+        expect(readComposerSuggestionCatalogs('s-claude').skills).toEqual([]);
+        expect(readComposerSuggestionCatalogs('s-codex').skills).toEqual([expect.objectContaining({ name: 'review' })]);
     });
 });

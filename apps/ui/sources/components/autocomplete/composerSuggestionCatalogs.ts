@@ -228,10 +228,20 @@ export function readComposerSuggestionCatalogs(sessionId: string): ComposerSugge
         vendorPlugins: readArray(record.sessionVendorPluginCatalogV1, ['vendorPlugins', 'plugins', 'items'])
             .map(normalizeVendorPlugin)
             .filter((item): item is ComposerSuggestionVendorPluginItem => item !== null),
-        skills: readArray(record.sessionSkillCatalogV1, ['skills', 'items'])
-            .map(normalizeSkill)
-            .filter((item): item is ComposerSuggestionSkillItem => item !== null),
+        // A provider that loads skills but cannot accept a structured skill mention (Claude invokes
+        // skills through slash commands) reports `mentionable: false`; offering its skills as `$`
+        // mentions would insert a reference the runtime ignores.
+        skills: isNonMentionableSkillCatalog(record.sessionSkillCatalogV1)
+            ? []
+            : readArray(record.sessionSkillCatalogV1, ['skills', 'items'])
+                .map(normalizeSkill)
+                .filter((item): item is ComposerSuggestionSkillItem => item !== null),
     };
+}
+
+function isNonMentionableSkillCatalog(value: unknown): boolean {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+        && (value as Record<string, unknown>).mentionable === false;
 }
 
 export function matchesComposerSuggestionQuery(value: string, query: string): boolean {

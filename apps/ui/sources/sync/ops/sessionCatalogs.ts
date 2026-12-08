@@ -1,8 +1,10 @@
 import {
     PreflightSessionCatalogsV1Schema,
     SessionSkillCatalogListResponseV1Schema,
+    SessionSkillCatalogReadResponseV1Schema,
     SessionVendorPluginCatalogListResponseV1Schema,
     type SessionSkillCatalogListResponseV1,
+    type SessionSkillCatalogReadResponseV1,
     type SessionVendorPluginCatalogListResponseV1,
     type BackendTargetRefV1,
     type PreflightSessionCatalogsV1,
@@ -196,4 +198,70 @@ export async function ensureSessionSuggestionCatalogs(
         ...(vendorPluginCatalog ? { vendorPluginCatalog } : {}),
         ...(skillCatalog ? { skillCatalog } : {}),
     });
+}
+
+/**
+ * The working directory a skill listing and its reads are both evaluated against. Providers that
+ * authorize a read only for a path they listed key that authorization by this value, so the list
+ * and the read must agree on it.
+ */
+function resolveSkillCatalogCwd(sessionId: string): string | undefined {
+    if (isInactiveSession(sessionId)) return readMachineControlTargetForSession(sessionId)?.basePath ?? undefined;
+    return readSessionCwd(sessionId);
+}
+
+async function requestSkillCatalogControl(
+    sessionId: string,
+    methods: Readonly<{ session: string; daemon: string }>,
+    payload: Readonly<Record<string, unknown>>,
+): Promise<unknown> {
+    if (isInactiveSession(sessionId)) {
+        const target = readMachineControlTargetForSession(sessionId);
+        if (!target) throw new Error('session_machine_unavailable');
+        return await machineRpcWithServerScope<unknown, Record<string, unknown>>({
+            machineId: target.machineId,
+            serverId: resolvePreferredServerIdForSessionId(sessionId),
+            method: methods.daemon,
+            payload: { sessionId, ...payload },
+        });
+    }
+    return await sessionRpcWithServerScope<unknown, Record<string, unknown>>({
+        sessionId,
+        serverId: resolvePreferredServerIdForSessionId(sessionId),
+        method: methods.session,
+        payload,
+    });
+}
+
+/**
+ * A fresh listing of the skills the session's agent has loaded, for surfaces that show them rather
+ * than offer them as mentions. Unlike `ensureSessionSuggestionCatalogs` it never caches into session
+ * metadata and it throws on transport or shape failure, so a caller can keep its last good listing.
+ */
+export async function fetchSessionSkillCatalog(sessionId: string): Promise<SessionSkillCatalogListResponseV1> {
+    const cwd = resolveSkillCatalogCwd(sessionId);
+    const response = await requestSkillCatalogControl(
+        sessionId,
+        { session: SESSION_RPC_METHODS.SESSION_SKILL_CATALOG_LIST, daemon: RPC_METHODS.DAEMON_SESSION_SKILL_CATALOG_LIST },
+        cwd ? { cwd } : {},
+    );
+    const parsed = SessionSkillCatalogListResponseV1Schema.safeParse(response);
+    if (!parsed.success) throw new Error('invalid_skill_catalog_response');
+    return parsed.data;
+}
+
+/** Reads one skill definition that the session's own skill listing reported at `path`. */
+export async function readSessionSkillDefinition(
+    sessionId: string,
+    path: string,
+): Promise<SessionSkillCatalogReadResponseV1> {
+    const cwd = resolveSkillCatalogCwd(sessionId);
+    const response = await requestSkillCatalogControl(
+        sessionId,
+        { session: SESSION_RPC_METHODS.SESSION_SKILL_CATALOG_READ, daemon: RPC_METHODS.DAEMON_SESSION_SKILL_CATALOG_READ },
+        { path, ...(cwd ? { cwd } : {}) },
+    );
+    const parsed = SessionSkillCatalogReadResponseV1Schema.safeParse(response);
+    if (!parsed.success) throw new Error('invalid_skill_read_response');
+    return parsed.data;
 }

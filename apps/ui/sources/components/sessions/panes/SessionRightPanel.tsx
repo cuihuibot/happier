@@ -10,6 +10,7 @@ import { IconAction } from '@/components/ui/buttons/IconAction';
 import { SegmentedTabBar, SEGMENTED_TAB_ICON_SIZE_PX, type SegmentedTab } from '@/components/ui/navigation/SegmentedTabBar';
 import { useAppPaneScope } from '@/components/appShell/panes/hooks/useAppPaneScope';
 import { SessionRightPanelAgentsView } from '@/components/sessions/panes/agents/SessionRightPanelAgentsView';
+import { SessionRightPanelSkillsView } from '@/components/sessions/panes/skills/SessionRightPanelSkillsView';
 import { SessionBrowseFilesSurface } from '@/components/sessions/panes/surfaces/SessionBrowseFilesSurface';
 import { SessionGitSurface } from '@/components/sessions/panes/surfaces/SessionGitSurface';
 import { SessionTerminalSurface } from '@/components/sessions/panes/surfaces/SessionTerminalSurface';
@@ -180,6 +181,13 @@ export const SessionRightPanel = React.memo((props: SessionRightPanelProps) => {
                         <React.Suspense fallback={<PaneLoadingFallback color={theme.colors.text.secondary} />}>
                             <SessionRightPanelAgentsView sessionId={props.sessionId} scopeId={props.scopeId} />
                         </React.Suspense>
+                    </RightTabSurface>
+                    <RightTabSurface
+                        isActive={activeTab === 'skills'}
+                        inactiveRetention="suspended"
+                        testID={resolveOptionalSessionScreenTestId(sessionScreenTestIdsEnabled, 'session-rightpanel-surface-skills')}
+                    >
+                        <SessionRightPanelSkillsView sessionId={props.sessionId} scopeId={props.scopeId} />
                     </RightTabSurface>
                     {terminalTabAvailable && (
                         <RightTabSurface

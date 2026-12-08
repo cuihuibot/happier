@@ -4,6 +4,7 @@ import type { SessionCommitDetailsViewProps } from '@/components/sessions/files/
 import type { SessionFileDetailsViewProps } from '@/components/sessions/files/views/SessionFileDetailsView';
 import type { SessionScmReviewDetailsViewProps } from '@/components/sessions/files/views/SessionScmReviewDetailsView';
 import type { SessionScmStashDetailsViewProps } from '@/components/sessions/files/views/SessionScmStashDetailsView';
+import type { SessionSkillDetailsViewProps } from '@/components/sessions/panes/skills/SessionSkillDetailsView';
 import type { SessionTranscriptDetailsViewProps } from '@/components/sessions/panes/details/SessionTranscriptDetailsView';
 
 type SessionSubagentDetailsViewProps = Readonly<{
@@ -46,4 +47,10 @@ const loadSessionTranscriptDetailsView = async () => (await import('@/components
 
 export function SessionTranscriptDetailsViewForPanel(props: SessionTranscriptDetailsViewProps) {
     return <SessionPaneLazyLoader testID="session-transcript-details-loading" load={loadSessionTranscriptDetailsView} props={props} />;
+}
+
+const loadSessionSkillDetailsView = async () => (await import('@/components/sessions/panes/skills/SessionSkillDetailsView')).SessionSkillDetailsView;
+
+export function SessionSkillDetailsViewForPanel(props: SessionSkillDetailsViewProps) {
+    return <SessionPaneLazyLoader testID="session-skill-details-loading" load={loadSessionSkillDetailsView} props={props} />;
 }

@@ -6,6 +6,10 @@ import {
     createSessionFileDetailsTab,
     createSessionTranscriptDetailsTab,
 } from '@/components/sessions/panes/details/sessionDetailsTabBuilders';
+import {
+    createSessionSkillDetailsTab,
+    type SessionSkillDetailsTarget,
+} from '@/components/sessions/panes/skills/sessionSkillDetailsResource';
 import type { TranscriptJumpScope } from '@/components/sessions/transcript/viewport/jump/transcriptJumpTargetTypes';
 import { resolvePaneLayout } from '@/components/ui/panels/paneBreakpoints';
 import { buildScopedSessionRouteHref } from '@/hooks/session/sessionRouteServerScope';
@@ -54,6 +58,10 @@ export type SessionOpenTarget =
     /** The workspace file browser — the right pane's Files tab, or its own screen. */
     | Readonly<{ kind: 'fileBrowser'; revealPath?: string }>
     | Readonly<{ kind: 'sourceControl' }>
+    /** The skills the session's agent has loaded — the right pane's Skills tab, or its own screen. */
+    | Readonly<{ kind: 'skillCatalog' }>
+    /** One loaded skill, at its read-only review surface. */
+    | Readonly<{ kind: 'skill'; skill: SessionSkillDetailsTarget }>
     /**
      * The workspace shell terminal, in the sidebar. The `bottom` and `details` dock locations are a
      * user preference the caller resolves; only the sidebar location asks this question, because
@@ -64,7 +72,7 @@ export type SessionOpenTarget =
 export type SessionOpenPlacement =
     | Readonly<{ kind: 'route'; href: string }>
     | Readonly<{ kind: 'detailsTab'; tab: DetailsTab }>
-    | Readonly<{ kind: 'rightTab'; tabId: 'agents' | 'files' | 'git' | 'terminal' }>;
+    | Readonly<{ kind: 'rightTab'; tabId: 'agents' | 'files' | 'git' | 'skills' | 'terminal' }>;
 
 export type SessionOpenLayout = Readonly<{
     containerWidthPx: number;
@@ -193,6 +201,24 @@ export function resolveSessionOpenPlacement(params: Readonly<{
         case 'sourceControl': {
             if (!canLayoutHostSessionPane(layout, 'right')) return route('/git');
             return { kind: 'rightTab', tabId: 'git' };
+        }
+        case 'skillCatalog': {
+            if (!canLayoutHostSessionPane(layout, 'right')) return route('/skills');
+            return { kind: 'rightTab', tabId: 'skills' };
+        }
+        case 'skill': {
+            const tab = createSessionSkillDetailsTab(sessionId, target.skill);
+            if (!tab) return null;
+            if (!canLayoutHostSessionPane(layout, 'details')) {
+                const { name, path, source, description } = tab.resource;
+                return route('/skill', {
+                    name,
+                    ...(path ? { path } : null),
+                    ...(source ? { source } : null),
+                    ...(description ? { description } : null),
+                });
+            }
+            return { kind: 'detailsTab', tab };
         }
         case 'terminal': {
             if (!canLayoutHostSessionPane(layout, 'right')) return route('/terminal');

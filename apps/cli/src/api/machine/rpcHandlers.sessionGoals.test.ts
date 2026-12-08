@@ -26,6 +26,7 @@ describe('rpcHandlers.sessionGoals', () => {
   let sessionGoalGet: ReturnType<typeof vi.fn>;
   let sessionVendorPluginCatalogList: ReturnType<typeof vi.fn>;
   let sessionSkillCatalogList: ReturnType<typeof vi.fn>;
+  let sessionSkillCatalogRead: ReturnType<typeof vi.fn>;
   let sessionUsageLimitWaitResumeEnable: ReturnType<typeof vi.fn>;
   let sessionUsageLimitWaitResumeCancel: ReturnType<typeof vi.fn>;
   let sessionUsageLimitCheckNow: ReturnType<typeof vi.fn>;
@@ -40,6 +41,7 @@ describe('rpcHandlers.sessionGoals', () => {
     sessionGoalGet = vi.fn(async () => ({ workState: null }));
     sessionVendorPluginCatalogList = vi.fn(async () => ({ vendorPlugins: [] }));
     sessionSkillCatalogList = vi.fn(async () => ({ skills: [] }));
+    sessionSkillCatalogRead = vi.fn(async () => ({ ok: false, errorCode: 'skill_not_in_catalog', error: 'skill_not_in_catalog' }));
     sessionUsageLimitWaitResumeEnable = vi.fn(async () => ({
       ok: true,
       status: 'waiting',
@@ -120,6 +122,7 @@ describe('rpcHandlers.sessionGoals', () => {
             sessionGoalGet,
             sessionVendorPluginCatalogList,
             sessionSkillCatalogList,
+            sessionSkillCatalogRead,
             sessionUsageLimitWaitResumeEnable,
             sessionUsageLimitWaitResumeCancel,
             sessionUsageLimitCheckNow,
@@ -251,6 +254,22 @@ describe('rpcHandlers.sessionGoals', () => {
       sessionId: 'resolved-session',
       cwd: '/repo',
     });
+  });
+
+  it('routes inactive-session skill reads through CLI action deps and rejects reads without a path', async () => {
+    registerWithTransport();
+    const read = handlers.get('daemon.sessionSkillCatalog.read');
+
+    await expect(read?.({ sessionId: 'session-prefix', cwd: '/repo', path: '/repo/.claude/skills/x/SKILL.md' }))
+      .resolves.toEqual({ ok: false, errorCode: 'skill_not_in_catalog', error: 'skill_not_in_catalog' });
+    expect(sessionSkillCatalogRead).toHaveBeenCalledWith({
+      sessionId: 'resolved-session',
+      cwd: '/repo',
+      path: '/repo/.claude/skills/x/SKILL.md',
+    });
+    await expect(read?.({ sessionId: 'session-prefix', cwd: '/repo' }))
+      .resolves.toEqual({ ok: false, errorCode: 'invalid_request', error: 'invalid_request' });
+    expect(sessionSkillCatalogRead).toHaveBeenCalledTimes(1);
   });
 
   it('routes inactive-session usage-limit recovery controls through CLI action deps', async () => {

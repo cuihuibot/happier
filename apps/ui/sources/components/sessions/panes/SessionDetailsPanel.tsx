@@ -29,9 +29,11 @@ import {
     SessionScmReviewDetailsViewForPanel,
     SessionScmStashDetailsViewForPanel,
     SessionSubagentDetailsViewForPanel,
+    SessionSkillDetailsViewForPanel,
     SessionTranscriptDetailsViewForPanel,
 } from './SessionDetailsPanelDetailViews';
 import { isSessionTranscriptDetailsResource } from './details/sessionTranscriptDetailsResource';
+import { isSessionSkillDetailsResource } from './skills/sessionSkillDetailsResource';
 
 export type SessionDetailsPanelProps = Readonly<{
     sessionId: string;
@@ -414,6 +416,22 @@ export const SessionDetailsPanel = React.memo((props: SessionDetailsPanelProps) 
                 );
             }
         }
+        if (resource?.kind === 'skill') {
+            if (isSessionSkillDetailsResource(tab.resource) && tab.resource.sessionId === props.sessionId) {
+                const { name, source, path, description } = tab.resource;
+                return (
+                    <React.Suspense fallback={renderLoadingFallback()}>
+                        <SessionSkillDetailsViewForPanel
+                            sessionId={props.sessionId}
+                            name={name}
+                            {...(source ? { source } : null)}
+                            {...(path ? { path } : null)}
+                            {...(description ? { description } : null)}
+                        />
+                    </React.Suspense>
+                );
+            }
+        }
         if (resource?.kind === 'executionRunLauncher') {
             if (isExecutionRunLauncherResource(tab.resource)) {
                 return (
@@ -481,6 +499,8 @@ export const SessionDetailsPanel = React.memo((props: SessionDetailsPanelProps) 
                                                 ? 'play'
                                                 : tab.kind === 'transcript'
                                                     ? 'chat-circle-dots'
+                                                    : tab.kind === 'skill'
+                                                        ? 'sparkle'
                                                     : resolveProviderSessionDetailsTabIconName(tab) ?? 'circle';
                         return (
                             <View

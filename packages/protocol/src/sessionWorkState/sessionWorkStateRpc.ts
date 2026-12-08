@@ -528,6 +528,8 @@ export const SessionSkillCatalogItemV1Schema = lazySchema(() => z
     origin: SessionSkillCatalogOriginV1Schema,
     backendId: z.string().min(1).optional(),
     enabled: z.boolean().optional(),
+    /** Provider-native load source, for example Claude's `userSettings`, `projectSettings`, or `built-in`. */
+    source: z.string().min(1).optional(),
   })
   .passthrough());
 export type SessionSkillCatalogItemV1 = z.infer<typeof SessionSkillCatalogItemV1Schema>;
@@ -544,10 +546,59 @@ export const SessionSkillCatalogListResponseV1Schema = lazySchema(() => z.prepro
     .object({
       skills: z.array(SessionSkillCatalogItemV1Schema).default([]),
       unsupported: z.boolean().optional(),
+      /**
+       * `false` when the provider loads these skills but cannot accept a `$skill` mention, so the
+       * catalog is an inventory only (Claude invokes skills through slash commands instead).
+       */
+      mentionable: z.boolean().optional(),
     })
     .passthrough(),
 ));
 export type SessionSkillCatalogListResponseV1 = z.infer<typeof SessionSkillCatalogListResponseV1Schema>;
+
+/** Reads one skill's definition file. `path` must be a path the session's own catalog reported. */
+export const SessionSkillCatalogReadRequestV1Schema = lazySchema(() => z
+  .object({
+    cwd: z.string().min(1).optional(),
+    path: z.string().trim().min(1),
+  })
+  .passthrough());
+export type SessionSkillCatalogReadRequestV1 = z.infer<typeof SessionSkillCatalogReadRequestV1Schema>;
+
+export const DaemonSessionSkillCatalogReadRequestV1Schema = lazySchema(() => SessionSkillCatalogReadRequestV1Schema
+  .extend({
+    sessionId: z.string().trim().min(1),
+  })
+  .passthrough());
+export type DaemonSessionSkillCatalogReadRequestV1 = z.infer<typeof DaemonSessionSkillCatalogReadRequestV1Schema>;
+
+export const SessionSkillCatalogReadErrorCodeV1Schema = lazySchema(() => z.enum([
+  'unsupported',
+  'skill_not_in_catalog',
+  'skill_file_unreadable',
+  'invalid_request',
+]));
+export type SessionSkillCatalogReadErrorCodeV1 = z.infer<typeof SessionSkillCatalogReadErrorCodeV1Schema>;
+
+export const SessionSkillCatalogReadResponseV1Schema = lazySchema(() => z.union([
+  z.object({
+    ok: z.literal(true),
+    skill: z.object({
+      name: z.string().min(1),
+      path: z.string().min(1),
+      content: z.string(),
+      sizeBytes: z.number().int().nonnegative(),
+      /** True when `content` holds only the first bytes of a file larger than the read limit. */
+      truncated: z.boolean(),
+    }).passthrough(),
+  }).passthrough(),
+  z.object({
+    ok: z.literal(false),
+    errorCode: z.union([SessionSkillCatalogReadErrorCodeV1Schema, z.string().min(1)]),
+    error: z.string().min(1).optional(),
+  }).passthrough(),
+]));
+export type SessionSkillCatalogReadResponseV1 = z.infer<typeof SessionSkillCatalogReadResponseV1Schema>;
 
 /** Native catalogs observed for a selected launch scope before a Happier session exists. */
 export const PreflightSessionCatalogsV1Schema = lazySchema(() => z.object({
