@@ -107,7 +107,8 @@ import { resolveSessionHandoffEligibility } from '@/session/handoff/resolveSessi
 import { delay } from '@/utils/time';
 import { RPC_METHODS, SESSION_RPC_METHODS } from '@happier-dev/protocol/rpc';
 import { readRpcErrorCode } from '@happier-dev/protocol/rpcErrors';
-import { routeSessionCatalogControl } from '@/session/catalogControls/sessionCatalogControlRouter';
+import { routeSessionCatalogControl, unsupportedSessionCatalogControl } from '@/session/catalogControls/sessionCatalogControlRouter';
+import type { SessionCatalogControlOperation } from '@/session/catalogControls/sessionCatalogControlTypes';
 import { routeSessionGoalControl } from '@/session/goalControls/sessionGoalControlRouter';
 import { resolveCliFeatureDecisionForServer } from '@/features/featureDecisionService';
 import { resolveServerHttpBaseUrl } from '@/session/transport/http/serverHttpBaseUrl';
@@ -928,20 +929,16 @@ export function createCliActionDeps(params: Readonly<{
 
   const callRoutedSessionCatalogControl = async (
     sessionId: string,
-    operation: 'vendorPlugins' | 'skills',
-    request: Readonly<{ cwd?: string }>,
+    operation: SessionCatalogControlOperation,
+    request: Readonly<{ cwd?: string; path?: string }>,
   ): Promise<unknown> => {
     if (!params.credentials) {
-      return operation === 'vendorPlugins'
-        ? { unsupported: true, vendorPlugins: [], diagnostic: 'not_authenticated' }
-        : { unsupported: true, skills: [], diagnostic: 'not_authenticated' };
+      return unsupportedSessionCatalogControl(operation, 'not_authenticated');
     }
 
     const transport = await resolveTransportForSession(sessionId);
     if (!transport.ok) {
-      return operation === 'vendorPlugins'
-        ? { unsupported: true, vendorPlugins: [], diagnostic: transport.code }
-        : { unsupported: true, skills: [], diagnostic: transport.code };
+      return unsupportedSessionCatalogControl(operation, transport.code);
     }
 
     const metadata = readSessionMetadata({
@@ -951,9 +948,12 @@ export function createCliActionDeps(params: Readonly<{
     });
     const method = operation === 'vendorPlugins'
       ? SESSION_RPC_METHODS.SESSION_VENDOR_PLUGIN_CATALOG_LIST
-      : SESSION_RPC_METHODS.SESSION_SKILL_CATALOG_LIST;
+      : operation === 'readSkill'
+        ? SESSION_RPC_METHODS.SESSION_SKILL_CATALOG_READ
+        : SESSION_RPC_METHODS.SESSION_SKILL_CATALOG_LIST;
     const rpcRequest = {
       ...(typeof request.cwd === 'string' && request.cwd.trim().length > 0 ? { cwd: request.cwd.trim() } : {}),
+      ...(operation === 'readSkill' && typeof request.path === 'string' ? { path: request.path } : {}),
     };
     const currentMachineIdentity = await readCurrentMachineControlIdentity();
     return await routeSessionCatalogControl({
@@ -969,6 +969,7 @@ export function createCliActionDeps(params: Readonly<{
       mode: transport.mode,
       operation,
       ...('cwd' in rpcRequest ? { cwd: rpcRequest.cwd } : {}),
+      ...('path' in rpcRequest ? { path: rpcRequest.path } : {}),
       callLiveSessionRpc: async () => await callSessionRpcForTransport(
         transport,
         method,
@@ -1934,6 +1935,10 @@ export function createCliActionDeps(params: Readonly<{
 
     sessionSkillCatalogList: async ({ sessionId, cwd }) => {
       return await callRoutedSessionCatalogControl(sessionId, 'skills', { cwd });
+    },
+
+    sessionSkillCatalogRead: async ({ sessionId, cwd, path }) => {
+      return await callRoutedSessionCatalogControl(sessionId, 'readSkill', { cwd, path });
     },
 
     sessionUsageLimitWaitResumeEnable: async ({ sessionId, issueFingerprint, remember, resumePromptMode }) => {

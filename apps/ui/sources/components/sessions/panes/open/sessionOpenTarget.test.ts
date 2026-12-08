@@ -114,6 +114,45 @@ describe('resolveSessionOpenPlacement', () => {
         })).toEqual({ kind: 'route', href: '/session/s1/agents' });
     });
 
+    it('opens the skills catalog as the Skills tab, or its own screen where no right pane fits', () => {
+        expect(resolveSessionOpenPlacement({ sessionId: 's1', target: { kind: 'skillCatalog' }, layout: DESKTOP }))
+            .toEqual({ kind: 'rightTab', tabId: 'skills' });
+        expect(resolveSessionOpenPlacement({ sessionId: 's1', target: { kind: 'skillCatalog' }, layout: PHONE }))
+            .toEqual({ kind: 'route', href: '/session/s1/skills' });
+    });
+
+    it('opens one skill as a details tab keyed by its file, or a screen that carries what the list knew', () => {
+        const skill = { name: 'review', source: 'projectSettings', path: '/repo/.claude/skills/review/SKILL.md', description: 'Reviews code' };
+        expect(resolveSessionOpenPlacement({ sessionId: 's1', target: { kind: 'skill', skill }, layout: DESKTOP })).toEqual({
+            kind: 'detailsTab',
+            tab: {
+                key: 'skill:/repo/.claude/skills/review/SKILL.md',
+                kind: 'skill',
+                title: 'review',
+                resource: { kind: 'skill', sessionId: 's1', ...skill },
+            },
+        });
+
+        const placement = resolveSessionOpenPlacement({ sessionId: 's1', target: { kind: 'skill', skill }, layout: PHONE });
+        expect(placement?.kind).toBe('route');
+        const url = new URL((placement as { href: string }).href, 'https://x');
+        expect(url.pathname).toBe('/session/s1/skill');
+        expect(Object.fromEntries(url.searchParams)).toEqual(skill);
+    });
+
+    it('keys a built-in skill without a file by its source and name, and refuses a nameless one', () => {
+        expect(resolveSessionOpenPlacement({
+            sessionId: 's1',
+            target: { kind: 'skill', skill: { name: 'init', source: 'built-in' } },
+            layout: DESKTOP,
+        })).toEqual({ kind: 'detailsTab', tab: expect.objectContaining({ key: 'skill:built-in:init' }) });
+        expect(resolveSessionOpenPlacement({
+            sessionId: 's1',
+            target: { kind: 'skill', skill: { name: '  ' } },
+            layout: DESKTOP,
+        })).toBeNull();
+    });
+
     it('asks the layout, not the device — a wide window with panes switched off gets the screen', () => {
         expect(canLayoutHostSessionPane(PANES_OFF, 'right')).toBe(false);
         expect(canLayoutHostSessionPane(PANES_OFF, 'details')).toBe(false);

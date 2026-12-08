@@ -7,7 +7,7 @@ import type {
 } from '@/session/transport/encryption/sessionEncryptionContext';
 import type { RawSessionRecord } from '@/session/transport/http/sessionsHttp';
 
-export type SessionCatalogControlOperation = 'vendorPlugins' | 'skills';
+export type SessionCatalogControlOperation = 'vendorPlugins' | 'skills' | 'readSkill';
 
 export type SessionCatalogControlAdapterParams = Readonly<{
   token: string;
@@ -25,6 +25,7 @@ export type SessionCatalogControlAdapterParams = Readonly<{
 export type SessionCatalogControlAdapter = Readonly<{
   listVendorPlugins?: (params: SessionCatalogControlAdapterParams) => Promise<unknown>;
   listSkills?: (params: SessionCatalogControlAdapterParams) => Promise<unknown>;
+  readSkill?: (params: SessionCatalogControlAdapterParams & Readonly<{ path: string }>) => Promise<unknown>;
 }>;
 
 export type ResolveSessionCatalogControlAdapter = (

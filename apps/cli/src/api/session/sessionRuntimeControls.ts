@@ -8,6 +8,7 @@ const SESSION_RUNTIME_CONTROL_KEYS = [
     'clearGoal',
     'listVendorPlugins',
     'listSkills',
+    'readSkill',
     'startInlineReview',
     'invalidateConnectedServiceAuthTransports',
     'applyConnectedServiceAuthGeneration',

@@ -31,15 +31,20 @@ type RouteSessionCatalogControlParams = Readonly<{
   mode: SessionStoredContentEncryptionMode;
   operation: SessionCatalogControlOperation;
   cwd?: string;
+  /** Required by `readSkill`: the catalog-reported skill definition path. */
+  path?: string;
   callLiveSessionRpc: () => Promise<unknown>;
   resolveAdapter?: ResolveSessionCatalogControlAdapter;
 }>;
 
-function unsupported(operation: SessionCatalogControlOperation, diagnostic: string): unknown {
+export function unsupportedSessionCatalogControl(operation: SessionCatalogControlOperation, diagnostic: string): unknown {
+  if (operation === 'readSkill') return { ok: false, errorCode: 'unsupported', error: diagnostic };
   return operation === 'vendorPlugins'
     ? { unsupported: true, vendorPlugins: [], diagnostic }
     : { unsupported: true, skills: [], diagnostic };
 }
+
+const unsupported = unsupportedSessionCatalogControl;
 
 function readString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -149,6 +154,13 @@ export async function routeSessionCatalogControl(params: RouteSessionCatalogCont
   if (params.operation === 'vendorPlugins') {
     return typeof adapter.listVendorPlugins === 'function'
       ? await adapter.listVendorPlugins(adapterParams)
+      : unsupported(params.operation, 'session_catalog_control_unsupported');
+  }
+  if (params.operation === 'readSkill') {
+    const path = readString(params.path);
+    if (!path) return { ok: false, errorCode: 'invalid_request', error: 'invalid_request' };
+    return typeof adapter.readSkill === 'function'
+      ? await adapter.readSkill({ ...adapterParams, path })
       : unsupported(params.operation, 'session_catalog_control_unsupported');
   }
   return typeof adapter.listSkills === 'function'

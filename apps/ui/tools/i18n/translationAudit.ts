@@ -122,6 +122,14 @@ const ALLOW_SAME_STRING_KEYS_BY_LOCALE: Readonly<Record<string, ReadonlySet<stri
         'ca',
         'pt',
     ]),
+    // Session Skills tab: "Local", "Plugin", "Source", "File" and the "Skill(s)" loanword are the
+    // correct terms in these locales and match English.
+    'session.rightPanel.tabs.skills': new Set(['de']),
+    'session.rightPanel.skills.sources.local': new Set(['es', 'fr', 'pt', 'ca']),
+    'session.rightPanel.skills.sources.plugin': new Set(['es', 'fr', 'it', 'pt', 'de']),
+    'session.rightPanel.skills.detail.title': new Set(['it', 'de']),
+    'session.rightPanel.skills.detail.file': new Set(['it']),
+    'session.rightPanel.skills.detail.viewSource': new Set(['fr']),
     // Italian/Portuguese: Windows "Console" label is correct and matches English.
     'windowsRemoteSessionLaunchMode.console': new Set(['it', 'pt']),
     'windowsRemoteSessionLaunchMode.shortConsole': new Set(['it', 'pt']),

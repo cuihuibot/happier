@@ -1,7 +1,7 @@
 import type { IconName } from '@/components/ui/icons/Icon';
 import { t } from '@/text';
 
-export type SessionRightTabId = 'git' | 'files' | 'navigation' | 'agents' | 'terminal';
+export type SessionRightTabId = 'git' | 'files' | 'navigation' | 'agents' | 'skills' | 'terminal';
 
 export function getSessionRightPanelTabs(terminalAvailable: boolean, runningAgentCount = 0): ReadonlyArray<{
     id: SessionRightTabId;
@@ -23,6 +23,7 @@ export function getSessionRightPanelTabs(terminalAvailable: boolean, runningAgen
                 ? t('session.subagents.panel.tabWithRunningCount', { count: runningAgentCount })
                 : undefined,
         },
+        { id: 'skills' as const, label: t('session.rightPanel.tabs.skills'), icon: 'sparkle' as const },
         ...(terminalAvailable ? [{ id: 'terminal' as const, label: t('settings.terminal'), icon: 'terminal' as const }] : []),
     ];
 }

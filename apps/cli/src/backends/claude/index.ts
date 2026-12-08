@@ -93,6 +93,7 @@ export const agent = {
   connectedServiceQuotaFetcherDescriptor: claudeSubscriptionQuotaFetcherDescriptor,
   getSessionUsageLimitRecoveryControlAdapter: async () => claudeUsageLimitRecoveryControlAdapter,
   getSessionGoalControlAdapter: async () => (await import('./goalControl/claudeGoalControlAdapter')).claudeGoalControlAdapter,
+  getSessionCatalogControlAdapter: async () => (await import('./catalogControl/claudeCatalogControlAdapter')).claudeCatalogControlAdapter,
   resolveConnectedServiceSwitchContinuity: async (params) => await resolveClaudeConnectedServiceSwitchContinuity(params),
   resolveConnectedServiceCandidatePersistedSessionFile: ({ metadata }) =>
     resolveClaudeConnectedServiceCandidatePersistedSessionFile({ metadata }),

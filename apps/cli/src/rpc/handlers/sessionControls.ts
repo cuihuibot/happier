@@ -14,6 +14,7 @@ import {
   SessionUsageLimitWaitResumeCancelRequestV1Schema,
   SessionUsageLimitWaitResumeEnableRequestV1Schema,
   SessionSkillCatalogListRequestV1Schema,
+  SessionSkillCatalogReadRequestV1Schema,
   normalizeSessionUsageLimitRecoveryOperationResultV1,
   type SessionUsageLimitRecoveryV1,
   type SessionUsageLimitRecoveryOperationResultV1,
@@ -65,6 +66,8 @@ export type SessionRuntimeControls = {
   clearGoal?: () => unknown;
   listVendorPlugins?: (options?: Readonly<{ cwd?: string }>) => Promise<unknown>;
   listSkills?: (options?: Readonly<{ cwd?: string }>) => Promise<unknown>;
+  /** Reads one skill definition the runtime itself reported in its skill catalog. */
+  readSkill?: (options: Readonly<{ cwd?: string; path: string }>) => Promise<unknown>;
   startInlineReview?: (input: unknown) => Promise<unknown> | unknown;
   invalidateConnectedServiceAuthTransports?: () => Promise<unknown> | unknown;
   applyConnectedServiceAuthGeneration?: (
@@ -589,5 +592,17 @@ export function registerSessionControlHandlers(
       return { unsupported: true, skills: [] };
     }
     return await opts.sessionRuntimeControls.listSkills(readCatalogRuntimeOptions(parsed.data.cwd));
+  });
+
+  rpc.registerHandler(SESSION_RPC_METHODS.SESSION_SKILL_CATALOG_READ, async (raw: unknown) => {
+    const parsed = SessionSkillCatalogReadRequestV1Schema.safeParse(raw);
+    if (!parsed.success) return { ok: false, errorCode: 'invalid_request', error: 'invalid_request' };
+    if (typeof opts.sessionRuntimeControls?.readSkill !== 'function') {
+      return { ok: false, errorCode: 'unsupported', error: 'unsupported' };
+    }
+    return await opts.sessionRuntimeControls.readSkill({
+      ...readCatalogRuntimeOptions(parsed.data.cwd),
+      path: parsed.data.path,
+    });
   });
 }
