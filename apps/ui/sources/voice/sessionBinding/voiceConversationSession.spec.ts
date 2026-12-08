@@ -260,6 +260,55 @@ describe('ensureVoiceConversationSessionForVoiceHome', () => {
     }));
   });
 
+  it('waits for the sticky auto-target machine to reconnect instead of moving voice to another machine', async () => {
+    vi.useFakeTimers();
+    state.settings.voice.adapters.local_conversation.agent.autoTargetMachineId = 'sleeping-mac';
+    state.machines['sleeping-mac'] = {
+      id: 'sleeping-mac',
+      active: false,
+      activeAt: Date.now() - 16 * 60_000,
+      metadata: {
+        happyHomeDir: '/Users/mac/.happier',
+      },
+    };
+
+    const { ensureVoiceConversationSessionForVoiceHome } = await import('./voiceConversationSession');
+
+    const resolved = ensureVoiceConversationSessionForVoiceHome();
+    await vi.advanceTimersByTimeAsync(25_000);
+    state.machines['sleeping-mac'] = { ...state.machines['sleeping-mac'], active: true };
+    await vi.advanceTimersByTimeAsync(1_000);
+    vi.useRealTimers();
+    await expect(resolved).resolves.toBe('voice-home-session');
+
+    expect(machineSpawnNewSession).toHaveBeenCalledTimes(1);
+    expect(machineSpawnNewSession).toHaveBeenCalledWith(expect.objectContaining({
+      machineId: 'sleeping-mac',
+      directory: '/Users/mac/.happier/voice-agent',
+    }));
+  });
+
+  it('still moves voice after the reconnect grace when the recently active sticky machine stays offline', async () => {
+    vi.useFakeTimers();
+    state.settings.voice.adapters.local_conversation.agent.autoTargetMachineId = 'sleeping-mac';
+    state.machines['sleeping-mac'] = {
+      id: 'sleeping-mac',
+      active: false,
+      activeAt: Date.now() - 60_000,
+      metadata: { happyHomeDir: '/Users/mac/.happier' },
+    };
+
+    const { ensureVoiceConversationSessionForVoiceHome } = await import('./voiceConversationSession');
+
+    const resolved = ensureVoiceConversationSessionForVoiceHome();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(machineSpawnNewSession).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(20_000);
+    vi.useRealTimers();
+    await expect(resolved).resolves.toBe('voice-home-session');
+    expect(machineSpawnNewSession).toHaveBeenCalledWith(expect.objectContaining({ machineId: 'machine-1' }));
+  });
+
   it('routes recent voice-home spawn targets through active machine replacements', async () => {
     state.settings.recentMachinePaths = [{
       machineId: 'machine-old',

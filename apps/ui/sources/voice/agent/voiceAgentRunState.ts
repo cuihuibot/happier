@@ -82,6 +82,12 @@ export function resolveBoundConversationSessionId(controlSessionId: string): str
     );
 }
 
+function resolveConfiguredVoiceMachineId(state: any): string | null {
+    const agentCfg: any = state?.settings?.voice?.adapters?.local_conversation?.agent ?? {};
+    if (agentCfg?.machineTargetMode === 'fixed') return normalizeNonEmptyString(agentCfg?.machineTargetId);
+    return normalizeNonEmptyString(agentCfg?.autoTargetMachineId);
+}
+
 function isReusableDaemonConversationSessionId(sessionId: string | null): sessionId is string {
     if (!sessionId) return false;
     const session: any = storage.getState().sessions?.[sessionId] ?? null;
@@ -89,6 +95,10 @@ function isReusableDaemonConversationSessionId(sessionId: string | null): sessio
 
     const machineId = normalizeNonEmptyString(session?.metadata?.machineId);
     if (!machineId) return true;
+    // Global voice stays on the voice machine; a conversation created elsewhere (for example while
+    // that machine was asleep) must not keep voice on the other machine.
+    const voiceMachineId = resolveConfiguredVoiceMachineId(storage.getState());
+    if (voiceMachineId && machineId !== voiceMachineId) return false;
 
     const machine: any = resolveMachineForActiveServerFromState(storage.getState(), machineId);
     if (!machine) return false;

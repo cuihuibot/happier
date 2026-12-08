@@ -50,6 +50,10 @@ export {
 
 const VOICE_HOME_SPAWN_TARGET_WAIT_TIMEOUT_MS = 5_000;
 const VOICE_HOME_SPAWN_TARGET_WAIT_INTERVAL_MS = 100;
+/** A sticky voice machine that just woke from sleep reconnects within about half a minute; do not move voice meanwhile. */
+const VOICE_HOME_STICKY_MACHINE_RECONNECT_GRACE_MS = 45_000;
+/** Only a machine seen recently is likely to be reconnecting; one gone longer is treated as unavailable at once. */
+const VOICE_HOME_STICKY_MACHINE_RECENTLY_ACTIVE_MS = 24 * 60 * 60_000;
 
 function buildVoiceConversationSystemSessionMetadata() {
   return buildSystemSessionMetadataV1({ key: VOICE_CONVERSATION_SYSTEM_SESSION_KEY, hidden: true });
@@ -154,7 +158,23 @@ function resolveSpawnTarget(state: any): { machineId: string; directory: string 
   return null;
 }
 
-function resolveVoiceHomeSpawnTarget(state: any): { machineId: string; directory: string } | null {
+function isStickyVoiceMachineReconnecting(state: any): boolean {
+  const stickyAutoMachineId = readVoiceAutoTargetMachineId(state);
+  if (!stickyAutoMachineId) return false;
+  const stickyMachine =
+    resolveMachineForActiveServerFromState(state, stickyAutoMachineId)
+    ?? state?.machines?.[stickyAutoMachineId]
+    ?? null;
+  if (stickyMachine?.active !== false) return false;
+  if (!normalizeNonEmptyString(stickyMachine?.metadata?.happyHomeDir)) return false;
+  const activeAt = typeof stickyMachine?.activeAt === 'number' && Number.isFinite(stickyMachine.activeAt) ? stickyMachine.activeAt : 0;
+  return Date.now() - activeAt < VOICE_HOME_STICKY_MACHINE_RECENTLY_ACTIVE_MS;
+}
+
+function resolveVoiceHomeSpawnTarget(
+  state: any,
+  options?: Readonly<{ holdForReconnectingStickyMachine?: boolean }>,
+): { machineId: string; directory: string } | null {
   const agentCfg: any = state?.settings?.voice?.adapters?.local_conversation?.agent ?? {};
   const fixedMachineId = agentCfg?.machineTargetMode === 'fixed' ? normalizeNonEmptyString(agentCfg?.machineTargetId) : null;
   if (fixedMachineId) {
@@ -182,6 +202,9 @@ function resolveVoiceHomeSpawnTarget(state: any): { machineId: string; directory
     const stickyDirectory = resolveVoiceHomeDirectory(state, stickyAutoMachineId);
     if (stickyDirectory && stickyMachine?.active !== false) {
       return { machineId: stickyAutoMachineId, directory: stickyDirectory };
+    }
+    if (options?.holdForReconnectingStickyMachine === true && isStickyVoiceMachineReconnecting(state)) {
+      return null;
     }
   }
 
@@ -266,12 +289,16 @@ function resolveVoiceConversationAgentId(state: any): AgentId {
 
 async function waitForVoiceHomeSpawnTarget(timeoutMs: number): Promise<{ machineId: string; directory: string } | null> {
   const startedAt = Date.now();
-  let target = resolveVoiceHomeSpawnTarget(storage.getState());
-  while (!target && (Date.now() - startedAt) < timeoutMs) {
+  for (;;) {
+    const elapsedMs = Date.now() - startedAt;
+    const state = storage.getState();
+    const holdForReconnectingStickyMachine = elapsedMs < VOICE_HOME_STICKY_MACHINE_RECONNECT_GRACE_MS;
+    const target = resolveVoiceHomeSpawnTarget(state, { holdForReconnectingStickyMachine });
+    if (target) return target;
+    const stillHolding = holdForReconnectingStickyMachine && isStickyVoiceMachineReconnecting(state);
+    if (!stillHolding && elapsedMs >= timeoutMs) return null;
     await new Promise((resolve) => setTimeout(resolve, VOICE_HOME_SPAWN_TARGET_WAIT_INTERVAL_MS));
-    target = resolveVoiceHomeSpawnTarget(storage.getState());
   }
-  return target;
 }
 
 function toVoiceConversationSpawnError(spawned: unknown): Error {
