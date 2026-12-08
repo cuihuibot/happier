@@ -778,6 +778,32 @@ describe('VoiceAgentSessionController (persistence)', () => {
     expect(sendTurn).toHaveBeenCalledTimes(2);
   });
 
+  it('re-initializes and retries when the cached run was stopped elsewhere and reports Not running', async () => {
+    sendTurn
+      .mockRejectedValueOnce(Object.assign(new Error('Not running'), { rpcErrorCode: 'execution_run_not_allowed' }))
+      .mockResolvedValueOnce({ assistantText: 'recovered', actions: [] });
+
+    const { VOICE_AGENT_GLOBAL_SESSION_ID, createVoiceAgentSessionController } = await loadVoiceAgentPersistenceHarness();
+    const controller = createVoiceAgentSessionController();
+
+    await expect(controller.sendTurn(VOICE_AGENT_GLOBAL_SESSION_ID, 'hello')).resolves.toMatchObject({
+      assistantText: 'recovered',
+    });
+
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(sendTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry other execution_run_not_allowed refusals', async () => {
+    sendTurn.mockRejectedValueOnce(Object.assign(new Error('Not supported'), { rpcErrorCode: 'execution_run_not_allowed' }));
+
+    const { VOICE_AGENT_GLOBAL_SESSION_ID, createVoiceAgentSessionController } = await loadVoiceAgentPersistenceHarness();
+    const controller = createVoiceAgentSessionController();
+
+    await expect(controller.sendTurn(VOICE_AGENT_GLOBAL_SESSION_ID, 'hello')).rejects.toThrow('Not supported');
+    expect(sendTurn).toHaveBeenCalledTimes(1);
+  });
+
   it('stops the stale run and starts fresh when sendTurn reports the adopted run has no live voice agent', async () => {
     sessionExecutionRunList.mockResolvedValue({
       runs: [{ runId: 'run_zombie', intent: 'voice_agent', status: 'running', backendId: 'claude', startedAtMs: 10 }],
