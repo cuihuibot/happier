@@ -8,6 +8,7 @@ import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBri
 import { composeVoiceProactiveBriefText } from './voiceProactiveBriefText';
 import { resolveVoiceProactiveBriefSignature } from './voiceProactiveBriefSignature';
 import { buildVoiceSystemNotice } from './voiceSystemNotice';
+import { describeVoiceDiagnosticError, voiceDiagnostic } from './voiceDiagnostic';
 import {
   createVoiceProactiveAnnouncer,
   type VoiceProactiveAnnouncer,
@@ -53,8 +54,16 @@ async function loadSessionForBrief(sessionId: string): Promise<void> {
 }
 
 async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null> {
+  const startedAt = Date.now();
   await loadSessionForBrief(sessionId);
   const brief = await getSessionBriefForVoiceTool({ sessionId });
+  voiceDiagnostic('proactive.brief', {
+    sessionId,
+    ok: brief.ok,
+    state: brief.ok ? brief.state : brief.errorCode,
+    options: brief.ok ? brief.options.length : undefined,
+    ms: Date.now() - startedAt,
+  });
   if (!brief.ok) return null;
   return {
     sessionId: brief.sessionId,
@@ -68,12 +77,24 @@ async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null>
 
 function speak(text: string): void {
   const binding = resolveActiveLocalVoiceAgentBinding();
+  voiceDiagnostic('proactive.speak', { binding: binding ? binding.operationalSessionId : null });
   if (!binding) return;
-  void binding.sendTextUpdate(buildVoiceSystemNotice(text)).catch(() => undefined);
+  const startedAt = Date.now();
+  void binding.sendTextUpdate(buildVoiceSystemNotice(text)).then(
+    () => voiceDiagnostic('proactive.sent', { ms: Date.now() - startedAt }),
+    (error) => voiceDiagnostic('proactive.sendFailed', { ms: Date.now() - startedAt, error: describeVoiceDiagnosticError(error) }),
+  );
 }
 
+let lastBusy: boolean | null = null;
+
 function isUserOrAssistantBusy(): boolean {
-  return !canSpeakLocalVoiceUpdateNow();
+  const busy = !canSpeakLocalVoiceUpdateNow();
+  if (busy !== lastBusy) {
+    lastBusy = busy;
+    voiceDiagnostic('proactive.busy', { busy });
+  }
+  return busy;
 }
 
 let announcer: VoiceProactiveAnnouncer | null = null;
@@ -95,7 +116,9 @@ function watchVoiceCallStart(): void {
 watchVoiceCallStart();
 
 export function notifyVoiceProactiveSessionChanged(sessionId: string): void {
-  if (readProactiveLevel() === 'off') return;
+  const level = readProactiveLevel();
+  voiceDiagnostic('proactive.notify', { sessionId, level });
+  if (level === 'off') return;
   announcer ??= createVoiceProactiveAnnouncer({
     getLevel: readProactiveLevel,
     isBusy: isUserOrAssistantBusy,

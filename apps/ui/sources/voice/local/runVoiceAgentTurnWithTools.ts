@@ -8,6 +8,7 @@ import {
   VOICE_ACTIONS_BLOCK,
   type ExecutionRunUserTranscriptDirective,
 } from '@happier-dev/protocol';
+import { describeVoiceDiagnosticError, voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
 
 type VoiceToolAction = Readonly<{ t?: unknown; args?: unknown }>;
 
@@ -548,6 +549,8 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
   for (let turnIndex = 0; turnIndex <= maxToolRounds; turnIndex += 1) {
     throwIfAborted(params.signal);
 
+    const turnStartedAt = Date.now();
+    voiceDiagnostic('turn.send', { sessionId: params.sessionId, round: turnIndex });
     const response = await params.voiceAgentSessions.sendTurn(
       params.sessionId,
       nextPrompt,
@@ -569,7 +572,11 @@ export async function runVoiceAgentTurnWithTools(params: Readonly<{
             ...(params.signal ? { signal: params.signal } : {}),
             userTranscript: { mode: 'suppress' as const },
           },
-    );
+    ).catch((error: unknown) => {
+      voiceDiagnostic('turn.failed', { round: turnIndex, ms: Date.now() - turnStartedAt, error: describeVoiceDiagnosticError(error) });
+      throw error;
+    });
+    voiceDiagnostic('turn.replied', { round: turnIndex, ms: Date.now() - turnStartedAt, actions: response.actions?.length ?? 0 });
 
     throwIfAborted(params.signal);
 

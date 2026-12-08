@@ -26,6 +26,7 @@ import {
 import { patchLocalVoiceState, resolveLocalVoiceError, setIdleStateUnlessRecording } from './localVoiceState';
 import { resolveLocalVoiceAdapterSettings } from './localVoiceSettings';
 import { runVoiceAgentTurnWithTools, type LocalVoiceAgentToolResultEntry } from './runVoiceAgentTurnWithTools';
+import { voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
 
 type VoicePlaybackControllerLike = Readonly<{
   registerStopper: (stopper: () => void) => () => void;
@@ -104,6 +105,7 @@ async function dispatchVoiceTextTurn(
     if (!sessionBinding) {
       throw new Error('voice_session_binding_required');
     }
+    voiceDiagnostic('turn.enqueue', { conversationSessionId: sessionBinding.conversationSessionId });
     const result = await submitDurableVoiceTextTurn({
       conversationSessionId: sessionBinding.conversationSessionId,
       text: userText,
@@ -111,6 +113,10 @@ async function dispatchVoiceTextTurn(
       dispatch: async (durableDispatch) => {
         await dispatchVoiceTextTurn({ ...params, durableDispatch }, playbackEpoch);
       },
+    });
+    voiceDiagnostic('turn.enqueued', {
+      ok: result.ok,
+      disposition: result.ok ? result.disposition : result.reason,
     });
     if (!result.ok) throw new Error(result.message ?? result.reason);
     if (result.disposition === 'settled') return;

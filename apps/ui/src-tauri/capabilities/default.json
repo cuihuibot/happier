@@ -32,6 +32,7 @@
     "allow-desktop-set-app-icon",
     "allow-desktop-capture-screen",
     "allow-desktop-set-voice-shortcut-enabled",
+    "allow-desktop-voice-diagnostic-log",
     "allow-sync-desktop-pet-overlay-state",
     "allow-desktop-pet-overlay-read-window-state",
     "allow-desktop-pet-overlay-set-input-locked",

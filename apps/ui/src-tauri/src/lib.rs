@@ -29,6 +29,8 @@ mod desktop_notification;
 mod screen_capture;
 
 #[cfg(desktop)]
+mod voice_diagnostic_log;
+#[cfg(desktop)]
 mod voice_shortcut;
 
 #[cfg(desktop)]
@@ -135,6 +137,7 @@ pub fn run() {
             .manage(desktop_notification::PendingNotificationData::default())
             .manage(menu_bar::MenuBarState::default())
             .manage(voice_shortcut::VoiceShortcutState::default())
+            .manage(voice_diagnostic_log::VoiceDiagnosticLogState::default())
             .plugin(
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(voice_shortcut::handle_voice_shortcut)
@@ -179,7 +182,8 @@ pub fn run() {
                 app_icon::desktop_get_app_icon,
                 app_icon::desktop_set_app_icon,
                 screen_capture::desktop_capture_screen,
-                voice_shortcut::desktop_set_voice_shortcut_enabled
+                voice_shortcut::desktop_set_voice_shortcut_enabled,
+                voice_diagnostic_log::desktop_voice_diagnostic_log
             ]);
     }
 
