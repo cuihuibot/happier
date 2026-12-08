@@ -20,6 +20,17 @@ import { killProcessTree } from '@/agent/runtime/process/killProcessTree';
 
 /** Native initialization advertises slash commands; it does not advertise a typed skill-mention catalog. */
 export async function probeClaudeCatalogs(params: PreflightSessionControlsProbeParams): Promise<PreflightSessionCatalogsRaw> {
+  return await withClaudeNativeCatalogQuery(params, async (response) => ({ commands: await response.supportedCommands(), skills: null }));
+}
+
+/**
+ * Starts a prompt-less, non-persistent Claude query for `params.cwd`, lets `collect` read its control
+ * surface, and always closes the owned native process inside the containing probe deadline.
+ */
+export async function withClaudeNativeCatalogQuery<T>(
+  params: PreflightSessionControlsProbeParams,
+  collect: (response: Query) => Promise<T>,
+): Promise<T> {
   const processEnv = params.processEnv ?? process.env;
   const subprocessEnv = buildClaudeSubprocessEnv({
     baseEnv: processEnv,
@@ -44,7 +55,7 @@ export async function probeClaudeCatalogs(params: PreflightSessionControlsProbeP
       await childClosed;
     }
   })();
-  return await withCatalogProbeLifecycle(params, async (probeLifecycle): Promise<PreflightSessionCatalogsRaw> => {
+  return await withCatalogProbeLifecycle(params, async (probeLifecycle): Promise<T> => {
     signal = probeLifecycle.signal;
     signal.addEventListener('abort', onAbort, { once: true });
     remainingCatalogProbeMs(probeLifecycle);
@@ -101,6 +112,6 @@ export async function probeClaudeCatalogs(params: PreflightSessionControlsProbeP
       },
     });
     lifecycle.response = response;
-    return { commands: await response.supportedCommands(), skills: null };
+    return await collect(response);
   }, cleanup);
 }

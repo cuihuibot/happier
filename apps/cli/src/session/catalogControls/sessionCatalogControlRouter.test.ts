@@ -88,6 +88,29 @@ describe('routeSessionCatalogControl', () => {
     }));
   });
 
+  it('delegates inactive skill reads with the requested path and reports adapters without reads as unsupported', async () => {
+    const readSkill = vi.fn(async () => ({ ok: true, skill: { name: 'x' } }));
+    const base = {
+      token: 'token',
+      credentials: createCredentials(),
+      sessionId: 'sess_1',
+      rawSession: createRawSession(),
+      metadata: createMetadata(),
+      currentMachineId: 'machine-local',
+      ctx,
+      mode: 'plain' as const,
+      operation: 'readSkill' as const,
+      path: '/repo/.claude/skills/x/SKILL.md',
+      callLiveSessionRpc: vi.fn(),
+    };
+
+    await expect(routeSessionCatalogControl({ ...base, resolveAdapter: async () => ({ readSkill }) }))
+      .resolves.toEqual({ ok: true, skill: { name: 'x' } });
+    expect(readSkill).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/repo', path: '/repo/.claude/skills/x/SKILL.md' }));
+    await expect(routeSessionCatalogControl({ ...base, resolveAdapter: async () => ({ listSkills: vi.fn() }) }))
+      .resolves.toEqual({ ok: false, errorCode: 'unsupported', error: 'session_catalog_control_unsupported' });
+  });
+
   it('does not delegate remote inactive catalog requests', async () => {
     const resolveAdapter = vi.fn(async () => ({ listSkills: vi.fn() }));
 

@@ -309,6 +309,22 @@ const RootLayoutShell = React.memo(function RootLayoutShell(): React.ReactElemen
                 }}
             />
             <Stack.Screen
+                name="session/[id]/skills"
+                options={{
+                    headerShown: true,
+                    headerTitle: t('session.rightPanel.tabs.skills'),
+                    headerBackTitle: t('common.back'),
+                }}
+            />
+            <Stack.Screen
+                name="session/[id]/skill"
+                options={{
+                    headerShown: true,
+                    headerTitle: '',
+                    headerBackTitle: t('common.back'),
+                }}
+            />
+            <Stack.Screen
                 name="session/[id]/transcript"
                 options={{
                     headerShown: true,

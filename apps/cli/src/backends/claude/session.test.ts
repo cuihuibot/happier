@@ -345,6 +345,44 @@ describe('Session', () => {
     }
   });
 
+  it('registers Claude skill catalog controls scoped to the session path and account settings', async () => {
+    const registerSessionRuntimeControls = vi.fn((
+      _controls: Parameters<NonNullable<SessionClientPort['registerSessionRuntimeControls']>>[0],
+    ) => () => {});
+    const skillCatalog = {
+      list: vi.fn(async () => ({ skills: [], mentionable: false })),
+      read: vi.fn(async () => ({ ok: true })),
+    };
+    const accountSettings = { claudeConfigDir: '/cfg' } as any;
+    const session = new Session({
+      client: createSessionClientStub({ registerSessionRuntimeControls }),
+      path: '/repo',
+      logPath: '/tmp/log',
+      sessionId: null,
+      accountSettings,
+      messageQueue: new MessageQueue2<EnhancedMode>(() => 'mode'),
+      onModeChange: () => {},
+      hookSettingsPath: '/tmp/hooks.json',
+      skillCatalog: skillCatalog as any,
+    });
+
+    const controls = registerSessionRuntimeControls.mock.calls[0]?.[0];
+    await controls?.listSkills?.();
+    await controls?.listSkills?.({ cwd: '/other' });
+    await controls?.readSkill?.({ path: '/repo/.claude/skills/a/SKILL.md' });
+
+    expect(skillCatalog.list.mock.calls).toEqual([
+      [{ cwd: '/repo', accountSettings }],
+      [{ cwd: '/other', accountSettings }],
+    ]);
+    expect(skillCatalog.read).toHaveBeenCalledWith({
+      cwd: '/repo',
+      accountSettings,
+      path: '/repo/.claude/skills/a/SKILL.md',
+    });
+    session.cleanup();
+  });
+
   it('owns unavailable group truth from runtime control registration through cleanup', async () => {
     const unregister = vi.fn();
     const registerSessionRuntimeControls = vi.fn((

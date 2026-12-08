@@ -4,3 +4,4 @@ export { SessionFileDetailsView as SessionFileDetailsViewForPanel } from '@/comp
 export { SessionScmReviewDetailsView as SessionScmReviewDetailsViewForPanel } from '@/components/sessions/files/views/SessionScmReviewDetailsView';
 export { SessionScmStashDetailsView as SessionScmStashDetailsViewForPanel } from '@/components/sessions/files/views/SessionScmStashDetailsView';
 export { SessionTranscriptDetailsView as SessionTranscriptDetailsViewForPanel } from '@/components/sessions/panes/details/SessionTranscriptDetailsView';
+export { SessionSkillDetailsView as SessionSkillDetailsViewForPanel } from '@/components/sessions/panes/skills/SessionSkillDetailsView';

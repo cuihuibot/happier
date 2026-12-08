@@ -358,6 +358,8 @@ export type ActionExecutorDeps = Readonly<{
   }>) => Promise<unknown>;
   sessionVendorPluginCatalogList?: (args: Readonly<{ sessionId: string; cwd?: string; serverId?: string | null }>) => Promise<unknown>;
   sessionSkillCatalogList?: (args: Readonly<{ sessionId: string; cwd?: string; serverId?: string | null }>) => Promise<unknown>;
+  /** Daemon-routed read of one skill definition reported by the session's skill catalog; not an action. */
+  sessionSkillCatalogRead?: (args: Readonly<{ sessionId: string; cwd?: string; path: string }>) => Promise<unknown>;
   sessionUsageLimitWaitResumeEnable?: (args: Readonly<{
     sessionId: string;
     issueFingerprint?: string;

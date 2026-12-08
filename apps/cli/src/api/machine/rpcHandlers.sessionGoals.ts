@@ -3,6 +3,7 @@ import {
   DaemonSessionGoalGetRequestV1Schema,
   DaemonSessionGoalSetRequestV1Schema,
   DaemonSessionSkillCatalogListRequestV1Schema,
+  DaemonSessionSkillCatalogReadRequestV1Schema,
   DaemonSessionVendorPluginCatalogListRequestV1Schema,
   SessionUsageLimitCheckNowRequestV1Schema,
   SessionUsageLimitConsumeResetCreditRequestV1Schema,
@@ -44,6 +45,7 @@ type RegisterMachineSessionGoalRpcHandlersDeps = Readonly<{
     | 'sessionGoalClear'
     | 'sessionVendorPluginCatalogList'
     | 'sessionSkillCatalogList'
+    | 'sessionSkillCatalogRead'
     | 'sessionUsageLimitWaitResumeEnable'
     | 'sessionUsageLimitWaitResumeCancel'
     | 'sessionUsageLimitCheckNow'
@@ -62,7 +64,7 @@ type RegisterMachineSessionGoalRpcHandlersDeps = Readonly<{
 }>;
 
 type GoalOperation = 'get' | 'set' | 'clear';
-type CatalogOperation = 'vendorPlugins' | 'skills';
+type CatalogOperation = 'vendorPlugins' | 'skills' | 'readSkill';
 type UsageLimitRecoveryOperation = 'enable' | 'cancel' | 'checkNow' | 'switchAccountNow' | 'consumeResetCredit';
 
 function invalidParameters(): Readonly<{ ok: false; errorCode: 'invalid_parameters'; error: 'invalid_parameters' }> {
@@ -205,8 +207,14 @@ async function executeCatalogControl(params: Readonly<{
 }>): Promise<unknown> {
   const parsed = params.operation === 'vendorPlugins'
     ? DaemonSessionVendorPluginCatalogListRequestV1Schema.safeParse(params.raw)
-    : DaemonSessionSkillCatalogListRequestV1Schema.safeParse(params.raw);
-  if (!parsed.success) return invalidParameters();
+    : params.operation === 'readSkill'
+      ? DaemonSessionSkillCatalogReadRequestV1Schema.safeParse(params.raw)
+      : DaemonSessionSkillCatalogListRequestV1Schema.safeParse(params.raw);
+  if (!parsed.success) {
+    return params.operation === 'readSkill'
+      ? { ok: false, errorCode: 'invalid_request', error: 'invalid_request' }
+      : invalidParameters();
+  }
   return await executeResolvedCatalogControl({
     operation: params.operation,
     sessionId: parsed.data.sessionId,
@@ -218,7 +226,7 @@ async function executeCatalogControl(params: Readonly<{
 async function executeResolvedCatalogControl(params: Readonly<{
   operation: CatalogOperation;
   sessionId: string;
-  request: Readonly<{ cwd?: string }>;
+  request: Readonly<{ cwd?: string; path?: string }>;
   deps?: RegisterMachineSessionGoalRpcHandlersDeps;
 }>): Promise<unknown> {
   const credentials = await (params.deps?.readCredentials ?? readCredentials)();
@@ -249,6 +257,11 @@ async function executeResolvedCatalogControl(params: Readonly<{
     return actionDeps.sessionVendorPluginCatalogList
       ? await actionDeps.sessionVendorPluginCatalogList(request)
       : { unsupported: true, vendorPlugins: [], diagnostic: 'action_not_supported' };
+  }
+  if (params.operation === 'readSkill') {
+    return actionDeps.sessionSkillCatalogRead && typeof params.request.path === 'string'
+      ? await actionDeps.sessionSkillCatalogRead({ ...request, path: params.request.path })
+      : { ok: false, errorCode: 'unsupported', error: 'action_not_supported' };
   }
   return actionDeps.sessionSkillCatalogList
     ? await actionDeps.sessionSkillCatalogList(request)
@@ -452,6 +465,9 @@ export function registerMachineSessionGoalRpcHandlers(params: Readonly<{
   ));
   params.rpcHandlerManager.registerHandler(RPC_METHODS.DAEMON_SESSION_SKILL_CATALOG_LIST, async (raw: unknown) => (
     await executeCatalogControl({ operation: 'skills', raw, deps: params.deps })
+  ));
+  params.rpcHandlerManager.registerHandler(RPC_METHODS.DAEMON_SESSION_SKILL_CATALOG_READ, async (raw: unknown) => (
+    await executeCatalogControl({ operation: 'readSkill', raw, deps: params.deps })
   ));
   params.rpcHandlerManager.registerHandler(RPC_METHODS.DAEMON_SESSION_USAGE_LIMIT_WAIT_RESUME_ENABLE, async (raw: unknown) => (
     await executeUsageLimitRecoveryControl({ operation: 'enable', raw, deps: params.deps })
