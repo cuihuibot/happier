@@ -130,6 +130,36 @@ describe('createVoiceProactiveAnnouncer', () => {
     expect(h.spoken).toHaveLength(1);
   });
 
+  it('re-checks briefly when a change is reported before the new reply has synced', async () => {
+    const h = createHarness();
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r1', spoken: 'first' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    await flush(h, 20_000);
+
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    expect(h.spoken).toEqual(['first']);
+
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r2', spoken: 'second' }));
+    await flush(h, 2_500);
+    expect(h.spoken).toEqual(['first', 'second']);
+  });
+
+  it('stops re-checking an unchanged session after a few seconds', async () => {
+    const h = createHarness();
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r1', spoken: 'first' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    await flush(h, 20_000);
+    h.announcer.notifySessionChanged('a');
+    await flush(h, 30_000);
+
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r2', spoken: 'late' }));
+    await flush(h, 60_000);
+    expect(h.spoken).toEqual(['first']);
+  });
+
   it('announces again when the same session enters a new request', async () => {
     const h = createHarness();
     h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:req1', spoken: 'first' }));

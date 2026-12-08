@@ -35,6 +35,8 @@ export const VOICE_PROACTIVE_STALE_BEFORE_START_MS = 60_000;
 /** A finish can arrive just before the session's working flag clears; re-check it for a while instead of dropping it. */
 const SETTLE_RECHECK_MS = 2_000;
 const SETTLE_RECHECK_LIMIT = 15;
+/** A change can be reported before its new reply has synced; re-check an unchanged session a few times. */
+const UNCHANGED_RECHECK_LIMIT = 3;
 const BUSY_RETRY_MS = 1_500;
 const MAX_DETAILED_ITEMS = 2;
 const MAX_FINISHED_NAMES = 3;
@@ -70,9 +72,9 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
   const staleBefore = () => (deps.getVoiceStartedAt?.() ?? createdAt) - VOICE_PROACTIVE_STALE_BEFORE_START_MS;
   const settleChecksBySession = new Map<string, number>();
   const settleTimers = new Set<ReturnType<typeof setTimeout>>();
-  const recheckWhileWorking = (sessionId: string) => {
+  const recheckLater = (sessionId: string, limit: number) => {
     const checks = (settleChecksBySession.get(sessionId) ?? 0) + 1;
-    if (checks > SETTLE_RECHECK_LIMIT) {
+    if (checks > limit) {
       settleChecksBySession.delete(sessionId);
       return;
     }
@@ -129,13 +131,17 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
       const level = deps.getLevel();
       const fresh: VoiceProactiveBrief[] = [];
       for (const b of briefs) {
-        if (b.state === 'working') recheckWhileWorking(b.sessionId);
-        else settleChecksBySession.delete(b.sessionId);
+        if (b.state === 'working') recheckLater(b.sessionId, SETTLE_RECHECK_LIMIT);
         if (!isAnnounceable(b.state, level)) {
+          if (b.state !== 'working') settleChecksBySession.delete(b.sessionId);
           if (b.state === 'working' || b.state === 'idle') announcedSignatureBySession.delete(b.sessionId);
           continue;
         }
-        if (announcedSignatureBySession.get(b.sessionId) === b.signature) continue;
+        if (announcedSignatureBySession.get(b.sessionId) === b.signature) {
+          recheckLater(b.sessionId, UNCHANGED_RECHECK_LIMIT);
+          continue;
+        }
+        settleChecksBySession.delete(b.sessionId);
         if (typeof b.changedAt === 'number' && b.changedAt < staleBefore()) {
           announcedSignatureBySession.set(b.sessionId, b.signature);
           continue;
