@@ -87,6 +87,30 @@ describe('Claude session skill catalog', () => {
     });
   });
 
+  it('reads a legacy command markdown file Claude reported but not an unreported or non-markdown file', async () => {
+    await withTempDir('happier-claude-skill-command-', async (cwd) => {
+      const commandsDir = join(cwd, '.claude', 'commands');
+      await mkdir(commandsDir, { recursive: true });
+      const commandPath = join(commandsDir, 'deploy.md');
+      const scriptPath = join(commandsDir, 'deploy.sh');
+      await writeFile(commandPath, '# Deploy');
+      await writeFile(join(commandsDir, 'other.md'), 'hidden');
+      await writeFile(scriptPath, 'echo');
+      const catalog = createClaudeSessionSkillCatalog({
+        query: fakeQuery(() => [
+          { name: 'deploy', source: 'projectSettings', path: commandPath },
+          { name: 'script', source: 'projectSettings', path: scriptPath },
+        ]),
+        readMaxBytes: () => 1024,
+      });
+      await catalog.list({ cwd });
+
+      await expect(catalog.read({ cwd, path: commandPath })).resolves.toMatchObject({ ok: true, skill: { name: 'deploy', content: '# Deploy' } });
+      await expect(catalog.read({ cwd, path: join(commandsDir, 'other.md') })).resolves.toMatchObject({ ok: false, errorCode: 'skill_not_in_catalog' });
+      await expect(catalog.read({ cwd, path: scriptPath })).resolves.toMatchObject({ ok: false, errorCode: 'skill_not_in_catalog' });
+    });
+  });
+
   it('re-lists once before rejecting an unknown path so a newly loaded skill becomes readable', async () => {
     await withTempDir('happier-claude-skill-relist-', async (cwd) => {
       const skillPath = join(cwd, 'new', 'SKILL.md');
