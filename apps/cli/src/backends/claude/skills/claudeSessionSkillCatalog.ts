@@ -1,5 +1,5 @@
-import { open, realpath, stat } from 'node:fs/promises';
-import { extname, isAbsolute } from 'node:path';
+import { open, readFile, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -100,6 +100,55 @@ export function normalizeClaudeContextUsageSkills(contextUsage: unknown, command
   return items;
 }
 
+/** Claude's load source for skills the user installed at user scope (`~/.claude/skills`, `~/.claude/commands`). */
+const CLAUDE_USER_SKILL_SOURCE = 'userSettings';
+/** Skills Claude syncs from the account; each sync folder's `manifest.json` records who provided each one. */
+const CLAUDE_SYNCED_SKILL_SOURCE = 'syncedSkills';
+const SYNCED_SKILL_MANIFEST_FILE_NAME = 'manifest.json';
+
+async function readSyncedSkillProviders(manifestPath: string): Promise<Map<string, string>> {
+  const providers = new Map<string, string>();
+  try {
+    const manifest = asRecord(JSON.parse(await readFile(manifestPath, 'utf8')));
+    for (const entry of Array.isArray(manifest?.skills) ? manifest.skills : []) {
+      const record = asRecord(entry);
+      const skillId = readString(record?.skillId) ?? readString(record?.name);
+      const provider = readString(record?.source);
+      if (skillId && provider) providers.set(skillId, provider);
+    }
+  } catch {
+    // An unreadable manifest leaves every synced skill unattributed.
+  }
+  return providers;
+}
+
+/**
+ * The tab is for reviewing the user's own skills, so it keeps user-scope skills and account-synced
+ * skills the user provided, and hides Claude built-ins, Anthropic-provided synced skills, and the
+ * repository's project skills.
+ */
+async function selectUserSkills(items: readonly SessionSkillCatalogItemV1[]): Promise<SessionSkillCatalogItemV1[]> {
+  const manifests = new Map<string, Promise<Map<string, string>>>();
+  const visible: SessionSkillCatalogItemV1[] = [];
+  for (const item of items) {
+    if (item.source === CLAUDE_USER_SKILL_SOURCE) {
+      visible.push(item);
+      continue;
+    }
+    if (item.source !== CLAUDE_SYNCED_SKILL_SOURCE || !item.path) continue;
+    const skillDir = dirname(item.path);
+    const manifestPath = join(dirname(skillDir), SYNCED_SKILL_MANIFEST_FILE_NAME);
+    let providers = manifests.get(manifestPath);
+    if (!providers) {
+      providers = readSyncedSkillProviders(manifestPath);
+      manifests.set(manifestPath, providers);
+    }
+    const provider = (await providers).get(basename(skillDir));
+    if (provider && !provider.startsWith('anthropic')) visible.push(item);
+  }
+  return visible;
+}
+
 const defaultClaudeSkillCatalogQuery: ClaudeSkillCatalogQuery = async (options, collect) => {
   const params: PreflightSessionControlsProbeParams = {
     cwd: options.cwd,
@@ -118,7 +167,7 @@ export type ClaudeSessionSkillCatalog = Readonly<{
 
 /**
  * Owns what a Claude session discloses about its skills. A read is authorized only for a markdown
- * path Claude itself reported for the same working directory, so a client-supplied path can never
+ * path of a listed skill Claude itself reported for the same working directory, so a client-supplied path can never
  * turn this into a general file reader.
  */
 export function createClaudeSessionSkillCatalog(deps?: Readonly<{
@@ -138,12 +187,13 @@ export function createClaudeSessionSkillCatalog(deps?: Readonly<{
       ]);
       return normalizeClaudeContextUsageSkills(contextUsage, commands);
     });
+    const visible = await selectUserSkills(items);
     const reported = new Map<string, string>();
-    for (const item of items) {
+    for (const item of visible) {
       if (item.path) reported.set(item.path, item.name);
     }
     reportedPathsByCwd.set(options.cwd, reported);
-    return items;
+    return visible;
   };
 
   const readSkillFile = async (path: string, name: string): Promise<SessionSkillCatalogReadResponseV1> => {
