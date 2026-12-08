@@ -15,6 +15,7 @@ function createHarness(initial: { level?: VoiceProactiveLevel } = {}) {
     level: initial.level ?? ('needs_you_and_errors' as VoiceProactiveLevel),
     busy: false,
     voiceStartedAt: null as number | null,
+    deliveries: [] as Array<'delivered' | 'lost'>,
   };
   const announcer = createVoiceProactiveAnnouncer({
     getLevel: () => state.level,
@@ -23,6 +24,8 @@ function createHarness(initial: { level?: VoiceProactiveLevel } = {}) {
     readBrief: async (sessionId) => briefs.get(sessionId) ?? null,
     speak: (text) => {
       spoken.push(text);
+      const outcome = state.deliveries.shift();
+      return outcome ? Promise.resolve(outcome) : undefined;
     },
   });
   return { announcer, briefs, spoken, state };
@@ -156,6 +159,42 @@ describe('createVoiceProactiveAnnouncer', () => {
     await flush(h, 30_000);
 
     h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r2', spoken: 'late' }));
+    await flush(h, 60_000);
+    expect(h.spoken).toEqual(['first']);
+  });
+
+  it('announces again when the update was lost to a connection drop', async () => {
+    const h = createHarness();
+    h.state.deliveries = ['lost', 'delivered'];
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r1', spoken: 'first' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    expect(h.spoken).toEqual(['first']);
+
+    await flush(h, 10_100);
+    expect(h.spoken).toEqual(['first', 'first']);
+
+    await flush(h, 60_000);
+    expect(h.spoken).toEqual(['first', 'first']);
+  });
+
+  it('gives up on a lost update after three attempts', async () => {
+    const h = createHarness();
+    h.state.deliveries = ['lost', 'lost', 'lost', 'lost'];
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r1', spoken: 'first' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    await flush(h, 120_000);
+    expect(h.spoken).toEqual(['first', 'first', 'first']);
+  });
+
+  it('does not resend a lost update once the session has moved on', async () => {
+    const h = createHarness();
+    h.state.deliveries = ['lost'];
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'needs_you', signature: 'needs_you:r1', spoken: 'first' }));
+    h.announcer.notifySessionChanged('a');
+    await flush(h);
+    h.briefs.set('a', brief({ sessionId: 'a', state: 'working', signature: 'working:1' }));
     await flush(h, 60_000);
     expect(h.spoken).toEqual(['first']);
   });
