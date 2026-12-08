@@ -216,7 +216,7 @@ describe('DaemonVoiceAgentClient', () => {
     );
   });
 
-  it('uses an unbounded acknowledgement lifetime for ensureOrStart', async () => {
+  it('bounds the ensureOrStart acknowledgement so a lost reply cannot wedge voice start', async () => {
     const { sessionRpcWithServerScope } = await import('@/sync/runtime/orchestration/serverScopedRpc/serverScopedSessionRpc');
     vi.mocked(sessionRpcWithServerScope).mockResolvedValueOnce({ ok: true, runId: 'run_1', created: true } as any);
 
@@ -237,12 +237,12 @@ describe('DaemonVoiceAgentClient', () => {
 
     expect(vi.mocked(sessionRpcWithServerScope)).toHaveBeenCalledWith(
       expect.objectContaining({
-        timeoutMs: null,
+        timeoutMs: 120_000,
       }),
     );
   });
 
-  it('keeps an explicit provider bootstrap budget separate from the acknowledgement lifetime', async () => {
+  it('extends the ensureOrStart acknowledgement deadline past an explicit provider bootstrap budget', async () => {
     const { sessionRpcWithServerScope } = await import('@/sync/runtime/orchestration/serverScopedRpc/serverScopedSessionRpc');
     vi.mocked(sessionRpcWithServerScope).mockResolvedValueOnce({ ok: true, runId: 'run_1', created: true } as any);
 
@@ -264,7 +264,7 @@ describe('DaemonVoiceAgentClient', () => {
 
     expect(vi.mocked(sessionRpcWithServerScope)).toHaveBeenCalledWith(
       expect.objectContaining({
-        timeoutMs: null,
+        timeoutMs: 150_000,
         payload: expect.objectContaining({
           start: expect.objectContaining({ bootstrapTimeoutMs: 90_000 }),
         }),
