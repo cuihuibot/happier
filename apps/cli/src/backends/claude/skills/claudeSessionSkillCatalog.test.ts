@@ -39,10 +39,10 @@ describe('Claude session skill catalog', () => {
           HAPPIER_CLAUDE_PATH: executable,
           HAPPIER_E2E_FAKE_CLAUDE_LOG: logPath,
           HAPPIER_E2E_CATALOG_COMMANDS: JSON.stringify([
-            { name: 'review', description: 'Review changes (project)', descriptionEnding: ' (project)', argumentHint: '' },
+            { name: 'review', description: 'Review changes (user)', descriptionEnding: ' (user)', argumentHint: '' },
           ]),
           HAPPIER_E2E_CONTEXT_SKILLS: JSON.stringify([
-            { name: 'review', source: 'projectSettings', path: skillPath, tokens: 12 },
+            { name: 'review', source: 'userSettings', path: skillPath, tokens: 12 },
             { name: 'init', source: 'built-in', tokens: 3 },
           ]),
         },
@@ -52,10 +52,9 @@ describe('Claude session skill catalog', () => {
         mentionable: false,
         skills: [
           {
-            id: 'claude:projectSettings:review', name: 'review', displayName: 'review', origin: 'vendor', backendId: 'claude',
-            enabled: true, source: 'projectSettings', path: skillPath, description: 'Review changes',
+            id: 'claude:userSettings:review', name: 'review', displayName: 'review', origin: 'vendor', backendId: 'claude',
+            enabled: true, source: 'userSettings', path: skillPath, description: 'Review changes',
           },
-          { id: 'claude:built-in:init', name: 'init', displayName: 'init', origin: 'vendor', backendId: 'claude', enabled: true, source: 'built-in' },
         ],
       });
       const events = await waitForClosed(logPath);
@@ -98,8 +97,8 @@ describe('Claude session skill catalog', () => {
       await writeFile(scriptPath, 'echo');
       const catalog = createClaudeSessionSkillCatalog({
         query: fakeQuery(() => [
-          { name: 'deploy', source: 'projectSettings', path: commandPath },
-          { name: 'script', source: 'projectSettings', path: scriptPath },
+          { name: 'deploy', source: 'userSettings', path: commandPath },
+          { name: 'script', source: 'userSettings', path: scriptPath },
         ]),
         readMaxBytes: () => 1024,
       });
@@ -120,10 +119,51 @@ describe('Claude session skill catalog', () => {
       let reported: unknown[] = [];
       const catalog = createClaudeSessionSkillCatalog({ query: fakeQuery(() => reported, counter), readMaxBytes: () => 1024 });
       await catalog.list({ cwd });
-      reported = [{ name: 'new', source: 'projectSettings', path: skillPath }];
+      reported = [{ name: 'new', source: 'userSettings', path: skillPath }];
 
       await expect(catalog.read({ cwd, path: skillPath })).resolves.toMatchObject({ ok: true, skill: { content: 'fresh', truncated: false } });
       expect(counter.calls).toBe(2);
+    });
+  });
+
+  it('lists only user skills and user-uploaded synced skills, hiding built-in, provider-synced, and project skills', async () => {
+    await withTempDir('happier-claude-skill-visibility-', async (cwd) => {
+      const syncedRoot = join(cwd, 'claude-config', 'skills', 'synced', 'org_account');
+      const writeSkill = async (dir: string) => {
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, 'SKILL.md'), '---\nname: x\n---\n');
+        return join(dir, 'SKILL.md');
+      };
+      const userPath = await writeSkill(join(cwd, 'user', 'mine'));
+      const projectPath = await writeSkill(join(cwd, '.claude', 'skills', 'repo-skill'));
+      const anthropicPath = await writeSkill(join(syncedRoot, 'pdf'));
+      const examplePath = await writeSkill(join(syncedRoot, 'morning'));
+      const uploadedPath = await writeSkill(join(syncedRoot, 'my-upload'));
+      await writeFile(join(syncedRoot, 'manifest.json'), JSON.stringify({
+        skills: [
+          { skillId: 'pdf', name: 'pdf', source: 'anthropic' },
+          { skillId: 'morning', name: 'morning', source: 'anthropic-example' },
+          { skillId: 'my-upload', name: 'my-upload', source: 'user' },
+        ],
+      }));
+      const catalog = createClaudeSessionSkillCatalog({
+        query: fakeQuery(() => [
+          { name: 'mine', source: 'userSettings', path: userPath },
+          { name: 'repo-skill', source: 'projectSettings', path: projectPath },
+          { name: 'init', source: 'built-in' },
+          { name: 'pdf', source: 'syncedSkills', path: anthropicPath },
+          { name: 'anthropic-skills:morning', source: 'syncedSkills', path: examplePath },
+          { name: 'my-upload', source: 'syncedSkills', path: uploadedPath },
+        ]),
+        readMaxBytes: () => 1024,
+      });
+
+      const result = await catalog.list({ cwd });
+
+      expect(result.skills.map((skill) => skill.name)).toEqual(['mine', 'my-upload']);
+      await expect(catalog.read({ cwd, path: projectPath })).resolves.toMatchObject({ ok: false, errorCode: 'skill_not_in_catalog' });
+      await expect(catalog.read({ cwd, path: anthropicPath })).resolves.toMatchObject({ ok: false, errorCode: 'skill_not_in_catalog' });
+      await expect(catalog.read({ cwd, path: uploadedPath })).resolves.toMatchObject({ ok: true });
     });
   });
 
@@ -134,7 +174,7 @@ describe('Claude session skill catalog', () => {
       await mkdir(join(cwd, 'skill'), { recursive: true });
       const skillPath = join(cwd, 'skill', 'SKILL.md');
       await symlink(target, skillPath);
-      const catalog = createClaudeSessionSkillCatalog({ query: fakeQuery(() => [{ name: 'skill', path: skillPath }]) });
+      const catalog = createClaudeSessionSkillCatalog({ query: fakeQuery(() => [{ name: 'skill', source: 'userSettings', path: skillPath }]) });
 
       await expect(catalog.read({ cwd, path: skillPath })).resolves.toMatchObject({ ok: false, errorCode: 'skill_file_unreadable' });
     });
