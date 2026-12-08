@@ -45,6 +45,20 @@ describe('resolvePersistedDaemonConversationSessionId', () => {
     expect(resolvePersistedDaemonConversationSessionId()).toBeNull();
   });
 
+  it('does not reuse a conversation whose machine is unknown while a voice machine is configured', async () => {
+    state.sessions['conv-arch01'] = { id: 'conv-arch01', active: true, metadata: null };
+    const { resolvePersistedDaemonConversationSessionId } = await import('./voiceAgentRunState');
+    expect(resolvePersistedDaemonConversationSessionId()).toBeNull();
+  });
+
+  it('reads the machine from the session list row when the session metadata is not loaded', async () => {
+    state.sessions['conv-mac'] = { id: 'conv-mac', active: true, metadata: null };
+    state.sessionListRenderables = { 'conv-mac': { id: 'conv-mac', machineId: 'mac' } };
+    latestBindingConversationSessionId = 'conv-mac';
+    const { resolvePersistedDaemonConversationSessionId } = await import('./voiceAgentRunState');
+    expect(resolvePersistedDaemonConversationSessionId()).toBe('conv-mac');
+  });
+
   it('reuses a conversation on the voice machine', async () => {
     state.sessions['conv-mac'] = { id: 'conv-mac', active: true, metadata: { machineId: 'mac' } };
     latestBindingConversationSessionId = 'conv-mac';
