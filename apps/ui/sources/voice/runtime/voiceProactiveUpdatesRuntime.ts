@@ -4,6 +4,7 @@ import { resolveActiveLocalVoiceAgentBinding } from '@/voice/context/resolveActi
 import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getLocalVoiceState, subscribeLocalVoiceState } from '@/voice/local/localVoiceState';
 import { getSessionBriefForVoiceTool } from '@/voice/tools/actionImpl/sessionBrief';
+import { VoiceUpdateDeliveryLostError } from '@/voice/agent/voiceAgentErrorGuards';
 
 import { composeVoiceProactiveBriefText } from './voiceProactiveBriefText';
 import { resolveVoiceProactiveBriefSignature } from './voiceProactiveBriefSignature';
@@ -75,14 +76,21 @@ async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null>
   };
 }
 
-function speak(text: string): void {
+function speak(text: string): Promise<'delivered' | 'lost'> | undefined {
   const binding = resolveActiveLocalVoiceAgentBinding();
   voiceDiagnostic('proactive.speak', { binding: binding ? binding.operationalSessionId : null });
-  if (!binding) return;
+  if (!binding) return undefined;
   const startedAt = Date.now();
-  void binding.sendTextUpdate(buildVoiceSystemNotice(text)).then(
-    () => voiceDiagnostic('proactive.sent', { ms: Date.now() - startedAt }),
-    (error) => voiceDiagnostic('proactive.sendFailed', { ms: Date.now() - startedAt, error: describeVoiceDiagnosticError(error) }),
+  return binding.sendTextUpdate(buildVoiceSystemNotice(text)).then(
+    () => {
+      voiceDiagnostic('proactive.sent', { ms: Date.now() - startedAt });
+      return 'delivered' as const;
+    },
+    (error) => {
+      const lost = error instanceof VoiceUpdateDeliveryLostError;
+      voiceDiagnostic(lost ? 'proactive.lost' : 'proactive.sendFailed', { ms: Date.now() - startedAt, error: describeVoiceDiagnosticError(error) });
+      return lost ? ('lost' as const) : ('delivered' as const);
+    },
   );
 }
 

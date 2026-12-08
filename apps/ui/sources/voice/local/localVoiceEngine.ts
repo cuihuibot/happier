@@ -48,6 +48,7 @@ import {
 import { createPhraseTranscriptCollector, type PhraseTranscriptCollector } from './phraseTranscriptCollector';
 import { prepareVoiceTextTurn, sendVoiceTextTurn as sendVoiceTextTurnImpl } from './sendVoiceTextTurn';
 import { stopReadAloud } from './readAloudState';
+import { isVoiceConnectionDropError, VoiceUpdateDeliveryLostError } from '@/voice/agent/voiceAgentErrorGuards';
 
 export type { LocalVoiceState, LocalVoiceStatus } from './localVoiceState';
 export { getLocalVoiceState, useLocalVoiceStatus, subscribeLocalVoiceState } from './localVoiceState';
@@ -609,19 +610,26 @@ function waitForUpdateReplyToFinish(replyStarted: () => boolean, replyStartTimeo
 
 async function speakLocalVoiceAgentTextUpdate(sessionId: string, text: string): Promise<void> {
   const settings = storage.getState().settings as any;
-  await runVoiceTurnWithSendFailureHandling(sessionId, (signal) =>
-    sendVoiceTextTurnImpl({
-      sessionId,
-      settings,
-      userText: text,
-      playbackController,
-      voiceAgentSessions: {
-        sendTurn: (nextSessionId, userText, opts) =>
-          voiceAgentSessions.sendInterruptingTextUpdate(nextSessionId, userText, opts),
-      },
-      signal,
-    }),
-  );
+  let connectionDrop: unknown = null;
+  await runVoiceTurnWithSendFailureHandling(sessionId, async (signal) => {
+    try {
+      await sendVoiceTextTurnImpl({
+        sessionId,
+        settings,
+        userText: text,
+        playbackController,
+        voiceAgentSessions: {
+          sendTurn: (nextSessionId, userText, opts) =>
+            voiceAgentSessions.sendInterruptingTextUpdate(nextSessionId, userText, opts),
+        },
+        signal,
+      });
+    } catch (error) {
+      if (!signal.aborted && isVoiceConnectionDropError(error)) connectionDrop = error;
+      throw error;
+    }
+  });
+  if (connectionDrop) throw new VoiceUpdateDeliveryLostError(connectionDrop);
 }
 
 async function runAbortableVoiceTurn(sessionId: string, runner: (signal: AbortSignal) => Promise<void>): Promise<void> {
