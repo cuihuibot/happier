@@ -43,4 +43,16 @@ describe('composeVoiceProactiveBriefText', () => {
     expect(text).toContain('Option 0');
     expect(text).not.toContain('Option 11');
   });
+
+  it('asks for every option to be said by its label, and never asks the user what they mean', () => {
+    const text = composeVoiceProactiveBriefText({
+      ...base,
+      options: [{ label: 'Option Green', description: null }, { label: 'Option Gray', description: null }],
+    });
+
+    expect(text).toContain('Say every option by its label');
+    expect(text).toContain('only if what the session said makes one clearly better');
+    expect(text).toContain('Do not ask the user what the options mean');
+    expect(text).not.toContain('Recommend the one you think is best');
+  });
 });

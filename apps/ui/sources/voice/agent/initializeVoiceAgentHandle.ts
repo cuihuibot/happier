@@ -33,6 +33,7 @@ import {
     resolvePersistedDaemonConversationSessionId,
     resolveVoiceRunMetadataSessionId,
 } from '@/voice/agent/voiceAgentRunState';
+import { describeVoiceDiagnosticError, voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
 
 type InitializeVoiceAgentHandleParams = Readonly<{
     sessionId: string;
@@ -100,6 +101,7 @@ export async function initializeVoiceAgentHandle({
         requestedBackend === 'daemon'
             ? normalizeNonEmptyString(boundTargetSessionId ?? (sessionId === VOICE_AGENT_GLOBAL_SESSION_ID ? null : sessionId))
             : null;
+    voiceDiagnostic('agent.init.start', { sessionId, backend: requestedBackend, target: daemonTargetSessionId ?? boundTargetSessionId ?? null });
     if (daemonTargetSessionId) {
         await Promise.resolve(
             sync.ensureSessionVisibleForMessageRoute(daemonTargetSessionId, { forceRefresh: true } as any),
@@ -124,6 +126,7 @@ export async function initializeVoiceAgentHandle({
         if (daemonTargetSessionId == null) {
             assertActiveDaemonTargetSession(sessionId);
         }
+        voiceDiagnostic('agent.init.runtimeCheck', { sessionId });
         await assertDaemonVoiceAgentRuntimeSupported();
     }
 
@@ -136,6 +139,7 @@ export async function initializeVoiceAgentHandle({
     let daemonConversationSessionId =
         backend === 'daemon' && isGlobalVoiceAgent ? globalConversationSessionId : null;
 
+    voiceDiagnostic('agent.init.conversation', { persisted: daemonConversationSessionId ?? null });
     if (backend === 'daemon' && isGlobalVoiceAgent && !daemonConversationSessionId) {
         try {
             daemonConversationSessionId = await ensureVoiceConversationSessionId();
@@ -472,11 +476,16 @@ export async function initializeVoiceAgentHandle({
 
         let attemptedGlobalMachineRecovery = false;
         try {
+            voiceDiagnostic('agent.init.migrate', { rpcSessionId });
             await migrateLegacyGlobalDaemonTranscriptRun();
+            voiceDiagnostic('agent.init.persistentTranscript', { rpcSessionId });
             await ensureExistingGlobalDaemonRunHasPersistentTranscript();
+            voiceDiagnostic('agent.init.reconcile', { rpcSessionId });
             await reconcileExistingDaemonRuns();
+            voiceDiagnostic('agent.init.ensureOrStart', { rpcSessionId });
             return await startDaemonForCurrentSession();
         } catch (error) {
+            voiceDiagnostic('agent.init.failed', { rpcSessionId, error: describeVoiceDiagnosticError(error) });
             if (requestedBackend !== 'daemon') throw error;
             if (
                 !attemptedGlobalMachineRecovery

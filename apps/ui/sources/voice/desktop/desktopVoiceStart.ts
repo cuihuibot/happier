@@ -1,5 +1,6 @@
 import { VOICE_AGENT_GLOBAL_SESSION_ID } from '@/voice/agent/voiceAgentGlobalSessionId';
 import { useVoiceTargetStore } from '@/voice/runtime/voiceTargetStore';
+import { voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
 import { voiceSessionManager } from '@/voice/session/voiceSession';
 
 export type DesktopVoiceSettings = Readonly<{
@@ -50,6 +51,7 @@ export async function startDesktopVoiceMuted(): Promise<void> {
   for (let attempt = 1; attempt <= LAUNCH_START_ATTEMPTS; attempt += 1) {
     if (voiceSessionManager.getSnapshot().status !== 'disconnected') return;
     await voiceSessionManager.startMuted('').catch(() => undefined);
+    voiceDiagnostic('launch.startMuted', { attempt, status: voiceSessionManager.getSnapshot().status });
     if (voiceSessionManager.getSnapshot().status !== 'disconnected') return;
     if (attempt < LAUNCH_START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, LAUNCH_START_RETRY_MS));
   }
