@@ -17,6 +17,11 @@ export function isVoiceAgentBusyError(error: unknown): boolean {
 
 export function isVoiceAgentNotFoundError(error: unknown): boolean {
     const err: any = error;
+    // A run stopped by another client (or cancelled) stays listed but refuses work as "Not running";
+    // the cached handle is as stale as a missing run.
+    if (err?.rpcErrorCode === 'execution_run_not_allowed' && typeof err?.message === 'string' && err.message.trim() === 'Not running') {
+        return true;
+    }
     if (
         typeof err?.rpcErrorCode === 'string'
         && (
