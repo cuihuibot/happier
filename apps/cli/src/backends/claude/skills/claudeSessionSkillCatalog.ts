@@ -1,5 +1,5 @@
 import { open, realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute } from 'node:path';
+import { extname, isAbsolute } from 'node:path';
 
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -17,7 +17,8 @@ import { withClaudeNativeCatalogQuery } from '../preflight/probeClaudeCatalogs';
  * (`DEFAULT_SERVER_SCOPED_RPC_TIMEOUT_MS`); the native probe must not outlive its caller.
  */
 const CLAUDE_SKILL_CATALOG_PROBE_TIMEOUT_MS = 30_000;
-const SKILL_DEFINITION_FILE_NAME = 'SKILL.md';
+// Skills are `SKILL.md`; legacy `.claude/commands/*.md` entries are reported alongside them.
+const SKILL_DEFINITION_EXTENSION = '.md';
 
 export type ClaudeSkillCatalogProbeOptions = Readonly<{
   cwd: string;
@@ -116,7 +117,7 @@ export type ClaudeSessionSkillCatalog = Readonly<{
 }>;
 
 /**
- * Owns what a Claude session discloses about its skills. A read is authorized only for a `SKILL.md`
+ * Owns what a Claude session discloses about its skills. A read is authorized only for a markdown
  * path Claude itself reported for the same working directory, so a client-supplied path can never
  * turn this into a general file reader.
  */
@@ -177,7 +178,7 @@ export function createClaudeSessionSkillCatalog(deps?: Readonly<{
     list: async (options) => ({ skills: await listItems(options), mentionable: false }),
     read: async (options) => {
       const path = options.path.trim();
-      if (!isAbsolute(path) || basename(path) !== SKILL_DEFINITION_FILE_NAME) {
+      if (!isAbsolute(path) || extname(path).toLowerCase() !== SKILL_DEFINITION_EXTENSION) {
         return { ok: false, errorCode: 'skill_not_in_catalog', error: 'skill_not_in_catalog' };
       }
       let name = reportedPathsByCwd.get(options.cwd)?.get(path);
