@@ -18,6 +18,18 @@ import type { VoiceAgentClient, VoiceAgentStartParams, VoiceAgentStartResult, Vo
 import { resolveVoiceTurnStreamReadConfig, type VoiceTurnStreamReadConfig } from './resolveVoiceTurnStreamReadConfig';
 
 const VOICE_AGENT_LIFECYCLE_RPC_TIMEOUT_MS = null;
+const VOICE_AGENT_DEFAULT_BOOTSTRAP_BUDGET_MS = 60_000;
+const VOICE_AGENT_START_ACK_MARGIN_MS = 60_000;
+
+// A reply lost across a relay reconnect must not leave voice start pending forever.
+// The deadline outlasts the provider bootstrap budget and surfaces as outcome-unknown,
+// so the next voice turn re-initializes and reconciles any run the daemon did create.
+function resolveVoiceAgentStartAckTimeoutMs(bootstrapTimeoutMs: unknown): number {
+  const budget = typeof bootstrapTimeoutMs === 'number' && Number.isFinite(bootstrapTimeoutMs) && bootstrapTimeoutMs > 0
+    ? bootstrapTimeoutMs
+    : VOICE_AGENT_DEFAULT_BOOTSTRAP_BUDGET_MS;
+  return Math.max(budget, VOICE_AGENT_DEFAULT_BOOTSTRAP_BUDGET_MS) + VOICE_AGENT_START_ACK_MARGIN_MS;
+}
 
 type SafeParseSuccess<T> = { success: true; data: T };
 type SafeParseFailure = { success: false; error: unknown };
@@ -103,7 +115,7 @@ export class DaemonVoiceAgentClient implements VoiceAgentClient {
       const res: any = await sessionRpcWithServerScope({
         sessionId: params.sessionId,
         method: SESSION_RPC_METHODS.EXECUTION_RUN_ENSURE_OR_START,
-        timeoutMs: VOICE_AGENT_LIFECYCLE_RPC_TIMEOUT_MS,
+        timeoutMs: resolveVoiceAgentStartAckTimeoutMs(params.bootstrapTimeoutMs),
         payload: {
           runId: typeof params.existingRunId === 'string' ? params.existingRunId : null,
           resume: params.resumeWhenInactive !== false,
