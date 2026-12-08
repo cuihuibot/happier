@@ -32,6 +32,7 @@ import { resolveSessionCriticalMetadataDrainTimeoutMs } from '@/session/transpor
 import { canPublishSessionResumeIdentity } from '@/session/metadata/sessionIdentityPublication';
 import { hasClaudeMaterializedSessionTranscript } from './utils/claudeCheckSession';
 import { getProjectPath } from './utils/path';
+import { createClaudeSessionSkillCatalog, type ClaudeSessionSkillCatalog } from './skills/claudeSessionSkillCatalog';
 import { readExplicitClaudeResumeSessionIdFromArgs } from './utils/claudeResumeArgs';
 import {
     createClaudeProviderActivityLedger,
@@ -412,12 +413,23 @@ export class Session {
             providerTasks?: SessionRuntimeActivityContributionHandle | null;
             isCurrentRuntime?: () => boolean;
         }>,
+        skillCatalog?: ClaudeSessionSkillCatalog,
     }) {
         this.path = opts.path;
         this.client = opts.client;
         this.observeClaudePermissionTranscript = opts.observeClaudePermissionTranscript;
+        const skillCatalog = opts.skillCatalog ?? createClaudeSessionSkillCatalog();
         this.unregisterConnectedServiceAuthGroupRuntimeControl = this.client.registerSessionRuntimeControls?.({
             applyConnectedServiceAuthGeneration: this.applyConnectedServiceAuthGeneration,
+            listSkills: async (catalogOptions) => await skillCatalog.list({
+                cwd: catalogOptions?.cwd ?? this.path,
+                accountSettings: this.accountSettings,
+            }),
+            readSkill: async (readOptions) => await skillCatalog.read({
+                cwd: readOptions.cwd ?? this.path,
+                accountSettings: this.accountSettings,
+                path: readOptions.path,
+            }),
         }) ?? (() => {});
         const providerTaskContributionHandle = opts.runtimeActivityContributions?.providerTasks ?? null;
         this.providerTaskActivityLedger = providerTaskContributionHandle
