@@ -93,12 +93,16 @@ function isReusableDaemonConversationSessionId(sessionId: string | null): sessio
     const session: any = storage.getState().sessions?.[sessionId] ?? null;
     if (session?.active !== true) return false;
 
-    const machineId = normalizeNonEmptyString(session?.metadata?.machineId);
-    if (!machineId) return true;
+    const state: any = storage.getState();
+    const machineId = normalizeNonEmptyString(
+        session?.metadata?.machineId ?? state?.sessionListRenderables?.[sessionId]?.machineId,
+    );
     // Global voice stays on the voice machine; a conversation created elsewhere (for example while
-    // that machine was asleep) must not keep voice on the other machine.
-    const voiceMachineId = resolveConfiguredVoiceMachineId(storage.getState());
+    // that machine was asleep) must not keep voice on the other machine. When the conversation's
+    // machine is unknown, voice-home resolution finds the right one instead.
+    const voiceMachineId = resolveConfiguredVoiceMachineId(state);
     if (voiceMachineId && machineId !== voiceMachineId) return false;
+    if (!machineId) return true;
 
     const machine: any = resolveMachineForActiveServerFromState(storage.getState(), machineId);
     if (!machine) return false;
