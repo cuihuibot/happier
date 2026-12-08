@@ -46,3 +46,20 @@ export function isVoiceAgentNotFoundError(error: unknown): boolean {
 export function isVoiceAgentRpcMethodUnavailable(error: unknown): error is RpcErrorCarrier {
     return typeof error === 'object' && error !== null && isRpcMethodNotAvailableError(error as RpcErrorCarrier);
 }
+
+/** The connection to the voice conversation dropped, so the turn most likely never reached the assistant. */
+export function isVoiceConnectionDropError(error: unknown): boolean {
+    if (isVoiceAgentRpcMethodUnavailable(error)) return true;
+    const message = typeof (error as any)?.message === 'string' ? (error as any).message.toLowerCase() : '';
+    return message.includes('socket has been disconnected') || message.includes('transport close');
+}
+
+/** A spoken update did not reach the assistant because the connection dropped; the sender may resend it. */
+export class VoiceUpdateDeliveryLostError extends Error {
+    readonly cause: unknown;
+    constructor(cause: unknown) {
+        super(`voice_update_delivery_lost: ${(cause as any)?.message ?? String(cause)}`);
+        this.name = 'VoiceUpdateDeliveryLostError';
+        this.cause = cause;
+    }
+}

@@ -1509,6 +1509,99 @@ describe('local voice engine agent behavior', () => {
         });
     });
 
+    it('rejects a text update lost to a connection drop so the sender can resend it', async () => {
+        useVoiceActivityStore.setState((state) => ({ ...state, eventsBySessionId: {} }));
+
+        const storage = await getStorage();
+        storage.__setState({
+            settings: {
+                ...storage.getState().settings,
+                voice: {
+                    ...storage.getState().settings.voice,
+                    providerId: 'local_conversation',
+                    adapters: {
+                        ...storage.getState().settings.voice.adapters,
+                        local_conversation: {
+                            ...storage.getState().settings.voice.adapters.local_conversation,
+                            conversationMode: 'agent',
+                            tts: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.tts,
+                                autoSpeakReplies: false,
+                            },
+                            agent: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.agent,
+                                backend: 'daemon',
+                            },
+                            streaming: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.streaming,
+                                enabled: true,
+                            },
+                        },
+                    },
+                },
+            },
+            sessions: {
+                ...storage.getState().sessions,
+                s1: { id: 's1', active: true, presence: 'online', modelMode: 'default', metadata: { flavor: 'claude' } },
+            },
+        });
+
+        daemonVoiceAgentStart.mockResolvedValueOnce({ voiceAgentId: 'va1' });
+        daemonVoiceAgentStartTurnStream.mockRejectedValueOnce(new Error('socket has been disconnected'));
+
+        const { sendLocalVoiceAgentTextUpdate } = localVoiceEngine;
+        const { VoiceUpdateDeliveryLostError } = await import('@/voice/agent/voiceAgentErrorGuards');
+        const sent = sendLocalVoiceAgentTextUpdate('s1', 'Session update: s1 is waiting on you.');
+        await expect(sent).rejects.toBeInstanceOf(VoiceUpdateDeliveryLostError);
+    });
+
+    it('keeps other text update failures as a visible error without rejecting', async () => {
+        useVoiceActivityStore.setState((state) => ({ ...state, eventsBySessionId: {} }));
+
+        const storage = await getStorage();
+        storage.__setState({
+            settings: {
+                ...storage.getState().settings,
+                voice: {
+                    ...storage.getState().settings.voice,
+                    providerId: 'local_conversation',
+                    adapters: {
+                        ...storage.getState().settings.voice.adapters,
+                        local_conversation: {
+                            ...storage.getState().settings.voice.adapters.local_conversation,
+                            conversationMode: 'agent',
+                            tts: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.tts,
+                                autoSpeakReplies: false,
+                            },
+                            agent: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.agent,
+                                backend: 'daemon',
+                            },
+                            streaming: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.streaming,
+                                enabled: true,
+                            },
+                        },
+                    },
+                },
+            },
+            sessions: {
+                ...storage.getState().sessions,
+                s1: { id: 's1', active: true, presence: 'online', modelMode: 'default', metadata: { flavor: 'claude' } },
+            },
+        });
+
+        daemonVoiceAgentStart.mockResolvedValueOnce({ voiceAgentId: 'va1' });
+        daemonVoiceAgentStartTurnStream.mockRejectedValueOnce(new Error('Voice feature disabled'));
+
+        const { sendLocalVoiceAgentTextUpdate } = localVoiceEngine;
+        const { VoiceUpdateDeliveryLostError } = await import('@/voice/agent/voiceAgentErrorGuards');
+        const sent = sendLocalVoiceAgentTextUpdate('s1', 'Session update: s1 is waiting on you.');
+        await expect(sent).resolves.toBeUndefined();
+        void VoiceUpdateDeliveryLostError;
+    });
+
     it('interrupts an in-flight local agent text update and surfaces the follow-up assistant reply', async () => {
         useVoiceActivityStore.setState((state) => ({ ...state, eventsBySessionId: {} }));
 

@@ -20,7 +20,8 @@ export type VoiceProactiveAnnouncerDeps = Readonly<{
   readBrief: (sessionId: string) => Promise<VoiceProactiveBrief | null>;
   /** When the voice call started; results from before it are old news. Defaults to the announcer's creation. */
   getVoiceStartedAt?: () => number | null;
-  speak: (text: string) => void;
+  /** Resolves 'lost' when the update never reached the assistant (for example the connection dropped). */
+  speak: (text: string) => void | Promise<'delivered' | 'lost'>;
   now?: () => number;
 }>;
 
@@ -38,6 +39,8 @@ const SETTLE_RECHECK_LIMIT = 15;
 /** A change can be reported before its new reply has synced; re-check an unchanged session a few times. */
 const UNCHANGED_RECHECK_LIMIT = 3;
 const BUSY_RETRY_MS = 1_500;
+const LOST_DELIVERY_RETRY_MS = 10_000;
+const LOST_DELIVERY_MAX_ATTEMPTS = 3;
 const MAX_DETAILED_ITEMS = 2;
 const MAX_FINISHED_NAMES = 3;
 
@@ -89,6 +92,8 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
   };
   const pending = new Set<string>();
   const announcedSignatureBySession = new Map<string, string>();
+  const deliveryAttemptsBySignature = new Map<string, number>();
+  const retryTimers = new Set<ReturnType<typeof setTimeout>>();
   let lastSpokenAt: number | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let flushing = false;
@@ -154,14 +159,49 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
         schedule(BUSY_RETRY_MS);
         return;
       }
-      deps.speak(composeUtterance(fresh));
+      const delivery = deps.speak(composeUtterance(fresh));
       lastSpokenAt = now();
       for (const b of fresh) announcedSignatureBySession.set(b.sessionId, b.signature);
+      if (delivery) trackDelivery(delivery, fresh);
     } finally {
       flushing = false;
       if (!disposed && pending.size > 0) schedule(0);
     }
   };
+
+  function trackDelivery(delivery: Promise<'delivered' | 'lost'>, briefs: readonly VoiceProactiveBrief[]): void {
+    void delivery.then((outcome) => {
+      if (disposed) return;
+      if (outcome !== 'lost') {
+        for (const b of briefs) deliveryAttemptsBySignature.delete(`${b.sessionId}\u0000${b.signature}`);
+        return;
+      }
+      let retrying = false;
+      for (const b of briefs) {
+        if (announcedSignatureBySession.get(b.sessionId) !== b.signature) continue;
+        const key = `${b.sessionId}\u0000${b.signature}`;
+        const attempts = (deliveryAttemptsBySignature.get(key) ?? 1) + 1;
+        if (attempts > LOST_DELIVERY_MAX_ATTEMPTS) {
+          deliveryAttemptsBySignature.delete(key);
+          continue;
+        }
+        deliveryAttemptsBySignature.set(key, attempts);
+        announcedSignatureBySession.delete(b.sessionId);
+        retrying = true;
+      }
+      if (!retrying) return;
+      lastSpokenAt = null;
+      const retryTimer = setTimeout(() => {
+        retryTimers.delete(retryTimer);
+        if (disposed) return;
+        for (const b of briefs) {
+          if (deliveryAttemptsBySignature.has(`${b.sessionId}\u0000${b.signature}`)) pending.add(b.sessionId);
+        }
+        schedule(0);
+      }, LOST_DELIVERY_RETRY_MS);
+      retryTimers.add(retryTimer);
+    }, () => {});
+  }
 
   return {
     notifySessionChanged(sessionId) {
@@ -178,6 +218,9 @@ export function createVoiceProactiveAnnouncer(deps: VoiceProactiveAnnouncerDeps)
       timer = null;
       for (const settleTimer of settleTimers) clearTimeout(settleTimer);
       settleTimers.clear();
+      for (const retryTimer of retryTimers) clearTimeout(retryTimer);
+      retryTimers.clear();
+      deliveryAttemptsBySignature.clear();
       settleChecksBySession.clear();
     },
   };
