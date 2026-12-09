@@ -3,6 +3,12 @@ import {
     SessionSkillCatalogListResponseV1Schema,
     SessionSkillCatalogReadResponseV1Schema,
     SessionVendorPluginCatalogListResponseV1Schema,
+    SkillRegistryInstallResponseV1Schema,
+    SkillRegistryStatusResponseV1Schema,
+    SkillRegistrySubmitResponseV1Schema,
+    type SkillRegistryInstallResponseV1,
+    type SkillRegistryStatusResponseV1,
+    type SkillRegistrySubmitResponseV1,
     type SessionSkillCatalogListResponseV1,
     type SessionSkillCatalogReadResponseV1,
     type SessionVendorPluginCatalogListResponseV1,
@@ -263,5 +269,60 @@ export async function readSessionSkillDefinition(
     );
     const parsed = SessionSkillCatalogReadResponseV1Schema.safeParse(response);
     if (!parsed.success) throw new Error('invalid_skill_read_response');
+    return parsed.data;
+}
+
+/**
+ * Skill registry calls go to the daemon of the machine that runs the session, active or not, so an
+ * install or update always lands where the session's agent loads its skills.
+ */
+async function requestSkillRegistry(
+    sessionId: string,
+    method: string,
+    payload: Readonly<Record<string, unknown>>,
+): Promise<unknown> {
+    const target = readMachineControlTargetForSession(sessionId);
+    if (!target) throw new Error('session_machine_unavailable');
+    const cwd = resolveSkillCatalogCwd(sessionId);
+    return await machineRpcWithServerScope<unknown, Record<string, unknown>>({
+        machineId: target.machineId,
+        serverId: resolvePreferredServerIdForSessionId(sessionId),
+        method,
+        payload: { sessionId, ...(cwd ? { cwd } : {}), ...payload },
+    });
+}
+
+export async function fetchSkillRegistryStatus(sessionId: string): Promise<SkillRegistryStatusResponseV1> {
+    const parsed = SkillRegistryStatusResponseV1Schema.safeParse(
+        await requestSkillRegistry(sessionId, RPC_METHODS.DAEMON_SKILL_REGISTRY_STATUS, {}),
+    );
+    if (!parsed.success) throw new Error('invalid_skill_registry_response');
+    return parsed.data;
+}
+
+export async function installRegistrySkill(
+    sessionId: string,
+    name: string,
+    options: Readonly<{ overwriteLocalChanges?: boolean }> = {},
+): Promise<SkillRegistryInstallResponseV1> {
+    const parsed = SkillRegistryInstallResponseV1Schema.safeParse(
+        await requestSkillRegistry(sessionId, RPC_METHODS.DAEMON_SKILL_REGISTRY_INSTALL, {
+            name,
+            ...(options.overwriteLocalChanges ? { overwriteLocalChanges: true } : {}),
+        }),
+    );
+    if (!parsed.success) throw new Error('invalid_skill_registry_response');
+    return parsed.data;
+}
+
+export async function submitRegistrySkill(
+    sessionId: string,
+    name: string,
+    summary: string,
+): Promise<SkillRegistrySubmitResponseV1> {
+    const parsed = SkillRegistrySubmitResponseV1Schema.safeParse(
+        await requestSkillRegistry(sessionId, RPC_METHODS.DAEMON_SKILL_REGISTRY_SUBMIT, { name, summary }),
+    );
+    if (!parsed.success) throw new Error('invalid_skill_registry_response');
     return parsed.data;
 }

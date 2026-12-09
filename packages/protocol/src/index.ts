@@ -339,6 +339,7 @@ export * from './sessionRuntimeActivity/projection.js';
 export * from './sessionRuntimeActivity/admission.js';
 export * from './sessionRuntimeActivity/transport.js';
 export * from './sessionStop.js';
+export * from './skillRegistry/skillRegistryRpc.js';
 export * from './clientCompatibility/index.js';
 
 export {

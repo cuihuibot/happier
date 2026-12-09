@@ -104,6 +104,7 @@ import {
   type MachinePromptRegistryTransferRpcRegistration,
 } from './rpcHandlers.promptRegistryTransfers';
 import { registerMachineSessionGoalRpcHandlers } from './rpcHandlers.sessionGoals';
+import { registerMachineSkillRegistryRpcHandlers } from './rpcHandlers.skillRegistry';
 import { registerMachineServerWorkRpcHandlers } from './rpcHandlers.serverWork';
 import { registerMachineNotificationRpcHandlers } from './rpcHandlers.notifications';
 import type { PushNotificationClient } from '../pushNotifications';
@@ -1249,6 +1250,7 @@ export function registerMachineRpcHandlers(params: Readonly<{
     rpcHandlerManager,
     account: params.deps?.connectedServiceImportAccount,
   });
+  registerMachineSkillRegistryRpcHandlers({ rpcHandlerManager });
   registerMachineSessionGoalRpcHandlers({
     rpcHandlerManager,
     deps: {

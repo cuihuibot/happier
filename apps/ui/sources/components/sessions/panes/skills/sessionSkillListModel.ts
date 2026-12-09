@@ -1,4 +1,4 @@
-import type { SessionSkillCatalogItemV1 } from '@happier-dev/protocol';
+import type { SessionSkillCatalogItemV1, SkillRegistryEntryV1 } from '@happier-dev/protocol';
 
 import { t } from '@/text';
 
@@ -79,4 +79,55 @@ export function buildSkillListRows(
         });
     }
     return rows;
+}
+
+export type SkillRegistryBadgeTone = 'accent' | 'warning' | 'muted';
+
+/** The short status a skill row shows next to its name, from the session machine's registry status. */
+export function skillRegistryBadge(
+    entry: SkillRegistryEntryV1 | undefined,
+    options: Readonly<{ loadedInSession?: boolean }> = {},
+): Readonly<{ label: string; tone: SkillRegistryBadgeTone }> | null {
+    if (!entry) return null;
+    if (entry.pullRequest?.state === 'open') {
+        return { label: t('session.rightPanel.skills.registry.badges.inReview'), tone: 'warning' };
+    }
+    switch (entry.state) {
+        case 'update_available':
+            return {
+                label: t('session.rightPanel.skills.registry.badges.update', { version: entry.latestVersion ?? '' }),
+                tone: 'accent',
+            };
+        case 'modified':
+            return { label: t('session.rightPanel.skills.registry.badges.edited'), tone: 'warning' };
+        case 'unmanaged':
+            return { label: t('session.rightPanel.skills.registry.badges.differs'), tone: 'warning' };
+        case 'not_installed':
+            return { label: t('session.rightPanel.skills.registry.badges.notInstalled'), tone: 'muted' };
+        case 'up_to_date':
+            if (options.loadedInSession === false) {
+                return { label: t('session.rightPanel.skills.registry.badges.nextSession'), tone: 'muted' };
+            }
+            return entry.installedVersion ? { label: `v${entry.installedVersion}`, tone: 'muted' } : null;
+        default:
+            return entry.installedVersion ? { label: `v${entry.installedVersion}`, tone: 'muted' } : null;
+    }
+}
+
+/**
+ * Registry skills the session has not loaded: published ones not installed on its machine, and ones
+ * installed since the session started (the agent loads them in its next session).
+ */
+export function buildRegistryOnlyEntries(
+    entries: ReadonlyArray<SkillRegistryEntryV1>,
+    loadedNames: ReadonlySet<string>,
+    rawQuery: string,
+): ReadonlyArray<SkillRegistryEntryV1> {
+    const query = rawQuery.trim().toLowerCase();
+    return entries
+        .filter((entry) => entry.state !== 'local_only' && !loadedNames.has(entry.name))
+        .filter((entry) => !query || [entry.name, entry.description]
+            .some((value) => typeof value === 'string' && value.toLowerCase().includes(query)))
+        .slice()
+        .sort((a, b) => a.name.localeCompare(b.name));
 }
