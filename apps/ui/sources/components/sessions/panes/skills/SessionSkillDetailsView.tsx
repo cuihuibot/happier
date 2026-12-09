@@ -9,6 +9,7 @@ import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 import { formatByteSize } from '@/utils/files/formatByteSize';
 
+import { SessionSkillRegistryPanel } from './SessionSkillRegistryPanel';
 import { resolveSkillSourceGroup, skillSourceGroupLabel } from './sessionSkillListModel';
 import { useSessionSkillDefinition } from './useSessionSkillCatalog';
 
@@ -83,12 +84,21 @@ export const SessionSkillDetailsView = React.memo((props: SessionSkillDetailsVie
     const { theme } = useUnistyles();
     const definition = useSessionSkillDefinition(props.sessionId, props.path);
     const [mode, setMode] = React.useState<'rendered' | 'source'>('rendered');
-    const sourceLabel = skillSourceGroupLabel(resolveSkillSourceGroup(props.source));
+    const fromRegistryOnly = props.source === 'registry';
+    const sourceLabel = fromRegistryOnly
+        ? t('session.rightPanel.skills.registry.groupTitle')
+        : skillSourceGroupLabel(resolveSkillSourceGroup(props.source));
 
     const content = (() => {
         switch (definition.status) {
             case 'none':
-                return <Text style={styles.centerText} testID="session-skill-details-no-file">{t('session.rightPanel.skills.detail.noFile')}</Text>;
+                return (
+                    <Text style={styles.centerText} testID="session-skill-details-no-file">
+                        {fromRegistryOnly
+                            ? t('session.rightPanel.skills.registry.notLoadedInSession')
+                            : t('session.rightPanel.skills.detail.noFile')}
+                    </Text>
+                );
             case 'loading':
                 return (
                     <View style={styles.center} testID="session-skill-details-loading">
@@ -128,7 +138,7 @@ export const SessionSkillDetailsView = React.memo((props: SessionSkillDetailsVie
                 {props.description ? <Text style={styles.description}>{props.description}</Text> : null}
                 <View style={styles.metaRow}>
                     <Text style={styles.metaLabel}>{t('session.rightPanel.skills.detail.loadedFrom')}</Text>
-                    <Text style={styles.metaValue}>{sourceLabel}{props.source ? ` (${props.source})` : ''}</Text>
+                    <Text style={styles.metaValue}>{sourceLabel}{props.source && !fromRegistryOnly ? ` (${props.source})` : ''}</Text>
                 </View>
                 {props.path ? (
                     <View style={styles.metaRow}>
@@ -136,6 +146,11 @@ export const SessionSkillDetailsView = React.memo((props: SessionSkillDetailsVie
                         <Text style={styles.metaValue} selectable testID="session-skill-details-path">{props.path}</Text>
                     </View>
                 ) : null}
+                <SessionSkillRegistryPanel
+                    sessionId={props.sessionId}
+                    name={props.name}
+                    loadedInSession={!fromRegistryOnly}
+                />
                 {definition.status === 'ready' && definition.truncated ? (
                     <Text style={styles.notice} testID="session-skill-details-truncated">
                         {t('session.rightPanel.skills.detail.truncated', {

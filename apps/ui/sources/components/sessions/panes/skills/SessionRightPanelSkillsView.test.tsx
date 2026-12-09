@@ -8,12 +8,17 @@ import { createDeferred, flushHookEffects, renderScreen } from '@/dev/testkit';
 
 const fetchSessionSkillCatalog = vi.hoisted(() => vi.fn());
 const openTarget = vi.hoisted(() => vi.fn(() => true));
+const fetchSkillRegistryStatus = vi.hoisted(() => vi.fn());
+const installRegistrySkill = vi.hoisted(() => vi.fn());
 
 // The RPC transport and the placement effect are the boundaries; grouping, filtering, states and the
 // target a press builds all run for real.
 vi.mock('@/sync/ops/sessionCatalogs', () => ({
     fetchSessionSkillCatalog: (sessionId: string) => fetchSessionSkillCatalog(sessionId),
     readSessionSkillDefinition: vi.fn(),
+    fetchSkillRegistryStatus: (sessionId: string) => fetchSkillRegistryStatus(sessionId),
+    installRegistrySkill: (...args: unknown[]) => installRegistrySkill(...args),
+    submitRegistrySkill: vi.fn(),
 }));
 // Virtualization measures layout the test renderer never produces; every row is drawn instead.
 vi.mock('@/components/ui/lists/flashListCompat/FlashListCompat', async () => {
@@ -46,7 +51,11 @@ describe('SessionRightPanelSkillsView', () => {
     beforeEach(async () => {
         fetchSessionSkillCatalog.mockReset();
         openTarget.mockClear();
+        fetchSkillRegistryStatus.mockReset();
+        fetchSkillRegistryStatus.mockResolvedValue({ ok: false, errorCode: 'registry_not_configured' });
+        installRegistrySkill.mockReset();
         (await import('./useSessionSkillCatalog')).resetSessionSkillCatalogCacheForTests();
+        (await import('./sessionSkillRegistryStore')).resetSkillRegistryStoreForTests();
     });
 
     it('lists loaded skills by origin, filters them, and opens the pressed one for review', async () => {
@@ -99,5 +108,46 @@ describe('SessionRightPanelSkillsView', () => {
         await act(async () => { screen.pressByTestId('session-skills-refresh'); });
         await flushHookEffects();
         expect(screen.findByTestId('session-skills-unsupported')).not.toBeNull();
+    });
+
+    it('shows registry versions, lists published skills not loaded, and updates every outdated skill', async () => {
+        const userSkill = { id: 'claude:userSettings:stair-core', name: 'stair-core', origin: 'vendor', source: 'userSettings', path: '/u/.claude/skills/stair-core/SKILL.md' };
+        const gridSkill = { id: 'claude:userSettings:grid', name: 'grid', origin: 'vendor', source: 'userSettings', path: '/u/.claude/skills/grid/SKILL.md' };
+        fetchSessionSkillCatalog.mockResolvedValue({ skills: [userSkill, gridSkill] });
+        const registry = (entries: unknown[]) => ({
+            ok: true,
+            registry: { source: 'acme/skills', canSubmit: true },
+            skillsRoot: '/u/.claude/skills',
+            skills: entries,
+        });
+        fetchSkillRegistryStatus.mockResolvedValueOnce(registry([
+            { name: 'grid', state: 'up_to_date', installedVersion: '1.0.0', latestVersion: '1.0.0' },
+            { name: 'stair-core', state: 'update_available', installedVersion: '1.0.0', latestVersion: '1.1.0', updateAvailable: true },
+            { name: 'dtll-floor', state: 'not_installed', latestVersion: '1.0.0', description: 'Floors' },
+        ]));
+        const screen = await renderView();
+
+        expect(screen.findByTestId('session-skills-badge:grid')?.props.children).toBeDefined();
+        expect(screen.findByTestId('session-skills-updates-banner')).not.toBeNull();
+        expect(screen.findByTestId('session-skills-registry-row:dtll-floor')).not.toBeNull();
+
+        await act(async () => { screen.pressByTestId('session-skills-registry-row:dtll-floor'); });
+        expect(openTarget).toHaveBeenLastCalledWith({
+            kind: 'skill',
+            skill: { name: 'dtll-floor', source: 'registry', description: 'Floors' },
+        });
+
+        installRegistrySkill.mockResolvedValue({ ok: true, name: 'stair-core', version: '1.1.0' });
+        fetchSkillRegistryStatus.mockResolvedValue(registry([
+            { name: 'grid', state: 'up_to_date', installedVersion: '1.0.0', latestVersion: '1.0.0' },
+            { name: 'stair-core', state: 'up_to_date', installedVersion: '1.1.0', latestVersion: '1.1.0' },
+        ]));
+        await act(async () => { screen.pressByTestId('session-skills-update-all'); });
+        await flushHookEffects();
+
+        expect(installRegistrySkill).toHaveBeenCalledTimes(1);
+        expect(installRegistrySkill).toHaveBeenCalledWith('s1', 'stair-core', { refresh: false });
+        expect(screen.findByTestId('session-skills-updates-banner')).toBeNull();
+        expect(screen.findByTestId('session-skills-registry-row:dtll-floor')).toBeNull();
     });
 });
