@@ -33,7 +33,7 @@ import {
 
 import type { RpcHandlerRegistrar } from '../rpc/types';
 
-type RegisterMachineSessionGoalRpcHandlersDeps = Readonly<{
+export type RegisterMachineSessionGoalRpcHandlersDeps = Readonly<{
   readCredentials?: () => Promise<Credentials | null>;
   resolveSessionTransportContext?: typeof resolveSessionTransportContext;
   createCliActionDeps?: (
@@ -266,6 +266,20 @@ async function executeResolvedCatalogControl(params: Readonly<{
   return actionDeps.sessionSkillCatalogList
     ? await actionDeps.sessionSkillCatalogList(request)
     : { unsupported: true, skills: [], diagnostic: 'action_not_supported' };
+}
+
+/** Lists the skills a session's agent loads, resolved the same way as `daemon.sessionSkillCatalog.list`. */
+export async function listSessionSkillCatalogForMachine(params: Readonly<{
+  sessionId: string;
+  cwd?: string;
+  deps?: RegisterMachineSessionGoalRpcHandlersDeps;
+}>): Promise<unknown> {
+  return await executeResolvedCatalogControl({
+    operation: 'skills',
+    sessionId: params.sessionId,
+    request: params.cwd ? { cwd: params.cwd } : {},
+    deps: params.deps,
+  });
 }
 
 async function executeUsageLimitRecoveryControl(params: Readonly<{
