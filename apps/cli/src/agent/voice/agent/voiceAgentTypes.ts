@@ -142,6 +142,8 @@ export type VoiceAgentInstance = {
   idleTtlMs: number;
   inFlight: Promise<unknown> | null;
   chatBuffer: string;
+  /** Voice actions the model emitted as native tool calls during the current turn. */
+  chatToolCallActions: VoiceAssistantAction[];
   commitBuffer: string;
   clearChatBuffer: () => void;
   clearCommitBuffer: () => void;

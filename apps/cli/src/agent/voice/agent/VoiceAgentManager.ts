@@ -6,7 +6,29 @@ import {
   createVoiceReplyStreamFilter,
   extractVoiceActionsFromAssistantText,
   sanitizeVoiceAssistantReply,
+  VoiceAssistantActionSchema,
   type ExecutionRunResumeHandle, type VoiceAssistantAction } from '@happier-dev/protocol';
+
+/**
+ * Some models call a voice action as a native tool instead of writing a voice action block. The tool does
+ * not exist, so nothing runs; recover the call as the action it names when its arguments are valid.
+ */
+function parseVoiceActionToolCall(toolName: unknown, args: unknown): VoiceAssistantAction | null {
+  if (typeof toolName !== 'string' || !toolName.trim()) return null;
+  const parsed = VoiceAssistantActionSchema.safeParse({ t: toolName.trim(), args: args ?? {} });
+  return parsed.success ? parsed.data : null;
+}
+
+function extractVoiceTurnActions(
+  chatBuffer: string,
+  toolCallActions: readonly VoiceAssistantAction[],
+): Readonly<{ assistantText: string; actions: VoiceAssistantAction[] }> {
+  const extracted = extractVoiceActionsFromAssistantText(chatBuffer);
+  if (toolCallActions.length === 0) return extracted;
+  const seen = new Set(extracted.actions.map((action) => JSON.stringify(action)));
+  const recovered = toolCallActions.filter((action) => !seen.has(JSON.stringify(action)));
+  return { assistantText: extracted.assistantText, actions: [...extracted.actions, ...recovered] };
+}
 
 import { appendVoiceAgentHistoryTurn } from './voiceAgentHistory';
 import {
@@ -318,12 +340,23 @@ export class VoiceAgentManager {
       this.voiceAgents.set(voiceAgentId, initializing);
 
       const clearChatBuffer = () => {
-        if (instanceRef) instanceRef.chatBuffer = '';
+        if (instanceRef) {
+          instanceRef.chatBuffer = '';
+          instanceRef.chatToolCallActions = [];
+        }
       };
       const clearCommitBuffer = () => {
         if (instanceRef) instanceRef.commitBuffer = '';
       };
       chatBackend.onMessage((msg) => {
+        if (msg.type === 'tool-call') {
+          const action = parseVoiceActionToolCall(msg.toolName, msg.args);
+          if (action && instanceRef) {
+            instanceRef.chatToolCallActions.push(action);
+            logger.debug('[VoiceAgentManager] recovered a voice action sent as a native tool call', { action: action.t });
+          }
+          return;
+        }
         if (msg.type !== 'model-output') return;
         if (typeof msg.textDelta === 'string') {
           if (instanceRef) instanceRef.chatBuffer += msg.textDelta;
@@ -380,6 +413,7 @@ export class VoiceAgentManager {
         idleTtlMs,
         inFlight: null,
         chatBuffer: '',
+        chatToolCallActions: [],
         commitBuffer: '',
         clearChatBuffer,
         clearCommitBuffer,
@@ -486,7 +520,7 @@ export class VoiceAgentManager {
 		        await voiceAgent.chatBackend.waitForResponseComplete(this.resolveResponseTimeoutMs());
 		      }
           voiceAgent.bootstrapped = true;
-		      const extracted = extractVoiceActionsFromAssistantText(voiceAgent.chatBuffer);
+		      const extracted = extractVoiceTurnActions(voiceAgent.chatBuffer, voiceAgent.chatToolCallActions);
 		      const assistantText = this.normalizeAssistantTextForActions(extracted.assistantText, extracted.actions);
 		      appendVoiceAgentHistoryTurn(voiceAgent.history, {
 		        userText: params.userText,
@@ -583,7 +617,7 @@ export class VoiceAgentManager {
         }
 
 		        const assistantText = voiceAgent.chatBuffer.trim();
-		        const extracted = extractVoiceActionsFromAssistantText(assistantText);
+		        const extracted = extractVoiceTurnActions(assistantText, voiceAgent.chatToolCallActions);
 		        const cleanText = this.normalizeAssistantTextForActions(extracted.assistantText, extracted.actions);
 		        appendVoiceAgentHistoryTurn(voiceAgent.history, {
 		          userText: params.userText,
