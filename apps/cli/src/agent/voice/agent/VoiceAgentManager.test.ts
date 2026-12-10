@@ -95,6 +95,27 @@ function createMultiDeltaBackend(label: string, deltas: string[]): AgentBackend 
   };
 }
 
+function createToolCallBackend(label: string, messages: ReadonlyArray<Record<string, unknown>>): AgentBackend {
+  let handler: AgentMessageHandler | null = null;
+  const sessionId: SessionId = `s-${label}`;
+
+  return {
+    onMessage(h) {
+      handler = h;
+    },
+    async startSession() {
+      handler?.({ type: 'status', status: 'running' });
+      return { sessionId };
+    },
+    async sendPrompt() {
+      for (const message of messages) handler?.(message as any);
+      handler?.({ type: 'status', status: 'idle' });
+    },
+    async cancel() {},
+    async dispose() {},
+  };
+}
+
 function createDelayedCompletionBackend(
   label: string,
 ): AgentBackend & { completeCurrentResponse: () => void } {
@@ -1197,6 +1218,65 @@ describe('VoiceAgentManager', () => {
     const done = read.events.find((e) => e.t === 'done') as any;
     expect(done.assistantText).toBe('I sent that to the coding assistant and am waiting for its update.');
     expect(done.actions?.[0]?.t).toBe('sendSessionMessage');
+  });
+
+  it('recovers a voice action the model called as a native tool instead of writing an action block', async () => {
+    const { VoiceAgentManager } = await import('./VoiceAgentManager');
+
+    const chatBackend = createToolCallBackend('chat', [
+      { type: 'model-output', textDelta: 'Sending that to Setup accounts now.' },
+      { type: 'tool-call', toolName: 'sendSessionMessage', callId: 'call-1', args: { sessionId: 'sess-1', message: 'Use DucDang as the alias.' } },
+      { type: 'tool-result', toolName: 'sendSessionMessage', callId: 'call-1', result: 'Error: No such tool available: sendSessionMessage' },
+      { type: 'model-output', textDelta: ' Sent to Setup accounts.' },
+    ]);
+    const commitBackend = createDeterministicBackend('commit');
+    const createBackend: BackendFactory = ({ modelId }) => (modelId === 'commit-model' ? commitBackend : chatBackend);
+
+    const manager = new VoiceAgentManager({ createBackend });
+    const started = await manager.start({
+      agentId: 'claude',
+      chatModelId: 'chat-model',
+      commitModelId: 'commit-model',
+      permissionPolicy: 'read_only',
+      idleTtlSeconds: 60,
+      initialContext: 'CTX',
+    });
+
+    const stream = await manager.startTurnStream({ voiceAgentId: started.voiceAgentId, userText: 'tell it to use DucDang' });
+    const read = await manager.readTurnStream({ voiceAgentId: started.voiceAgentId, streamId: stream.streamId, cursor: 0, maxEvents: 64 });
+
+    const done = read.events.find((e) => e.t === 'done') as any;
+    expect(done.actions).toEqual([
+      { t: 'sendSessionMessage', args: { sessionId: 'sess-1', message: 'Use DucDang as the alias.' } },
+    ]);
+  });
+
+  it('ignores native tool calls that are not valid voice actions', async () => {
+    const { VoiceAgentManager } = await import('./VoiceAgentManager');
+
+    const chatBackend = createToolCallBackend('chat', [
+      { type: 'tool-call', toolName: 'Bash', callId: 'call-1', args: { command: 'ls' } },
+      { type: 'tool-call', toolName: 'sendSessionMessage', callId: 'call-2', args: { wrong: true } },
+      { type: 'model-output', textDelta: 'Okay.' },
+    ]);
+    const commitBackend = createDeterministicBackend('commit');
+    const createBackend: BackendFactory = ({ modelId }) => (modelId === 'commit-model' ? commitBackend : chatBackend);
+
+    const manager = new VoiceAgentManager({ createBackend });
+    const started = await manager.start({
+      agentId: 'claude',
+      chatModelId: 'chat-model',
+      commitModelId: 'commit-model',
+      permissionPolicy: 'read_only',
+      idleTtlSeconds: 60,
+      initialContext: 'CTX',
+    });
+
+    const stream = await manager.startTurnStream({ voiceAgentId: started.voiceAgentId, userText: 'hi' });
+    const read = await manager.readTurnStream({ voiceAgentId: started.voiceAgentId, streamId: stream.streamId, cursor: 0, maxEvents: 64 });
+
+    const done = read.events.find((e) => e.t === 'done') as any;
+    expect(done.actions ?? []).toEqual([]);
   });
 
   it('keeps heard_as and leading third-person narration out of streamed deltas and the final reply', async () => {
