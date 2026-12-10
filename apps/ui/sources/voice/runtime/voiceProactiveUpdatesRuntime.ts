@@ -1,5 +1,6 @@
 import { storage } from '@/sync/domains/state/storage';
 import { sync } from '@/sync/sync';
+import { registerSessionRealtimeTranscriptConsumer } from '@/sync/runtime/sessionRealtimeTranscriptConsumers';
 import { resolveActiveLocalVoiceAgentBinding } from '@/voice/context/resolveActiveLocalVoiceAgentBinding';
 import { canSpeakLocalVoiceUpdateNow } from '@/voice/local/localVoiceEngine';
 import { getLocalVoiceState, subscribeLocalVoiceState } from '@/voice/local/localVoiceState';
@@ -51,7 +52,14 @@ async function settleWithin(task: Promise<unknown>, ms: number): Promise<void> {
  */
 async function loadSessionForBrief(sessionId: string): Promise<void> {
   await settleWithin(sync.ensureSessionVisibleForMessageRoute(sessionId, { forceRefresh: true }), SESSION_LOAD_TIMEOUT_MS);
-  await settleWithin(sync.refreshSessionMessages(sessionId), SESSION_LOAD_TIMEOUT_MS);
+  // Catch-up skips a loaded transcript that nothing is showing, so a session the user opened earlier
+  // would keep its old reply until reopened. Reading it for an update makes the announcer its consumer.
+  const releaseTranscriptConsumer = registerSessionRealtimeTranscriptConsumer(sessionId);
+  try {
+    await settleWithin(sync.refreshSessionMessages(sessionId), SESSION_LOAD_TIMEOUT_MS);
+  } finally {
+    releaseTranscriptConsumer();
+  }
 }
 
 async function readBrief(sessionId: string): Promise<VoiceProactiveBrief | null> {

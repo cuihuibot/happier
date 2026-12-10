@@ -220,6 +220,19 @@ describe('sync catch-up visibility gate (C6/D1)', () => {
         }
     });
 
+    it('runs catch-up for a loaded hidden session while a realtime transcript consumer reads it (voice updates)', async () => {
+        const { sync } = await seedLargeGapLoadedSession();
+        const { registerSessionRealtimeTranscriptConsumer } = await import('./runtime/sessionRealtimeTranscriptConsumers');
+
+        const release = registerSessionRealtimeTranscriptConsumer(SESSION_ID);
+        try {
+            await sync.refreshSessionMessages(SESSION_ID);
+            expect(messagesRequestPaths().length).toBeGreaterThanOrEqual(1);
+        } finally {
+            release();
+        }
+    });
+
     it('catches up hidden Claude Unified persisted transcript updates when returning to the session', async () => {
         const { sync } = await import('./sync');
         const syncForTest = sync as unknown as SyncCatchUpTestAccess & {
