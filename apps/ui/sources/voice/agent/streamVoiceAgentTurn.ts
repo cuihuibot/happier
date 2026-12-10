@@ -1,5 +1,7 @@
 import { storage } from '@/sync/domains/state/storage';
 
+import { voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
+
 import { createAbortRacer, mergeAbortSignals } from './voiceAgentAbort';
 import { resolveVoiceTurnStreamReadConfig } from './resolveVoiceTurnStreamReadConfig';
 import type { VoiceAgentHandle, VoiceAgentSendTurnOptions } from './types';
@@ -48,6 +50,8 @@ export async function streamVoiceAgentTurn(params: Readonly<{
     let startRequest: Promise<{ streamId: string }> | null = null;
     try {
         abort.throwIfAborted();
+        const startIssuedAt = Date.now();
+        voiceDiagnostic('turn.streamStart', { rpcSessionId: params.handle.rpcSessionId, resume: shouldResumeStreamStart });
         startRequest = params.handle.client.startTurnStream({
             sessionId: params.handle.rpcSessionId,
             voiceAgentId: params.handle.voiceAgentId,
@@ -58,6 +62,7 @@ export async function streamVoiceAgentTurn(params: Readonly<{
         });
         started = await abort.race(startRequest);
         stopStartAckTimer();
+        voiceDiagnostic('turn.streamStarted', { ms: Date.now() - startIssuedAt });
         abort.throwIfAborted();
 
         let cursor = 0;
@@ -129,7 +134,15 @@ export async function streamVoiceAgentTurn(params: Readonly<{
                 .catch(() => {});
         };
         if (started) cancelStream(started.streamId);
-        else if (startRequest) void startRequest.then((late) => cancelStream(late.streamId), () => {});
+        else if (startRequest) {
+            const abandonedAt = Date.now();
+            void startRequest.then((late) => {
+                voiceDiagnostic('turn.streamLateAck', { msAfterAbandon: Date.now() - abandonedAt });
+                cancelStream(late.streamId);
+            }, (lateError) => {
+                voiceDiagnostic('turn.streamStartFailed', { error: String((lateError as any)?.message ?? lateError).slice(0, 120) });
+            });
+        }
         if (stalled && !params.options?.signal?.aborted) {
             throw Object.assign(new Error('voice_turn_stalled'), { code: 'VOICE_TURN_STALLED', cause: error });
         }
