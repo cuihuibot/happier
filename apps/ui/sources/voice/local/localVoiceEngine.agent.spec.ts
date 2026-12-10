@@ -1555,6 +1555,52 @@ describe('local voice engine agent behavior', () => {
         await expect(sent).rejects.toBeInstanceOf(VoiceUpdateDeliveryLostError);
     });
 
+    it('treats a text update whose turn start was never acknowledged as lost so it is resent', async () => {
+        useVoiceActivityStore.setState((state) => ({ ...state, eventsBySessionId: {} }));
+
+        const storage = await getStorage();
+        storage.__setState({
+            settings: {
+                ...storage.getState().settings,
+                voice: {
+                    ...storage.getState().settings.voice,
+                    providerId: 'local_conversation',
+                    adapters: {
+                        ...storage.getState().settings.voice.adapters,
+                        local_conversation: {
+                            ...storage.getState().settings.voice.adapters.local_conversation,
+                            conversationMode: 'agent',
+                            tts: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.tts,
+                                autoSpeakReplies: false,
+                            },
+                            agent: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.agent,
+                                backend: 'daemon',
+                            },
+                            streaming: {
+                                ...storage.getState().settings.voice.adapters.local_conversation.streaming,
+                                enabled: true,
+                            },
+                        },
+                    },
+                },
+            },
+            sessions: {
+                ...storage.getState().sessions,
+                s1: { id: 's1', active: true, presence: 'online', modelMode: 'default', metadata: { flavor: 'claude' } },
+            },
+        });
+
+        daemonVoiceAgentStart.mockResolvedValueOnce({ voiceAgentId: 'va1' });
+        daemonVoiceAgentStartTurnStream.mockRejectedValueOnce(Object.assign(new Error('voice_turn_stalled'), { code: 'VOICE_TURN_STALLED' }));
+
+        const { sendLocalVoiceAgentTextUpdate } = localVoiceEngine;
+        const { VoiceUpdateDeliveryLostError } = await import('@/voice/agent/voiceAgentErrorGuards');
+        const sent = sendLocalVoiceAgentTextUpdate('s1', 'Session update: s1 is waiting on you.');
+        await expect(sent).rejects.toBeInstanceOf(VoiceUpdateDeliveryLostError);
+    });
+
     it('keeps other text update failures as a visible error without rejecting', async () => {
         useVoiceActivityStore.setState((state) => ({ ...state, eventsBySessionId: {} }));
 
