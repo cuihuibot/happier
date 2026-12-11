@@ -1,18 +1,68 @@
 import { Platform } from 'react-native';
 
 let cachedWebAudioContext: any | null = null;
+let outputRouteEpoch = 0;
+let cachedContextEpoch = -1;
+let routeWatchersInstalled = false;
+
+/** Timers do not run while the computer sleeps, so a long gap between ticks means it slept. */
+const WAKE_CHECK_INTERVAL_MS = 5_000;
+const WAKE_GAP_MS = 30_000;
+const STALE_CONTEXT_CLOSE_DELAY_MS = 60_000;
 
 function getWebAudioContextCtor(): any | null {
   return (globalThis as any).AudioContext ?? (globalThis as any).webkitAudioContext ?? null;
+}
+
+function markOutputRouteChanged(): void {
+  outputRouteEpoch += 1;
+}
+
+/**
+ * On macOS WebKit a long-lived AudioContext can keep "playing" after a sleep/wake or an output device change
+ * (for example AirPods switching) while nothing reaches the speakers; replies were rendered and timed but silent.
+ * Watch for both and give the next playback a fresh context.
+ */
+function installOutputRouteWatchers(): void {
+  if (routeWatchersInstalled) return;
+  routeWatchersInstalled = true;
+  try {
+    (globalThis as any).navigator?.mediaDevices?.addEventListener?.('devicechange', markOutputRouteChanged);
+  } catch {
+    // ignore
+  }
+  let lastTickAt = Date.now();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    if (now - lastTickAt > WAKE_GAP_MS) markOutputRouteChanged();
+    lastTickAt = now;
+  }, WAKE_CHECK_INTERVAL_MS);
+  (timer as any)?.unref?.();
 }
 
 export function getOrCreateWebAudioContext(): any | null {
   if (Platform.OS !== 'web') return null;
   const Ctor = getWebAudioContextCtor();
   if (typeof Ctor !== 'function') return null;
-  if (cachedWebAudioContext) return cachedWebAudioContext;
+  installOutputRouteWatchers();
+  if (cachedWebAudioContext && cachedContextEpoch === outputRouteEpoch) return cachedWebAudioContext;
+  if (cachedWebAudioContext) {
+    // A clip may still be finishing on the old context; closing it now could suppress its end event and
+    // leave the reply waiting. Release it once any single clip has had time to end.
+    const stale = cachedWebAudioContext;
+    cachedWebAudioContext = null;
+    const closeTimer = setTimeout(() => {
+      try {
+        void stale.close?.()?.catch?.(() => {});
+      } catch {
+        // ignore
+      }
+    }, STALE_CONTEXT_CLOSE_DELAY_MS);
+    (closeTimer as any)?.unref?.();
+  }
   try {
     cachedWebAudioContext = new Ctor();
+    cachedContextEpoch = outputRouteEpoch;
   } catch {
     cachedWebAudioContext = null;
   }

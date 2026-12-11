@@ -33,3 +33,65 @@ describe('web playback ducking', () => {
     expect(getWebPlaybackOutput({ destination })).toBe(destination);
   });
 });
+
+describe('shared playback context after sleep or an output change', () => {
+  function installFakeAudio() {
+    const created: Array<{ close: ReturnType<typeof vi.fn> }> = [];
+    class FakeAudioContext {
+      close = vi.fn(async () => {});
+      constructor() {
+        created.push(this);
+      }
+    }
+    const deviceListeners: Array<() => void> = [];
+    vi.stubGlobal('AudioContext', FakeAudioContext);
+    vi.stubGlobal('navigator', {
+      mediaDevices: { addEventListener: (event: string, listener: () => void) => { if (event === 'devicechange') deviceListeners.push(listener); } },
+    });
+    return { created, fireDeviceChange: () => deviceListeners.forEach((listener) => listener()) };
+  }
+
+  it('reuses one context while nothing changes', async () => {
+    vi.resetModules();
+    const audio = installFakeAudio();
+    const { getOrCreateWebAudioContext } = await import('./webAudioContext');
+    expect(getOrCreateWebAudioContext()).toBe(getOrCreateWebAudioContext());
+    expect(audio.created).toHaveLength(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('replaces the context after the audio output devices change, closing the old one only after a clip could end', async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const audio = installFakeAudio();
+    const { getOrCreateWebAudioContext } = await import('./webAudioContext');
+    const first = getOrCreateWebAudioContext();
+    audio.fireDeviceChange();
+    const second = getOrCreateWebAudioContext();
+    expect(second).not.toBe(first);
+    expect(audio.created[0]!.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(audio.created[0]!.close).toHaveBeenCalled();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('replaces the context after the computer slept', async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const audio = installFakeAudio();
+    const { getOrCreateWebAudioContext } = await import('./webAudioContext');
+    const first = getOrCreateWebAudioContext();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(getOrCreateWebAudioContext()).toBe(first);
+
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const afterWake = getOrCreateWebAudioContext();
+    expect(afterWake).not.toBe(first);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(audio.created[0]!.close).toHaveBeenCalled();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+});
