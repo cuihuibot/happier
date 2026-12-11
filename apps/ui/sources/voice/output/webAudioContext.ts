@@ -1,5 +1,7 @@
 import { Platform } from 'react-native';
 
+import { voiceDiagnostic } from '@/voice/runtime/voiceDiagnostic';
+
 let cachedWebAudioContext: any | null = null;
 let outputRouteEpoch = 0;
 let cachedContextEpoch = -1;
@@ -9,13 +11,22 @@ let routeWatchersInstalled = false;
 const WAKE_CHECK_INTERVAL_MS = 5_000;
 const WAKE_GAP_MS = 30_000;
 const STALE_CONTEXT_CLOSE_DELAY_MS = 60_000;
+/**
+ * WebKit renders every AudioContext of a page with the same channel count and sample rate through one shared
+ * hardware output (SharedAudioDestination), kept alive while any such context exists. A replacement context at
+ * the same rate would reuse the stale output, so each replacement uses a different rate than the one before.
+ */
+const REPLACEMENT_SAMPLE_RATES = [44_100, 32_000, 48_000] as const;
 
 function getWebAudioContextCtor(): any | null {
   return (globalThis as any).AudioContext ?? (globalThis as any).webkitAudioContext ?? null;
 }
 
-function markOutputRouteChanged(): void {
+let pendingRouteChangeReason: string | null = null;
+
+function markOutputRouteChanged(reason: string): void {
   outputRouteEpoch += 1;
+  pendingRouteChangeReason = reason;
 }
 
 /**
@@ -27,14 +38,14 @@ function installOutputRouteWatchers(): void {
   if (routeWatchersInstalled) return;
   routeWatchersInstalled = true;
   try {
-    (globalThis as any).navigator?.mediaDevices?.addEventListener?.('devicechange', markOutputRouteChanged);
+    (globalThis as any).navigator?.mediaDevices?.addEventListener?.('devicechange', () => markOutputRouteChanged('devicechange'));
   } catch {
     // ignore
   }
   let lastTickAt = Date.now();
   const timer = setInterval(() => {
     const now = Date.now();
-    if (now - lastTickAt > WAKE_GAP_MS) markOutputRouteChanged();
+    if (now - lastTickAt > WAKE_GAP_MS) markOutputRouteChanged('wake');
     lastTickAt = now;
   }, WAKE_CHECK_INTERVAL_MS);
   (timer as any)?.unref?.();
@@ -60,11 +71,23 @@ export function getOrCreateWebAudioContext(): any | null {
     }, STALE_CONTEXT_CLOSE_DELAY_MS);
     (closeTimer as any)?.unref?.();
   }
+  const sampleRate = outputRouteEpoch === 0
+    ? undefined
+    : REPLACEMENT_SAMPLE_RATES[(outputRouteEpoch - 1) % REPLACEMENT_SAMPLE_RATES.length];
   try {
-    cachedWebAudioContext = new Ctor();
+    cachedWebAudioContext = sampleRate === undefined ? new Ctor() : new Ctor({ sampleRate });
     cachedContextEpoch = outputRouteEpoch;
+    if (sampleRate !== undefined) {
+      voiceDiagnostic('audio.contextReplaced', { reason: pendingRouteChangeReason, sampleRate });
+      pendingRouteChangeReason = null;
+    }
   } catch {
-    cachedWebAudioContext = null;
+    try {
+      cachedWebAudioContext = new Ctor();
+      cachedContextEpoch = outputRouteEpoch;
+    } catch {
+      cachedWebAudioContext = null;
+    }
   }
   return cachedWebAudioContext;
 }

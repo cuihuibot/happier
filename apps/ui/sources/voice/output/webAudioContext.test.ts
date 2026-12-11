@@ -36,10 +36,12 @@ describe('web playback ducking', () => {
 
 describe('shared playback context after sleep or an output change', () => {
   function installFakeAudio() {
-    const created: Array<{ close: ReturnType<typeof vi.fn> }> = [];
+    const created: Array<{ close: ReturnType<typeof vi.fn>; options: any }> = [];
     class FakeAudioContext {
       close = vi.fn(async () => {});
-      constructor() {
+      options: any;
+      constructor(options?: any) {
+        this.options = options;
         created.push(this);
       }
     }
@@ -69,6 +71,12 @@ describe('shared playback context after sleep or an output change', () => {
     audio.fireDeviceChange();
     const second = getOrCreateWebAudioContext();
     expect(second).not.toBe(first);
+    // WebKit shares one hardware output per sample rate while any context uses it; a new rate forces a fresh one.
+    expect(audio.created[1]!.options?.sampleRate).toBeDefined();
+    expect(audio.created[1]!.options?.sampleRate).not.toBe(audio.created[0]!.options?.sampleRate);
+    audio.fireDeviceChange();
+    getOrCreateWebAudioContext();
+    expect(audio.created[2]!.options?.sampleRate).not.toBe(audio.created[1]!.options?.sampleRate);
     expect(audio.created[0]!.close).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(audio.created[0]!.close).toHaveBeenCalled();
