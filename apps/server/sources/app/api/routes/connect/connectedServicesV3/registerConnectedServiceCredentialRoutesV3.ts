@@ -10,14 +10,12 @@ import {
     ConnectedServiceCredentialMutationSuccessV1Schema,
     ConnectedServiceCredentialMutationSupersededV1Schema,
     ConnectedServiceCredentialRecordV1Schema,
-    buildConnectedServiceCredentialMetadata,
     ConnectedServiceIdSchema,
     StoredJsonContentEnvelopeSchema,
     assertConnectedServiceCredentialRecordBinding,
     type ConnectedServiceId,
 } from "@happier-dev/protocol";
 import { ConnectedServiceProfileIdSchema } from "../connectedServicesV2/profileIdSchema";
-import { readEncryptionFeatureEnv } from "@/app/features/catalog/readFeatureEnv";
 import { isServerFeatureEnabledForRequest } from "@/app/features/catalog/serverFeatureGate";
 import { resolveEffectiveAccountEncryptionModeFromAccountRow } from "@/app/encryption/accountEncryptionMode";
 import { decryptString, encryptString } from "@/modules/encrypt";
@@ -40,21 +38,24 @@ import {
     mutateConnectedServiceCredentialHealth,
 } from "../credentials/mutation";
 import { resolveConnectedServiceCredentialRevision } from "../credentials/credentialRevision";
+import {
+    buildPlainCredentialAtRestKeyPath,
+    buildPlainCredentialMetadataV3,
+    resolvePlainCredentialAtRestStoragePolicy,
+} from "./plainCredentialStorage";
 
 const MAX_CREDENTIAL_JSON_CHARS = 220_000;
 
 function resolveAtRestStoragePolicy(env: NodeJS.ProcessEnv): "none" | "server_sealed" {
-    const encryption = readEncryptionFeatureEnv(env);
-    return encryption.plainAccountCredentialsAtRest === "none" ? "none" : "server_sealed";
+    return resolvePlainCredentialAtRestStoragePolicy(env);
 }
 
 function buildAtRestKeyPath(params: { accountId: string; serviceId: string; profileId: string }): string[] {
-    return ["storage", "connect_credential", params.accountId, params.serviceId, params.profileId, "v1"];
+    return buildPlainCredentialAtRestKeyPath(params);
 }
 
 function toMetadata(record: z.infer<typeof ConnectedServiceCredentialRecordV1Schema>, storage: ConnectedServiceCredentialMetadataV3["storage"]): ConnectedServiceCredentialMetadataV3 {
-    const { expiresAt: _expiresAt, ...metadata } = buildConnectedServiceCredentialMetadata(record);
-    return { v: 3, storage, ...metadata };
+    return buildPlainCredentialMetadataV3(record, storage);
 }
 
 export function registerConnectedServiceCredentialRoutesV3(app: Fastify): void {

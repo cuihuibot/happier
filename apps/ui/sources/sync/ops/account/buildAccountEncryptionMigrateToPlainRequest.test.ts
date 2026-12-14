@@ -116,6 +116,37 @@ describe('buildAccountEncryptionMigrateToPlainRequest', () => {
     });
   });
 
+  it('drops credential metadata fields the strict migrate contract does not accept (providerOrganizationId)', async () => {
+    const credentials = createLegacyCredentials();
+    const material = resolveAccountScopedCryptoMaterialFromCredentials(credentials);
+    const record = buildConnectedServiceCredentialRecord({
+      now: 1,
+      serviceId: 'claude-subscription',
+      profileId: 'team',
+      kind: 'token',
+      token: { token: 'setup-token', providerAccountId: null, providerEmail: null },
+    } as any);
+    const ciphertext = sealConnectedServiceCredentialCiphertext({ material, payload: record, randomBytes: () => new Uint8Array(24).fill(3) });
+
+    const request = await buildAccountEncryptionMigrateToPlainRequest({
+      credentials,
+      expectedSettingsVersion: 1,
+      settings: { schemaVersion: 2, backendEnabledById: {} } as any,
+      connectedServiceProfiles: [{ serviceId: 'claude-subscription', profileId: 'team' }],
+      automations: [],
+      fetchConnectedServiceCredentialSealed: async () => ({
+        sealed: { format: 'account_scoped_v1', ciphertext },
+        metadata: { kind: 'token', providerEmail: null, providerAccountId: null, providerOrganizationId: 'org-1', expiresAt: null } as any,
+      }),
+      decryptAutomationTemplateRaw: async () => null,
+    });
+
+    if (request.connectedServices.action !== 'migrate') throw new Error('expected migrate');
+    expect(request.connectedServices.credentials[0]?.metadata).toEqual({
+      kind: 'token', providerEmail: null, providerAccountId: null, expiresAt: null,
+    });
+  });
+
   it('builds assert_empty directives when no connected services or automations exist', async () => {
     const credentials = createLegacyCredentials();
 

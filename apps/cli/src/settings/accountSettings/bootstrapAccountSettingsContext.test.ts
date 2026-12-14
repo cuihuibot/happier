@@ -862,6 +862,32 @@ describe('bootstrapAccountSettingsContext', () => {
     expect((res.settings as any).notificationsSettingsV1?.pushEnabled).toBe(false);
   });
 
+  it('bootstraps plaintext settings for keyless (token-only) credentials without key material', async () => {
+    const res = await bootstrapAccountSettingsContext({
+      credentials: { token: 'keyless-token', encryption: null },
+      mode: 'blocking',
+      refresh: 'force',
+      nowMs: 1_000_000,
+      ttlMs: 60_000,
+      deps: {
+        resolveCachePath: () => '/tmp/server/account.settings.cache.json',
+        readCache: async () => null,
+        decryptCiphertext: async () => {
+          throw new Error('unexpected decryptCiphertext');
+        },
+        fetchFromServer: async () => ({
+          settingsContent: { t: 'plain', v: { experiments: true } },
+          settingsVersion: 3,
+        } as any),
+        writeCache: async () => {},
+        applySideEffects: () => {},
+      },
+    });
+    expect(res.settingsVersion).toBe(3);
+    expect(res.settingsSecretsReadKeys).toEqual([]);
+    expect((res.settings as any).experiments).toBe(true);
+  });
+
   it('rejects plaintext settings before publishing when the environment requires E2EE', async () => {
     Object.assign(mutableConfigurationForTest(), { clientEncryptionRequirement: 'require_e2ee' });
     await expect(bootstrapAccountSettingsContext({

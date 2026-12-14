@@ -86,6 +86,24 @@ describe('updateAccountSettingsV2WithRetry', () => {
     expect((calls[0]?.content as any)?.v?.mcpServersSettingsV1).toEqual({ v: 1, strictMode: false, servers: [], bindings: [] });
   });
 
+  it('writes the first settings of a keyless account as a plain envelope', async () => {
+    const calls: Array<{ expectedVersion: number; content: AccountSettingsStoredContentEnvelope | null }> = [];
+    const result = await updateAccountSettingsV2WithRetry({
+      credentials: { token: 'plain-token', encryption: null },
+      mutate: (settings) => ({ ...settings, experiments: true }),
+      deps: {
+        fetchSettings: async () => ({ content: null, version: 0 }),
+        updateSettings: async (req) => {
+          calls.push({ expectedVersion: req.expectedVersion, content: req.content });
+          return { success: true, version: 1 };
+        },
+        writeCache: async () => {},
+      },
+    });
+    expect(result.version).toBe(1);
+    expect(calls).toEqual([{ expectedVersion: 0, content: { t: 'plain', v: { experiments: true } } }]);
+  });
+
   it('rejects encrypted settings without account key material before mutation', async () => {
     const mutate = vi.fn((settings: Readonly<Record<string, unknown>>) => ({ ...settings, hello: 'world' }));
     await expect(updateAccountSettingsV2WithRetry({
