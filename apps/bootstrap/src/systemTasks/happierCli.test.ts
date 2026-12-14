@@ -223,6 +223,49 @@ describe('runLocalHappierJsonCommand', () => {
       rmSync(rootDir, { recursive: true, force: true });
     }
   });
+
+  it('admits a nonzero exit only for an envelope the admitNonzeroExit predicate recognises (fail closed)', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'hsetup-cli-json-admit-'));
+    const cliPath = join(rootDir, 'fake-happier');
+    const admitNonzeroExit = (parsed: unknown, status: number) => status === 1
+      && Boolean(parsed) && typeof parsed === 'object' && (parsed as { kind?: unknown }).kind === 'auth_status'
+      && (parsed as { ok?: unknown }).ok === false;
+
+    try {
+      writeFileSync(cliPath, '#!/usr/bin/env node\n', 'utf8');
+      chmodSync(cliPath, 0o755);
+      const processEnv = { ...process.env, HAPPIER_BOOTSTRAP_CLI_PATH: cliPath };
+
+      runCommandCaptureMock.mockResolvedValue({
+        status: 1,
+        stdout: '{"ok":false,"kind":"auth_status","error":{"code":"not_authenticated"}}\n',
+        stderr: '',
+      });
+      await expect(runLocalHappierJsonCommand({
+        releaseRing: 'stable',
+        args: ['auth', 'status', '--json'],
+        allowJsonFailure: true,
+        admitNonzeroExit,
+        processEnv,
+      })).resolves.toMatchObject({ ok: false, kind: 'auth_status' });
+
+      // A success-shaped envelope on a nonzero exit is not admitted, even with allowJsonFailure.
+      runCommandCaptureMock.mockResolvedValue({
+        status: 1,
+        stdout: '{"ok":true,"kind":"auth_status","data":{"authenticated":true}}\n',
+        stderr: 'relay unreachable\n',
+      });
+      await expect(runLocalHappierJsonCommand({
+        releaseRing: 'stable',
+        args: ['auth', 'status', '--json'],
+        allowJsonFailure: true,
+        admitNonzeroExit,
+        processEnv,
+      })).rejects.toMatchObject({ code: 'cli_command_failed' });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('the environment a Happier CLI runs with (R12, macOS)', () => {

@@ -617,6 +617,7 @@ function plural({
  */
 export const ru: TranslationStructure = {
     keepOrLetGo: {
+        cardLeaves: ({ date, tab }: { date: string; tab: string }) => `Покинет Happier Cloud ${date} и останется в вашем списке во вкладке «${tab}».`,
         localLeaving: ({ count }: { count: number }) => `Скоро истечёт срок хранения сеансов: ${count}`,
         localKeepFor: ({ days }: { days: number }) => `Хранить ещё ${days} дн.`,
         localLetGoHint: 'Агент может удалить этот журнал в запланированный день.',
@@ -628,35 +629,49 @@ export const ru: TranslationStructure = {
         review: 'Просмотреть',
         dismiss: 'Скрыть',
         learnMore: 'Подробнее',
-        policyFoot: ({ date, days, tab, serverName }: { date: string; days: number; tab: string; serverName: string }) => `С ${date} ${serverName} хранит сессии ${days} ${plural({ count: days, one: 'день', few: 'дня', many: 'дней' })} после последней активности. Более старые покидают облако и остаются в вашем списке во вкладке «${tab}».`,
+        policyFoot: ({ date, days, serverName }: { date: string; days: number; serverName: string }) => `С ${date} ${serverName} хранит сессии ${days} ${plural({ count: days, one: 'день', few: 'дня', many: 'дней' })} после последней активности. Более старые покидают облако и остаются в вашем списке.`,
         rowLeaves: ({ date }: { date: string }) => `Уходит ${date}`,
+        open: 'Открыть',
+        openA11y: ({ title }: { title: string }) => `Открыть ${title}`,
+        openPreviewNote: 'Открывает настоящий сеанс',
+        viewCards: 'Карточки',
+        viewList: 'Список',
+        kept: 'Оставлен',
+        letRestGo: ({ count }: { count: number }) => `Отпустить остальные (${count})`,
         rowLeavingNow: 'Уходит сейчас',
-        sheetTitle: ({ count }: { count: number }) => `${count} ${plural({ count, one: 'сессия покидает', few: 'сессии покидают', many: 'сессий покидают' })} Happier Cloud`,
-        sheetSubtitle: ({ days }: { days: number }) => `Нет активности ${days} ${plural({ count: days, one: 'день', few: 'дня', many: 'дней' })}. Закрепите те, которые хотите сохранить здесь.`,
-        cardLeaves: ({ date, tab }: { date: string; tab: string }) => `Покинет Happier Cloud ${date} и останется в вашем списке во вкладке «${tab}».`,
+        sheetTitle: "Переезд из Happier Cloud",
+        sheetSubtitle: "Эти сессии скоро покинут Happier Cloud. Локальные копии остаются на вашем компьютере — закрепите те, которые хотите синхронизировать между устройствами.",
+        leavesStaysOnMachine: ({ date, machine }: { date: string; machine: string }) => `Покинет облако ${date} · останется на ${machine}`,
+        leavesStaysOnYourMachine: ({ date }: { date: string }) => `Покинет облако ${date} · останется на вашем компьютере`,
+        leavesNoLocalCopy: ({ date }: { date: string }) => `Покинет облако ${date} · нет локальной копии — закрепите, чтобы сохранить`,
+        leavesStaysInList: ({ date }: { date: string }) => `Покинет облако ${date} · останется в вашем списке`,
         cardLastActive: ({ date }: { date: string }) => `последняя активность ${date}`,
         keep: 'Оставить',
         letGo: 'Отпустить',
+        keepInCloud: "Оставить в облаке",
+        keptInCloud: "В облаке",
+        localOnly: "Только локально",
+        restLocalOnly: ({ count }: { count: number }) => `Остальные ${count} — только локально`,
         keepHint: 'Закрепляет сессию, чтобы она осталась в Happier Cloud.',
-        letGoHint: ({ tab }: { tab: string }) => `Сейчас ничего не меняется. В свой срок сессия покинет Happier Cloud и останется в вашем списке во вкладке «${tab}».`,
+        letGoHint: "Сейчас ничего не меняется. В свой срок сессия покинет Happier Cloud и останется в вашем списке.",
         swipeHint: 'Смахните вправо, чтобы оставить, влево — чтобы отпустить.',
         getPlus: 'Перейти на Plus',
         loadFailed: 'Не удалось загрузить уходящие сессии.',
         allSetTitle: 'Готово.',
-        allSetSummary: ({ kept, letGo, date, sameDay, tab }: { kept: number; letGo: number; date: string; sameDay: boolean; tab: string }) => {
-            const keptPart = `Закреплено: ${kept}`;
+        allSetSummary: ({ kept, letGo, date, sameDay }: { kept: number; letGo: number; date: string; sameDay: boolean }) => {
+            const keptPart = `В облаке: ${kept}`;
             if (letGo === 0) return keptPart;
-            const letGoPart = `${letGo} ${plural({ count: letGo, one: 'покинет', few: 'покинут', many: 'покинут' })} облако ${sameDay ? date : `до ${date}`} и ${plural({ count: letGo, one: 'останется', few: 'останутся', many: 'останутся' })} в вашем списке во вкладке «${tab}».`;
+            const letGoPart = `Только локально: ${letGo}, ${plural({ count: letGo, one: 'покинет', few: 'покинут', many: 'покинут' })} Happier Cloud ${sameDay ? date : `до ${date}`}.`;
             return kept === 0 ? letGoPart : `${keptPart} · ${letGoPart}`;
         },
     },
     supporterAsk: {
+        notNow: "Не сейчас",
         starTitle: "Нравится Happier?",
         starBody: "Звезда на GitHub поможет другим разработчикам найти Happier.",
         supportTitle: "Поддержите разработку Happier",
         supportBody: "Happier — независимый проект с открытым исходным кодом. Если он вам полезен, вы можете поддержать его дальнейшую разработку.",
         supportAction: "Поддержать Happier",
-        notNow: "Не сейчас",
         star: "Поставить звезду",
         starring: "Ставим звезду…",
         thankYou: "Спасибо",
@@ -665,7 +680,7 @@ export const ru: TranslationStructure = {
         starWithCount: ({ count }: { count: string }) => `Поставить звезду · ${count}`,
     },
     planSurface: {
-        claimGitHubSponsor: "Подтвердить спонсорство на GitHub",
+        claimGitHubSponsor: "Спонсировали или вносили вклад на GitHub?",
         restorePurchases: "Восстановить покупки",
         titlePlans: 'Тарифы и поддержка',
         titleSupport: 'Поддержать Happier',
@@ -774,6 +789,18 @@ export const ru: TranslationStructure = {
         localHistoryHint: 'Журналы агентов на ваших компьютерах',
         discordLinkTitle: 'Привязать Discord',
         discordLinkFailed: 'Не удалось открыть Discord. Попробуйте ещё раз через некоторое время.',
+        supportAgain: "Поддержать ещё раз",
+        planHeading: ({ plan }: { plan: string }) => `Happier ${plan}`,
+        planRenewsLine: ({ date, price }: { date: string; price: string }) => `Продлится ${date} · ${price} в месяц`,
+        planEndsLine: ({ date }: { date: string }) => `Закончится ${date}`,
+        creditsOptInTitle: "Показывать меня в титрах и на стене поддержавших",
+        creditsOptInSubtitle: "Публично на happier.dev/supporters и в титрах приложения, под выбранным вами именем.",
+        creditsOptInNameLabel: "Отображаемое имя",
+        creditsOptInNamePlaceholder: "Как вас указать",
+        creditsOptInNameInvalid: "Используйте имя длиной от 1 до 48 символов.",
+        creditsOptInSaved: "Сохранено.",
+        creditsOptInSaveFailed: "Не удалось сохранить. Попробуйте ещё раз через некоторое время.",
+        creditsOptInLoadFailed: "Не удалось загрузить эту настройку. Попробуйте позже.",
         ringTitle: 'Кольцо сторонника',
         ringSubtitle: 'Неброское кольцо вокруг аватара для тех, с кем вы работаете',
         ringFailed: 'Не удалось изменить кольцо. Попробуйте ещё раз.',
@@ -789,6 +816,7 @@ export const ru: TranslationStructure = {
             `Пропуск Happier ${edition}, номер ${number}, ${name}, с ${since}`,
         passBlankA11y: 'Пропуск сторонника Happier, до вашего присоединения',
         passSupporterNo: 'Сторонник №',
+        passContributorNo: 'Контрибьютор №',
         passName: 'Имя',
         passSince: 'С',
         supportingForMonths: ({ count, since }: { count: number; since: string }) => `Поддержка: ${count} ${plural({ count, one: 'месяц', few: 'месяца', many: 'месяцев' })} · с ${since}`,
@@ -796,6 +824,21 @@ export const ru: TranslationStructure = {
         passYou: 'Вы',
         passToday: 'Сегодня',
         passSupporterEdition: 'Сторонник',
+        passContributorEdition: 'Контрибьютор',
+        passSavePng: "Сохранить PNG",
+        passSaveSvg: "Сохранить SVG",
+        passShare: "Поделиться пропуском",
+        passShareTitle: "Поделитесь своим пропуском",
+        passExportFailed: "Не удалось сохранить пропуск. Попробуйте ещё раз.",
+        walletAddApple: "Добавить в Apple Wallet",
+        walletAddGoogle: "Добавить в Google Кошелёк",
+        walletFailed: "Не удалось добавить пропуск в кошелёк. Попробуйте ещё раз.",
+        copySupporterCode: "Скопировать код сторонника",
+        supporterCodeCopied: "Скопировано",
+        supporterCodeCopyFailed: "Не удалось скопировать код сторонника. Попробуйте ещё раз.",
+        passPreviewCaption: "Так будет выглядеть ваш пропуск",
+        alreadySupporterTitle: "Уже поддерживаете",
+        pasteSupporterCodeRow: "Вставить код сторонника",
         sheetTitle: 'Поддержать Happier',
         sheetSubtitle: 'Любая сумма открывает весь набор Supporter: ваш постоянный номер, карту с выбором оформления, значок и ваше имя в титрах.',
         monthly: 'Ежемесячно',
@@ -812,8 +855,10 @@ export const ru: TranslationStructure = {
         codeInvalid: 'Этот код выглядит неверным. В нём 32 буквы и цифры.',
         codeNotFound: 'Мы пока не нашли этот код. Если вы только что завершили оформление, попробуйте ещё раз через минуту.',
         codeConflict: 'У этого аккаунта уже есть другой код сторонника.',
-        thanksTitle: 'Спасибо',
+        thanksTitle: 'Спасибо.',
+        thanksNumberLine: ({ number }: { number: string }) => `Сторонник № ${number}`,
         thanksBody: ({ number }: { number: string }) => `Ваш номер сторонника — ${number}. Набор остаётся у вас навсегда.`,
+        contributorThanksBody: ({ number }: { number: string }) => `Ваш номер контрибьютора — ${number}. Этот пропуск вы получили за принятый пул-реквест, и он остаётся у вас навсегда.`,
         thanksRingHint: 'Те, с кем вы работаете, видят неброское кольцо вокруг вашего аватара. Его можно отключить в любой момент.',
         done: 'Готово',
         creditsTitle: 'Титры',
@@ -1641,6 +1686,8 @@ export const ru: TranslationStructure = {
     openMachine: "Открыть машину",
     terminalUrlPlaceholder: "happier://terminal?...",
     accountUrlPlaceholder: "happier:///account?...",
+    accountLinkKeyFamilyUnverifiedTitle: 'Не удалось проверить ключ шифрования этого аккаунта',
+    accountLinkKeyFamilyUnverifiedBody: 'Это устройство не смогло подтвердить, какой ключ шифрования использует аккаунт, поэтому оно остановилось, чтобы не сохранить неверный ключ. Откройте Настройки → Аккаунт на устройстве, где вы уже вошли, дождитесь окончания синхронизации и повторите сканирование.',
     restoreQrInstructions:
       "На устройстве, где вы уже вошли в аккаунт, откройте Настройки → Аккаунт и отсканируйте этот QR‑код.",
     externalAuthVerifiedTitle: ({ provider }: { provider: string }) =>
@@ -2759,6 +2806,15 @@ export const ru: TranslationStructure = {
   },
 
   connectedServices: {
+    accountStatusConsent: {
+      sectionTitle: "Статус аккаунта",
+      toggleTitle: "Считывать использование аккаунта",
+      toggleSubtitle: "Считывает лимиты использования и статус проверки аккаунтов этого сервиса. Пулы включают это для своих участников.",
+      toggleSubtitleDefaultOn: "Показывает квоту и время сброса для аккаунтов этого сервиса.",
+      noticeTitle: "О статусе аккаунта",
+      noticeBody: "Считывает использование из сервиса аккаунтов Google. Google официально не поддерживает доступ третьих сторон к этим сервисам; включайте это на своё усмотрение.",
+      learnMore: "Подробнее",
+    },
     importAccounts: {
         unknownResult: "Результат импорта неизвестен. Обновите список аккаунтов и проверьте этот профиль перед повторной попыткой.",
         title: "Импортировать существующий вход",
@@ -4719,7 +4775,11 @@ export const ru: TranslationStructure = {
                 title: "Grok Build"
             },
             pi: {
-                title: "Pi"
+                title: "Pi",
+                nativeTerminal: {
+                    title: "Использовать встроенный терминал Pi",
+                    subtitle: "Применяется к новым сеансам Pi, запущенным из терминала. Для автоматического озвучивания во встроенном режиме требуется актуальная версия Happier.",
+                },
             },
             qwen: {
                 title: "Qwen Code"
@@ -5340,6 +5400,8 @@ export const ru: TranslationStructure = {
   },
 
   newSession: {
+    modelMissingFromCatalogTitle: "Настроенной модели нет в списке Codex",
+    modelMissingFromCatalogMessage: ({ model }: { model: string }) => `В списке моделей Codex нет модели ${model}, выбранной в настройках CLI. Вернитесь, чтобы выбрать модель из списка, или обновите Codex на выбранной машине.`,
     terminalHostUnavailableTitle: "Терминал недоступен",
     terminalHostUnavailableBody: ({ host }: { host: string }) => `Установите или обновите ${host} и перезапустите его сервер на этой машине либо выберите другой терминал. Черновик сохранён.`,
     ...newSessionMcpTranslationExtension,
@@ -6551,6 +6613,8 @@ export const ru: TranslationStructure = {
           targetUnavailable: ({ agent }: { agent: string }) => `${agent} недоступен на этой машине. Ничего не отправлено.`,
           sourceNotIdle: ({ agent }: { agent: string }) => `${agent} ещё работает. Ничего не отправлено — попробуйте, когда он закончит.`,
           sourceStopFailed: ({ agent }: { agent: string }) => `Не удалось остановить ${agent}, поэтому ничего не изменилось. Ничего не отправлено.`,
+          connectedAccountUnsupported: ({ agent }: { agent: string }) => `Этот аккаунт нельзя использовать с ${agent}. Ничего не отправлено — выберите другой аккаунт и попробуйте снова.`,
+          connectedAccountMissing: ({ account }: { account: string }) => `Выбранный аккаунт «${account}» больше не существует. Переключение не началось, текущий сеанс остался без изменений. Выберите другой аккаунт и попробуйте снова.`,
         },
         conflictingDestination: ({ agent }: { agent: string }) => `Ничего не отправлено. У этого сообщения уже есть другой адресат, поэтому оно не может заодно переключить сессию на ${agent}. Уберите одно из двух и отправьте снова.`,
         sourceStopped: ({ source, agent }: { source: string; agent: string }) => `${source} остановлен, но переключение на ${agent} не завершилось. Ваше сообщение не отправлено.`,
@@ -7799,6 +7863,7 @@ export const ru: TranslationStructure = {
       switchMode: "Сменить режим",
       taskOutput: "Вывод задачи",
       taskStop: "Остановить задачу",
+      taskComplete: "Задача завершена",
     },
     geminiExecute: {
       cwd: ({ cwd }: { cwd: string }) => `📁 ${cwd}`,
@@ -8956,17 +9021,6 @@ settingsSession: {
       },
       inactiveSessionsTitle: 'Неактивные сеансы',
       inactiveSessionsFooter: 'Применяется при отправке в сеанс, агент которого остановлен или машина не в сети.',
-        pendingDrainModeTitle: "Обработка очереди ожидания",
-        pendingDrainModeFooter:
-          "Выберите, забирает ли агент одно сообщение при каждой готовности или обрабатывает всю очередь ожидания сразу.",
-        pendingDrainMode: {
-          oneAtATimeTitle: "По одному сообщению",
-          oneAtATimeSubtitle:
-            "Обрабатывать только следующее ожидающее сообщение каждый раз, когда агент готов.",
-          drainAllTitle: "Обработать всю очередь",
-          drainAllSubtitle:
-            "Обработать все сообщения в очереди вместе при следующей готовности (старое поведение).",
-        },
         pendingDeliveryTimingTitle: "Когда отправлять очередь",
         pendingDeliveryTimingFooter:
           "Выберите, отправлять ли ожидающие сообщения после готовности основного ответа или ждать, пока вся отслеживаемая активность runtime станет неактивной.",
@@ -9393,6 +9447,10 @@ settingsSession: {
               askAgentToSuggestReplyOptionsTitle: 'Ask the agent to suggest reply options',
               askAgentToSuggestReplyOptionsEnabledSubtitle: 'The prompt asks agents to propose quick reply options when useful.',
               askAgentToSuggestReplyOptionsDisabledSubtitle: 'The prompt does not ask agents to add quick reply options.',
+              planStepsGuidanceTitle: 'Просить агентов вести план',
+              planStepsGuidanceDescription: 'Агенты перечисляют шаги долгой работы и отмечают прогресс, чтобы вы могли за ним следить.',
+              visualSuggestionsTitle: 'Предлагать визуализации',
+              visualSuggestionsDescription: 'Агенты могут ответить графиком, таблицей или диаграммой, если это нагляднее текста. Вы всегда можете попросить об этом сами.',
           },
       defaultPermissions: {
         title: "Разрешения по умолчанию",
@@ -11327,6 +11385,8 @@ settingsSession: {
     connectedServiceRuntimeAuthRecoveryRecovered: "Аутентификация провайдера восстановлена",
     connectedServiceRuntimeAuthRecoveryCancelled: "Восстановление аутентификации провайдера отменено",
         connectedServiceRuntimeAuthRecoveryStopped: "Восстановление провайдера остановлено; автоматических повторов не будет",
+        eventActionOpenLink: "Открыть ссылку",
+        eventActionVerifyAccount: "Подтвердить аккаунт",
     runtimeConfigOutcomeAppliesBeforeNextMessage: "Применится перед вашим следующим сообщением",
     runtimeConfigOutcomeQueuedUntilReady: "В очереди до готовности",
     runtimeConfigOutcomeAlreadySet: "Уже установлено",

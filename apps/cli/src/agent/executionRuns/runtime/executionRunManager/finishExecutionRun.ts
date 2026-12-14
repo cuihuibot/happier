@@ -64,14 +64,20 @@ export function finishExecutionRun(args: Readonly<{
     return existing.resumeHandle ?? null;
   })();
 
+  const controller = args.controllers.get(args.runId);
+  const output = args.toolResult.output;
+  const labeledOutput = existing.display && output && typeof output === 'object' && !Array.isArray(output)
+    ? { ...output, display: existing.display }
+    : output;
   const updated: ExecutionRunState = {
     ...existing,
+    ...(controller?.kind === 'backend' ? { turnCount: controller.turnCount } : {}),
     status: args.next.status,
     summary: args.next.summary ?? existing.summary,
     finishedAtMs: args.next.finishedAtMs,
     error: args.next.error,
     ...(args.structuredMeta ? { structuredMeta: args.structuredMeta } : {}),
-    latestToolResult: args.toolResult.output,
+    latestToolResult: labeledOutput,
     ...(existing.retentionPolicy === 'resumable' ? { resumeHandle } : {}),
   };
   args.runs.set(args.runId, updated);
@@ -110,7 +116,9 @@ export function finishExecutionRun(args: Readonly<{
     ioMode: updated.ioMode,
     retentionPolicy: updated.retentionPolicy,
     status: updated.status,
-    ...(updated.notifyParentOnCompletion === true ? { notifyParentOnCompletion: true } : {}),
+    ...(typeof updated.notifyParentOnCompletion === 'boolean'
+      ? { notifyParentOnCompletion: updated.notifyParentOnCompletion }
+      : {}),
     startedAtMs: updated.startedAtMs,
     updatedAtMs: args.next.finishedAtMs,
     finishedAtMs: args.next.finishedAtMs,
@@ -168,7 +176,7 @@ export function finishExecutionRun(args: Readonly<{
       {
         type: 'tool-result',
         callId: existing.callId,
-        output: args.toolResult.output,
+        output: labeledOutput,
         id: randomUUID(),
         ...(args.toolResult.isError ? { isError: true } : {}),
       },

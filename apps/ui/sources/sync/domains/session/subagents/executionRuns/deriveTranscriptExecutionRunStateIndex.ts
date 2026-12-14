@@ -1,4 +1,4 @@
-import { ExecutionRunLaunchOriginSchema, type BackendTargetRefV1, type ExecutionRunLaunchOrigin } from '@happier-dev/protocol';
+import { ExecutionRunLaunchOriginSchema, resolveExecutionRunTranscriptDisplayTitle, type BackendTargetRefV1, type ExecutionRunLaunchOrigin } from '@happier-dev/protocol';
 
 import type { Message, ToolCall } from '@/sync/domains/messages/messageTypes';
 import { sortTranscriptMessagesOldestFirst } from '@/sync/domains/messages/transcriptOrdering';
@@ -82,7 +82,7 @@ export function readTranscriptExecutionRunToolFields(tool: ToolCall) {
         : {};
     return {
         runId: readExecutionRunIdFromToolPayload(tool),
-        displayLabel: readOptionalString(inputRecord, 'label') ?? readOptionalString(resultRecord, 'label'),
+        displayLabel: resolveExecutionRunTranscriptDisplayTitle(inputRecord, resultRecord),
         sidechainId: resolveToolTranscriptSidechainId({ tool, normalizedToolName: 'SubAgentRun' }),
         backendTarget: readBackendTargetRef(inputRecord.backendTarget) ?? readBackendTargetRef(resultRecord.backendTarget),
         backendId: readOptionalString(inputRecord, 'backendId') ?? readOptionalString(resultRecord, 'backendId'),

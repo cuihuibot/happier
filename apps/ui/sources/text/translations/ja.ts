@@ -585,6 +585,7 @@ const settingsSessionHandoffTranslationExtensions = {
 
 export const ja: TranslationStructure = {
     keepOrLetGo: {
+        cardLeaves: ({ date, tab }: { date: string; tab: string }) => `${date} に Happier Cloud を離れ、リストの「${tab}」に残ります。`,
         localLeaving: ({ count }: { count: number }) => `保存したセッション ${count} 件がまもなく期限を迎えます`,
         localKeepFor: ({ days }: { days: number }) => `あと ${days} 日間保持`,
         localLetGoHint: '予定の日付にエージェントがこのログを削除する場合があります。',
@@ -596,35 +597,49 @@ export const ja: TranslationStructure = {
         review: '確認',
         dismiss: '閉じる',
         learnMore: '詳細',
-        policyFoot: ({ date, days, tab, serverName }: { date: string; days: number; tab: string; serverName: string }) => `${date} から、${serverName} はセッションを最後のアクティビティから ${days} 日間保持します。それより古いセッションはクラウドを離れ、リストの「${tab}」に残ります。`,
+        policyFoot: ({ date, days, serverName }: { date: string; days: number; serverName: string }) => `${date} から、${serverName} はセッションを最後のアクティビティから ${days} 日間保持します。それより古いセッションはクラウドを離れ、リストに残ります。`,
         rowLeaves: ({ date }: { date: string }) => `${date} に離れます`,
+        open: '開く',
+        openA11y: ({ title }: { title: string }) => `${title} を開く`,
+        openPreviewNote: '実際のセッションを開きます',
+        viewCards: 'カード',
+        viewList: 'リスト',
+        kept: '保持済み',
+        letRestGo: ({ count }: { count: number }) => `残りの ${count} 件を手放す`,
         rowLeavingNow: 'まもなく離れます',
-        sheetTitle: ({ count }: { count: number }) => `${count} 件のセッションが Happier Cloud を離れます`,
-        sheetSubtitle: ({ days }: { days: number }) => `${days} 日間アクティビティがありません。ここに残したいものをピン留めしてください。`,
-        cardLeaves: ({ date, tab }: { date: string; tab: string }) => `${date} に Happier Cloud を離れ、リストの「${tab}」に残ります。`,
+        sheetTitle: "Happier Cloud からの移動",
+        sheetSubtitle: "これらのセッションはまもなく Happier Cloud を離れます。ローカルのコピーはお使いのマシンに残ります。デバイス間で同期し続けたいものはピン留めしてください。",
+        leavesStaysOnMachine: ({ date, machine }: { date: string; machine: string }) => `${date} にクラウドを離れます · ${machine} に残ります`,
+        leavesStaysOnYourMachine: ({ date }: { date: string }) => `${date} にクラウドを離れます · お使いのマシンに残ります`,
+        leavesNoLocalCopy: ({ date }: { date: string }) => `${date} にクラウドを離れます · ローカルコピーなし。残すにはピン留め`,
+        leavesStaysInList: ({ date }: { date: string }) => `${date} にクラウドを離れます · リストに残ります`,
         cardLastActive: ({ date }: { date: string }) => `最終アクティビティ ${date}`,
         keep: '保持',
         letGo: '手放す',
+        keepInCloud: "クラウドに保持",
+        keptInCloud: "クラウドに保持済み",
+        localOnly: "ローカルのみ",
+        restLocalOnly: ({ count }: { count: number }) => `残りの ${count} 件をローカルのみにする`,
         keepHint: 'このセッションをピン留めして Happier Cloud に残します。',
-        letGoHint: ({ tab }: { tab: string }) => `今は何も変わりません。期日に Happier Cloud を離れ、リストの「${tab}」に残ります。`,
+        letGoHint: "今は何も変わりません。期日に Happier Cloud を離れ、リストに残ります。",
         swipeHint: '右にスワイプで保持、左にスワイプで手放します。',
         getPlus: 'Plus にする',
         loadFailed: 'クラウドを離れるセッションを読み込めませんでした。',
         allSetTitle: '完了しました。',
-        allSetSummary: ({ kept, letGo, date, sameDay, tab }: { kept: number; letGo: number; date: string; sameDay: boolean; tab: string }) => {
-            const keptPart = `${kept} 件をピン留めで保持`;
+        allSetSummary: ({ kept, letGo, date, sameDay }: { kept: number; letGo: number; date: string; sameDay: boolean }) => {
+            const keptPart = `${kept} 件をクラウドに保持`;
             if (letGo === 0) return keptPart;
-            const letGoPart = `${letGo} 件は${sameDay ? `${date} に` : `${date} までに`}クラウドを離れ、リストの「${tab}」に残ります。`;
+            const letGoPart = `${letGo} 件はローカルのみ、${sameDay ? `${date} に` : `${date} までに`} Happier Cloud を離れます。`;
             return kept === 0 ? letGoPart : `${keptPart} · ${letGoPart}`;
         },
     },
     supporterAsk: {
+        notNow: "今はしない",
         starTitle: "Happier を気に入っていただけましたか？",
         starBody: "GitHub でスターを付けると、他の開発者が Happier を見つけやすくなります。",
         supportTitle: "Happier の開発を支援する",
         supportBody: "Happier は独立して開発されているオープンソースのプロジェクトです。お役に立っているなら、サポーターになることで開発の継続を支援できます。",
         supportAction: "Happier を支援する",
-        notNow: "今はしない",
         star: "スターを付ける",
         starring: "スターを付けています…",
         thankYou: "ありがとうございます",
@@ -633,7 +648,7 @@ export const ja: TranslationStructure = {
         starWithCount: ({ count }: { count: string }) => `スターを付ける · ${count}`,
     },
     planSurface: {
-        claimGitHubSponsor: "GitHub スポンサー特典を受け取る",
+        claimGitHubSponsor: "GitHub でスポンサーやコントリビュートをしましたか？",
         restorePurchases: "購入を復元",
         titlePlans: 'プランとサポーター',
         titleSupport: 'Happier を応援する',
@@ -737,6 +752,18 @@ export const ja: TranslationStructure = {
         localHistoryHint: 'マシン上のエージェントログ',
         discordLinkTitle: 'Discord を連携',
         discordLinkFailed: 'Discord を開けませんでした。しばらくしてからもう一度お試しください。',
+        supportAgain: "もう一度支援する",
+        planHeading: ({ plan }: { plan: string }) => `Happier ${plan}`,
+        planRenewsLine: ({ date, price }: { date: string; price: string }) => `${date} に更新 · 月額 ${price}`,
+        planEndsLine: ({ date }: { date: string }) => `${date} に終了`,
+        creditsOptInTitle: "クレジットとサポーターウォールに表示する",
+        creditsOptInSubtitle: "happier.dev/supporters とアプリのクレジットに、選んだ名前で公開表示されます。",
+        creditsOptInNameLabel: "表示名",
+        creditsOptInNamePlaceholder: "表示したい名前",
+        creditsOptInNameInvalid: "1〜48 文字の名前を入力してください。",
+        creditsOptInSaved: "保存しました。",
+        creditsOptInSaveFailed: "保存できませんでした。しばらくしてからもう一度お試しください。",
+        creditsOptInLoadFailed: "この設定を読み込めませんでした。後でもう一度お試しください。",
         ringTitle: 'サポーターリング',
         ringSubtitle: '一緒に働く人に見える、アバターの周りの控えめなリング',
         ringFailed: 'リングを変更できませんでした。もう一度お試しください。',
@@ -752,6 +779,7 @@ export const ja: TranslationStructure = {
             `Happier ${edition} パス、番号 ${number}、${name}、${since} から`,
         passBlankA11y: '参加前の Happier サポーターパス',
         passSupporterNo: 'サポーター No.',
+        passContributorNo: 'コントリビューター No.',
         passName: '名前',
         passSince: '開始',
         supportingForMonths: ({ count, since }: { count: number; since: string }) => `${count}か月支援中 · ${since}から`,
@@ -759,6 +787,21 @@ export const ja: TranslationStructure = {
         passYou: 'あなた',
         passToday: '今日',
         passSupporterEdition: 'サポーター',
+        passContributorEdition: 'コントリビューター',
+        passSavePng: "PNGを保存",
+        passSaveSvg: "SVGを保存",
+        passShare: "パスを共有",
+        passShareTitle: "パスを共有",
+        passExportFailed: "パスを保存できませんでした。もう一度お試しください。",
+        walletAddApple: "Apple Walletに追加",
+        walletAddGoogle: "Google ウォレットに追加",
+        walletFailed: "パスをウォレットに追加できませんでした。もう一度お試しください。",
+        copySupporterCode: "サポーターコードをコピー",
+        supporterCodeCopied: "コピーしました",
+        supporterCodeCopyFailed: "サポーターコードをコピーできませんでした。もう一度お試しください。",
+        passPreviewCaption: "あなたのパスのプレビュー",
+        alreadySupporterTitle: "すでにサポーターの方",
+        pasteSupporterCodeRow: "サポーターコードを貼り付け",
         sheetTitle: 'Happier を応援する',
         sheetSubtitle: 'どの金額でも Supporter パックのすべてが届きます。永久のサポーター番号、スタイルを選べるパス、バッジ、そしてクレジットへのお名前。',
         monthly: '毎月',
@@ -775,8 +818,10 @@ export const ja: TranslationStructure = {
         codeInvalid: 'コードが正しくないようです。英数字 32 文字のコードです。',
         codeNotFound: 'そのコードはまだ見つかりません。購入を完了したばかりの場合は、1 分ほどしてからもう一度お試しください。',
         codeConflict: 'このアカウントにはすでに別のサポーターコードがあります。',
-        thanksTitle: 'ありがとうございます',
+        thanksTitle: 'ありがとうございます。',
+        thanksNumberLine: ({ number }: { number: string }) => `サポーター No. ${number}`,
         thanksBody: ({ number }: { number: string }) => `あなたはサポーター No. ${number} です。パックはずっとあなたのものです。`,
+        contributorThanksBody: ({ number }: { number: string }) => `あなたはコントリビューター No. ${number} です。マージされたプルリクエストでこのパスを獲得しました。ずっとあなたのものです。`,
         thanksRingHint: '一緒に働く人には、あなたのアバターの周りに控えめなリングが表示されます。いつでもオフにできます。',
         done: '完了',
         creditsTitle: 'クレジット',
@@ -2008,6 +2053,8 @@ export const ja: TranslationStructure = {
     openMachine: "マシンを開く",
     terminalUrlPlaceholder: "happier://terminal?...",
     accountUrlPlaceholder: "happier:///account?...",
+    accountLinkKeyFamilyUnverifiedTitle: 'このアカウントの暗号化キーを検証できません',
+    accountLinkKeyFamilyUnverifiedBody: 'このデバイスはアカウントがどの暗号化キーを使っているか確認できなかったため、誤ったキーを保存せずに中断しました。すでにサインインしているデバイスで 設定 → アカウント を開き、同期の完了を確認してからもう一度スキャンしてください。',
     restoreQrInstructions:
       "すでにサインインしている端末で、設定 → アカウント に移動してこのQRコードをスキャンしてください。",
     externalAuthVerifiedTitle: ({ provider }: { provider: string }) =>
@@ -3114,6 +3161,15 @@ localTailscale: {
   },
 
   connectedServices: {
+    accountStatusConsent: {
+      sectionTitle: "アカウントの状態",
+      toggleTitle: "アカウントの使用量を読み取る",
+      toggleSubtitle: "このサービスのアカウントの使用量上限と確認状態を読み取ります。プールはメンバーに対してこれを有効にします。",
+      toggleSubtitleDefaultOn: "このサービスのアカウントのクォータとリセット時刻を表示します。",
+      noticeTitle: "アカウントの状態について",
+      noticeBody: "Google のアカウントサービスから使用量を読み取ります。Google はこれらのサービスへのサードパーティからのアクセスを公式にはサポートしていません。有効にするかどうかはご自身でご判断ください。",
+      learnMore: "詳細",
+    },
     importAccounts: {
         unknownResult: "インポート結果を確認できません。再試行する前にアカウント一覧を更新し、このプロフィールを確認してください。",
         title: "既存のログインをインポート",
@@ -5062,7 +5118,11 @@ localTailscale: {
                 title: "Grok Build"
             },
             pi: {
-                title: "Pi"
+                title: "Pi",
+                nativeTerminal: {
+                    title: "Pi のネイティブターミナルを使用",
+                    subtitle: "ターミナルから開始する新しい Pi セッションに適用されます。ネイティブモードで自動読み上げを使うには、Happier アプリの更新が必要です。",
+                },
             },
             qwen: {
                 title: "Qwen Code"
@@ -5677,6 +5737,8 @@ localTailscale: {
   },
 
   newSession: {
+    modelMissingFromCatalogTitle: "設定したモデルが Codex の一覧にありません",
+    modelMissingFromCatalogMessage: ({ model }: { model: string }) => `CLI 設定で指定した ${model} が Codex のモデル一覧にありません。戻って一覧からモデルを選ぶか、選択したマシンの Codex を更新してください。`,
     terminalHostUnavailableTitle: "ターミナルホストを利用できません",
     terminalHostUnavailableBody: ({ host }: { host: string }) => `このマシンで ${host} をインストールまたは更新してサーバーを再起動するか、別のターミナルホストを選択してください。下書きは保持されます。`,
     ...newSessionMcpTranslationExtension,
@@ -6271,6 +6333,8 @@ localTailscale: {
           targetUnavailable: ({ agent }: { agent: string }) => `${agent} はこのマシンでは利用できません。何も送信されていません。`,
           sourceNotIdle: ({ agent }: { agent: string }) => `${agent} はまだ作業中です。何も送信されていません。完了してからもう一度お試しください。`,
           sourceStopFailed: ({ agent }: { agent: string }) => `${agent} を停止できなかったため、何も変わっていません。何も送信されていません。`,
+          connectedAccountUnsupported: ({ agent }: { agent: string }) => `そのアカウントは ${agent} では使用できません。何も送信されていません。別のアカウントを選んでもう一度お試しください。`,
+          connectedAccountMissing: ({ account }: { account: string }) => `選択したアカウント「${account}」は存在しません。切り替えは開始されず、現在のセッションはそのままです。別のアカウントを選んで再試行してください。`,
         },
         conflictingDestination: ({ agent }: { agent: string }) => `何も送信されていません。このメッセージには別の宛先がすでにあるため、同時にこのセッションを ${agent} に切り替えることはできません。どちらかを解除してから、もう一度送信してください。`,
         sourceStopped: ({ source, agent }: { source: string; agent: string }) => `${source} は停止しましたが、${agent} への切り替えは完了しませんでした。メッセージは送信されていません。`,
@@ -8109,6 +8173,7 @@ localTailscale: {
       switchMode: "モードを切り替え",
       taskOutput: "タスクの出力",
       taskStop: "タスクを停止",
+      taskComplete: "タスク完了",
     },
     geminiExecute: {
       cwd: ({ cwd }: { cwd: string }) => `📁 ${cwd}`,
@@ -9225,17 +9290,6 @@ settingsSession: {
       },
       inactiveSessionsTitle: '非アクティブなセッション',
       inactiveSessionsFooter: 'エージェントが停止している、またはマシンがオフラインのセッションに送信したときに適用されます。',
-        pendingDrainModeTitle: "保留キューの処理",
-        pendingDrainModeFooter:
-          "エージェントが準備できるたびに1件だけ処理するか、保留キュー全体をまとめて処理するかを選びます。",
-        pendingDrainMode: {
-          oneAtATimeTitle: "1件ずつ処理",
-          oneAtATimeSubtitle:
-            "エージェントが準備できるたびに、次の保留メッセージだけを処理します。",
-          drainAllTitle: "保留メッセージをすべて処理",
-          drainAllSubtitle:
-            "次の準備完了タイミングで、キュー内の全メッセージをまとめて処理します（従来の動作）。",
-        },
         pendingDeliveryTimingTitle: "保留キューの送信タイミング",
         pendingDeliveryTimingFooter:
           "保留メッセージをメイン応答の準備完了後に送信するか、追跡中のランタイム活動がすべてアイドルになるまで待つかを選びます。",
@@ -9655,6 +9709,10 @@ settingsSession: {
               askAgentToSuggestReplyOptionsTitle: 'Ask the agent to suggest reply options',
               askAgentToSuggestReplyOptionsEnabledSubtitle: 'The prompt asks agents to propose quick reply options when useful.',
               askAgentToSuggestReplyOptionsDisabledSubtitle: 'The prompt does not ask agents to add quick reply options.',
+              planStepsGuidanceTitle: 'エージェントに計画を立てさせる',
+              planStepsGuidanceDescription: '長めの作業では、エージェントが手順を一覧にして進捗を記録するので、流れを追えます。',
+              visualSuggestionsTitle: 'ビジュアルを提案する',
+              visualSuggestionsDescription: '文章より伝わるときは、エージェントがグラフ・表・図で回答することがあります。いつでも自分から依頼することもできます。',
           },
       defaultPermissions: {
         title: "デフォルト権限",
@@ -11663,6 +11721,8 @@ settingsSession: {
     connectedServiceRuntimeAuthRecoveryRecovered: "プロバイダー認証が復旧しました",
     connectedServiceRuntimeAuthRecoveryCancelled: "プロバイダー認証の復旧がキャンセルされました",
         connectedServiceRuntimeAuthRecoveryStopped: "プロバイダーの復旧は停止しました。自動再試行は行われません",
+        eventActionOpenLink: "リンクを開く",
+        eventActionVerifyAccount: "アカウントを確認",
     runtimeConfigOutcomeAppliesBeforeNextMessage: "次のメッセージの前に適用されます",
     runtimeConfigOutcomeQueuedUntilReady: "準備が整うまでキューに入っています",
     runtimeConfigOutcomeAlreadySet: "設定済み",

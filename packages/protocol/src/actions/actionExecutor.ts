@@ -64,6 +64,8 @@ import {
   type SpawnConfigOptionValue,
 } from './sessionSpawnConfigOptions.js';
 import { EXECUTION_RUN_ACTION_PERMISSION_MODES } from './executionRunActionPermissionMode.js';
+import { resolveExecutionRunProfile } from '../profiles/resolveExecutionRunProfile.js';
+import type { AIBackendProfile } from '../profiles/backendProfileSchema.js';
 import { isRpcError, readRpcErrorCode } from '../rpcErrors.js';
 import type { GithubStarResult } from '../rpc.js';
 import { lazySchema } from '../lazySchema.js';
@@ -232,6 +234,7 @@ function isPlanActionRefusal(value: unknown): value is PlanActionRefusal {
 }
 
 export type ActionExecutorDeps = Readonly<{
+  executionRunProfilesRead?: () => Promise<readonly AIBackendProfile[]>;
   localHistory?: (args: Readonly<{ machineId: string; serverId: string | null; request: LocalHistoryRpcRequest }>) => Promise<LocalHistoryRpcResponse>;
   // Execution runs (session-scoped RPC)
   executionRunStart: (sessionId: string, request: any, opts?: Readonly<{ serverId?: string | null }>) => Promise<unknown>;
@@ -1491,6 +1494,26 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
       if (!availability.available) return actionDisabled(availability);
     }
     const isApprovalAction = isApprovalActionId(actionId);
+    if (!existingAdmission
+      && (actionId === 'subagents.delegate.start' || actionId === 'subagents.plan.start' || actionId === 'execution.run.start')
+      && input && typeof input === 'object' && 'profileId' in input && input.profileId != null
+      && !(actionId === 'execution.run.start' && 'intent' in input && input.intent === 'voice_agent')) {
+      if (!deps.executionRunProfilesRead) {
+        return { ok: false, errorCode: 'unsupported_action', error: 'Native worker profile resolution is unavailable on this surface' };
+      }
+      try {
+        input = resolveExecutionRunProfile(
+          {
+            ...(input as Record<string, unknown>),
+            ...(actionId === 'subagents.plan.start' ? { intent: 'plan' } : {}),
+          },
+          await deps.executionRunProfilesRead(),
+          actionId !== 'execution.run.start',
+        );
+      } catch (error) {
+        return { ok: false, errorCode: 'invalid_parameters', error: error instanceof Error ? error.message : 'Worker profile resolution failed' };
+      }
+    }
     const parsed = existingAdmission
       ? { success: true as const, data: existingAdmission.input }
       : (spec.inputSchema as any).safeParse(input ?? {});
@@ -1858,6 +1881,8 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
               sessionId,
               {
                 intent,
+                ...(typeof parsed.data.profileId === 'string' ? { profileId: parsed.data.profileId } : {}),
+                ...(parsed.data.display ? { display: parsed.data.display } : {}),
                 ...(ctx.actionRequestId
                   ? { startRequestId: `${ctx.actionRequestId}:${backendTargetKey}` }
                   : {}),
@@ -1867,6 +1892,9 @@ export function createActionExecutor(deps: ActionExecutorDeps): Readonly<{
                 retentionPolicy: (parsed.data as any).retentionPolicy ?? 'ephemeral',
                 runClass: (parsed.data as any).runClass ?? 'bounded',
                 ioMode: (parsed.data as any).ioMode ?? 'request_response',
+                ...(typeof parsed.data.notifyParentOnCompletion === 'boolean'
+                  ? { notifyParentOnCompletion: parsed.data.notifyParentOnCompletion }
+                  : {}),
                 launchOrigin: resolveExecutionRunLaunchOrigin(ctx),
                 ...(connectedServices !== undefined ? { connectedServices } : {}),
                 ...(connectedServicesDefaultServiceIds.length > 0

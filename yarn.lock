@@ -2475,6 +2475,64 @@
     postcss-selector-parser "^7.1.1"
     tailwind-merge "^3.4.0"
 
+"@github/copilot-sdk-darwin-arm64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-darwin-arm64/-/copilot-sdk-darwin-arm64-1.0.13.tgz#1350bb3ad57bf1489ff5a709b6489531870ec27a"
+  integrity sha512-AvBV5dzjNWpGwgoCnttrETnt7rLI4pTFQsRSM7GU5TK+YqShauffdMU06Bn/d+IDX2fj1Z4ThH7yl/gHCDvoNQ==
+
+"@github/copilot-sdk-darwin-x64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-darwin-x64/-/copilot-sdk-darwin-x64-1.0.13.tgz#f0994180f1a687f986e8db6dd6e2a0628fbfe07e"
+  integrity sha512-ZNQmTnHwk8bO/E514k0sFBsuCVNpFj8jMH4jeLncASQM4RRdOqYhXlYLW7H/ts7ANjdfMJjJY29NUqzEWaADOA==
+
+"@github/copilot-sdk-linux-arm64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-linux-arm64/-/copilot-sdk-linux-arm64-1.0.13.tgz#8fc110b0ad226be3593324f4bd63b87bbdf338a5"
+  integrity sha512-km1jvveDwlJbht8luFyBurz0wUxPHSzdkZRMJEJgVHYfMn03gi0gdnZ6fC6JWgkiffNZpukSxRPJmPfRobw6Aw==
+
+"@github/copilot-sdk-linux-x64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-linux-x64/-/copilot-sdk-linux-x64-1.0.13.tgz#2c000c8774d8e302c07a62cd79ce5325ee71b444"
+  integrity sha512-4AbzC8Nb1dWYQ1uxbHGAh0ZAoOJeL3Ms1oe3byZLn8ENP1PfoyD8DJZUSsyXGYHxL7oLJyUqd3wyt18ifIg8iw==
+
+"@github/copilot-sdk-linuxmusl-arm64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-linuxmusl-arm64/-/copilot-sdk-linuxmusl-arm64-1.0.13.tgz#386a5a1e4ea80c171abcfb87d33d4ab3c94cba38"
+  integrity sha512-pCUjly1nXcNpYDZNnKrglFIFejbb+QDkloilldu+0tTbSzb8gEmVsbGwpfwyZXfNQf5Je5FFjsOfQR9PXH1NDQ==
+
+"@github/copilot-sdk-linuxmusl-x64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-linuxmusl-x64/-/copilot-sdk-linuxmusl-x64-1.0.13.tgz#5a1d93f7eac4c7200e8c8b99e7df22243dfc1a1b"
+  integrity sha512-y5RmqAbKSYHt+OwQdILIiiMSibXdd7/0kO7kFoTZCN2gn2eGRA8wJbXlf6KZh+yYgWSJGUL8677LDJd3WnIHbA==
+
+"@github/copilot-sdk-win32-arm64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-win32-arm64/-/copilot-sdk-win32-arm64-1.0.13.tgz#b32883887601b67c4fe4b6cfdda093dc065c29e8"
+  integrity sha512-azISXh4pEVfX0hPzu58wZTYg3tdWG4L1nNpiRa/wdBxhcovbxw+eZVkI4C6FZMx0tiNYFkqWzVTV7oKskNybcw==
+
+"@github/copilot-sdk-win32-x64@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk-win32-x64/-/copilot-sdk-win32-x64-1.0.13.tgz#ae024b7030603cb5d8e7cfd849270861a3b5d60f"
+  integrity sha512-lvS7kMbuuxydBQxPDHCkuUwbC858Rvcz3Q3vv0mxnLKuWJ75lAcqERefqA2p4beaPdez+ifZOA5heUT0rx3GnA==
+
+"@github/copilot-sdk@1.0.13":
+  version "1.0.13"
+  resolved "https://registry.yarnpkg.com/@github/copilot-sdk/-/copilot-sdk-1.0.13.tgz#479b93129d918e73867af2939cb113868a5cc15a"
+  integrity sha512-/j6/tGc9HOtcupuYFloOKk0fpScdpy65EVF1LKg2Z2VQOojCGPgBGkhgVGVDaqW7UB6TV2qbQZa9rKJimJ0wWQ==
+  dependencies:
+    koffi "^3.1.0"
+    vscode-jsonrpc "^8.2.1"
+    zod "^4.3.6"
+  optionalDependencies:
+    "@github/copilot-sdk-darwin-arm64" "1.0.13"
+    "@github/copilot-sdk-darwin-x64" "1.0.13"
+    "@github/copilot-sdk-linux-arm64" "1.0.13"
+    "@github/copilot-sdk-linux-x64" "1.0.13"
+    "@github/copilot-sdk-linuxmusl-arm64" "1.0.13"
+    "@github/copilot-sdk-linuxmusl-x64" "1.0.13"
+    "@github/copilot-sdk-win32-arm64" "1.0.13"
+    "@github/copilot-sdk-win32-x64" "1.0.13"
+
 "@homebridge/node-pty-prebuilt-multiarch@^0.15.0":
   version "0.15.0"
   resolved "https://registry.npmjs.org/@homebridge/node-pty-prebuilt-multiarch/-/node-pty-prebuilt-multiarch-0.15.0.tgz#2c91bff62e9d2550c43287b644e95582536153d6"
@@ -3182,6 +3240,106 @@
   dependencies:
     "@jridgewell/resolve-uri" "^3.1.0"
     "@jridgewell/sourcemap-codec" "^1.4.14"
+
+"@koromix/koffi-android-arm64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-android-arm64/-/koffi-android-arm64-3.4.0.tgz#79737b62d9b33d1d25066fcf22de3b600b059e1a"
+  integrity sha512-e+zGE7f61csB9F9y/fnvpgHbcaiRs9t6aOP1SOjQiCwo2sXX77Rx7FXacMUSOYvVsz7hTRB3bp2ynGi7dI8oOA==
+
+"@koromix/koffi-android-x64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-android-x64/-/koffi-android-x64-3.4.0.tgz#c5836f5791857f3c2430217028fb57e2bd64301c"
+  integrity sha512-tY5OdQF6fEL9B/uNs9ZcQmV2PmHXvuQ8HWL3LJalO0ki+QLg5/KafcK21+Q7V7J1kUegUWf+YO+s98S38/Pv0Q==
+
+"@koromix/koffi-darwin-arm64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-darwin-arm64/-/koffi-darwin-arm64-3.4.0.tgz#cb08bd7e7b2a79ef348861a7986ce3ea08c54344"
+  integrity sha512-moMbYr1KioNaA1vkX7zCiwEvg58UY/04SYyJoVHebyAta7mRQCrZ2rorn50eXvC1urU8qFQmlXkx2WM6KlXCIQ==
+
+"@koromix/koffi-darwin-x64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-darwin-x64/-/koffi-darwin-x64-3.4.0.tgz#ef2f867ec21ba32391b1b1084f7b58dfb96e3d27"
+  integrity sha512-aXrRkYf/+dPJqy64xZC5OpDUox8ewJy904Ao4/fGv3n/1FvlxunnmhZm3m681ikL9x09uU0pfIFyOWQ5j7ZeoA==
+
+"@koromix/koffi-freebsd-arm64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-freebsd-arm64/-/koffi-freebsd-arm64-3.4.0.tgz#600c12a77772c6385d861d276730a953e62022ab"
+  integrity sha512-S3MTBoU9iTAK05DBDV91scr/ftsz7nJ4cxr158oPah+vDo4a2GQbxJvC3prvDBpBVl0LmZsuTHimkTYC28LXcA==
+
+"@koromix/koffi-freebsd-ia32@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-freebsd-ia32/-/koffi-freebsd-ia32-3.4.0.tgz#a6f96b6963dea3ceb82d45c540da9b0ca3533f89"
+  integrity sha512-IjEfJ8gOczHRXOc355Tp+oC/km21qS4l6xj0J82eH0FvlZj+L8deu+idgrIYwVAuKDGCH3pinfTqqgakKsqhlg==
+
+"@koromix/koffi-freebsd-x64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-freebsd-x64/-/koffi-freebsd-x64-3.4.0.tgz#1641d625f0df6c196b687cca9af84b3edf240980"
+  integrity sha512-sc6UwocxW+BtwDzW6u2/H80rEPnI2e8p847IyWBN7gUcysd/FFRdOOMwP6N40DgCUl7/rPZoJ98xLqKlH+YsNA==
+
+"@koromix/koffi-linux-arm64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-arm64/-/koffi-linux-arm64-3.4.0.tgz#45a5162e0f1e034c29762d13d310ffb34469ab89"
+  integrity sha512-gFlLgAQ812o4FPu5w5wIpR47zWgO50AY18D1+yX7PZ8I+Q+VO8Pe9mj+K10i8EwXEuz1a+hhLErPVMLzLXJ9bA==
+
+"@koromix/koffi-linux-arm@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-arm/-/koffi-linux-arm-3.4.0.tgz#9301418b6f77f6dc994d30537d3e0343cc5fd937"
+  integrity sha512-aXZG3z4tqFp6bqbAZDgZNQTiRZJxs6gEI18clBjfmByMPnYExfi6mrU0zKxX4ZqLiMaZ0/5ocwidz49c04MCMw==
+
+"@koromix/koffi-linux-ia32@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-ia32/-/koffi-linux-ia32-3.4.0.tgz#c19e9d8946fab200ddf07250a2222fded29e72a0"
+  integrity sha512-1bFy3UsBfR2BrqG1rPdVftxdtRnu/ivZ1PYghzuRJNSzmpPMk0xjJ5lTXvuudPMqr3ShYL31I65d5DoyT1ar4Q==
+
+"@koromix/koffi-linux-loong64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-loong64/-/koffi-linux-loong64-3.4.0.tgz#958e930bfcbb2045c819aed9696b58003ceab997"
+  integrity sha512-hUWHpaZcaWDDjBfzu2t3V7JoJRtRRGcy+UeLzV3KQPAob6QeaF0e0yF1I2Kq0FgKJWgZN1hn8oZSLHU4zSOX8Q==
+
+"@koromix/koffi-linux-ppc64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-ppc64/-/koffi-linux-ppc64-3.4.0.tgz#9f3be8e8827d64a5e4a1ffd92faf7e955e45596d"
+  integrity sha512-/p3IY6bLqXI6VRpM3tj+KEp6r4jKF5x0x7raYQ3YrMvFry/D04GPVpUa3OZou7vUf5HtFpDCCqfWfGDwn1CIgg==
+
+"@koromix/koffi-linux-riscv64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-riscv64/-/koffi-linux-riscv64-3.4.0.tgz#ed6957a3e509568593a16ca0fa0fbce921582a02"
+  integrity sha512-Y3ZyAfr/vZOW7KTlrZsHRDaL6iC5ybo/TyLDOnAtXsdF8O0+TVxCaf+WabZTQe27Aepw/MUbhMcNA9OIdc8d0g==
+
+"@koromix/koffi-linux-x64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-linux-x64/-/koffi-linux-x64-3.4.0.tgz#8bb2815273487e0d30fc24ae90580230c3ebfcba"
+  integrity sha512-GWxHMZC068+Mn1tBE33HyaeAnCVnxW8xi7OZ54vDHbDlTmaULh7Zu5nAA2OntFmvy4ovXu2+4JzcgGVgE2ngcA==
+
+"@koromix/koffi-openbsd-arm64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-openbsd-arm64/-/koffi-openbsd-arm64-3.4.0.tgz#608e2d10a08f08c0973632691ccacecee97a876c"
+  integrity sha512-9bP8zy9yhhkovs2UQcZtmWQuw8024AqJ+BgoRQ3Xm32p0mYFncYVX8MOhT+RmUAM5kUgOaBaV1j4pvpOExLSxg==
+
+"@koromix/koffi-openbsd-ia32@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-openbsd-ia32/-/koffi-openbsd-ia32-3.4.0.tgz#385ddbfeca460163290d91a862d5c3d2e8e0d032"
+  integrity sha512-ahAFqd6WYJeYGosYuqIGJz2W6bf98oT1WIWGunf4iCf9Bx9E/qODL0gRhP0JYrGHdK5JB6egq21XDGZoncBQsA==
+
+"@koromix/koffi-openbsd-x64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-openbsd-x64/-/koffi-openbsd-x64-3.4.0.tgz#4bce303ecd2f741c1324ec7d7a0649405beba858"
+  integrity sha512-LBUfOcMsmV1dWgAYNHskBwR7k9+5qz6ctM8drtCW1CBk4zEayEqSWrRJSfQv4y8ULoZTQW4jRSuofzhMfGqo1A==
+
+"@koromix/koffi-win32-arm64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-win32-arm64/-/koffi-win32-arm64-3.4.0.tgz#4d6324f6776b9f55cb097dd621e8dc19ab7628e8"
+  integrity sha512-RweMwLeYUm3XC5ttvpeHdALxUAx13+9iooq0MkZROUVCwZI20FfQyyHB2he0MoT0Ehv+ssZ+B3QJBzvkqB2ZVw==
+
+"@koromix/koffi-win32-ia32@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-win32-ia32/-/koffi-win32-ia32-3.4.0.tgz#6e80aa192254b9e3bc81974fe88e5c6284bd5efe"
+  integrity sha512-OoZySyl5PEmSNBqJN5/yf+ewGZUbhUbDix0gAhZ28SUOcTfY4NuBQY/HgUaUrDcO8p9Rck2acDcc/AnxiadGWg==
+
+"@koromix/koffi-win32-x64@3.4.0":
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/@koromix/koffi-win32-x64/-/koffi-win32-x64-3.4.0.tgz#fb00e2383d0b6f03a9f7616e6b7792bd481a49d3"
+  integrity sha512-wYmu8Oj8wsCqflLbiqS/s/quoYaonIr/K50o9YQljRUT0qMFGO8gI1JczHwdGHbfZkksJg9GRIiKN6tsyQxNqA==
 
 "@legendapp/list@3.3.3":
   version "3.3.3"
@@ -12347,6 +12505,32 @@ kleur@^3.0.3:
   resolved "https://registry.npmjs.org/kleur/-/kleur-3.0.3.tgz"
   integrity sha512-eTIzlVOSUR+JxdDFepEYcBMtZ9Qqdef+rnzWdRZuMbOywu5tO2w2N7rqjoANZ5k9vywhL6Br1VRjUIgTQx4E8w==
 
+koffi@^3.1.0:
+  version "3.4.0"
+  resolved "https://registry.yarnpkg.com/koffi/-/koffi-3.4.0.tgz#ef1e5144d34b02809e3c16048d5f584461588bb9"
+  integrity sha512-JwFEg0UpPTphr2maaMcpOMAHGg84M5TFhfzMOY5t1JDwwU+erwSm6eLFhhxVELI3yr1F0g3j2BP7zi0L+1rp3Q==
+  optionalDependencies:
+    "@koromix/koffi-android-arm64" "3.4.0"
+    "@koromix/koffi-android-x64" "3.4.0"
+    "@koromix/koffi-darwin-arm64" "3.4.0"
+    "@koromix/koffi-darwin-x64" "3.4.0"
+    "@koromix/koffi-freebsd-arm64" "3.4.0"
+    "@koromix/koffi-freebsd-ia32" "3.4.0"
+    "@koromix/koffi-freebsd-x64" "3.4.0"
+    "@koromix/koffi-linux-arm" "3.4.0"
+    "@koromix/koffi-linux-arm64" "3.4.0"
+    "@koromix/koffi-linux-ia32" "3.4.0"
+    "@koromix/koffi-linux-loong64" "3.4.0"
+    "@koromix/koffi-linux-ppc64" "3.4.0"
+    "@koromix/koffi-linux-riscv64" "3.4.0"
+    "@koromix/koffi-linux-x64" "3.4.0"
+    "@koromix/koffi-openbsd-arm64" "3.4.0"
+    "@koromix/koffi-openbsd-ia32" "3.4.0"
+    "@koromix/koffi-openbsd-x64" "3.4.0"
+    "@koromix/koffi-win32-arm64" "3.4.0"
+    "@koromix/koffi-win32-ia32" "3.4.0"
+    "@koromix/koffi-win32-x64" "3.4.0"
+
 kokoro-js@^1.2.1:
   version "1.2.1"
   resolved "https://registry.npmjs.org/kokoro-js/-/kokoro-js-1.2.1.tgz"
@@ -18350,6 +18534,11 @@ vscode-jsonrpc@8.2.0:
   resolved "https://registry.npmjs.org/vscode-jsonrpc/-/vscode-jsonrpc-8.2.0.tgz"
   integrity sha512-C+r0eKJUIfiDIfwJhria30+TYWPtuHJXHtI7J0YlOmKAo7ogxP20T0zxB7HZQIFhIyvoBPwWskjxrvAtfjyZfA==
 
+vscode-jsonrpc@^8.2.1:
+  version "8.2.1"
+  resolved "https://registry.yarnpkg.com/vscode-jsonrpc/-/vscode-jsonrpc-8.2.1.tgz#a322cc0f1d97f794ffd9c4cd2a898a0bde097f34"
+  integrity sha512-kdjOSJ2lLIn7r1rtrMbbNCHjyMPfRnowdKjBQ+mGq6NAW5QY2bEZC/khaC5OR8svbbjvLEaIXkOq45e2X9BIbQ==
+
 vscode-languageserver-protocol@3.17.5:
   version "3.17.5"
   resolved "https://registry.npmjs.org/vscode-languageserver-protocol/-/vscode-languageserver-protocol-3.17.5.tgz"
@@ -18877,7 +19066,7 @@ zod-to-json-schema@^3.25.1:
   resolved "https://registry.yarnpkg.com/zod-to-json-schema/-/zod-to-json-schema-3.25.2.tgz#3fa799a7badd554541472fb65843fdc460b2e5aa"
   integrity sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA==
 
-zod@4.6.7, "zod@^3.25 || ^4.0", zod@^4.3.5:
+zod@4.6.7, "zod@^3.25 || ^4.0", zod@^4.3.5, zod@^4.3.6:
   version "4.6.7"
   resolved "https://registry.yarnpkg.com/zod/-/zod-4.6.7.tgz#e806cf64a7f4e37635ce9f2f52c04c3766f75e5b"
   integrity sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==

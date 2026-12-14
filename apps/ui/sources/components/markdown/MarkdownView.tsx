@@ -58,6 +58,7 @@ export const MarkdownView = React.memo((props: {
     highlightSourceRange?: MarkdownSourceRange | null;
     selectionActions?: readonly MarkdownSelectionAction[];
     agentTexMath?: boolean;
+    opaqueCitationDisplay?: 'numeric';
 }) => {
     const profile = normalizeMarkdownRenderingProfile({
         profile: props.profile,
@@ -87,6 +88,7 @@ export const MarkdownView = React.memo((props: {
             highlightSourceRange={props.highlightSourceRange}
             selectionActions={props.selectionActions}
             agentTexMath={props.agentTexMath === true}
+            opaqueCitationDisplay={props.opaqueCitationDisplay}
         />
     );
 });

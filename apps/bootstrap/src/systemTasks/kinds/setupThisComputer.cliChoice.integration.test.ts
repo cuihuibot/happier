@@ -57,7 +57,7 @@ const has = (flag) => args.includes(flag);
 const out = (value) => console.log(JSON.stringify(value));
 if (has('--version')) console.log(${JSON.stringify(params.version)});
 else if (args[0] === 'daemon' && args[1] === 'status') out(${JSON.stringify(status)});
-else if (args[0] === 'auth' && args[1] === 'status') out({ ok: true, data: { authenticated: true, accountId: 'acct_app', machineId: 'machine-1' } });
+else if (args[0] === 'auth' && args[1] === 'status') out({ v: 1, ok: true, kind: 'auth_status', data: { authenticated: true, accountId: 'acct_app', machineId: 'machine-1' } });
 else if (args[0] === 'server' && args[1] === 'set') out({ ok: true, data: { active: { serverUrl: ${JSON.stringify(RELAY)}, comparableKey: 'relay.example.test' } } });
 else if (args[1] === 'service' && args[2] === 'list') out({ entries: ${params.userPinPath ? `[JSON.parse(require('node:fs').readFileSync(${JSON.stringify(params.userPinPath)}, 'utf8'))]` : '[]'}, services: [], capabilities: { pinnedServiceCoexistence: true } });
 else if (args[1] === 'service' && args[2] === 'install' && has('--dry-run')) out(${JSON.stringify(params.dryRun)});

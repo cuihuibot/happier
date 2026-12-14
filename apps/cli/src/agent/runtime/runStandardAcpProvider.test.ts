@@ -10,10 +10,12 @@ import { createEnvKeyScope } from '@/testkit/env/envScope';
 import { createTempDir, removeTempDir } from '@/testkit/fs/tempDir';
 import { reloadConfiguration } from '@/configuration';
 import * as daemonControlClient from '@/daemon/controlClient';
+import { HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY } from '@/daemon/spawn/pendingFirstInput';
 import { runPermissionModePromptLoop } from './runPermissionModePromptLoop';
 import { createPermissionModeQueueState } from './createPermissionModeQueueState';
 
 import { runStandardAcpProvider, type StandardAcpProviderConfig, type StandardAcpProviderRunOptions } from './runStandardAcpProvider';
+import { SESSION_ABORT_ACK_CONTRACT_MS, SESSION_ABORT_FLUSH_BUDGET_MS } from '@/session/transport/shared/sessionTimeouts';
 
 /**
  * Observes the Session itself rather than any single archive helper: every archive
@@ -266,8 +268,8 @@ describe('runStandardAcpProvider', () => {
   it.each(['runtime', 'startup'] as const)('respects %s ownership when reporting tmux startup fallback', async (terminalHostOwner) => {
     const harness = createHarness();
     const home = await createTempDir('happier-provider-terminal-owner-');
-    const env = createEnvKeyScope(['HAPPIER_HOME_DIR']);
-    env.patch({ HAPPIER_HOME_DIR: home });
+    const env = createEnvKeyScope(['HAPPIER_HOME_DIR', HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY]);
+    env.patch({ HAPPIER_HOME_DIR: home, [HAPPIER_DAEMON_PENDING_FIRST_INPUT_ENV_KEY]: undefined });
     reloadConfiguration();
     const daemonReport = vi.spyOn(daemonControlClient, 'notifyDaemonSessionStarted').mockResolvedValue({});
     harness.opts.startedBy = 'daemon';
@@ -764,6 +766,7 @@ describe('runStandardAcpProvider', () => {
 
     expect(runtime.steerPrompt).toHaveBeenCalledWith('hello', {
       onProviderPromptAccepted: expect.any(Function),
+      onProviderPromptRejected: expect.any(Function),
     });
   });
 
@@ -850,7 +853,7 @@ describe('runStandardAcpProvider', () => {
       setSessionMode: vi.fn(async () => undefined),
       setSessionConfigOption: vi.fn(async () => undefined),
       setSessionModel: vi.fn(async () => undefined),
-      steerPrompt: vi.fn(async () => undefined),
+      steerPrompt: vi.fn(async (_text: string, _identity?: { onProviderPromptRejected?: () => void }) => undefined),
     };
 
     harness.config.createRuntime = () => runtime as any;
@@ -887,8 +890,17 @@ describe('runStandardAcpProvider', () => {
       localId: 'local-1',
       localIds: ['local-1'],
       onProviderPromptAccepted: expect.any(Function),
+      onProviderPromptRejected: expect.any(Function),
       userMessageSeq: 1,
       userMessageSeqs: [1],
+    });
+    // A steer the provider refused returns to pending delivery instead of staying in flight.
+    const observeOutcome = harness.session.bindProviderInputOutcomeProducer.mock.results[0]?.value;
+    runtime.steerPrompt.mock.calls[0]?.[1]?.onProviderPromptRejected?.();
+    expect(observeOutcome).toHaveBeenCalledWith({
+      kind: 'rejected_before_effect',
+      localId: 'local-1',
+      reason: 'steering_unavailable',
     });
   });
 
@@ -1211,6 +1223,39 @@ describe('runStandardAcpProvider', () => {
     expect(sessionWasArchived(harness.session)).toBe(false);
   });
 
+  /**
+   * B18 corridor at the public boundary: the registered `abort` RPC promise is what the UI awaits
+   * under its 30,000 ms encrypted-abort ack contract. This uses the REAL provider-enforced
+   * permission handler (not the harness stub) against a session whose best-effort write drain
+   * never settles, on the real clock at the production budget, so it fails if the bound is removed
+   * from the corridor owner. Final cleanup spends its own budget interval after the aborting turn.
+   */
+  it('settles the public abort RPC and reaches native cancel when session writes never drain', async () => {
+    const harness = createHarness();
+    harness.session.flush = vi.fn(() => new Promise<void>(() => undefined));
+    harness.deps.createProviderEnforcedPermissionHandlerFn = createProviderEnforcedPermissionHandler as any;
+
+    let abortAckMs = Number.NaN;
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      const abort = harness.handlers.get('abort');
+      expect(abort).toBeTypeOf('function');
+      const startedAt = Date.now();
+      await abort?.();
+      abortAckMs = Date.now() - startedAt;
+    };
+
+    await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+
+    expect(Number.isNaN(abortAckMs)).toBe(false);
+    expect(abortAckMs).toBeGreaterThanOrEqual(SESSION_ABORT_FLUSH_BUDGET_MS);
+    expect(abortAckMs).toBeLessThan(SESSION_ABORT_ACK_CONTRACT_MS);
+    expect(harness.session.sendAgentMessage).toHaveBeenCalledWith(
+      'qwen',
+      expect.objectContaining({ type: 'turn_aborted' }),
+    );
+    expect(harness.runtime.cancel).toHaveBeenCalledTimes(1);
+  }, 45_000);
+
   it('keeps final cleanup idempotent after abort cancels pending permissions', async () => {
     const harness = createHarness();
     harness.deps.runPermissionModePromptLoopFn = async () => {
@@ -1268,7 +1313,8 @@ describe('runStandardAcpProvider', () => {
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     harness.deps.runPermissionModePromptLoopFn = async () => {
       await harness.handlers.get('abort')?.(undefined);
-      expect(harness.runtime.cancel).toHaveBeenLastCalledWith();
+      // Cuihui abort-intent contract: the abort RPC is an explicit cancellation.
+      expect(harness.runtime.cancel).toHaveBeenLastCalledWith({ intent: 'explicit-cancel' });
       await harness.metrics.killHandler?.();
     };
 
@@ -1278,7 +1324,7 @@ describe('runStandardAcpProvider', () => {
       exitSpy.mockRestore();
     }
 
-    expect(harness.runtime.cancel).toHaveBeenLastCalledWith({ sessionEnding: true });
+    expect(harness.runtime.cancel).toHaveBeenLastCalledWith({ sessionEnding: true, intent: 'shutdown' });
   });
 
   // Archiving is a user-intent action, never a lifecycle consequence. A terminal-started
@@ -1302,6 +1348,70 @@ describe('runStandardAcpProvider', () => {
     expect(sessionWasArchived(harness.session)).toBe(false);
     expect(harness.session.close).toHaveBeenCalled();
     expect(harness.metrics.cleanupCalls).toBe(1);
+  });
+
+  // A provider whose process owns the user's terminal (Pi native TUI) ends the runner when that
+  // process exits; the runner then cleans up exactly as for any other termination.
+  it('lets the provider runtime end the runner with the provider exit code', async () => {
+    const harness = createHarness();
+    harness.opts.startedBy = 'terminal';
+    let requestRunnerTermination: Parameters<StandardAcpProviderConfig['createRuntime']>[0]['requestRunnerTermination'] | null = null;
+    harness.config.createRuntime = (params) => {
+      requestRunnerTermination = params.requestRunnerTermination;
+      return harness.runtime;
+    };
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      requestRunnerTermination?.({ kind: 'exit', code: 7 });
+    };
+
+    try {
+      await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+      await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(7));
+    } finally {
+      exitSpy.mockRestore();
+    }
+
+    expect(harness.runtime.cancel).toHaveBeenCalled();
+    expect(harness.session.close).toHaveBeenCalledTimes(1);
+    expect(harness.metrics.cleanupCalls).toBe(1);
+    expect(sessionWasArchived(harness.session)).toBe(false);
+  });
+
+  it('dispatches provider-owned Stop while the Session flush is blocked', async () => {
+    const harness = createHarness();
+    let releaseFlush!: () => void;
+    const flush = new Promise<void>((resolve) => { releaseFlush = resolve; });
+    harness.session.flush.mockImplementation(() => flush);
+    delete harness.deps.createProviderEnforcedPermissionHandlerFn;
+    let cancelled = false;
+    const backend = createFakeAcpRuntimeBackend({
+      cancel: async () => { cancelled = true; },
+    });
+    harness.config.createRuntime = (params) => createTestAcpRuntime({
+      provider: 'pi',
+      directory: params.directory,
+      session: params.session,
+      messageBuffer: params.messageBuffer,
+      mcpServers: {},
+      permissionHandler: params.permissionHandler,
+      onThinkingChange: params.setThinking,
+      promptTurnOwner: 'provider',
+      ensureBackend: async () => backend,
+    });
+    harness.deps.runPermissionModePromptLoopFn = async (params: Parameters<typeof runPermissionModePromptLoop>[0]) => {
+      await params.runtime.startOrLoad({});
+      const stop = Promise.resolve(harness.handlers.get('abort')?.());
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(cancelled).toBe(true);
+      } finally {
+        releaseFlush();
+        await stop;
+      }
+    };
+
+    await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
   });
 
   it.each(['completed', 'failed', 'flush-failed'] as const)(
@@ -1695,5 +1805,156 @@ describe('runStandardAcpProvider', () => {
 
     expect(harness.config.declaredSessionLoadSupport).toBeUndefined();
     expect(observedFailClosed).toBe(false);
+  });
+});
+
+/**
+ * Every abort path in this runner converges on one `handleAbort` helper, so the *reason* for the
+ * abort only survives if each registration site states it. That distinction is load-bearing: a
+ * backend that can permanently abandon provider-side work uses it to tell a user cancellation
+ * ("throw this away") apart from a process shutdown ("stop, but stay resumable").
+ *
+ * These tests drive the real registration sites — the `abort` RPC handler, the kill-session
+ * handler and the permission handler's abort callback — rather than calling `handleAbort`
+ * directly, because the whole defect class here is a call site that forgets to pass its intent.
+ */
+describe('runStandardAcpProvider abort intent', () => {
+  const cancelIntents = (runtime: { cancel: ReturnType<typeof vi.fn> }): unknown[] =>
+    runtime.cancel.mock.calls.map((call: readonly unknown[]) =>
+      (call[0] as { intent?: unknown } | undefined)?.intent);
+
+  it('reports an explicit cancellation when the abort RPC is invoked', async () => {
+    const harness = createHarness();
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      const abort = harness.handlers.get('abort');
+      expect(abort).toBeTypeOf('function');
+      await abort?.({});
+    };
+
+    await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+
+    expect(cancelIntents(harness.runtime)).toEqual(['explicit-cancel']);
+  });
+
+  // `happier session stop` reaches the runner as SIGTERM, and a kill-session request reaches the
+  // same termination handler. Neither means "abandon the work", so neither may claim to.
+  it('reports a shutdown when the session is terminated rather than cancelled', async () => {
+    const harness = createHarness();
+    harness.opts.startedBy = 'daemon';
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      await harness.metrics.killHandler?.();
+    };
+
+    try {
+      await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+    } finally {
+      exitSpy.mockRestore();
+    }
+
+    expect(cancelIntents(harness.runtime)).toEqual(['shutdown']);
+  });
+
+  // An `abort` permission decision is the user declining and abandoning the turn.
+  it('reports an explicit cancellation when a permission decision aborts the turn', async () => {
+    const harness = createHarness();
+    let onAbortRequested: (() => void | Promise<void>) | null = null;
+    harness.deps.createProviderEnforcedPermissionHandlerFn = (params: any) => {
+      onAbortRequested = params.onAbortRequested ?? null;
+      return {
+        setPermissionMode: () => undefined,
+        abortPendingRequestsAndFlush: async () => undefined,
+        reset: () => undefined,
+        updateSession: () => undefined,
+      };
+    };
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      expect(onAbortRequested).toBeTypeOf('function');
+      await onAbortRequested?.();
+    };
+
+    await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+
+    expect(cancelIntents(harness.runtime)).toEqual(['explicit-cancel']);
+  });
+
+  // Aborts are de-duplicated while one is in flight. A user cancelling *while* the process is
+  // already shutting down must not be swallowed by that de-duplication: the shutdown deliberately
+  // leaves the work resumable, so losing the cancellation would leave the abandoned work alive.
+  it('escalates to an explicit cancellation when a cancel races in behind a shutdown', async () => {
+    const harness = createHarness();
+    harness.opts.startedBy = 'daemon';
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    let releaseShutdownCancel!: () => void;
+    const shutdownCancelBlocked = new Promise<void>((resolve) => {
+      releaseShutdownCancel = resolve;
+    });
+    let sawFirstCancel!: () => void;
+    const firstCancelStarted = new Promise<void>((resolve) => {
+      sawFirstCancel = resolve;
+    });
+    let first = true;
+    harness.runtime.cancel = vi.fn(async () => {
+      if (!first) return;
+      first = false;
+      sawFirstCancel();
+      await shutdownCancelBlocked;
+    });
+
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      const shutdown = Promise.resolve(harness.metrics.killHandler?.());
+      await firstCancelStarted;
+      // The cancellation arrives while the shutdown's own cancel is still in flight.
+      const cancelled = Promise.resolve(harness.handlers.get('abort')?.({}));
+      releaseShutdownCancel();
+      await Promise.all([shutdown, cancelled]);
+    };
+
+    try {
+      await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+    } finally {
+      exitSpy.mockRestore();
+    }
+
+    expect(cancelIntents(harness.runtime)).toEqual(['shutdown', 'explicit-cancel']);
+  });
+
+  // The reverse race must NOT escalate: a shutdown arriving behind a cancellation is weaker, and
+  // re-running it would only add noise. The cancellation already abandoned the work.
+  it('does not downgrade or repeat when a shutdown races in behind an explicit cancel', async () => {
+    const harness = createHarness();
+    harness.opts.startedBy = 'daemon';
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    let releaseCancel!: () => void;
+    const cancelBlocked = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    let sawFirstCancel!: () => void;
+    const firstCancelStarted = new Promise<void>((resolve) => {
+      sawFirstCancel = resolve;
+    });
+    let first = true;
+    harness.runtime.cancel = vi.fn(async () => {
+      if (!first) return;
+      first = false;
+      sawFirstCancel();
+      await cancelBlocked;
+    });
+
+    harness.deps.runPermissionModePromptLoopFn = async () => {
+      const cancelled = Promise.resolve(harness.handlers.get('abort')?.({}));
+      await firstCancelStarted;
+      const shutdown = Promise.resolve(harness.metrics.killHandler?.());
+      releaseCancel();
+      await Promise.all([cancelled, shutdown]);
+    };
+
+    try {
+      await runStandardAcpProvider(harness.opts, harness.config, harness.deps);
+    } finally {
+      exitSpy.mockRestore();
+    }
+
+    expect(cancelIntents(harness.runtime)).toEqual(['explicit-cancel']);
   });
 });

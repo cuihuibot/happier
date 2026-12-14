@@ -12,7 +12,7 @@ import type {
   SessionProviderInputOutcomeProducer,
 } from '@/api/session/sessionClient';
 import { connectionState } from '@/api/offline/serverConnectionErrors';
-import type { MachineMetadata, Metadata, PermissionMode } from '@/api/types';
+import type { MachineMetadata, Metadata, PermissionMode, SessionLaunchOrigin } from '@/api/types';
 import { createProviderEnforcedPermissionHandler } from '@/agent/permissions/createProviderEnforcedPermissionHandler';
 import type { ProviderEnforcedPermissionHandler } from '@/agent/permissions/ProviderEnforcedPermissionHandler';
 import type { AgentCancelOptions } from '@/agent/core/AgentBackend';
@@ -22,7 +22,6 @@ import { createPermissionModeQueueState } from '@/agent/runtime/createPermission
 import {
   resolveRuntimeAwarePendingForegroundSteerability,
   resolveSessionPendingQueueDeliveryTiming,
-  resolveSessionPendingQueueMaxPopPerWake,
 } from '@/agent/runtime/sessionInput/pendingQueueDrainPolicy';
 import { createSessionProviderInputConsumer } from '@/agent/runtime/sessionInput/SessionProviderInputConsumer';
 import type { SessionProviderInputConsumer } from '@/agent/runtime/sessionInput/types';
@@ -30,8 +29,14 @@ import { createSessionMetadata, type CreateSessionMetadataOptions } from '@/agen
 import { createStartupMetadataOverrides } from '@/agent/runtime/createStartupMetadataOverrides';
 import { initializeBackendApiContext } from '@/agent/runtime/initializeBackendApiContext';
 import { initializeBackendRunSession, type InitializeBackendRunSessionOptions } from '@/agent/runtime/initializeBackendRunSession';
-import { registerRunnerTerminationHandlers } from '@/agent/runtime/runnerTerminationHandlers';
-import { runPermissionModePromptLoop, type ProviderStartupControls, type ReadyNotificationTurnContext } from '@/agent/runtime/runPermissionModePromptLoop';
+import { registerRunnerTerminationHandlers, type RunnerTerminationHandlerRegistration } from '@/agent/runtime/runnerTerminationHandlers';
+import type { RunnerTerminationEvent } from '@/agent/runtime/runnerTerminationOutcome';
+import {
+  DEFAULT_RUNNER_ABORT_INTENT,
+  isStrongerRunnerAbortIntent,
+  type RunnerAbortIntent,
+} from '@/agent/runtime/runnerAbortIntent';
+import { runPermissionModePromptLoop, type DescribeUnavailableRuntimeReset, type ProviderStartupControls, type ReadyNotificationTurnContext } from '@/agent/runtime/runPermissionModePromptLoop';
 import { getSessionNotificationTitle } from '@/agent/runtime/readyNotificationContext';
 import { resolveReadyNotificationAssistantText } from '@/agent/runtime/readyNotificationAssistantText';
 import { sendReadyWithPushNotification } from '@/agent/runtime/sendReadyWithPushNotification';
@@ -57,9 +62,10 @@ import {
   prepareAgentNativeReturnStrictResume,
 } from '@/session/agentTransition/agentNativeReturn';
 import { withCurrentHappierSessionId } from '@/agent/runtime/session/currentSessionIdEnv';
-import type { ProviderTurnCompletionResult } from './providerPromptSubmission';
+import type { ProviderPromptTurnOwner, ProviderTurnCompletionResult } from './providerPromptSubmission';
 
 type RuntimeForLoop = {
+  promptTurnOwner?: ProviderPromptTurnOwner;
   beginTurn: () => void;
   startOrLoad: (opts: { resumeId?: string }) => Promise<unknown>;
   drainPendingAfterStartOrLoad?: () => Promise<void>;
@@ -77,6 +83,7 @@ type RuntimeForLoop = {
     message: string,
     identity?: InFlightSteerPromptOptions & Readonly<{
       onProviderPromptAccepted?: () => void;
+      onProviderPromptRejected?: () => void;
     }>,
   ) => Promise<void>;
   flushTurn: () => void | ProviderTurnCompletionResult | Promise<void | ProviderTurnCompletionResult>;
@@ -85,6 +92,7 @@ type RuntimeForLoop = {
   cancel: (options?: AgentCancelOptions) => Promise<void>;
   setSessionMode: (modeId: string) => Promise<void>;
   clearSessionModeOverride?: () => Promise<void>;
+  applyPermissionModeInPlace?: () => Promise<boolean>;
   setSessionConfigOption: (configId: string, value: string | number | boolean | null) => Promise<void>;
   setSessionModel: (modelId: string) => Promise<void>;
 };
@@ -154,9 +162,21 @@ export type StandardAcpProviderConfig = {
     memoryRecallGuidanceEnabled: boolean;
     processEnv?: NodeJS.ProcessEnv;
     toolDelivery: 'native_mcp' | 'shell_bridge' | 'unsupported';
-    pendingQueueDrainMaxPopPerWake?: number;
     providerInputConsumer: SessionProviderInputConsumer<unknown, unknown>;
     turnAssistantPreviewTracker: TurnAssistantPreviewTracker;
+    /**
+     * Authoritative create-or-load origin for this launch, supplied by the
+     * common session initializer. Optional so existing runtime factories that
+     * do not consume it are unaffected; absent is equivalent to 'unknown'.
+     */
+    sessionLaunchOrigin?: SessionLaunchOrigin;
+    onProviderTurnCompleted?: (result: ProviderTurnCompletionResult) => void;
+    /**
+     * Ends this runner through its canonical termination path (cleanup, session close, exit
+     * code). For providers whose own process owns the user's terminal and therefore defines
+     * the runner's lifetime, e.g. Pi's native TUI exiting.
+     */
+    requestRunnerTermination: (event: RunnerTerminationEvent) => void;
     startupOverrides?: {
       mode?: { modeId: string; updatedAt?: number } | null;
       model?: { modelId: string; updatedAt?: number } | null;
@@ -167,10 +187,16 @@ export type StandardAcpProviderConfig = {
   beforeInitializeSession?: (params: { metadata: Metadata; opts: StandardAcpProviderRunOptions }) => void;
   onAttachMetadataSnapshotMissing?: (error: unknown | null) => void;
   onAttachMetadataSnapshotError?: (error: unknown) => void;
+  prepareAttachedAgentState?: InitializeBackendRunSessionOptions['prepareAttachedAgentState'];
   onSessionSwap?: (params: { session: ApiSessionClient }) => void | Promise<void>;
   onAfterStart?: (params: { session: ApiSessionClient; runtime: RuntimeForLoop } & ProviderStartupControls) => void | Promise<void>;
   onAfterReset?: (params: { session: ApiSessionClient; runtime: RuntimeForLoop }) => void | Promise<void>;
   onDispose?: (params: { session: ApiSessionClient; runtime: RuntimeForLoop }) => void | Promise<void>;
+  /**
+   * For providers whose runtime is the user's own terminal process and cannot be reset: the notice
+   * shown instead of resetting for `/clear` or for queue settings that would need a restart.
+   */
+  describeUnavailableRuntimeReset?: DescribeUnavailableRuntimeReset;
   startRuntimeBeforeFirstPrompt?: boolean;
   /**
    * The provider/catalog declaration that this backend owns ACP `session/load` — the same
@@ -259,7 +285,6 @@ export async function runStandardAcpProvider(
   // keep policy/tooling decisions in the ACP family instead of inheriting a built-in default.
   const policyAgentId = resolveAgentIdFromFlavor(config.flavor) ?? 'customAcp';
   const accountSettings = opts.accountSettingsContext?.settings ?? null;
-  const pendingQueueDrainMaxPopPerWake = resolveSessionPendingQueueMaxPopPerWake(accountSettings);
   const permissionModeSeed = resolvePermissionModeSeedForAgentStart({
     agentId: policyAgentId,
     backendTarget: opts.backendTarget,
@@ -309,6 +334,7 @@ export async function runStandardAcpProvider(
     metadata,
     state,
     existingSessionId: opts.existingSessionId,
+    prepareAttachedAgentState: config.prepareAttachedAgentState,
     uiLogPrefix: config.uiLogPrefix,
     terminalAgentLabel: policyAgentId,
     terminalHostOwner: config.terminalHostOwner,
@@ -394,9 +420,21 @@ export async function runStandardAcpProvider(
               providerInputOutcomeObserver?.({ kind: 'accepted', localId: localIds[0] });
             }
           };
+          // A refused steer returns to the pending queue, which redelivers it once steering is safe
+          // again or as the next turn.
+          const onProviderPromptRejected = (): void => {
+            if (localIds.length === 1) {
+              providerInputOutcomeObserver?.({
+                kind: 'rejected_before_effect',
+                localId: localIds[0],
+                reason: 'steering_unavailable',
+              });
+            }
+          };
           await runtime.steerPrompt!(text, {
             ...(identity ?? {}),
             onProviderPromptAccepted,
+            onProviderPromptRejected,
           });
         },
       });
@@ -411,7 +449,8 @@ export async function runStandardAcpProvider(
       if (!runtime) {
         throw new Error('active-turn cancellation is not available');
       }
-      await runtime.cancel();
+      // In-flight steer cancellation is the user abandoning the current turn.
+      await runtime.cancel({ intent: 'explicit-cancel' });
     },
   };
 
@@ -466,7 +505,8 @@ export async function runStandardAcpProvider(
       logPath: process.env.DEBUG ? logger.getLogPath() : undefined,
       onExit: async () => {
         shouldExit = true;
-        await handleAbort({ sessionEnding: true });
+        // The user closed the terminal UI. That stops this process; it does not abandon the work.
+        await handleAbort({ sessionEnding: true, intent: 'shutdown' });
       },
     }), { exitOnCtrlC: false, patchConsole: false });
   };
@@ -510,6 +550,9 @@ export async function runStandardAcpProvider(
   let thinking = false;
   let shouldExit = false;
   let abortController = new AbortController();
+  // Set while an explicit abort is running so the prompt loop can wait for it instead of
+  // spinning on a signal that is already aborted.
+  let abortSettledSignal: Promise<void> | null = null;
   const getKeepAliveMode = (): KeepAliveMode => config.resolveKeepAliveMode?.() ?? 'remote';
   let lastKeepAliveSentAt = 0;
   let lastKeepAliveSignature: string | null = null;
@@ -566,7 +609,6 @@ export async function runStandardAcpProvider(
   const providerInputConsumer = createSessionProviderInputConsumerFn({
     messageQueue,
     session,
-    pendingDrainMaxPopPerWake: pendingQueueDrainMaxPopPerWake,
     resolvePendingQueueDeliveryTiming: () => resolveSessionPendingQueueDeliveryTiming(
       opts.accountSettingsContext?.settings ?? null,
     ),
@@ -578,6 +620,9 @@ export async function runStandardAcpProvider(
       });
     },
   });
+  // Late-bound: termination handlers register after the runtime exists, and a runtime can
+  // only observe its provider ending after it has started.
+  let terminationHandlers: RunnerTerminationHandlerRegistration | null = null;
   const runtime = config.createRuntime({
     directory: runtimeDirectory,
     metadata: runtimeMetadata,
@@ -592,9 +637,13 @@ export async function runStandardAcpProvider(
     memoryRecallGuidanceEnabled,
     processEnv: withCurrentHappierSessionId(process.env, session.sessionId),
     toolDelivery,
-    pendingQueueDrainMaxPopPerWake,
     providerInputConsumer: providerInputConsumer as SessionProviderInputConsumer<unknown, unknown>,
     turnAssistantPreviewTracker,
+    sessionLaunchOrigin: initializedSession.sessionLaunchOrigin,
+    onProviderTurnCompleted: (turnResult) => {
+      if (!shouldExit) sendReady({ turnToken: null, startSeqExclusive: null, turnResult });
+    },
+    requestRunnerTermination: (event) => terminationHandlers?.requestTermination(event),
   });
   runtime.drainPendingAfterStartOrLoad = async () => {
     await providerInputConsumer.drainPending({ reason: 'standard-acp-start-or-load' });
@@ -604,6 +653,8 @@ export async function runStandardAcpProvider(
 
   let cleanupPromise: Promise<void> | null = null;
   let explicitAbortPromise: Promise<void> | null = null;
+  // Why the in-flight abort was started, so a later stronger intent can escalate past it.
+  let explicitAbortIntent: RunnerAbortIntent = DEFAULT_RUNNER_ABORT_INTENT;
   let providerInputDispatchDrain: Promise<void> | null = null;
   const closeProviderInputAdmission = (): Promise<void> => {
     providerInputDispatchDrain ??= providerInputConsumer.closeProviderInputAdmissionAndWaitForDispatches();
@@ -648,30 +699,70 @@ export async function runStandardAcpProvider(
   };
 
   const handleAbort = (options?: AgentCancelOptions): Promise<void> => {
-    if (explicitAbortPromise) return explicitAbortPromise;
+    const intent: RunnerAbortIntent = options?.intent ?? DEFAULT_RUNNER_ABORT_INTENT;
+    if (explicitAbortPromise) {
+      // De-duplication must not swallow a stronger intent. A shutdown already in flight has
+      // cancelled the turn but deliberately left the work resumable; an explicit cancellation
+      // arriving behind it still has to reach the runtime, or the user's cancellation is lost.
+      if (!isStrongerRunnerAbortIntent(intent, explicitAbortIntent)) return explicitAbortPromise;
+      const inFlight = explicitAbortPromise;
+      explicitAbortIntent = intent;
+      const escalation = (async () => {
+        await inFlight.catch(() => {});
+        logger.debug(`${config.uiLogPrefix} Escalating an in-flight shutdown to an explicit cancellation`);
+        try {
+          await runtime.cancel({ ...options, intent });
+        } catch (error) {
+          logger.debug(`${config.uiLogPrefix} Failed to escalate cancellation (non-fatal)`, error);
+        }
+      })();
+      explicitAbortPromise = escalation;
+      abortSettledSignal = escalation;
+      const clearEscalation = (): void => {
+        if (explicitAbortPromise === escalation) explicitAbortPromise = null;
+        if (abortSettledSignal === escalation) abortSettledSignal = null;
+      };
+      void escalation.then(clearEscalation, clearEscalation);
+      return escalation;
+    }
+    explicitAbortIntent = intent;
     const operation = (async () => {
-      logger.debug(`${config.uiLogPrefix} Abort requested`);
-      await permissionHandler.abortPendingRequestsAndFlush('Aborted by user');
-      session.sendAgentMessage(config.agentMessageType, { type: 'turn_aborted', id: randomUUID() });
-      abortController.abort();
+      logger.debug(`${config.uiLogPrefix} Abort requested (intent=${intent})`);
+      const providerOwnsPromptTurn = runtime.promptTurnOwner === 'provider';
+      if (!providerOwnsPromptTurn) {
+        await permissionHandler.abortPendingRequestsAndFlush('Aborted by user');
+        session.sendAgentMessage(config.agentMessageType, { type: 'turn_aborted', id: randomUUID() });
+        abortController.abort();
+      }
       try {
-        await (options ? runtime.cancel(options) : runtime.cancel());
+        const cancellation = runtime.cancel({ ...options, intent });
+        if (providerOwnsPromptTurn) abortController.abort();
+        await cancellation;
       } catch (error) {
         logger.debug(`${config.uiLogPrefix} Failed to cancel current operation (non-fatal)`, error);
+        if (providerOwnsPromptTurn) {
+          session.sendAgentMessage(config.agentMessageType, {
+            type: 'message',
+            message: config.formatPromptErrorMessage(error),
+          });
+        }
       } finally {
         abortController = new AbortController();
       }
     })();
     explicitAbortPromise = operation;
+    abortSettledSignal = operation;
     const clearExplicitAbort = (): void => {
       if (explicitAbortPromise === operation) explicitAbortPromise = null;
+      if (abortSettledSignal === operation) abortSettledSignal = null;
     };
     void operation.then(clearExplicitAbort, clearExplicitAbort);
     return operation;
   };
-  abortRequestedCallback = handleAbort;
+  // An `abort` permission decision is the user explicitly abandoning the turn, not a shutdown.
+  abortRequestedCallback = () => handleAbort({ intent: 'explicit-cancel' });
 
-  const terminationHandlers = registerRunnerTerminationHandlers({
+  const registeredTerminationHandlers = registerRunnerTerminationHandlers({
     process,
     exit: (code) => process.exit(code),
     sessionExitReport: { sessionId: session.sessionId },
@@ -681,21 +772,27 @@ export async function runStandardAcpProvider(
     },
     onTerminate: async () => {
       shouldExit = true;
-      await handleAbort({ sessionEnding: true });
+      // A signal, a kill-session request or a crash. The runtime stops, but the session must stay
+      // resumable: nobody asked for the provider's work to be abandoned. `happier session stop`
+      // arrives here as SIGTERM, which is why this must not be treated as a cancellation.
+      await handleAbort({ sessionEnding: true, intent: 'shutdown' });
       // A terminated runtime leaves the Session inactive, never archived: archiving is a
       // user-intent action owned by setSessionArchivedState. cleanupOnce closes the API
       // session so the Session projection becomes inactive and stays resumable.
       await cleanupOnce();
     },
   });
+  terminationHandlers = registeredTerminationHandlers;
 
   const handleKillSession = async () => {
     logger.debug(`${config.uiLogPrefix} Kill session requested`);
-    terminationHandlers.requestTermination({ kind: 'killSession' });
-    await terminationHandlers.whenTerminated;
+    registeredTerminationHandlers.requestTermination({ kind: 'killSession' });
+    await registeredTerminationHandlers.whenTerminated;
   };
 
-  session.rpcHandlerManager.registerHandler('abort', () => handleAbort());
+  // The intent is fixed here, at the registration site. The RPC payload is deliberately ignored so
+  // a remote caller cannot downgrade an explicit cancellation into a shutdown.
+  session.rpcHandlerManager.registerHandler('abort', () => handleAbort({ intent: 'explicit-cancel' }));
   registerKillSessionHandlerFn(session.rpcHandlerManager, handleKillSession);
 
   const sendReady = config.createSendReady
@@ -770,12 +867,17 @@ export async function runStandardAcpProvider(
       messageBuffer,
       shouldExit: () => shouldExit,
       getAbortSignal: () => abortController.signal,
+      waitForAbortSettled: async () => {
+        await abortSettledSignal?.catch(() => undefined);
+      },
       waitForPendingAbort: () => explicitAbortPromise,
       keepAlive: sendKeepAlive,
       setThinking: setThinkingState,
       sendReady,
       currentPermissionModeUpdatedAt: permissionModeState.getCurrentPermissionModeUpdatedAt(),
+      getCurrentPermissionMode: () => permissionModeState.getCurrentPermissionMode() ?? 'default',
       setCurrentPermissionMode: permissionModeState.setCurrentPermissionMode,
+      guardPermissionModeRequests: permissionModeState.guardPermissionModeRequests,
       setCurrentPermissionModeUpdatedAt: permissionModeState.setCurrentPermissionModeUpdatedAt,
       initialResumeId: initialResumeId || undefined,
       strictInitialResume: initialResumeId.length > 0,
@@ -819,9 +921,10 @@ export async function runStandardAcpProvider(
       onAfterStart: config.onAfterStart ? (controls) => config.onAfterStart?.({ session, runtime, ...controls }) : undefined,
       onAfterReset: config.onAfterReset ? () => config.onAfterReset?.({ session, runtime }) : undefined,
       formatPromptErrorMessage: config.formatPromptErrorMessage,
+      describeUnavailableRuntimeReset: config.describeUnavailableRuntimeReset ?? null,
     });
   } finally {
-    terminationHandlers.dispose();
+    registeredTerminationHandlers.dispose();
     await cleanupOnce();
   }
 }

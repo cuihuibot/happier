@@ -353,6 +353,9 @@ class Logger {
   private readonly infoFileEnabled: boolean
   private readonly warnFileEnabled: boolean
   private readonly fileAppender: BufferedFileAppender
+  // Holders that currently own the terminal screen (a provider TUI). While any is held, console
+  // output is suppressed; file logging is unaffected.
+  private readonly consoleMuteHolders = new Set<symbol>()
 
   constructor(
     public readonly logFilePath = getSessionLogPath()
@@ -390,7 +393,7 @@ class Logger {
   debug(message: string, ...args: unknown[]): void {
     // Near-zero-cost when debug file logging is disabled: no timestamp, no stringify.
     if (!this.debugFileEnabled) return
-    this.logToFile(`[${this.localTimezoneTimestamp()}]`, message, ...args)
+    this.logToFile('debug', `[${this.localTimezoneTimestamp()}]`, message, ...args)
   }
 
   debugLargeJson(
@@ -460,18 +463,18 @@ class Logger {
     } catch {
       json = inspect(truncatedObject, { depth: 8, maxArrayLength })
     }
-    this.logToFile(`[${this.localTimezoneTimestamp()}]`, message, '\n', json)
+    this.logToFile('debug', `[${this.localTimezoneTimestamp()}]`, message, '\n', json)
   }
 
   info(message: string, ...args: unknown[]): void {
     this.logToConsole('info', '', message, ...args)
     if (!this.infoFileEnabled) return
-    this.logToFile(`[${this.localTimezoneTimestamp()}]`, message, ...args)
+    this.logToFile('info', `[${this.localTimezoneTimestamp()}]`, message, ...args)
   }
 
   infoFile(message: string, ...args: unknown[]): void {
     if (!this.infoFileEnabled) return
-    this.logToFile(`[${this.localTimezoneTimestamp()}]`, message, ...args)
+    this.logToFile('info', `[${this.localTimezoneTimestamp()}]`, message, ...args)
   }
 
   infoDeveloper(message: string, ...args: unknown[]): void {
@@ -487,12 +490,20 @@ class Logger {
   warn(message: string, ...args: unknown[]): void {
     this.logToConsole('warn', '', message, ...args)
     if (!this.warnFileEnabled) return
-    this.logToFile(`[${this.localTimezoneTimestamp()}]`, `[WARN] ${message}`, ...args)
+    this.logToFile('warn', `[${this.localTimezoneTimestamp()}]`, `[WARN] ${message}`, ...args)
   }
 
+  /**
+   * File-only counterpart of `warn`, mirroring `infoFile`.
+   *
+   * Agent-session paths share stdout with the provider terminal UI, so a
+   * warning raised there must not reach the console. Keeping warn severity
+   * (rather than degrading to `infoFile`) matters because an operator running
+   * at `HAPPIER_LOG_LEVEL=warn` is asking to see failures and nothing else.
+   */
   warnFile(message: string, ...args: unknown[]): void {
     if (!this.warnFileEnabled) return
-    this.logToFile(`[${this.localTimezoneTimestamp()}]`, `[WARN] ${message}`, ...args)
+    this.logToFile('warn', `[${this.localTimezoneTimestamp()}]`, `[WARN] ${message}`, ...args)
   }
 
   /**
@@ -526,6 +537,21 @@ class Logger {
   }
 
   /**
+   * Suppresses console output while another program (a provider's native TUI) owns this
+   * terminal; a stray line would corrupt its screen. File logging continues. Returns an
+   * idempotent release; the console resumes once every holder released.
+   */
+  muteConsole(owner: string): () => void {
+    const holder = Symbol(owner)
+    this.consoleMuteHolders.add(holder)
+    this.infoFile(`[logger] Console output muted while ${owner} owns the terminal`)
+    return () => {
+      if (!this.consoleMuteHolders.delete(holder)) return
+      this.infoFile(`[logger] Console output restored after ${owner} released the terminal`)
+    }
+  }
+
+  /**
    * Synchronously drain buffered log lines to disk. Wired to exit/fatal handlers;
    * also useful in tests and right before intentional hard exits. Never throws.
    */
@@ -534,6 +560,7 @@ class Logger {
   }
 
   private logToConsole(level: 'debug' | 'error' | 'info' | 'warn', prefix: string, message: string, ...args: unknown[]): void {
+    if (this.consoleMuteHolders.size > 0) return
     switch (level) {
       case 'debug': {
         writeConsoleLogBestEffort(chalk.gray(prefix), message, ...args)
@@ -563,7 +590,7 @@ class Logger {
     }
   }
 
-  private async sendToRemoteServer(level: string, message: string, ...args: unknown[]): Promise<void> {
+  private async sendToRemoteServer(level: Exclude<FileLogLevel, 'silent'>, message: string, ...args: unknown[]): Promise<void> {
     if (!this.dangerouslyUnencryptedServerLoggingUrl) return
 
     try {
@@ -591,7 +618,7 @@ class Logger {
     }
   }
 
-  private logToFile(prefix: string, message: string, ...args: unknown[]): void {
+  private logToFile(level: Exclude<FileLogLevel, 'silent'>, prefix: string, message: string, ...args: unknown[]): void {
     const logLine = `${prefix} ${message} ${args.map(arg => {
       if (typeof arg === 'string') return arg
       if (arg instanceof Error) return arg.stack || arg.message
@@ -606,11 +633,9 @@ class Logger {
 
     // Send to remote server if configured
     if (this.dangerouslyUnencryptedServerLoggingUrl) {
-      // Determine log level from prefix
-      let level = 'info'
-      if (prefix.includes(this.localTimezoneTimestamp())) {
-        level = 'debug'
-      }
+      // Severity is known at the call site. Inferring it from the formatted text
+      // silently mislabelled every record: each caller passes a timestamped
+      // prefix, so a WARN was forwarded as 'debug'.
       // Fire and forget, with explicit .catch to prevent unhandled rejection
       this.sendToRemoteServer(level, message, ...args).catch(() => {
         // Silently ignore remote logging errors to prevent loops
@@ -624,7 +649,7 @@ class Logger {
   private handleFileWriteError(error: unknown): void {
     // Never throw from logging: log files are best-effort and should not break the CLI.
     // When DEBUG is set, surface the first write failure for easier debugging.
-    if (process.env.DEBUG && !this.hasLoggedFileWriteError) {
+    if (process.env.DEBUG && !this.hasLoggedFileWriteError && this.consoleMuteHolders.size === 0) {
       writeConsoleErrorBestEffort('[DEV MODE ONLY] Failed to append to log file:', error)
       this.hasLoggedFileWriteError = true
     }

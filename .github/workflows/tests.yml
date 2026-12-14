@@ -1065,6 +1065,16 @@ jobs:
     name: Server Tests (unit + integration)
     runs-on: ${{ needs.trusted_ref_guard.outputs.ubuntu_2404 }}
     timeout-minutes: 45
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1100,6 +1110,8 @@ jobs:
       - name: Run integration tests
         id: integration-tests
         continue-on-error: true
+        env:
+          REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
         run: yarn --cwd apps/server test:integration
 
       - name: Require all server test lanes
@@ -1295,6 +1307,12 @@ jobs:
         with:
           name: ${{ inputs.artifact_namespace != '' && format('{0}-', inputs.artifact_namespace) || '' }}ci-cli-build-${{ inputs.checkout_sha != '' && inputs.checkout_sha || github.sha }}
 
+      - name: Copilot steering regression
+        id: copilot-steering
+        if: ${{ matrix.part == 1 && !cancelled() }}
+        continue-on-error: true
+        run: yarn workspace @happier-dev/cli test:copilot-steering
+
       - name: Test root CLI common dist admission owner
         id: cli-common-dist
         if: ${{ matrix.part == 1 && !cancelled() && steps.cli-build.outcome == 'success' }}
@@ -1327,12 +1345,13 @@ jobs:
           CLI_BUILD_OUTCOME: ${{ steps.cli-build.outcome }}
           UNIT_TESTS_OUTCOME: ${{ steps.unit-tests.outcome }}
           IMPORT_CYCLES_OUTCOME: ${{ steps.import-cycles.outcome }}
+          COPILOT_STEERING_OUTCOME: ${{ steps.copilot-steering.outcome }}
           CLI_COMMON_DIST_OUTCOME: ${{ steps.cli-common-dist.outcome }}
           INTEGRATION_TESTS_OUTCOME: ${{ steps.integration-tests.outcome }}
           SLOW_TESTS_OUTCOME: ${{ steps.slow-tests.outcome }}
         run: |
-          if [ "$UNIT_TESTS_OUTCOME" != "success" ] || { [ "$CLI_PART" = "1" ] && [ "$IMPORT_CYCLES_OUTCOME" != "success" ]; } || { [ "$CLI_BUILD_RESULT" = "success" ] && [ "$CLI_BUILD_OUTCOME" != "success" ]; } || { [ "$CLI_PART" = "1" ] && [ "$CLI_BUILD_OUTCOME" = "success" ] && { [ "$CLI_COMMON_DIST_OUTCOME" != "success" ] || [ "$INTEGRATION_TESTS_OUTCOME" != "success" ] || [ "$SLOW_TESTS_OUTCOME" != "success" ]; }; }; then
-            echo "One or more cli test lanes failed: unit=$UNIT_TESTS_OUTCOME import_cycles=$IMPORT_CYCLES_OUTCOME build=$CLI_BUILD_RESULT download=$CLI_BUILD_OUTCOME common_dist=$CLI_COMMON_DIST_OUTCOME integration=$INTEGRATION_TESTS_OUTCOME slow=$SLOW_TESTS_OUTCOME" >&2
+          if [ "$UNIT_TESTS_OUTCOME" != "success" ] || { [ "$CLI_PART" = "1" ] && { [ "$IMPORT_CYCLES_OUTCOME" != "success" ] || [ "$COPILOT_STEERING_OUTCOME" != "success" ]; }; } || { [ "$CLI_BUILD_RESULT" = "success" ] && [ "$CLI_BUILD_OUTCOME" != "success" ]; } || { [ "$CLI_PART" = "1" ] && [ "$CLI_BUILD_OUTCOME" = "success" ] && { [ "$CLI_COMMON_DIST_OUTCOME" != "success" ] || [ "$INTEGRATION_TESTS_OUTCOME" != "success" ] || [ "$SLOW_TESTS_OUTCOME" != "success" ]; }; }; then
+            echo "One or more cli test lanes failed: unit=$UNIT_TESTS_OUTCOME import_cycles=$IMPORT_CYCLES_OUTCOME steering=$COPILOT_STEERING_OUTCOME build=$CLI_BUILD_RESULT download=$CLI_BUILD_OUTCOME common_dist=$CLI_COMMON_DIST_OUTCOME integration=$INTEGRATION_TESTS_OUTCOME slow=$SLOW_TESTS_OUTCOME" >&2
             exit 1
           fi
           if [ "$CLI_BUILD_RESULT" != "success" ]; then

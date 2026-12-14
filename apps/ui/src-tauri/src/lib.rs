@@ -40,6 +40,12 @@ mod window_chrome;
 mod startup;
 
 #[cfg(desktop)]
+mod os_open;
+
+#[cfg(desktop)]
+pub mod external_links;
+
+#[cfg(desktop)]
 mod shutdown;
 
 #[cfg(any(target_os = "windows", test))]

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import type { AgentBackend, AgentMessage, AgentMessageHandler, SessionId } from '@/agent/core/AgentBackend';
 import type { ACPMessageData } from '@/api/session/sessionMessageTypes';
+import { parseHappierToolsShellBridgeCommand } from '@happier-dev/protocol';
 import type {
   SessionRuntimeActivityContribution,
   SessionRuntimeActivityContributionHandle,
@@ -10,11 +13,32 @@ import { logger } from '@/ui/logger';
 import { listExecutionRunMarkers, removeExecutionRunMarker } from '@/daemon/executionRunRegistry';
 
 import { ExecutionRunManager } from './ExecutionRunManager';
+import { configuration } from '@/configuration';
+import { resolveReleaseRingScopedBasename } from '@/cli/runtime/publicReleaseChannel';
 
 async function flushAsyncEffects(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
+}
+
+function readBridgeCommands(prompt: string) {
+  return Array.from(prompt.matchAll(/`([^`]+)`/g), (match) => {
+    const text = match[1]!;
+    return parseHappierToolsShellBridgeCommand(text);
+  }).filter((command) => command !== null);
+}
+
+function expectWorkerDiscovery(prompt: string) {
+  const commands = readBridgeCommands(prompt);
+  expect(commands).toContainEqual(expect.objectContaining({
+    kind: 'list',
+    sessionId: 'authenticated_parent',
+    directory: '/workspace/worker directory',
+    json: true,
+    sessionAgentBridge: true,
+  }));
+  expect(commands.some((command) => command.kind === 'call' && command.tool === 'change_title')).toBe(false);
 }
 
 function createRuntimeActivityContributionHarness() {
@@ -77,7 +101,160 @@ function createDelayedJsonBackend(responseText: string, delayMs: number): AgentB
   };
 }
 
+// Upstream now delivers Happier tools to Copilot through native MCP; Pi is the remaining
+// shell-bridge provider, so these discovery contracts exercise it.
+describe('ExecutionRunManager shell-bridge discovery', () => {
+  function createDiscoveryBackend() {
+    const prompts: string[] = [];
+    const backend = createStaticJsonBackend('{"summary":"ok","deliverables":[]}');
+    const send = backend.sendPrompt.bind(backend);
+    backend.sendPrompt = async (sessionId, prompt) => {
+      prompts.push(prompt);
+      await send(sessionId, prompt);
+    };
+    backend.loadSession = async () => ({ sessionId: 'resumed_worker' as SessionId });
+    backend.loadSessionWithReplayCapture = async () => ({
+      sessionId: 'resumed_worker' as SessionId,
+      replay: [],
+    });
+    return { backend, prompts };
+  }
+
+  it('supplies executable discovery with parent authority and worker cwd on bounded start and resume', async () => {
+    const { backend, prompts } = createDiscoveryBackend();
+    const manager = new ExecutionRunManager({
+      parentProvider: 'claude',
+      cwd: '/workspace/worker directory',
+      createBackend: () => backend,
+      sendAcp: () => {},
+    });
+    const started = await manager.start({
+      sessionId: 'authenticated_parent',
+      intent: 'delegate',
+      backendTarget: { kind: 'builtInAgent', agentId: 'pi' },
+      instructions: 'Inspect the assigned workspace.',
+      permissionMode: 'read_only',
+      retentionPolicy: 'resumable',
+      runClass: 'bounded',
+      ioMode: 'request_response',
+    });
+    await manager.waitForTerminal(started.runId);
+    expectWorkerDiscovery(prompts[0]!);
+    expect(prompts[0]).toContain('Inspect the assigned workspace.');
+    expect(manager.get(started.runId)?.structuredMeta).toMatchObject({
+      kind: 'delegate_output.v1',
+      payload: { summary: 'ok', deliverables: [] },
+    });
+
+    expect(await manager.send(started.runId, { message: 'Continue the assignment.', resume: true })).toEqual({ ok: true });
+    await manager.waitForTerminal(started.runId);
+    expectWorkerDiscovery(prompts[1]!);
+    expect(prompts[1]).toContain('Continue the assignment.');
+    expect(manager.get(started.runId)?.status).toBe('succeeded');
+  });
+
+  it('supplies discovery on long-lived initial, reused and resumed turns, including a deferred first turn', async () => {
+    const { backend, prompts } = createDiscoveryBackend();
+    const manager = new ExecutionRunManager({
+      parentProvider: 'claude',
+      cwd: '/workspace/worker directory',
+      createBackend: () => backend,
+      sendAcp: () => {},
+    });
+    const start = {
+      sessionId: 'authenticated_parent',
+      intent: 'delegate' as const,
+      backendTarget: { kind: 'builtInAgent' as const, agentId: 'pi' },
+      permissionMode: 'read_only',
+      retentionPolicy: 'resumable' as const,
+      runClass: 'long_lived' as const,
+      ioMode: 'request_response' as const,
+    };
+    const started = await manager.start({ ...start, instructions: 'Initial assignment.' });
+    // Upstream provisions the provider occurrence after admission, so the first turn is asynchronous.
+    await vi.waitFor(() => expect(prompts.length).toBeGreaterThan(0));
+    expectWorkerDiscovery(prompts[0]!);
+    await flushAsyncEffects();
+    expect(await manager.send(started.runId, { message: 'Follow-up assignment.' })).toEqual({ ok: true });
+    expectWorkerDiscovery(prompts[1]!);
+    expect(prompts[1]).toContain('Follow-up assignment.');
+    await flushAsyncEffects();
+    await manager.stop(started.runId);
+    await manager.waitForTerminal(started.runId);
+    expect(await manager.send(started.runId, { message: 'Resumed assignment.', resume: true })).toEqual({ ok: true });
+    expectWorkerDiscovery(prompts[2]!);
+    await manager.stop(started.runId);
+
+    const deferred = await manager.start(start);
+    expect(prompts).toHaveLength(3);
+    expect(await manager.send(deferred.runId, { message: 'Deferred assignment.' })).toEqual({ ok: true });
+    expectWorkerDiscovery(prompts[3]!);
+    await manager.stop(deferred.runId);
+  });
+
+  it.each([
+    { kind: 'builtInAgent' as const, agentId: 'claude' },
+    { kind: 'configuredAcpBackend' as const, backendId: 'custom-worker' },
+  ])('does not advertise a shell bridge for $kind', async (backendTarget) => {
+    const { backend, prompts } = createDiscoveryBackend();
+    const manager = new ExecutionRunManager({
+      parentProvider: 'copilot',
+      cwd: '/workspace/worker directory',
+      createBackend: () => backend,
+      sendAcp: () => {},
+    });
+    const started = await manager.start({
+      sessionId: 'authenticated_parent',
+      intent: 'delegate',
+      backendTarget,
+      instructions: 'Assignment.',
+      permissionMode: 'read_only',
+      retentionPolicy: 'ephemeral',
+      runClass: 'bounded',
+      ioMode: 'request_response',
+    });
+    await manager.waitForTerminal(started.runId);
+    expect(readBridgeCommands(prompts[0]!)).toEqual([]);
+    expect(manager.get(started.runId)?.status).toBe('succeeded');
+  });
+});
+
 describe('ExecutionRunManager start request idempotency', () => {
+  it.each([
+    { display: undefined, expectedDisplay: { title: 'reader' } },
+    { display: { title: 'Saved profile', groupId: 'team' }, expectedDisplay: { title: 'Saved profile', groupId: 'team' } },
+    { display: { participantLabel: 'Caller label' }, expectedDisplay: { participantLabel: 'Caller label' } },
+  ])('publishes acknowledged native identity without replacing an explicit name (%j)', async ({ display, expectedDisplay }) => {
+    const sent: ACPMessageData[] = [];
+    const backend = createStaticJsonBackend('{"summary":"ok"}');
+    let receive: AgentMessageHandler | undefined;
+    const register = backend.onMessage.bind(backend);
+    backend.onMessage = (handler) => { receive = handler; register(handler); };
+    backend.startSession = async () => {
+      receive?.({ type: 'event', name: 'execution_run_native_selection', payload: {
+        agentId: 'reader', modelId: 'actual-model', verification: 'provider_acknowledged',
+      } });
+      return { sessionId: 'native-session' as SessionId };
+    };
+    const manager = new ExecutionRunManager({
+      parentProvider: 'copilot', cwd: process.cwd(), createBackend: () => backend, sendAcp: (_provider, body) => { sent.push(body); },
+    });
+    const started = await manager.start({
+      sessionId: 'parent', intent: 'delegate', backendTarget: { kind: 'builtInAgent', agentId: 'copilot' },
+      profileId: 'saved-reader', modelId: 'requested-model',
+      ...(display ? { display } : {}),
+      permissionMode: 'read_only', retentionPolicy: 'ephemeral', runClass: 'bounded', ioMode: 'request_response',
+    });
+    await manager.waitForTerminal(started.runId);
+    expect(manager.getPublic(started.runId)).toMatchObject({
+      profileId: 'saved-reader', requestedModelId: 'requested-model',
+      nativeSelection: { agentId: 'reader', modelId: 'actual-model', verification: 'provider_acknowledged' },
+      display: expectedDisplay,
+    });
+    expect(manager.listPublic()[0]).toEqual(manager.getPublic(started.runId));
+    const result = sent.find((message) => message.type === 'tool-result' && message.callId === started.callId);
+    expect(result).toMatchObject({ output: { display: expectedDisplay } });
+  });
   it('settles resumed bounded runs through the same result, activity and marker lifecycle as their initial turn', async () => {
     const contribution = createRuntimeActivityContributionHarness();
     const prompts: string[] = [];
@@ -634,6 +811,25 @@ describe('ExecutionRunManager (review intent)', () => {
     await manager.waitForTerminal(silent.runId);
     expect(parentInputs).toHaveLength(0);
 
+    const callbackOnly = await manager.start({
+      sessionId: 'parent_callback_only',
+      intent: 'review',
+      backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+      instructions: 'Review this repo.',
+      permissionMode: 'read_only',
+      retentionPolicy: 'resumable',
+      runClass: 'bounded',
+      ioMode: 'request_response',
+      accountSettings: { executionRunsNotifyParentOnCompletionDefault: true },
+      notifyParentOnCompletion: false,
+    });
+    await manager.waitForTerminal(callbackOnly.runId);
+    expect(manager.get(callbackOnly.runId)?.status).toBe('succeeded');
+    expect(manager.getPublic(callbackOnly.runId)).toMatchObject({ notifyParentOnCompletion: false });
+    expect(manager.listPublic().find((run) => run.runId === callbackOnly.runId))
+      .toMatchObject({ notifyParentOnCompletion: false });
+    expect(parentInputs).toHaveLength(0);
+
     const started = await manager.start({
       sessionId: 'parent_session_1',
       intent: 'review',
@@ -647,6 +843,7 @@ describe('ExecutionRunManager (review intent)', () => {
     });
     await manager.waitForTerminal(started.runId);
 
+    expect(manager.getPublic(started.runId)).toMatchObject({ notifyParentOnCompletion: true });
     expect(parentInputs).toHaveLength(1);
     expect(parentInputs[0]?.text).toContain(started.runId);
     expect(parentInputs[0]?.text).toContain('Final result:\ndone');
@@ -1823,6 +2020,7 @@ describe('ExecutionRunManager (long-lived runs)', () => {
 
   it('keeps long-lived runs running, supports send(), and emits tool-result only when stopped', async () => {
     const sent: Array<{ provider: string; body: unknown; meta?: Record<string, unknown> }> = [];
+    const parentInputs: Array<{ text: string; meta: Record<string, unknown> }> = [];
     const manager = new ExecutionRunManager({
       parentProvider: 'claude',
       cwd: process.cwd(),
@@ -1830,6 +2028,7 @@ describe('ExecutionRunManager (long-lived runs)', () => {
       sendAcp: (provider: string, body: ACPMessageData, opts?: { meta?: Record<string, unknown> }) => {
         sent.push({ provider, body, meta: opts?.meta });
       },
+      enqueueParentSessionInput: async (input) => { parentInputs.push(input); },
       getNowMs: () => 1_700_000_000_000,
     });
 
@@ -1843,8 +2042,15 @@ describe('ExecutionRunManager (long-lived runs)', () => {
       retentionPolicy: 'ephemeral',
       runClass: 'long_lived',
       ioMode: 'request_response',
+      accountSettings: { executionRunsNotifyParentOnCompletionDefault: true },
+      notifyParentOnCompletion: false,
     });
 
+    const markerPath = join(configuration.happyHomeDir, 'tmp',
+      resolveReleaseRingScopedBasename('daemon-execution-runs', configuration.publicReleaseRing),
+      `run-${started.runId}.json`);
+    const readMarker = async () => JSON.parse(await readFile(markerPath, 'utf8'));
+    expect(await readMarker()).toMatchObject({ notifyParentOnCompletion: false });
     expect(manager.get(started.runId)?.status).toBe('running');
     expect((manager.getPublic(started.runId) as any)?.display?.groupId).toBe('group_1');
     expect(sent.filter((m) => (m.body as any)?.type === 'tool-result').length).toBe(0);
@@ -1860,11 +2066,15 @@ describe('ExecutionRunManager (long-lived runs)', () => {
       .poll(() => sent.filter((m) => (m.body as any)?.type === 'message').length, { timeout: 1_000 })
       .toBe(2);
     expect(sent.filter((m) => (m.body as any)?.type === 'tool-result').length).toBe(0);
+    expect(manager.get(started.runId)?.status).toBe('running');
+    expect(parentInputs).toHaveLength(0);
 
     const stopped = await manager.stop(started.runId);
     expect(stopped.ok).toBe(true);
     await manager.waitForTerminal(started.runId);
     expect(manager.get(started.runId)?.status).toBe('cancelled');
+    expect(await readMarker()).toMatchObject({ status: 'cancelled', notifyParentOnCompletion: false });
+    expect(parentInputs).toHaveLength(0);
     // Under heavy parallel load, the last sendAcp callback can arrive on a later microtask.
     await expect
       .poll(() => sent.filter((m) => (m.body as any)?.type === 'tool-result').length, { timeout: 1_000 })
@@ -2382,16 +2592,16 @@ describe('ExecutionRunManager (bounded external send)', () => {
 
     const manager = new ExecutionRunManager({
       parentProvider: 'claude',
-      cwd: process.cwd(),
+      cwd: '/workspace/worker directory',
       createBackend: () => backend,
       sendAcp: () => {},
       getNowMs: () => 1_700_000_000_000,
     });
 
     const started = await manager.start({
-      sessionId: 'parent_session_1',
+      sessionId: 'authenticated_parent',
       intent: 'delegate',
-      backendTarget: { kind: 'builtInAgent', agentId: 'claude' },
+      backendTarget: { kind: 'builtInAgent', agentId: 'pi' },
       instructions: 'original instructions',
       permissionMode: 'read_only',
       retentionPolicy: 'ephemeral',
@@ -2408,6 +2618,8 @@ describe('ExecutionRunManager (bounded external send)', () => {
     expect(sendResult.ok).toBe(true);
 
     await expect.poll(() => prompts.length, { timeout: 1_000 }).toBe(2);
+    expectWorkerDiscovery(prompts[0]!);
+    expectWorkerDiscovery(prompts[1]!);
     expect(prompts[1]).toContain('deliverables');
     expect(prompts[1]).toContain('User update: finish immediately.');
 

@@ -209,9 +209,9 @@ export async function resumeBackendControllerForResumableRun(args: Readonly<{
     }
     resumeCtrl.childSessionId = loaded.sessionId;
     args.runs.set(args.runId, {
-      ...args.run,
+      ...(args.runs.get(args.runId) ?? args.run),
       ...(prepared.connectedServicesRegistration ? {
-        launch: { ...args.run.launch, connectedServicesRegistration: prepared.connectedServicesRegistration },
+        launch: { ...(args.runs.get(args.runId) ?? args.run).launch, connectedServicesRegistration: prepared.connectedServicesRegistration },
       } : {}),
       status: 'running',
       finishedAtMs: undefined,

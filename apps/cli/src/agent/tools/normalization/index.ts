@@ -209,7 +209,10 @@ export function canonicalizeToolNameV2(opts: {
                     ? (record as any).content.trim().length > 0
                     : typeof (record as any).text === 'string'
                         ? (record as any).text.trim().length > 0
-                        : false;
+                        // agy write_to_file sends the file text as Content.
+                        : typeof (record as any).Content === 'string'
+                            ? (record as any).Content.trim().length > 0
+                            : false;
         const changes = asRecord((record as any).changes);
         if (changes && Object.keys(changes).length > 0) return 'Patch';
         if (hasEdits) return 'MultiEdit';
@@ -294,6 +297,7 @@ export function canonicalizeToolNameV2(opts: {
     // before the `task*` prefix rule below swallows them into the subagent family.
     if (lower === 'taskoutput' || lower === 'task_output') return 'TaskOutput';
     if (lower === 'taskstop' || lower === 'task_stop') return 'TaskStop';
+    if (lower === 'task_complete' || lower === 'task-complete') return 'task_complete';
 
     // Tasks / notebooks.
     // Claude emits TaskCreate/TaskList/TaskUpdate; keep them unified for rendering.

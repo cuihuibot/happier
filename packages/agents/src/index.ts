@@ -32,10 +32,15 @@ export {
     type PermissionIntent,
     type PermissionMode,
     type VendorHandoffSupportLevel,
+    type VendorResumeIdDurability,
     type VendorResumeIdField,
     type VendorResumeSupportLevel,
 } from './types.js';
 export { AGENTS_CORE, DEFAULT_AGENT_ID } from './manifest.js';
+export {
+  resolveAgentVendorResumeIdDurability,
+  vendorResumeIdRequiresPersistedTurn,
+} from './resumeDurability.js';
 export {
   getAgentMediaCapabilities,
   getAgentMediaCapability,
@@ -65,6 +70,16 @@ export {
   resolveConnectedServiceRuntimeFallbackCapability,
   supportsAgentConnectedServiceSessionAuthSwitchTransition,
 } from './connectedServices/runtimeFallbackCapability.js';
+export {
+  isConnectedServiceAccountUsageReadsEnabled,
+  isConnectedServiceProviderAccountAccessAllowed,
+  resolveAgentAccountUsageReadServices,
+  resolveConnectedServiceAccountUsageReads,
+  resolveConnectedServicePoolConsentPolicy,
+  type ConnectedServiceAccountUsageReadSettings,
+  type ConnectedServiceAccountUsageReadsDeclaration,
+  type ConnectedServicePoolConsentPolicy,
+} from './connectedServices/poolConsent.js';
 export {
   buildConnectedServiceAccountGroupOptionsByServiceId,
   buildConnectedServiceProfileOptionsByServiceId,
@@ -473,4 +488,4 @@ export * from './providerSettings/index.js';
 
 export * from './voice/index.js';
 
-export { deriveLinkFromHostedMetadata, type DerivedHostedSessionLink } from './sessionControls/deriveLinkFromHostedMetadata.js';
+export { deriveLinkFromHostedMetadata, hasHostedTranscriptReader, type DerivedHostedSessionLink } from './sessionControls/deriveLinkFromHostedMetadata.js';

@@ -450,8 +450,12 @@ pub(crate) fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<Webvie
         .cloned()
         .ok_or_else(|| tauri::Error::WindowNotFound)?;
     let policy = resolve_window_chrome_policy(app, MAIN_WINDOW_LABEL);
+    // Cuihui customization: route webview new-window requests (assistant `target="_blank"` links and
+    // `window.open`) to the registered system browser. `on_new_window` can only be supplied while the
+    // webview is built, so it is installed here on the single main-window creation path.
     let window = tauri::WebviewWindowBuilder::from_config(app, &config)?
         .decorations(policy.use_window_decorations)
+        .on_new_window(|url, _features| crate::external_links::respond_to_new_window_request(&url))
         .build()?;
     // macOS autosaves its own frame in `configure_main_window`; elsewhere restore it while the
     // window is still hidden so it never flashes at the default size first.

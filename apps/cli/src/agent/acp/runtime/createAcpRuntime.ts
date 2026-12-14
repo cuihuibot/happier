@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { reconcileAcpCatalogRows } from '@/agent/acp/reconcileAcpCatalogRows';
 
@@ -13,6 +13,7 @@ import {
   type AcpBackend,
   type AcpPermissionHandler,
   type AcpPromptSubmissionEvidence,
+  type AcpRetiredProviderSession,
   type SessionConfigOption,
 } from '@/agent/acp/AcpBackend';
 import type { AcpTurnOutcome } from '@/agent/acp/backend/turn/_types';
@@ -38,6 +39,7 @@ import { abortPendingAcpPermissionRequests } from '@/agent/acp/backend/permissio
 import { createCatalogAcpBackend } from '@/agent/acp/createCatalogAcpBackend';
 import { extractAcpMediaContentBlocks } from '@/agent/acp/media/extractAcpMediaContentBlocks';
 import type { AcpRuntimeSessionClient } from '@/agent/acp/sessionClient';
+import { createSanitizedBoundaryFailure } from '@/agent/executionRuns/runtime/turnDelivery';
 import type { ACPMessageData } from '@/api/session/sessionMessageTypes';
 import type { AgentState, Metadata } from '@/api/types';
 import { getAgentModelConfig, getAgentSessionModeDescriptor, readNewestSessionModelsMetadataStateV1, type AgentId } from '@happier-dev/agents';
@@ -74,10 +76,11 @@ import { isGenericSubAgentToolName, readPendingLocalId } from '@happier-dev/prot
 import { canonicalizeToolNameV2 } from '@/agent/tools/normalization';
 import type {
   ProviderPromptSubmissionCallbacks,
+  ProviderPromptTurnOwner,
   ProviderPromptWithMeta,
   ProviderTurnCompletionResult,
 } from '@/agent/runtime/providerPromptSubmission';
-import { ProviderPromptSubmissionRejectedBeforeEffectError } from '@/agent/runtime/providerPromptSubmission';
+import { ProviderPromptSubmissionRejectedBeforeEffectError, ProviderPromptSubmissionUnconfirmedError } from '@/agent/runtime/providerPromptSubmission';
 import {
   computePendingModelOverrideApplication,
   computePendingSessionModeOverrideApplication,
@@ -106,6 +109,51 @@ import { createSessionMediaTurnState, type SessionMediaTurnState } from '@/agent
 
 const ACP_FAILURE_TRACE_ENV = 'HAPPIER_ACP_FAILURE_TRACE';
 
+/**
+ * Stable transcript identity for a projected `task_complete` summary row.
+ *
+ * Derived from the provider tool-call id alone: a genuine retry replays the same call id and
+ * must reuse the same row identity, while a later turn carries a new call id and gets its own
+ * row. Nothing is derived from wall-clock time or row ordering.
+ */
+function taskCompleteSummaryLocalId(callId: string): string {
+  const digest = createHash('sha256')
+    .update(`acp-task-complete-summary\u0000${callId}`)
+    .digest('hex');
+  return [
+    digest.slice(0, 8),
+    digest.slice(8, 12),
+    `5${digest.slice(13, 16)}`,
+    ((Number.parseInt(digest.slice(16, 17), 16) & 0x3) | 0x8).toString(16) + digest.slice(17, 20),
+    digest.slice(20, 32),
+  ].join('-');
+}
+
+/** True when a tool result reports failure, so its summary is not a successful answer. */
+function isFailedToolResult(result: unknown): boolean {
+  const record = asRecord(result);
+  if (!record) return false;
+  for (const key of ['is_error', 'isError', 'error', 'failed']) {
+    const value = record[key];
+    if (value === true) return true;
+    if (typeof value === 'string' && value.trim().length > 0) return true;
+  }
+  return false;
+}
+
+function readTaskCompleteSummary(msg: Extract<AgentMessage, { type: 'tool-call' }>): string | null {
+  const args = asRecord(msg.args);
+  const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
+  if (!summary) return null;
+
+  const acp = asRecord(args?._acp);
+  const isTaskComplete =
+    msg.toolName === 'task_complete'
+    || args?.description === 'task_complete'
+    || acp?.title === 'task_complete';
+  return isTaskComplete ? summary : null;
+}
+
 /** Returns the sidechain id for subagent tool activity, or null for the main thread. */
 export type AcpToolCallSidechainResolver = (call: Readonly<{
   callId: string;
@@ -120,7 +168,6 @@ type RuntimeSessionMediaMessage = Extract<AgentMessage, { type: 'session-media' 
 type RuntimeSessionMediaSource = RuntimeSessionMediaMessage['media'][number];
 type RuntimeSessionMediaPersistResult = SessionMediaPersistResult;
 type AcpPendingQueueCommon = {
-  maxPopPerWake?: number;
   drainDuringTurn?: boolean;
   drainAfterStartOrLoad?: boolean;
 };
@@ -274,9 +321,18 @@ function stringifySessionConfigOptionValue(value: string | number | boolean | nu
 }
 
 export type AcpRuntime = Readonly<{
+  promptTurnOwner?: ProviderPromptTurnOwner;
   getSessionId: () => string | null;
+  /** True only once the provider connection was force-closed and must be reopened. */
+  isProviderConnectionForceClosed: () => boolean;
   /**
-   * Whether this runtime supports "steering" additional user input into an already running turn.
+   * True only once resuming the current provider session would resurrect cancelled work, so the
+   * recovery must open a fresh provider session instead of loading the old one.
+   */
+  isProviderSessionResumePoisoned: () => boolean;
+  /**
+   * Whether this runtime can "steer" additional user input into an already running turn now; false while
+   * the backend's running prompt waits on a provider permission or question answer.
    */
   supportsInFlightSteer: () => boolean;
   /**
@@ -284,6 +340,19 @@ export type AcpRuntime = Readonly<{
    */
   isTurnInFlight: () => boolean;
   beginTurn: () => void;
+  /**
+   * Settle any in-flight provider-autonomous continuation projection.
+   *
+   * Copilot's autopilot mode keeps working after `session/prompt` resolves; that continuation
+   * is projected as its own turn outside the client prompt loop, so shutdown and test paths
+   * need an explicit join point.
+   */
+  waitForAutonomousContinuationIdle: () => Promise<void>;
+  /**
+   * Close an open provider-autonomous continuation and persist its transcript before the
+   * caller takes ownership of runtime turn state.
+   */
+  settleAutonomousContinuation: () => Promise<void>;
   cancel: (options?: AgentCancelOptions) => Promise<void>;
   reset: () => Promise<void>;
   startOrLoad: (opts: { resumeId?: string | null; importHistory?: boolean; deferPendingDrain?: boolean }) => Promise<string>;
@@ -298,6 +367,8 @@ export type AcpRuntime = Readonly<{
   setSessionMode: (modeId: string) => Promise<void>;
   /** Restore the backend's mapped permission policy when a native mode override is cleared. */
   clearSessionModeOverride?: () => Promise<void>;
+  /** Apply the session's current permission mode to the running provider session; false means it needs a restart. */
+  applyPermissionModeInPlace?: () => Promise<boolean>;
   /**
    * Request a provider-native ACP session model change when supported.
    * No-op when unsupported or when the session has not been started/loaded.
@@ -324,6 +395,8 @@ export type AcpRuntime = Readonly<{
 
 export type AcpRuntimeSteerPromptOptions = InFlightSteerPromptOptions & Readonly<{
   onProviderPromptAccepted?: () => void;
+  /** The provider refused this steer before it took effect; the running turn continues without it. */
+  onProviderPromptRejected?: () => void;
 }>;
 
 export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | 'dispose'> & {
@@ -346,6 +419,8 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | '
    */
   setSessionMode?: (sessionId: string, modeId: string) => Promise<void>;
   clearSessionModeOverride?: (sessionId: string) => Promise<void>;
+  /** Take the current permission mode without a restart; false when the agent cannot. */
+  applyPermissionModeInPlace?: (sessionId: string) => Promise<boolean>;
   /**
    * Optional provider-native ACP session model change (UNSTABLE in ACP; may be unsupported).
    */
@@ -367,8 +442,34 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | '
     prompt: string,
     options?: AcpRuntimeSteerPromptOptions,
   ) => Promise<AcpPromptSubmissionEvidence>;
+  /** Optional: false while a steer prompt cannot reach the running turn (see AcpBackend). */
+  isInFlightSteerWindowOpen?: () => boolean;
+  /**
+   * True only once the bounded cancellation fallback closed an unresponsive provider process.
+   */
+  isProviderConnectionForceClosed?: () => boolean;
+  /**
+   * True only once a cancellation retired the connection while the provider still owned
+   * uncancellable autonomous work, so its session must not be resumed.
+   */
+  isProviderSessionResumePoisoned?: () => boolean;
+  /**
+   * Whether a completed `dispose()` actually proved the owned runtime process
+   * exited.
+   *
+   * A backend whose transport hides process ownership can complete shutdown
+   * without ever observing an exit. Reporting `false` keeps the owner from
+   * starting a replacement on top of a runtime that may still be alive.
+   * Backends that do not implement this are unchanged: an absent reporter is
+   * treated exactly as before, so existing ACP callers keep their behavior.
+   */
+  reportsVerifiedTermination?: () => boolean;
   setPlanStatePublisher?: (
     publisher: (snapshot: NormalizedAcpPlanSnapshot) => Promise<void>,
+  ) => void;
+  /** Register the owner of a provider session that cancellation had to retire. */
+  setProviderSessionRetirementHandler?: (
+    handler: (retired: AcpRetiredProviderSession) => Promise<void>,
   ) => void;
 };
 
@@ -490,6 +591,10 @@ export function createAcpRuntime(params: {
   mcpServers: Record<string, McpServerConfig>;
   permissionHandler: AcpPermissionHandler;
   onThinkingChange: (thinking: boolean) => void;
+  /** Hosts that publish presence from onThinkingChange own both its mode and delivery. */
+  keepAliveOwner?: 'host' | 'runtime';
+  promptTurnOwner?: ProviderPromptTurnOwner;
+  onProviderTurnCompleted?: (result: ProviderTurnCompletionResult) => void;
   ensureBackend: () => Promise<AcpRuntimeBackend>;
   /** Provider opt-in for binding backend session open to the enclosing runner cancellation. */
   getSessionOpenAbortSignal?: () => AbortSignal | undefined;
@@ -515,7 +620,7 @@ export function createAcpRuntime(params: {
    * session id that a successful load must return. The provider still receives
    * the original reference; the generic identity binder remains strict.
    */
-  resolveExpectedVendorSessionIdForResume?: (resumeReference: string) => string | null;
+  resolveExpectedVendorSessionIdForResume?: (resumeReference: string) => string | null | Promise<string | null>;
   /**
    * Optional in-flight steer support.
    *
@@ -608,8 +713,18 @@ export function createAcpRuntime(params: {
   };
   turnAssistantPreviewTracker?: TurnAssistantPreviewTracker;
 }): AcpRuntime {
+  const setThinking = (thinking: boolean): void => {
+    params.onThinkingChange(thinking);
+    if (params.keepAliveOwner !== 'host') params.session.keepAlive(thinking, 'remote');
+  };
   let backend: AcpRuntimeBackend | null = null;
   let backendPromise: Promise<AcpRuntimeBackend> | null = null;
+  /**
+   * Set when a backend dispose failed. The backend reference is retained so
+   * cleanup stays reachable for a later reset, and new startup is refused
+   * until it succeeds.
+   */
+  let unresolvedBackendCleanup = false;
   let messageForwarder: ReturnType<typeof createAcpAgentMessageForwarder> | null = null;
   let stopObservingProviderTurnEvents: (() => void) | null = null;
   let sessionId: string | null = null;
@@ -624,6 +739,9 @@ export function createAcpRuntime(params: {
     accumulatedThinkingText: string;
     isResponseInProgress: boolean;
     taskStartedSent: boolean;
+    /** The canonical `task_complete` summary observed in this turn, if any. */
+    taskCompleteSummaryFallback: string | null;
+    taskCompleteSummaryCallId: string | null;
     turnAborted: boolean;
     pendingTurnOutcome: AcpTurnOutcome | null;
     turnInFlight: boolean;
@@ -640,6 +758,8 @@ export function createAcpRuntime(params: {
     accumulatedThinkingText: '',
     isResponseInProgress: false,
     taskStartedSent: false,
+    taskCompleteSummaryFallback: null,
+    taskCompleteSummaryCallId: null,
     turnAborted: false,
     pendingTurnOutcome: null,
     turnInFlight: false,
@@ -657,6 +777,32 @@ export function createAcpRuntime(params: {
   // The host caller may finish after a provider-started successor is already active.
   // Keep its reference to the same canonical context until its explicit flush consumes it.
   let hostCallerTurn: RuntimeTurnState | null = null;
+  /**
+   * `task_complete` summaries already published as their own transcript row, keyed by the
+   * durable row identity. Guarantees exactly-once projection across segments and retries.
+   */
+  const publishedTaskCompleteSummaryLocalIds = new Set<string>();
+  /**
+   * Assistant answers already delivered durably for the current logical dispatch.
+   *
+   * A dispatch is one client prompt plus the provider-autonomous continuations that follow it.
+   * Each continuation is projected as its own runtime turn, so per-turn state cannot tell a
+   * provider that restates its finished answer through `task_complete` apart from one that
+   * produces a genuinely new answer. Entries are exact trimmed answer bodies, never substrings,
+   * so a summary that merely mentions earlier text is still published.
+   */
+  const dispatchDeliveredAssistantAnswers = new Set<string>();
+  /**
+   * Provider-autonomous continuation projection state.
+   *
+   * The backend opens a bounded continuation generation when a provider keeps working after
+   * `session/prompt` already resolved. The runtime projects that generation as its own
+   * transcript turn so continuation output is persisted instead of being attributed to the
+   * finished client turn or dropped entirely.
+   */
+  let autonomousContinuationInFlight = false;
+  let autonomousContinuationTail: Promise<void> = Promise.resolve();
+  let runtimeRef: AcpRuntime | null = null;
   let startOrLoadFlight: Readonly<{ intentKey: string; promise: Promise<string> }> | null = null;
   let postStartPendingDrainFlight: Promise<void> | null = null;
   let startupDrainController: AbortController | null = null;
@@ -725,6 +871,69 @@ export function createAcpRuntime(params: {
       : async () => {},
   });
 
+  const confirmVendorSessionDurable = params.sessionIdentity.kind === 'persist-bound'
+    ? params.sessionIdentity.confirmVendorSessionDurable ?? null
+    : null;
+
+  const invalidateVendorSessionResume = params.sessionIdentity.kind === 'persist-bound'
+    ? params.sessionIdentity.invalidateBound ?? null
+    : null;
+
+  /**
+   * Handle a provider session the backend had to retire because cancellation could not stop
+   * its autonomous work.
+   *
+   * Two things must survive the current process. The durable resume projection has to go, or a
+   * later cold start is spawned with `--resume <retired id>` and hands the cancelled goal back
+   * to the provider, which re-runs it as new autonomous work. And the user has to be able to
+   * see, in the transcript itself, that the next turn starts from a fresh provider context —
+   * a terminal-only status line is lost with the process that printed it.
+   *
+   * Failures propagate to the caller: reporting a completed cancellation while a resumable
+   * pointer to the cancelled work is still on disk would be reporting a state that is not real.
+   */
+  const handleProviderSessionRetired = async (retired: Readonly<{
+    vendorSessionId: string;
+    reason: 'cancelled-uncancellable-work';
+  }>): Promise<void> => {
+    const vendorSessionId = readNonBlankOpaqueIdentifier(retired.vendorSessionId) ?? '';
+    if (vendorSessionId && invalidateVendorSessionResume) {
+      await invalidateVendorSessionResume(vendorSessionId);
+    }
+    // Opaque provider identifiers stay out of the user-visible notice and out of the log line.
+    logger.debug(`[${params.provider}] Invalidated the durable resume projection for a retired provider session`);
+    try {
+      params.session.sendSessionEvent?.({
+        type: 'message',
+        message: 'Cancelled. The agent could not stop its background work, so this session was '
+          + 'disconnected from it and the next message starts a fresh agent context. Earlier '
+          + 'messages above are unchanged, but the agent will not remember them.',
+      });
+    } catch (error) {
+      // The durable invalidation is the safety property; the notice is an explanation of it.
+      logger.debug(`[${params.provider}] Failed to publish the retired-session notice (non-fatal)`, error);
+    }
+  };
+
+  /**
+   * A turn that reached its end boundary is the point at which an Agent that
+   * only materializes a resumable session after its first persisted turn has one.
+   * Publication of such an Agent's vendor resume id waits for this signal.
+   */
+  const confirmVendorSessionDurableAtTurnBoundary = async (): Promise<void> => {
+    if (!confirmVendorSessionDurable) return;
+    const bound = identityBinding.getBound();
+    if (!bound) return;
+    try {
+      await confirmVendorSessionDurable({
+        generation: bound.generation,
+        vendorSessionId: bound.vendorSessionId,
+      });
+    } catch (error) {
+      logger.debug(`[${params.provider}] Failed to publish vendor resume id at turn boundary (non-fatal)`, error);
+    }
+  };
+
   const stopPendingPump = () => {
     if (!pendingPumpController) return;
     try {
@@ -740,7 +949,6 @@ export function createAcpRuntime(params: {
     let result;
     try {
       result = await pendingQueueInputConsumer.drainPending({
-        maxPopPerWake: params.pendingQueue.maxPopPerWake,
         abortSignal: controller?.signal,
         logPrefix: '[ACP]',
         reason: controller ? 'acp-pending-pump' : 'acp-start-or-load',
@@ -765,7 +973,6 @@ export function createAcpRuntime(params: {
     pendingPumpController = controller;
     void pendingQueueInputConsumer.pumpPendingWhileActive({
       abortSignal: controller.signal,
-      maxPopPerWake: params.pendingQueue.maxPopPerWake,
       shouldContinue: () => turnState.turnInFlight && pendingPumpController === controller,
       logPrefix: '[ACP]',
       reason: 'acp-active-turn',
@@ -799,6 +1006,15 @@ export function createAcpRuntime(params: {
     });
     pendingTurnSettlement = tracked;
     return result;
+  };
+
+  const closeModelOutputSegment = (turn: RuntimeTurnState): void | Promise<void> => {
+    resetModelOutputSegment(turn.modelOutputState);
+    turn.lastModelOutputText = '';
+    turn.accumulatedThinkingText = '';
+    if (streamedTranscriptWriter.hasPendingSegments()) {
+      return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined);
+    }
   };
 
   const closeOpenStreamedTranscriptSegmentsBeforeTurn = () => {
@@ -912,8 +1128,7 @@ export function createAcpRuntime(params: {
     stopPendingPump();
     publishInFlightSteerCapabilities(false);
     resetTurnState();
-    params.onThinkingChange(false);
-    params.session.keepAlive(false, 'remote');
+    setThinking(false);
     return turn;
   };
 
@@ -977,7 +1192,14 @@ export function createAcpRuntime(params: {
       error instanceof AcpPromptSubmissionPhaseError
       && error.phase === 'rejected_before_effect'
     ) {
-      throw createRejectedBeforeProviderEffectError(error, 'provider_rejected_before_acceptance');
+      // A backend that knows why it refused (e.g. temporarily unavailable) keeps that reason.
+      throw createRejectedBeforeProviderEffectError(
+        error.cause instanceof ProviderPromptSubmissionRejectedBeforeEffectError ? error.cause : error,
+        'provider_rejected_before_acceptance',
+      );
+    }
+    if (error instanceof AcpPromptSubmissionPhaseError && error.phase === 'effect_may_have_occurred') {
+      throw new ProviderPromptSubmissionUnconfirmedError();
     }
     return rethrowPromptError(error, turn);
   };
@@ -1308,7 +1530,13 @@ export function createAcpRuntime(params: {
   const flushCapturedTurnTranscript = async (
     turn: RuntimeTurnState,
     options: Parameters<typeof streamedTranscriptWriter.flushAll>[0],
-  ): Promise<void> => {
+    /**
+     * Text whose assistant-root row must be durable even if the streamed commit was not: the
+     * `task_complete` summary fallback retries with the same segment `localId`, so a later stream
+     * retry or ambiguous acknowledgement cannot create a duplicate row.
+     */
+    durableAssistantRootText: string | null = null,
+  ): Promise<Awaited<ReturnType<typeof streamedTranscriptWriter.flushAll>>> => {
     await drainPendingSessionMediaPersistence(turn);
     const unavailable = [...turn.unavailableSessionMediaByDedupeKey.values()].flat();
     const mediaMeta = turn.persistedSessionMediaItems.length > 0 || unavailable.length > 0
@@ -1323,9 +1551,23 @@ export function createAcpRuntime(params: {
         { localId: randomUUID(), meta: mediaMeta, provenance: observedTranscriptProvenance },
       );
     }
-    if (summary.segments.some((segment) => segment.sawText && !segment.didDurablyFlush)) {
+    let retriedAssistantRootLocalId: string | null = null;
+    if (durableAssistantRootText && !summary.assistantRoot.didDurablyFlush) {
+      const assistantRootSegment = summary.segments.find(
+        (segment) => segment.kind === 'assistant' && segment.sidechainId === null && segment.sawText,
+      );
+      retriedAssistantRootLocalId = assistantRootSegment?.localId ?? null;
+      await params.session.sendAgentMessageCommitted(
+        params.provider,
+        { type: 'message', message: durableAssistantRootText },
+        { localId: assistantRootSegment?.localId ?? randomUUID() },
+      );
+    }
+    if (summary.segments.some((segment) => segment.sawText && !segment.didDurablyFlush
+      && (retriedAssistantRootLocalId === null || segment.localId !== retriedAssistantRootLocalId))) {
       throw new Error('ACP transcript publication remains unresolved');
     }
+    return summary;
   };
 
   const settlePromptFailure = async (detailRaw: unknown, turn: RuntimeTurnState): Promise<boolean> => {
@@ -1387,8 +1629,7 @@ export function createAcpRuntime(params: {
     if (turn.turnAborted) return true;
     turn.turnAborted = true;
     if (turn === turnState) {
-      params.onThinkingChange(false);
-      params.session.keepAlive(false, 'remote');
+      setThinking(false);
     }
     return enqueueTurnSettlement(() => settlePromptFailure(detailRaw, turn));
   };
@@ -1404,12 +1645,14 @@ export function createAcpRuntime(params: {
     }
     const terminalTurn = captureTerminalTurn(turn);
     if (turn === turnState) retireCurrentTurn();
+    const nextTurnState = turnState;
     const permissionSettlement = abortPendingAcpPermissionRequests(
       params.permissionHandler,
       turn.turnAborted ? 'ACP runtime turn aborted' : 'ACP runtime turn ended',
       (error) => {
         logger.debug(`[${params.provider}] Failed to abort pending permission requests at turn boundary`, error);
       },
+      { keepRetainedPastTurn: !turn.turnAborted },
     );
     turn.settlement = enqueueTurnSettlement(async () => {
       if (turn.pendingTurnOutcome?.kind === 'failed') {
@@ -1434,13 +1677,74 @@ export function createAcpRuntime(params: {
         }
       }
       try {
+        // Cuihui customization (Copilot completion persistence): a turn that finishes only through
+        // `task_complete` still produces a visible assistant row, committed before completion.
+        const summaryRestatesDispatchAnswer = turn.taskCompleteSummaryFallback !== null
+          && dispatchDeliveredAssistantAnswers.has(turn.taskCompleteSummaryFallback.trim());
+        let taskCompleteSummaryForDurableFallback: string | null = null;
+        if (
+          !turn.turnAborted
+          && !turn.modelOutputState.turnText.trim()
+          && turn.taskCompleteSummaryFallback
+          && !summaryRestatesDispatchAnswer
+        ) {
+          const summary = turn.taskCompleteSummaryFallback;
+          taskCompleteSummaryForDurableFallback = summary;
+          handleAcpModelOutputDelta({
+            delta: summary,
+            messageBuffer: params.messageBuffer,
+            getIsResponseInProgress: () => turn.isResponseInProgress,
+            setIsResponseInProgress: (value) => { turn.isResponseInProgress = value; },
+            appendToAccumulatedResponse: () => {},
+          });
+          turn.modelOutputState.turnText += summary;
+          turn.modelOutputState.segmentText += summary;
+          params.turnAssistantPreviewTracker?.replace(turn.modelOutputState.turnText);
+          streamedTranscriptWriter.appendAssistantDelta(summary);
+        }
         const transcriptError = await flushCapturedTurnTranscript(
           turn,
           turn.turnAborted
             ? { reason: 'abort', interruptedReason: 'turn-aborted' }
             : { reason: 'turn-end' },
+          taskCompleteSummaryForDurableFallback,
         ).then(() => null, (error: unknown) => ({ error }));
+        // A provider that narrates first and then finishes with `task_complete` used to lose its
+        // final summary: the stream segment was already claimed by the commentary, so the
+        // empty-response fallback above never ran. Publish the summary as its own durable row
+        // instead of appending to (or overwriting) the commentary segment.
+        if (
+          !transcriptError
+          && !turn.turnAborted
+          && (!turn.pendingTurnOutcome || turn.pendingTurnOutcome.kind === 'completed')
+          && !taskCompleteSummaryForDurableFallback
+          && turn.taskCompleteSummaryFallback
+          && turn.taskCompleteSummaryCallId
+          && !summaryRestatesDispatchAnswer
+        ) {
+          const summary = turn.taskCompleteSummaryFallback;
+          const alreadyVisible = turn.modelOutputState.turnText.includes(summary.trim());
+          const localId = taskCompleteSummaryLocalId(turn.taskCompleteSummaryCallId);
+          if (!alreadyVisible && !publishedTaskCompleteSummaryLocalIds.has(localId)) {
+            publishedTaskCompleteSummaryLocalIds.add(localId);
+            await params.session.sendAgentMessageCommitted(
+              params.provider,
+              { type: 'message', message: summary },
+              { localId },
+            );
+            dispatchDeliveredAssistantAnswers.add(summary.trim());
+          }
+        }
+        if (!transcriptError && !turn.turnAborted) {
+          // Remember what this turn actually delivered so a later continuation in the same
+          // dispatch can recognise its own answer being restated as a `task_complete` summary.
+          const deliveredAnswer = turn.modelOutputState.turnText.trim();
+          if (deliveredAnswer) dispatchDeliveredAssistantAnswers.add(deliveredAnswer);
+        }
         await permissionSettlement;
+        if (!transcriptError && !turn.turnAborted) {
+          await confirmVendorSessionDurableAtTurnBoundary();
+        }
         if (turn.pendingTurnOutcome && turn.pendingTurnOutcome.kind !== 'completed') {
           const providerTurnId = turn.currentTurnId ??= randomUUID();
           if (!turn.taskStartedSent && params.session.sessionTurnLifecycle) {
@@ -1501,6 +1805,17 @@ export function createAcpRuntime(params: {
         clearToolCallCache();
         reportTurnMediaOverflow(turn);
         params.turnAssistantPreviewTracker?.reset();
+      }
+
+      if (
+        params.promptTurnOwner === 'provider'
+        && terminalTurn.providerTurnId
+        && turnState === nextTurnState
+        && turnState.currentTurnId === null
+        && !turn.turnAborted
+        && (!turn.pendingTurnOutcome || turn.pendingTurnOutcome.kind === 'completed')
+      ) {
+        params.onProviderTurnCompleted?.({ assistantText: turn.modelOutputState.turnText || null });
       }
     });
     return turn.settlement;
@@ -1568,6 +1883,118 @@ export function createAcpRuntime(params: {
     if (!pending || !sessionId) return;
     pendingProviderSessionInfo = null;
     publishProviderSessionInfo(pending.update, pending.observedAt);
+  };
+
+  /**
+   * Translate how the backend closed a continuation segment into the runtime turn outcome.
+   *
+   * Only the provider's own correlated `task_complete` is a successful completion. An
+   * inactivity safety timeout, a cancellation, a superseding client prompt, a backend failure
+   * and a disposal are all interruptions: they must be projected through the existing
+   * non-completed outcome path so the transcript records an explicitly incomplete turn instead
+   * of fabricating `task_complete`. Returning `null` means "successful completion".
+   */
+  const resolveAutonomousContinuationTurnOutcome = (
+    payload: Record<string, unknown> | null,
+  ): AcpTurnOutcome | null => {
+    const outcome = typeof payload?.outcome === 'string' ? payload.outcome : null;
+    const reason = typeof payload?.reason === 'string' ? payload.reason : 'unknown';
+    switch (outcome) {
+      case 'completed':
+        return null;
+      case 'cancelled':
+        return { kind: 'aborted', stopReason: 'cancelled' };
+      case 'failed':
+        return { kind: 'failed', error: new Error(`autonomous continuation ended: ${reason}`) };
+      case 'timed_out': {
+        const capMs = typeof payload?.stallMs === 'number' ? payload.stallMs : 0;
+        return { kind: 'timed_out', capMs };
+      }
+      case 'limit_exceeded':
+        // The configured continuation budget truncated the autonomous run. The segment still
+        // carries whatever the provider produced; the turn is reported incomplete so the user
+        // can see that the run was cut short rather than silently losing the tail.
+        return {
+          kind: 'failed',
+          error: new Error(
+            'autonomous continuation stopped: the provider continued past the configured '
+            + 'continuation limit for this turn, so the run was truncated',
+          ),
+        };
+      default:
+        // An unknown or missing outcome must never be assumed successful.
+        return { kind: 'failed', error: new Error(`autonomous continuation ended: ${reason}`) };
+    }
+  };
+
+  /**
+   * Flush the runtime turn that is currently projecting a provider-autonomous continuation.
+   *
+   * `outcome` is recorded before the flush so the existing turn-boundary logic publishes the
+   * incomplete markers and skips `task_complete` and `recordSessionTurnCompleted`. Text that
+   * the provider already produced is still persisted by the interrupted transcript flush.
+   */
+  const flushAutonomousContinuationTurn = async (outcome: AcpTurnOutcome | null): Promise<void> => {
+    const runtime = runtimeRef;
+    if (!runtime) return;
+    if (outcome) {
+      logger.debug(
+        `[${params.provider}] Projecting provider-autonomous continuation as an incomplete turn (${outcome.kind})`,
+      );
+      const turn = hostCallerTurn ?? turnState;
+      if (outcome.kind === 'failed') {
+        // The shared settlement treats `failed` as a prompt error and returns before the
+        // transcript flush. A continuation end is a provider-side interruption whose produced
+        // text must persist, so it is projected as an incomplete (`turn_aborted`) turn instead.
+        logger.debug(`[${params.provider}] Autonomous continuation ended incomplete: ${outcome.error.message}`);
+        rememberTurnOutcome({ kind: 'timed_out', capMs: 0 }, turn);
+      } else {
+        rememberTurnOutcome(outcome, turn);
+      }
+    }
+    await runtime.flushTurn();
+  };
+
+  /**
+   * Project a provider-owned autonomous continuation as its own transcript turn.
+   *
+   * Running the continuation as a discrete turn (rather than reopening the finished one)
+   * keeps every existing invariant: the previous turn's completion is already published and
+   * durable, the continuation gets a fresh provider turn id, and the maintained
+   * `task_complete` summary fallback applies per segment, so a stage-two summary is still
+   * persisted after a stage-one commentary turn without duplicating either row.
+   */
+  const handleAutonomousContinuationMessage = (msg: AgentMessage): boolean => {
+    if (msg.type !== 'event' || msg.name !== 'autonomous_continuation') return false;
+    const payload = asRecord(msg.payload);
+    const phase = typeof payload?.phase === 'string' ? payload.phase : '';
+    const runtime = runtimeRef;
+    if (!runtime) return true;
+
+    if (phase === 'started') {
+      // A client-owned turn always keeps ownership of its own output.
+      if (turnState.turnInFlight || autonomousContinuationInFlight) return true;
+      autonomousContinuationInFlight = true;
+      logger.debug(`[${params.provider}] Projecting provider-autonomous continuation as a new turn`);
+      runtime.beginTurn();
+      return true;
+    }
+
+    if (phase === 'ended') {
+      if (!autonomousContinuationInFlight) return true;
+      autonomousContinuationInFlight = false;
+      const outcome = resolveAutonomousContinuationTurnOutcome(payload);
+      // Serialize continuation flushes so overlapping provider segments cannot interleave
+      // transcript writes with each other.
+      autonomousContinuationTail = autonomousContinuationTail
+        .then(() => flushAutonomousContinuationTurn(outcome))
+        .catch((error) => {
+          logger.debug(`[${params.provider}] Failed to flush autonomous continuation turn`, error);
+        });
+      return true;
+    }
+
+    return true;
   };
 
   const attachMessageHandler = (b: AcpRuntimeBackend) => {
@@ -1645,24 +2072,16 @@ export function createAcpRuntime(params: {
       return true;
     };
 
-    const closeModelOutputSegment = (turn: RuntimeTurnState): void | Promise<void> => {
-      resetModelOutputSegment(turn.modelOutputState);
-      turn.lastModelOutputText = '';
-      if (streamedTranscriptWriter.hasPendingSegments()) {
-        return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined);
-      }
-    };
-
     b.onMessage((msg: AgentMessage) => {
       if (handlerGeneration !== runtimeMetadataPublicationGeneration) return;
       if (handleProviderSessionInfoMessage(msg)) return;
+      if (handleAutonomousContinuationMessage(msg)) return;
       if (msg.type === 'status') {
         if (msg.status === 'running' && !turnState.turnInFlight && !turnState.currentTurnId) {
           ensureCurrentTurnId();
-          params.onThinkingChange(true);
-          params.session.keepAlive(true, 'remote');
+          setThinking(true);
         }
-        if (isModelOutputSegmentBoundary(msg) && !readMessageSidechainId(msg)) {
+        if (isModelOutputSegmentBoundary(msg, turnState.modelOutputState) && !readMessageSidechainId(msg)) {
           const turn = turnState;
           void enqueueTurnSettlement(() => closeModelOutputSegment(turn));
         }
@@ -1708,12 +2127,14 @@ export function createAcpRuntime(params: {
           void abortPendingAcpPermissionRequests(params.permissionHandler, 'ACP runtime status:error', (error) => {
             logger.debug(`[${params.provider}] Failed to abort pending permission requests after status:error`, error);
           });
-          params.onThinkingChange(false);
-          params.session.keepAlive(false, 'remote');
+          setThinking(false);
         }
-        if (msg.status === 'idle' && (!turnState.turnInFlight || msg.turnFinished)) {
+        if (msg.status === 'idle' && (!turnState.turnInFlight || msg.turnFinished || msg.turnCancelled)) {
           const turn = turnState;
-          const completion = msg.turnFinished ? waitForTurnResponse(b, turn) : undefined;
+          if (msg.turnCancelled && !turn.turnAborted && (turn.currentTurnId || turn.turnInFlight)) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+          }
+          const completion = msg.turnFinished && !msg.turnCancelled ? waitForTurnResponse(b, turn) : undefined;
           void flushCapturedTurn(turn, completion).catch((error) => {
             logger.infoFile(`[${params.provider}] Failed to settle provider turn`, error);
           });
@@ -1789,6 +2210,14 @@ export function createAcpRuntime(params: {
               break;
             }
 
+            if (!sidechainId) {
+              const summary = readTaskCompleteSummary(msg);
+              if (summary !== null) {
+                turn.taskCompleteSummaryFallback = summary;
+                turn.taskCompleteSummaryCallId = msg.callId;
+              }
+            }
+
             params.messageBuffer.addMessage(`Executing: ${msg.toolName}`, 'tool');
             recordToolCall(msg.callId, msg.toolName);
             threadForwarder.forward(msg);
@@ -1813,6 +2242,11 @@ export function createAcpRuntime(params: {
                 ? msg.result
                 : JSON.stringify(msg.result ?? '').slice(0, 200);
               params.messageBuffer.addMessage(`Result: ${outputText}`, 'result');
+            }
+            if (turn.taskCompleteSummaryCallId !== null && callId === turn.taskCompleteSummaryCallId && isFailedToolResult(msg.result)) {
+              // A failed or refused `task_complete` is not a successful answer.
+              turn.taskCompleteSummaryFallback = null;
+              turn.taskCompleteSummaryCallId = null;
             }
             forwardToolResultWithMedia(msg, (next) => threadForwarder.forward(next), turn);
 
@@ -1955,9 +2389,7 @@ export function createAcpRuntime(params: {
               threadForwarder.forward(msg);
               break;
             }
-            resetModelOutputSegment(turn.modelOutputState);
-            turn.lastModelOutputText = '';
-            return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined).finally(() => {
+            return Promise.resolve(closeModelOutputSegment(turn)).finally(() => {
               forwarder.forward(msg);
             });
           }
@@ -2237,7 +2669,7 @@ export function createAcpRuntime(params: {
           && isThinkingToolName(msg.type === 'tool-result'
             ? toolNameByCallId.get(msg.callId)?.toolName ?? msg.toolName
             : msg.toolName);
-        if (isModelOutputSegmentBoundary(msg) && !thinkingToolBoundary && !sidechainId) {
+        if (isModelOutputSegmentBoundary(msg, turn.modelOutputState) && !thinkingToolBoundary && !sidechainId) {
           const segmentFlush = closeModelOutputSegment(turn);
           if (segmentFlush) return segmentFlush.then(applyMessage);
         }
@@ -2256,6 +2688,20 @@ export function createAcpRuntime(params: {
   };
 
   const ensureBackend = async (): Promise<AcpRuntimeBackend> => {
+    // A runtime whose cleanup never completed must not be built on: starting a
+    // new session here would publish success while the previous native runtime
+    // may still be alive and unowned.
+    if (unresolvedBackendCleanup) {
+      // Named operational recovery, not a silent dead end. This flag lives on
+      // one runtime object inside this CLI process, so restarting the CLI
+      // releases it; the refusal says so instead of leaving the session
+      // permanently unusable with no stated way forward.
+      throw new Error(
+        `[${params.provider}] cannot start a new backend: the previous native runtime's shutdown ` +
+          'did not complete or could not be confirmed, so it may still be running. Restart the ' +
+          'Happier CLI to clear this, and stop any leftover provider process first.',
+      );
+    }
     if (backend) return backend;
     if (backendPromise) return await backendPromise;
     backendPromise = (async () => {
@@ -2269,6 +2715,7 @@ export function createAcpRuntime(params: {
           }) as typeof metadata
         )));
       });
+      created.setProviderSessionRetirementHandler?.(handleProviderSessionRetired);
       backend = created;
       attachMessageHandler(created);
       logger.debug(`[${params.provider}] ACP backend created`);
@@ -2502,6 +2949,10 @@ export function createAcpRuntime(params: {
       rethrowAcpPromptSubmissionError(error, turn);
     }
     await callbacks.onProviderPromptSubmitted?.();
+    if (submissionEvidence?.kind === 'terminal_handoff') {
+      callbacks.onProviderPromptHandedOff?.();
+      return;
+    }
 
     let responseCompletion: Promise<AcpTurnOutcome | void> | null = null;
     try {
@@ -2543,9 +2994,20 @@ export function createAcpRuntime(params: {
     }
   };
 
-  return {
+  return runtimeRef = {
     getSessionId: () => sessionId,
-    supportsInFlightSteer: () => inFlightSteerEnabled,
+
+    isProviderConnectionForceClosed(): boolean {
+      if (!sessionId) return false;
+      return backend?.isProviderConnectionForceClosed?.() === true;
+    },
+
+    isProviderSessionResumePoisoned(): boolean {
+      if (!sessionId) return false;
+      return backend?.isProviderSessionResumePoisoned?.() === true;
+    },
+    promptTurnOwner: params.promptTurnOwner ?? 'host',
+    supportsInFlightSteer: () => inFlightSteerEnabled && backend?.isInFlightSteerWindowOpen?.() !== false,
     isTurnInFlight: () => turnState.turnInFlight,
 
     async isProviderNativeCommand(prompt: string): Promise<boolean> {
@@ -2557,6 +3019,9 @@ export function createAcpRuntime(params: {
       // A host prompt may steer a provider-started run. Preserve its canonical turn
       // identity, transcript and media rather than opening a competing task lifecycle.
       const adoptingTurn = !turnState.turnInFlight && turnState.currentTurnId !== null && !turnState.turnAborted;
+      // A client prompt opens a new logical dispatch; a projected autonomous continuation stays
+      // inside the dispatch that produced it and keeps its delivered answers.
+      if (!autonomousContinuationInFlight) dispatchDeliveredAssistantAnswers.clear();
       if (!adoptingTurn) {
         closeOpenStreamedTranscriptSegmentsBeforeTurn();
         resetTurnState();
@@ -2566,8 +3031,7 @@ export function createAcpRuntime(params: {
       publishInFlightSteerCapabilities(true);
       ensureCurrentTurnId();
       startPendingPumpIfNeeded();
-      params.onThinkingChange(true);
-      params.session.keepAlive(true, 'remote');
+      setThinking(true);
       try {
         params.hooks?.onBeginTurn?.();
       } catch (e) {
@@ -2579,12 +3043,27 @@ export function createAcpRuntime(params: {
       if (!sessionId) return;
       const providerSessionId = sessionId;
       const turn = turnState;
+      if (params.promptTurnOwner === 'provider') {
+        const requestedTurnId = turn.currentTurnId;
+        // The loaded provider owns this Stop. Do not reopen the backend or wait on Session I/O
+        // before dispatching, since a replacement terminal connection could own another turn.
+        const cancellation = backend?.cancel(providerSessionId);
+        const permissionSettlement = abortPendingAcpPermissionRequests(params.permissionHandler, 'Aborted by user');
+        try {
+          await cancellation;
+          if (requestedTurnId && turnState === turn && turn.currentTurnId === requestedTurnId && !turn.settlement) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+          }
+        } finally {
+          await permissionSettlement;
+        }
+        return;
+      }
       turn.turnAborted = true;
       turn.pendingTurnOutcome = { kind: 'aborted', stopReason: 'cancelled' };
       stopPendingPump();
       publishInFlightSteerCapabilities(false);
-      params.onThinkingChange(false);
-      params.session.keepAlive(false, 'remote');
+      setThinking(false);
       try {
         const b = await ensureBackend();
         await b.cancel(providerSessionId, options);
@@ -2598,6 +3077,7 @@ export function createAcpRuntime(params: {
       if (resetFlight) return await resetFlight;
       const operation = (async (): Promise<void> => {
         resetInProgress = true;
+        let cleanupFailure: Error | null = null;
         const startupFlight = startOrLoadFlight?.promise ?? null;
         const deferredDrainFlight = postStartPendingDrainFlight;
         runtimeGeneration += 1;
@@ -2616,8 +3096,7 @@ export function createAcpRuntime(params: {
         resetTurnState();
         clearToolCallCache();
         stopPendingPump();
-        params.onThinkingChange(false);
-        params.session.keepAlive(false, 'remote');
+        setThinking(false);
         messageForwarder?.dispose();
         messageForwarder = null;
         stopObservingProviderTurnEvents?.();
@@ -2627,12 +3106,47 @@ export function createAcpRuntime(params: {
           const backendCreation = backendPromise;
           if (backendCreation) await backendCreation.catch(() => undefined);
           if (backend) {
+            const disposing = backend;
             try {
-              await backend.dispose();
-            } catch (e) {
-              logger.debug(`[${params.provider}] Failed to dispose backend (non-fatal)`, e);
+              await disposing.dispose();
+              // Dispose resolving is not by itself proof the owned OS process
+              // exited. A backend that can report its own terminal state gets
+              // to say so; an unverified termination is a FAILED reset, not a
+              // quiet flag, because starting a replacement on top of a runtime
+              // that may still be alive is the failure this contract exists to
+              // prevent — and because a force operation that would succeed on a
+              // later attempt must stay reachable through the retained backend.
+              if (disposing.reportsVerifiedTermination?.() === false) {
+                unresolvedBackendCleanup = true;
+                cleanupFailure = createSanitizedBoundaryFailure({
+                  provider: params.provider,
+                  phase: 'reset',
+                  code: 'unverified-termination',
+                });
+                logger.warn(
+                  `[${params.provider}] backend shutdown completed without verified process termination; retaining runtime ownership for retry and blocking new startup`,
+                );
+              } else {
+                backend = null;
+                unresolvedBackendCleanup = false;
+              }
+            } catch {
+              // Canonical cleanup contract: a backend we could not prove
+              // stopped must keep its owner. The backend is retained so cleanup
+              // remains reachable, startup is blocked until it resolves, and the
+              // caller is told the reset failed instead of being handed a success.
+              unresolvedBackendCleanup = true;
+              cleanupFailure = createSanitizedBoundaryFailure({
+                provider: params.provider,
+                phase: 'reset',
+                code: 'backend-cleanup-failed',
+              });
+              // Sanitized: the provider already reported its own diagnostic on
+              // a default-on signal. Native error text is not repeated here.
+              logger.warn(
+                `[${params.provider}] backend cleanup did not complete; retaining runtime ownership for retry and blocking new startup`,
+              );
             }
-            backend = null;
           }
           await identityReset;
           await startupFlight?.catch(() => undefined);
@@ -2642,8 +3156,14 @@ export function createAcpRuntime(params: {
           postStartDrainController = null;
           resetInProgress = false;
         }
+        // Raised only after every other stage has been given its chance, so a
+        // failed shutdown never skips the rest of the reset.
+        if (cleanupFailure) throw cleanupFailure;
       })();
       resetFlight = operation;
+      // Callers that only observe `resetFlight` must not turn a propagated
+      // cleanup failure into a process-level unhandled rejection.
+      void operation.catch(() => undefined);
       try {
         await operation;
       } finally {
@@ -2683,10 +3203,11 @@ export function createAcpRuntime(params: {
           ? {
               kind: 'resume',
               expectedVendorSessionId: params.resolveExpectedVendorSessionIdForResume
-                ? params.resolveExpectedVendorSessionIdForResume(resumeReference) ?? ''
+                ? (await params.resolveExpectedVendorSessionIdForResume(resumeReference)) ?? ''
                 : resumeReference,
             }
           : { kind: 'create' };
+        assertRuntimeGeneration(operationGeneration);
         const opened = await identityBinding.open({
           intent,
           openSession: async (identityContext) => {
@@ -2781,6 +3302,12 @@ export function createAcpRuntime(params: {
       await b.clearSessionModeOverride?.(sessionId);
     },
 
+    async applyPermissionModeInPlace(): Promise<boolean> {
+      if (!sessionId) return false;
+      const b = await ensureBackend();
+      return await b.applyPermissionModeInPlace?.(sessionId) === true;
+    },
+
     async setSessionModel(modelId: string): Promise<void> {
       await applySessionModelControl(modelId);
     },
@@ -2840,7 +3367,14 @@ export function createAcpRuntime(params: {
       if (!b.sendSteerPrompt && !b.sendSteerPromptWithEvidence) {
         throw new Error(`${params.provider} ACP backend does not support in-flight steer`);
       }
-      const { onProviderPromptAccepted, ...deliveryIdentity } = options ?? {};
+      // ACP output carries no message identity, so the reply to a steered message would extend
+      // the assistant row streamed before it. Cut that row in provider-event order; the steer is
+      // not held behind the row's durable commit.
+      const steeredTurn = turnState;
+      void enqueueTurnSettlement(() => closeModelOutputSegment(steeredTurn)).catch((error) => {
+        logger.infoFile(`[${params.provider}] Failed to close the assistant row before a steer`, error);
+      });
+      const { onProviderPromptAccepted, onProviderPromptRejected, ...deliveryIdentity } = options ?? {};
       let submissionEvidence: AcpPromptSubmissionEvidence | null = null;
       if (b.sendSteerPromptWithEvidence) {
         submissionEvidence = await b.sendSteerPromptWithEvidence(
@@ -2856,7 +3390,11 @@ export function createAcpRuntime(params: {
       if (submissionEvidence?.kind === 'effect_may_have_occurred') {
         void submissionEvidence.finalResponseEvidence.then(
           () => onProviderPromptAccepted?.(),
-          () => undefined,
+          (error: unknown) => {
+            if (error instanceof AcpPromptSubmissionPhaseError && error.phase === 'rejected_before_effect') {
+              onProviderPromptRejected?.();
+            }
+          },
         );
       } else {
         onProviderPromptAccepted?.();
@@ -2906,5 +3444,35 @@ export function createAcpRuntime(params: {
 
     flushTurn,
 
+    /**
+     * Settle any in-flight provider-autonomous continuation projection.
+     *
+     * Exposed so tests and shutdown paths can await the continuation transcript flush that
+     * the provider, not the client prompt loop, initiated.
+     */
+    async waitForAutonomousContinuationIdle(): Promise<void> {
+      await autonomousContinuationTail;
+    },
+
+    /**
+     * Close an open autonomous continuation and persist its transcript before the caller
+     * takes ownership of the runtime turn state.
+     *
+     * The client prompt loop calls this before `beginTurn()`; without it a new prompt would
+     * reset turn state while continuation output was still unflushed.
+     */
+    async settleAutonomousContinuation(): Promise<void> {
+      if (autonomousContinuationInFlight) {
+        autonomousContinuationInFlight = false;
+        // A new client prompt interrupts the provider's autonomous run. The interrupted
+        // segment must not be reported as a successful completion.
+        autonomousContinuationTail = autonomousContinuationTail
+          .then(() => flushAutonomousContinuationTurn({ kind: 'aborted', stopReason: 'cancelled' }))
+          .catch((error) => {
+            logger.debug(`[${params.provider}] Failed to flush autonomous continuation turn`, error);
+          });
+      }
+      await autonomousContinuationTail;
+    },
   };
 }

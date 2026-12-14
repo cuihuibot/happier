@@ -35,7 +35,7 @@ test('selected owner jobs collect every independent diagnostic before failing', 
   const workflow = YAML.parse(raw);
 
   const expectedChecks = {
-    cli: ['unit-tests', 'import-cycles', 'cli-common-dist', 'integration-tests', 'slow-tests'],
+    cli: ['unit-tests', 'import-cycles', 'copilot-steering', 'cli-common-dist', 'integration-tests', 'slow-tests'],
     'release-contracts': ['release-contracts', 'release-sync-installers'],
     typecheck: [
       'wiring-self',
@@ -108,6 +108,7 @@ test('CLI result assertion reports all source failures and accepts unavailable a
     CLI_BUILD_OUTCOME: 'success',
     UNIT_TESTS_OUTCOME: 'success',
     IMPORT_CYCLES_OUTCOME: 'success',
+    COPILOT_STEERING_OUTCOME: 'success',
     CLI_COMMON_DIST_OUTCOME: 'success',
     INTEGRATION_TESTS_OUTCOME: 'success',
     SLOW_TESTS_OUTCOME: 'success',
@@ -118,10 +119,11 @@ test('CLI result assertion reports all source failures and accepts unavailable a
     [{ CLI_BUILD_OUTCOME: 'failure', CLI_COMMON_DIST_OUTCOME: 'skipped', INTEGRATION_TESTS_OUTCOME: 'skipped', SLOW_TESTS_OUTCOME: 'skipped' }, 1],
     [{ UNIT_TESTS_OUTCOME: 'failure', IMPORT_CYCLES_OUTCOME: 'failure' }, 1],
     [{ IMPORT_CYCLES_OUTCOME: 'failure' }, 1],
+    [{ COPILOT_STEERING_OUTCOME: 'failure' }, 1],
     [{ INTEGRATION_TESTS_OUTCOME: 'failure' }, 1],
     [{ SLOW_TESTS_OUTCOME: 'failure' }, 1],
     [{ SLOW_TESTS_OUTCOME: 'skipped' }, 1],
-    [{ CLI_PART: '2', IMPORT_CYCLES_OUTCOME: 'skipped', CLI_COMMON_DIST_OUTCOME: 'skipped', INTEGRATION_TESTS_OUTCOME: 'skipped', SLOW_TESTS_OUTCOME: 'skipped' }, 0],
+    [{ CLI_PART: '2', IMPORT_CYCLES_OUTCOME: 'skipped', COPILOT_STEERING_OUTCOME: 'skipped', CLI_COMMON_DIST_OUTCOME: 'skipped', INTEGRATION_TESTS_OUTCOME: 'skipped', SLOW_TESTS_OUTCOME: 'skipped' }, 0],
   ]) {
     const result = spawnSync('bash', ['-e', '-c', assertion.run], { env: { ...baseEnv, ...overrides }, encoding: 'utf8' });
     assert.equal(result.status, expected, JSON.stringify({ overrides, stderr: result.stderr }));

@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import type { AgentBackend, AgentMessageHandler, SessionId, StartSessionResult } from '@/agent/core/AgentBackend';
 import type { ConnectedServiceBindingsV1 } from '@happier-dev/protocol';
@@ -8,6 +10,8 @@ import type {
 } from '@/session/runtimeActivity/types';
 
 import { ExecutionRunManager } from '@/agent/executionRuns/runtime/ExecutionRunManager';
+import { configuration } from '@/configuration';
+import { resolveReleaseRingScopedBasename } from '@/cli/runtime/publicReleaseChannel';
 import { prepareExecutionRunConnectedServices } from './prepareExecutionRunConnectedServices';
 import { listExecutionRunMarkers, removeExecutionRunMarker } from '@/daemon/executionRunRegistry';
 
@@ -53,6 +57,156 @@ function createContributionHarness() {
 }
 
 describe('ExecutionRunManager — resume rehydrates the immutable launch record', () => {
+  it('retains the per-run bounded timeout after resume instead of using the manager default', async () => {
+    vi.useFakeTimers();
+    let prompts = 0;
+    const manager = new ExecutionRunManager({
+      parentProvider: 'copilot', cwd: process.cwd(), sendAcp: () => {},
+      boundedTimeoutMs: 10_000,
+      createBackend: () => {
+        const fixture = createResumableBackend();
+        return {
+          ...fixture.backend,
+          async sendPrompt() {
+            prompts += 1;
+            if (prompts > 1) await new Promise<void>(() => {});
+            fixture.getHandler()?.({ type: 'model-output', fullText: '{"summary":"ready","deliverables":[]}' });
+          },
+        };
+      },
+    });
+    let runId: string | undefined;
+    try {
+      const started = await manager.start({
+        sessionId: 'parent_1', intent: 'delegate', backendTarget: { kind: 'builtInAgent', agentId: 'copilot' },
+        permissionMode: 'read_only', retentionPolicy: 'resumable', runClass: 'bounded',
+        ioMode: 'request_response', boundedTimeoutMs: 100,
+      });
+      runId = started.runId;
+      await manager.waitForTerminal(runId);
+      expect(manager.getPublic(runId)?.status).toBe('succeeded');
+      expect(await manager.send(runId, { message: 'Continue.', resume: true })).toEqual({ ok: true });
+      await vi.advanceTimersByTimeAsync(99);
+      expect(manager.getPublic(runId)?.status).toBe('running');
+      await vi.advanceTimersByTimeAsync(2);
+      expect(manager.getPublic(runId)?.status).toBe('timeout');
+      expect(manager.getLatestToolResult(runId)).toMatchObject({ status: 'timeout' });
+    } finally {
+      if (runId) {
+        await manager.stop(runId);
+        await manager.waitForTerminal(runId);
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { override: false, accountDefault: true, effective: false },
+    { override: true, accountDefault: false, effective: true },
+    { override: undefined, accountDefault: true, effective: true },
+    { override: undefined, accountDefault: false, effective: false },
+  ])('completes each resumed bounded turn with a fresh structured result and retained policy ($override, $accountDefault)', async ({ override, accountDefault, effective }) => {
+    let turn = 0;
+    const loaded: string[] = [];
+    const parentInputs: Array<{ text: string; meta: Record<string, unknown> }> = [];
+    const accountSettings = { executionRunsNotifyParentOnCompletionDefault: accountDefault };
+    const manager = new ExecutionRunManager({
+      parentProvider: 'copilot',
+      cwd: process.cwd(),
+      maxTurns: 3,
+      createBackend: () => {
+        const fixture = createResumableBackend();
+        return {
+          ...fixture.backend,
+          async loadSessionWithReplayCapture(id: SessionId) {
+            loaded.push(id);
+            return { sessionId: id, replay: [] };
+          },
+          async sendPrompt() {
+            turn += 1;
+            fixture.getHandler()?.({ type: 'model-output', fullText: JSON.stringify({
+              summary: `turn-${turn}`, deliverables: [],
+            }) });
+          },
+        };
+      },
+      sendAcp: () => {},
+      enqueueParentSessionInput: async (input) => { parentInputs.push(input); },
+      resolveAccountSettings: () => accountSettings,
+    });
+    const started = await manager.start({
+      sessionId: 'parent_1', intent: 'delegate', backendTarget: { kind: 'builtInAgent', agentId: 'copilot' },
+      instructions: 'Return a result.', permissionMode: 'read_only', retentionPolicy: 'resumable',
+      runClass: 'bounded', ioMode: 'request_response',
+      accountSettings,
+      ...(override !== undefined ? { notifyParentOnCompletion: override } : {}),
+    });
+    const markerPath = join(configuration.happyHomeDir, 'tmp',
+      resolveReleaseRingScopedBasename('daemon-execution-runs', configuration.publicReleaseRing),
+      `run-${started.runId}.json`);
+    const readMarker = async () => JSON.parse(await readFile(markerPath, 'utf8'));
+    await manager.waitForTerminal(started.runId);
+    expect(manager.getLatestToolResult(started.runId)).toMatchObject({ summary: 'turn-1' });
+    expect(await readMarker()).toMatchObject({ status: 'succeeded', notifyParentOnCompletion: effective });
+    accountSettings.executionRunsNotifyParentOnCompletionDefault = !accountDefault;
+    for (const expected of [2, 3]) {
+      expect(await manager.send(started.runId, { message: 'Continue.', resume: true })).toEqual({ ok: true });
+      await vi.waitFor(() => expect(manager.getPublic(started.runId)?.status).toBe('succeeded'), { timeout: 500 });
+      await manager.waitForTerminal(started.runId);
+      expect(manager.getLatestToolResult(started.runId)).toMatchObject({ summary: `turn-${expected}` });
+      expect(manager.getStructuredMeta(started.runId)?.payload).toMatchObject({ summary: `turn-${expected}` });
+      expect(manager.getPublic(started.runId)?.resumeHandle).toMatchObject({ vendorSessionId: 'child_1' });
+      expect(manager.getPublic(started.runId)).toMatchObject({ notifyParentOnCompletion: effective });
+      expect(manager.listPublic().find((run) => run.runId === started.runId))
+        .toMatchObject({ notifyParentOnCompletion: effective });
+      expect(await readMarker()).toMatchObject({ status: 'succeeded', notifyParentOnCompletion: effective });
+      expect(parentInputs).toHaveLength(effective ? expected : 0);
+    }
+    expect(loaded).toEqual(['child_1', 'child_1']);
+    expect(await manager.send(started.runId, { message: 'Over limit.', resume: true })).toMatchObject({
+      ok: false, errorCode: 'execution_run_not_allowed', error: 'Turn limit exceeded',
+    });
+    expect(manager.getPublic(started.runId)?.status).toBe('succeeded');
+    expect(await manager.ensure(started.runId, { resume: true })).toEqual({ ok: true });
+    expect(await manager.send(started.runId, { message: 'Over limit after ensure.', resume: true })).toMatchObject({
+      ok: false, errorCode: 'execution_run_not_allowed', error: 'Turn limit exceeded',
+    });
+    await manager.stop(started.runId);
+    await manager.waitForTerminal(started.runId);
+  });
+
+  // Upstream d4f9ee5e9f5 changed this contract: public terminal state can precede native teardown,
+  // and a resume acquires a fresh occurrence instead of waiting on (or sending into) the terminal
+  // occurrence whose disposal is still pending.
+  it('acquires a fresh occurrence for a resume while the prior bounded occurrence is still disposing', async () => {
+    let release!: () => void;
+    const disposing = new Promise<void>((resolve) => { release = resolve; });
+    const manager = new ExecutionRunManager({
+      parentProvider: 'copilot', cwd: process.cwd(), sendAcp: () => {},
+      createBackend: () => {
+        const fixture = createResumableBackend();
+        return {
+          ...fixture.backend,
+          async sendPrompt() {
+            fixture.getHandler()?.({ type: 'model-output', fullText: '{"summary":"ready","deliverables":[]}' });
+          },
+          async dispose() { await disposing; },
+        };
+      },
+    });
+    const started = await manager.start({
+      sessionId: 'parent_1', intent: 'delegate', backendTarget: { kind: 'builtInAgent', agentId: 'copilot' },
+      permissionMode: 'read_only', retentionPolicy: 'resumable', runClass: 'bounded', ioMode: 'request_response',
+    });
+    try {
+      await vi.waitFor(() => expect(manager.getPublic(started.runId)?.status).toBe('succeeded'));
+      expect(await manager.send(started.runId, { message: 'Too early.', resume: true })).toMatchObject({ ok: true });
+    } finally {
+      release();
+      await manager.waitForTerminal(started.runId);
+    }
+  });
+
   it('publishes the successful resumed registration in run state and the actual activity marker', async () => {
     const initialRegistration = {
       v: 1 as const, agentId: 'codex', materializationKey: 'execution_run:initial',

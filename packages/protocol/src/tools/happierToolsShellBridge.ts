@@ -1,6 +1,7 @@
 export type HappierToolsShellBridgeCommand =
   | Readonly<{
       kind: 'list';
+      sessionAgentBridge?: boolean;
       rawCommand: string;
       sessionId: string | null;
       directory: string | null;
@@ -8,6 +9,7 @@ export type HappierToolsShellBridgeCommand =
     }>
   | Readonly<{
       kind: 'call';
+      sessionAgentBridge?: boolean;
       rawCommand: string;
       sessionId: string | null;
       directory: string | null;
@@ -28,30 +30,39 @@ function getShellPathBasename(token: string): string {
   return lastSlashIndex >= 0 ? normalized.slice(lastSlashIndex + 1) : normalized;
 }
 
+function isHappierExecutableToken(token: string): boolean {
+  const base = getShellPathBasename(token);
+  return base === 'happier' || base === 'happier.exe';
+}
+
 function isRuntimeExecutableToken(token: string): boolean {
   const base = getShellPathBasename(token);
-  return base === 'node' || base === 'node.exe' || base === 'bun' || base === 'bun.exe';
+  return base === 'node' || base === 'node.exe' || base === 'bun' || base === 'bun.exe'
+    || isHappierExecutableToken(token);
 }
 
 function isLikelyHappierCliEntrypointToken(token: string): boolean {
   const normalized = normalizeShellPathLike(token);
   const base = getShellPathBasename(token);
   if (base.includes('happier')) return true;
+  if (normalized.endsWith('/package-dist/index.mjs')) return true;
   if (normalized.includes('/@happier-dev/cli/')) return true;
   if (normalized.includes('/apps/cli/')) return true;
   return (base === 'index.mjs' || base === 'index.ts') && normalized.includes('/cli/');
 }
 
-function tokenizeShellWords(command: string): string[] | null {
+function tokenizeShellWords(command: string, requireLiteral = false): string[] | null {
   const tokens: string[] = [];
   let current = '';
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
+  let wordStarted = false;
 
   const pushCurrent = () => {
-    if (current.length > 0) tokens.push(current);
+    if (current.length > 0 || (requireLiteral && wordStarted)) tokens.push(current);
     current = '';
+    wordStarted = false;
   };
 
   for (let index = 0; index < command.length; index++) {
@@ -62,27 +73,34 @@ function tokenizeShellWords(command: string): string[] | null {
 
     if (escaped) {
       current += ch;
+      wordStarted = true;
       escaped = false;
       continue;
     }
 
     if (ch === '\\' && !inSingle) {
+      if (requireLiteral && inDouble && !['$', '`', '"', '\\'].includes(next)) return null;
       escaped = true;
+      wordStarted = true;
       continue;
     }
 
     if (ch === '\'' && !inDouble) {
       inSingle = !inSingle;
+      wordStarted = true;
       continue;
     }
 
     if (ch === '"' && !inSingle) {
       inDouble = !inDouble;
+      wordStarted = true;
       continue;
     }
 
     if (!inSingle && ch === '`') return null;
     if (!inSingle && ch === '$' && next === '(') return null;
+    if (requireLiteral && !inSingle && ch === '$') return null;
+    if (requireLiteral && !inSingle && !inDouble && /[~*?[\]{}()#]/.test(ch)) return null;
     if (!inSingle && !inDouble && (ch === ';' || ch === '&' || ch === '|' || ch === '<' || ch === '>')) {
       return null;
     }
@@ -93,11 +111,22 @@ function tokenizeShellWords(command: string): string[] | null {
     }
 
     current += ch;
+    wordStarted = true;
   }
 
   if (escaped || inSingle || inDouble) return null;
   pushCurrent();
   return tokens;
+}
+
+// Word equality does not establish invocation syntax; callers must constrain
+// the executable and environment-assignment prelude separately.
+export function haveEqualLiteralShellWords(actual: string, expected: string): boolean {
+  const actualWords = tokenizeShellWords(actual, true);
+  const expectedWords = tokenizeShellWords(expected, true);
+  return actualWords !== null && expectedWords !== null
+    && actualWords.length === expectedWords.length
+    && actualWords.every((word, index) => word === expectedWords[index]);
 }
 
 function stripLeadingEnvAssignmentTokens(tokens: readonly string[]): string[] {
@@ -109,6 +138,7 @@ function stripLeadingEnvAssignmentTokens(tokens: readonly string[]): string[] {
 }
 
 type ParsedBridgeFlags = Readonly<{
+  sessionAgentBridge: boolean;
   sessionId: string | null;
   directory: string | null;
   source: string | null;
@@ -124,6 +154,7 @@ function parseBridgeFlags(subcommand: 'list' | 'call', tokens: readonly string[]
   let tool: string | null = null;
   let argsJson: string | null = null;
   let json = false;
+  let sessionAgentBridge = false;
   const seen = new Set<string>();
 
   for (let index = 0; index < tokens.length; index++) {
@@ -132,6 +163,9 @@ function parseBridgeFlags(subcommand: 'list' | 'call', tokens: readonly string[]
     seen.add(token);
 
     switch (token) {
+      case '--session-agent-bridge':
+        sessionAgentBridge = true;
+        continue;
       case '--json':
         json = true;
         continue;
@@ -178,12 +212,14 @@ function parseBridgeFlags(subcommand: 'list' | 'call', tokens: readonly string[]
     }
   }
 
-  return { sessionId, directory, source, tool, argsJson, json };
+  return { sessionAgentBridge, sessionId, directory, source, tool, argsJson, json };
 }
 
 function normalizeHappierToolsTokens(tokens: readonly string[]): string[] | null {
   if (tokens.length < 3) return null;
-  if (tokens[0] === 'happier' && tokens[1] === 'tools') return [...tokens];
+  if (isHappierExecutableToken(tokens[0] ?? '') && tokens[1] === 'tools') {
+    return ['happier', ...tokens.slice(1)];
+  }
   if (!isRuntimeExecutableToken(tokens[0] ?? '')) return null;
 
   for (let index = 1; index < tokens.length - 2; index++) {
@@ -212,6 +248,7 @@ export function parseHappierToolsShellBridgeCommand(command: string): HappierToo
   if (subcommand === 'list') {
     return {
       kind: 'list',
+      ...(flags.sessionAgentBridge ? { sessionAgentBridge: true } : {}),
       rawCommand,
       sessionId: flags.sessionId,
       directory: flags.directory,
@@ -233,6 +270,7 @@ export function parseHappierToolsShellBridgeCommand(command: string): HappierToo
 
   return {
     kind: 'call',
+    ...(flags.sessionAgentBridge ? { sessionAgentBridge: true } : {}),
     rawCommand,
     sessionId: flags.sessionId,
     directory: flags.directory,

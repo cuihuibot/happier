@@ -45,6 +45,12 @@ function baseRun(launch: ExecutionRunState['launch']): ExecutionRunState {
 }
 
 describe('resolveExecutionRunResumeBackendOptions', () => {
+  it('fails closed when the saved worker profile is no longer available for environment rehydration', async () => {
+    await expect(resolveExecutionRunResumeBackendOptions({
+      run: baseRun({ profileId: 'deleted-worker' }),
+      resolveAccountSettings: async () => ({ profiles: [] }),
+    })).rejects.toThrow(/profile/i);
+  });
   it('keeps the persisted pool selection and rematerializes its new active member on resume', async () => {
     const sandbox = await mkdtemp(join(tmpdir(), 'happier-resume-run-pool-'));
     const selection: ConnectedServiceBindingsV1 = { v: 1, bindingsByServiceId: {

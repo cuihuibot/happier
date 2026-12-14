@@ -18,7 +18,6 @@ export function createCopilotAcpRuntime(params: {
   memoryRecallGuidanceEnabled?: boolean;
   getPermissionMode?: () => PermissionMode | null | undefined;
   processEnv?: NodeJS.ProcessEnv;
-  pendingQueueDrainMaxPopPerWake?: number;
   providerInputConsumer: SessionProviderInputConsumer<unknown, unknown>;
 }) {
   return createCatalogProviderAcpRuntime({
@@ -30,6 +29,8 @@ export function createCopilotAcpRuntime(params: {
     mcpServers: params.mcpServers,
     permissionHandler: params.permissionHandler,
     sessionIdentity: { kind: 'manifest-metadata' },
+    // ACP currently interrupts; non-interrupting steering is tracked in cuihuibot/happier#20.
+    inFlightSteer: { enabled: true },
     onThinkingChange: params.onThinkingChange,
     memoryRecallGuidance: {
       enabled: params.memoryRecallGuidanceEnabled === true,
@@ -37,7 +38,6 @@ export function createCopilotAcpRuntime(params: {
     },
     getPermissionMode: params.getPermissionMode,
     processEnv: params.processEnv,
-    pendingQueueDrainMaxPopPerWake: params.pendingQueueDrainMaxPopPerWake,
     providerInputConsumer: params.providerInputConsumer,
   });
 }

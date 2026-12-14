@@ -26,6 +26,9 @@ import type {
     SessionStoredContentEncryptionMode,
 } from '@/session/transport/encryption/sessionEncryptionContext';
 import { callSessionRpc } from '@/session/transport/rpc/sessionRpc';
+import { logger } from '@/ui/logger';
+import { delay } from '@/utils/time';
+import { normalizeExecutionRunWaitPollIntervalMs } from './executionRunWaitTiming';
 import { readRpcRequestDisposition } from '@/session/transport/rpc/rpcRequestDisposition';
 import { isSocketRpcDisconnectBeforeAcknowledgementError } from '@/session/transport/rpc/socketRpcDisconnectGuard';
 import { applyExecutionRunListRequest } from './applyExecutionRunListRequest';
@@ -209,6 +212,9 @@ function toExecutionRunPublicState(marker: ExecutionRunMarkerRecord): ExecutionR
         retentionPolicy: marker.retentionPolicy,
         runClass: marker.runClass,
         ioMode: marker.ioMode,
+        ...(typeof marker.notifyParentOnCompletion === 'boolean'
+            ? { notifyParentOnCompletion: marker.notifyParentOnCompletion }
+            : {}),
         status: marker.status,
         ...(marker.resumeHandle && marker.resumeHandle !== null ? { resumeHandle: marker.resumeHandle } : {}),
         startedAtMs: marker.startedAtMs,
@@ -253,11 +259,20 @@ function mergeExecutionRunLists(params: Readonly<{
         byRunId.set(run.runId, run);
     }
     for (const run of params.markerRuns) {
-        if (!byRunId.has(run.runId)) {
-            byRunId.set(run.runId, run);
-        }
+        const primary = byRunId.get(run.runId);
+        byRunId.set(run.runId, primary ? retainKnownNotificationPolicy(primary, run) : run);
     }
     return Array.from(byRunId.values()).sort((left, right) => left.startedAtMs - right.startedAtMs);
+}
+
+function retainKnownNotificationPolicy(
+    primary: ExecutionRunPublicState,
+    marker: ExecutionRunPublicState | null,
+): ExecutionRunPublicState {
+    return typeof primary.notifyParentOnCompletion !== 'boolean'
+        && typeof marker?.notifyParentOnCompletion === 'boolean'
+        ? { ...primary, notifyParentOnCompletion: marker.notifyParentOnCompletion }
+        : primary;
 }
 
 function toExecutionRunFallbackExhaustedError(
@@ -343,7 +358,18 @@ async function buildExecutionRunGetFallbackRun(
 ): Promise<ExecutionRunPublicState | null> {
     const transcriptRun = await tryGetTranscriptBackedExecutionRun(params);
     if (transcriptRun) {
-        return transcriptRun;
+        let markerRun: ExecutionRunPublicState | null;
+        try {
+            markerRun = await getMarkerBackedExecutionRun(params);
+        } catch (error) {
+            logger.warnFile('[executionRuns] Optional marker enrichment unavailable; retaining transcript run', {
+                sessionId: params.sessionId,
+                runId: params.runId,
+                error,
+            });
+            return transcriptRun;
+        }
+        return retainKnownNotificationPolicy(transcriptRun, markerRun);
     }
 
     return await getMarkerBackedExecutionRun({
@@ -441,6 +467,26 @@ export function isExecutionRunTerminalStatus(status: unknown): status is Executi
 export async function startExecutionRun(
     params: ExecutionRunRpcContext & Readonly<{ request: unknown }>,
 ): Promise<ExecutionRunServiceResult<unknown>> {
+    if (isRecord(params.request) && typeof params.request.profileId === 'string' && params.request.intent !== 'voice_agent') {
+        try {
+            // Query the live host directly: marker/history fallback cannot prove protocol support.
+            const capabilities = await callExecutionRunRpc({
+                ...params, methodSuffix: SESSION_RPC_METHODS.EXECUTION_RUN_LIST, request: { limit: 1 },
+            });
+            if (!capabilities.ok) return capabilities;
+            const parsed = ExecutionRunListResponseSchema.safeParse(capabilities.data);
+            if (!parsed.success || parsed.data.nativeWorkerProfiles !== true) {
+                return {
+                    ok: false, code: 'execution_run_protocol_unsupported',
+                    message: 'Parent runtime cannot guarantee native worker selection; start a fresh parent with a compatible Happier build',
+                };
+            }
+        } catch (error) {
+            const code = classifyExecutionRunRpcFallback(error);
+            if (!code) throw error;
+            return toExecutionRunFallbackExhaustedError(error, code);
+        }
+    }
     try {
         const result = await callExecutionRunRpc({
             ...params,
@@ -781,5 +827,49 @@ export async function waitForExecutionRun(
         ok: false,
         code: 'execution_run_invalid_response',
         message: 'Invalid execution run wait response',
+    };
+}
+
+/**
+ * Polling wait over an injected `get` for session-scoped bridges that cannot reach the daemon's
+ * `execution.run.wait` RPC (Cuihui native worker profiles: MCP bridge fallback).
+ */
+export async function waitForExecutionRunWithGet(
+    params: Readonly<{ runId: string; timeoutMs: number | null; pollIntervalMs: number }>,
+    getRun: (request: Readonly<{ runId: string }>) => Promise<ExecutionRunServiceResult<unknown>>,
+): Promise<WaitForExecutionRunResult> {
+    const request = ExecutionRunGetRequestSchema.parse({ runId: params.runId });
+    const timeoutMs =
+        typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+            ? params.timeoutMs
+            : null;
+    const pollIntervalMs = normalizeExecutionRunWaitPollIntervalMs(params.pollIntervalMs);
+    const deadlineMs = timeoutMs === null ? null : Date.now() + timeoutMs;
+
+    while (deadlineMs === null || Date.now() <= deadlineMs) {
+        const result = await getRun(request);
+        if (!result.ok) {
+            return result;
+        }
+        const status = (result.data as { run?: { status?: unknown } } | null)?.run?.status;
+        if (isExecutionRunTerminalStatus(status)) {
+            return {
+                ok: true,
+                status,
+                result: result.data,
+            };
+        }
+        await delay(pollIntervalMs);
+    }
+
+    const observedAtMs = Date.now();
+    return {
+        ok: true,
+        status: 'running',
+        disposition: 'observation_timeout',
+        runId: params.runId,
+        timeoutMs: timeoutMs!,
+        observedAtMs,
+        deadlineAtMs: deadlineMs!,
     };
 }

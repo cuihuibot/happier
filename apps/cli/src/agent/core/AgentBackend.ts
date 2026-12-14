@@ -16,6 +16,7 @@ import type { AgentId as CatalogAgentId } from '@happier-dev/agents';
 import type { managedMcpDirectEndpoint, ManagedMcpDirectEndpoint } from '@/mcp/servers/managedMcpDirectEndpoint';
 import type { AgentMessageHandler, SessionId } from './AgentMessage';
 import type { AgentPromptPayload } from './AgentPromptPayload';
+import type { RunnerAbortIntent } from '@/agent/runtime/runnerAbortIntent';
 
 export type { AgentMessage, AgentMessageHandler, SessionId, ToolCallId } from './AgentMessage';
 
@@ -85,7 +86,7 @@ export type AgentTurnLivenessProbeResult = Readonly<{
   diagnostics?: Readonly<Record<string, unknown>>;
 }>;
 
-export type AgentCancelOptions = Readonly<{ sessionEnding?: boolean }>;
+export type AgentCancelOptions = Readonly<{ sessionEnding?: boolean; intent?: RunnerAbortIntent }>;
 
 /**
  * Universal interface for agent backends.
@@ -169,6 +170,10 @@ export interface AgentBackend {
    * Cancel the current operation in a session.
    *
    * @param sessionId - The session to cancel
+   * @param options.intent - Why the cancellation happened. Backends that can permanently abandon
+   *   provider-side work need this to tell an explicit user cancellation apart from a process
+   *   shutdown, which must leave the session resumable. Defaults to the conservative
+   *   `shutdown` interpretation, so a backend that ignores it keeps its previous behaviour.
    * @param options.sessionEnding - The runtime is terminating and `dispose()` follows: settle the
    *   current work as cancelled, but do not re-arm native session state for later prompts.
    */

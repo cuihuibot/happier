@@ -58,6 +58,7 @@ import {
 import { deriveExecutionRunRuntimeActivityContribution, readExecutionRunTurnInFlight } from '@/agent/executionRuns/runtime/executionRunRuntimeActivity';
 import { readExecutionRunErrorCode } from '@/agent/executionRuns/runtime/executionRunErrors';
 import { logger } from '@/ui/logger';
+import { buildExecutionRunToolDeliveryPrompt } from './buildExecutionRunToolDeliveryPrompt';
 import { disposeExecutionRunBackendController } from './settleExecutionRunControllerOccurrence';
 import type { ResumedExecutionRunBackend } from './resumeBackendController';
 
@@ -486,6 +487,9 @@ export class ExecutionRunManager {
     const turnInFlight = readExecutionRunTurnInFlight(ctrl ?? undefined, (id) => this.voiceAgentManager.isTurnInFlight(id));
     return ExecutionRunPublicStateSchema.parse({
       runId: run.runId,
+      ...(run.launch?.profileId ? { profileId: run.launch.profileId } : {}),
+      ...(run.launch?.modelId ? { requestedModelId: run.launch.modelId } : {}),
+      ...(run.nativeSelection ? { nativeSelection: run.nativeSelection } : {}),
       callId: run.callId,
       sidechainId: run.sidechainId,
       intent: run.intent,
@@ -497,6 +501,9 @@ export class ExecutionRunManager {
       retentionPolicy: run.retentionPolicy,
       runClass: run.runClass,
       ioMode: run.ioMode,
+      ...(typeof run.notifyParentOnCompletion === 'boolean'
+        ? { notifyParentOnCompletion: run.notifyParentOnCompletion }
+        : {}),
       status: run.status,
       ...(turnInFlight !== undefined ? { turnInFlight } : {}),
       ...(availableActionIds.length > 0 ? { availableActionIds } : {}),
@@ -657,6 +664,7 @@ export class ExecutionRunManager {
   }): Promise<void> {
     return executeBoundedBackendRun({
       ...args,
+      cwd: this.resolveCwd(),
       controllers: this.controllers,
       sendAcp: this.sendAcp,
       parentProvider: this.parentProvider,
@@ -689,7 +697,7 @@ export class ExecutionRunManager {
           backendId: run.backendId,
           backendTarget: run.backendTarget,
           permissionMode: run.permissionMode,
-          start: { retentionPolicy: run.retentionPolicy, intent: run.intent },
+          start: { retentionPolicy: run.retentionPolicy, intent: run.intent, ...(run.launch?.profileId ? { profileId: run.launch.profileId } : {}) },
           ...(resumeOptions.modelId ? { modelId: resumeOptions.modelId } : {}),
           ...(resumeOptions.sessionConfigOptionOverrides
             ? { sessionConfigOptionOverrides: resumeOptions.sessionConfigOptionOverrides }
@@ -720,10 +728,22 @@ export class ExecutionRunManager {
     const run = this.runs.get(runId) ?? null;
     if (!run) return { ok: false, errorCode: 'execution_run_not_found', error: 'Not found' };
 
+    const sendParams = run.runClass === 'long_lived'
+      ? {
+          ...params,
+          message: buildExecutionRunToolDeliveryPrompt({
+            backendTarget: run.backendTarget,
+            sessionId: run.sessionId,
+            directory: this.resolveCwd(),
+            prompt: params.message,
+          }),
+        }
+      : params;
+
     if (params.resume === true) {
       const sendArgs = {
         runId,
-        params,
+        params: sendParams,
         resolveAccountSettings: this.resolveAccountSettings,
         runs: this.runs,
         controllers: this.controllers,
@@ -748,34 +768,49 @@ export class ExecutionRunManager {
       // is intentionally outside this queue so stop can reach cancellation when sendPrompt stalls.
       const prepared = await this.withRunLifecycleLock(
         runId,
-        async () => await prepareBackendLongLivedRunResume(sendArgs),
+        async () => {
+          const current = this.runs.get(runId);
+          const controller = this.controllers.get(runId);
+          const backendController = controller?.kind === 'backend' ? controller : null;
+          if (run.runClass === 'bounded' && !backendController?.turnInFlight
+            && this.maxTurns !== null && (backendController?.turnCount ?? current?.turnCount ?? 0) >= this.maxTurns) {
+            return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Turn limit exceeded' } as const;
+          }
+          return await prepareBackendLongLivedRunResume(sendArgs);
+        },
       );
       if (!prepared.ok) return prepared;
       if (this.disposalPromise) return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Session is closing' };
       if (run.runClass === 'bounded') {
-        if (this.controllers.get(runId) !== prepared.controller || prepared.controller.cancelled
-          || prepared.controller.disposalPromise || !prepared.controller.childSessionId) {
+        const ctrl = prepared.controller;
+        if (this.controllers.get(runId) !== ctrl || ctrl.cancelled
+          || ctrl.disposalPromise || !ctrl.childSessionId) {
           return { ok: false, errorCode: 'execution_run_not_allowed', error: 'Resume was retired' };
         }
         // Resume recreates the provider occurrence, not the run's completion semantics.
         // An existing bounded turn still owns steering and outcome processing.
-        if (prepared.controller.turnEpoch > 0) {
+        if (ctrl.turnEpoch > 0) {
           return this.send(runId, { ...params, resume: false });
         }
-        void this.executeBoundedRun({
-          runId, callId: run.callId, sidechainId: run.sidechainId, startedAtMs: run.startedAtMs,
-          params: {
-            sessionId: run.sessionId,
-            intent: run.intent,
-            backendTarget: run.backendTarget,
-            instructions: params.message,
-            intentInput: run.intentInput,
-            permissionMode: run.permissionMode,
-            retentionPolicy: run.retentionPolicy,
-            runClass: run.runClass,
-            ioMode: run.ioMode,
-          },
+        const current = this.runs.get(runId)!;
+        this.runs.set(runId, {
+          ...current,
+          summary: undefined,
+          latestToolResult: undefined,
+          structuredMeta: undefined,
         });
+        // A resumed bounded turn keeps its original launch (native worker profile, display and
+        // notification policy) and needs the same parsing and completion as its first turn.
+        void this.executeBoundedRun({
+          runId,
+          callId: run.callId,
+          sidechainId: run.sidechainId,
+          startedAtMs: run.startedAtMs,
+          params: { ...run, instructions: params.message },
+        }).catch((error) => {
+          logger.warn('[EXECUTION RUN] Resumed bounded completion failed', { runId, error });
+        });
+        this.emitPublicStateUpdated(runId);
         return { ok: true };
       }
       return sendPreparedBackendLongLivedRun(sendArgs, prepared.controller);
@@ -847,7 +882,7 @@ export class ExecutionRunManager {
 
     return sendBackendLongLivedRun({
       runId,
-      params,
+      params: sendParams,
       resolveAccountSettings: this.resolveAccountSettings,
       runs: this.runs,
       controllers: this.controllers,

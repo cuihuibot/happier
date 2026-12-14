@@ -15,6 +15,7 @@ import {
 } from '@/agent/executionRuns/runtime/executionRunErrors';
 import { buildReviewGuidanceBlock } from '@/agent/reviews/prompt/buildStandardReviewPrompt';
 import { logger } from '@/ui/logger';
+import { buildExecutionRunToolDeliveryPrompt } from './buildExecutionRunToolDeliveryPrompt';
 import { disposeExecutionRunBackendController, settleExecutionRunControllerOccurrence } from './settleExecutionRunControllerOccurrence';
 import { recoverFailedExecutionRunTurn, readExecutionRunFailureClassification, type ExecutionRunRecoveryContext } from './recoverFailedTurn';
 
@@ -45,6 +46,7 @@ export async function executeBoundedBackendRun(args: Readonly<{
   sidechainId: string;
   startedAtMs: number;
   params: ExecutionRunManagerStartParams;
+  cwd?: string;
   controllers: Map<string, ExecutionRunController>;
   sendAcp: AcpSendFn;
   parentProvider: ACPProvider;
@@ -103,7 +105,12 @@ export async function executeBoundedBackendRun(args: Readonly<{
       backendCtrl.turnEpoch += 1;
       backendCtrl.turnInFlight = true;
       resetExecutionRunBackendOutput(backendCtrl);
-      return backendCtrl.backend.sendPrompt(backendCtrl.childSessionId!, turnPrompt);
+      return backendCtrl.backend.sendPrompt(backendCtrl.childSessionId!, buildExecutionRunToolDeliveryPrompt({
+        backendTarget: params.backendTarget,
+        sessionId: params.sessionId,
+        directory: args.cwd ?? process.cwd(),
+        prompt: turnPrompt,
+      }));
     }
 
     async function waitForTurnComplete(sendPromptPromise: Promise<void>): Promise<void> {

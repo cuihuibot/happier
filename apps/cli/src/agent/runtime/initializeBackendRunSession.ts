@@ -3,7 +3,7 @@ import type {
   ApiSessionClient,
   SessionRuntimeActivityClientConfig,
 } from '@/api/session/sessionClient'
-import type { AgentState, Metadata, Session } from '@/api/types'
+import type { AgentState, Metadata, Session, SessionLaunchOrigin } from '@/api/types'
 import {
   type SessionAttachMetadataIdentityPolicy,
 } from '@happier-dev/protocol'
@@ -64,6 +64,7 @@ export interface InitializeBackendRunSessionOptions {
   onAttachMetadataSnapshotError?: (error: unknown) => void
   onAttachMetadataSnapshotMissing?: (error: unknown | null) => void
   onAttachMetadataSnapshotReady?: (snapshot: unknown, session: ApiSessionClient) => void | Promise<void>
+  prepareAttachedAgentState?: (state: AgentState) => AgentState
   onDaemonSessionReported?: (opts: { sessionId: string }) => void | Promise<void>
   startupSideEffectsOrder?: 'report-first' | 'persist-first'
   /** Runtime-owned hosts publish their own attachment, binding, and startup failures. */
@@ -92,6 +93,15 @@ export interface InitializeBackendRunSessionResult {
   reconnectionHandle: { cancel: () => void } | null
   reportedSessionId: string | null
   attachedToExistingSession: boolean
+  /**
+   * Authoritative create-or-load origin reported by the server for this launch.
+   *
+   * Distinct from `attachedToExistingSession`, which only says whether this
+   * process attached to an already-RUNNING session: that is still `false` when
+   * a pre-existing session row is loaded by tag. `'unknown'` covers attach paths
+   * and older servers, and is never evidence that a session is new.
+   */
+  sessionLaunchOrigin: SessionLaunchOrigin
   disposeRuntimeActivity?: () => Promise<void>
   commitPendingFirstInputAfterRuntimeReady?: (() => Promise<void>) | null
 }
@@ -362,7 +372,7 @@ export async function initializeBackendRunSession(
       opts.onAttachMetadataSnapshotMissing?.(snapshotError)
     }
 
-    primeAgentStateForUiFn(session, opts.uiLogPrefix)
+    primeAgentStateForUiFn(session, opts.uiLogPrefix, opts.prepareAttachedAgentState)
     await deferOrCommitPendingFirstInput(session)
     await runStartupSideEffects(session, existingSessionId, daemonReportMetadata, 'background')
 
@@ -371,6 +381,9 @@ export async function initializeBackendRunSession(
       reconnectionHandle: null,
       reportedSessionId: existingSessionId,
       attachedToExistingSession: true,
+      // Attaching to a running session yields no create-or-load response, so the
+      // authoritative origin is genuinely unknown on this path.
+      sessionLaunchOrigin: 'unknown',
       disposeRuntimeActivity: preparedRuntimeActivity?.dispose,
       commitPendingFirstInputAfterRuntimeReady,
     }
@@ -446,6 +459,7 @@ export async function initializeBackendRunSession(
     reconnectionHandle,
     reportedSessionId,
     attachedToExistingSession: false,
+    sessionLaunchOrigin: response?.launchOrigin ?? 'unknown',
     disposeRuntimeActivity: preparedRuntimeActivity?.dispose,
     commitPendingFirstInputAfterRuntimeReady,
   }

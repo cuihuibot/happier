@@ -1,3 +1,7 @@
+import { transformSync } from '@babel/core';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -5,6 +9,10 @@ import { flushHookEffects, renderHook, standardCleanup } from '@/dev/testkit';
 
 import { createDesktopUpdaterStore, type DesktopUpdaterStore } from './desktopUpdater';
 import { useDesktopUpdater } from './useDesktopUpdater';
+import * as updaterState from './state';
+import * as tauri from '@/utils/platform/tauri';
+import * as petOverlayContext from '@/components/pets/desktop/runtime/isDesktopPetOverlayWindowContext';
+import * as latestVersionCheckFreshness from '@/updates/latestVersionCheckFreshness';
 
 type TauriInvoke = (command: string, args?: Record<string, unknown>) => unknown | Promise<unknown>;
 type EventHandler = (event: { payload: unknown }) => void;
@@ -261,5 +269,99 @@ describe('desktop app updater (one owner for every surface)', () => {
         const hook = await renderHook(() => useDesktopUpdater(store));
         await settle();
         expect(hook.getCurrent()?.phase).toBe('ready');
+    });
+});
+
+/**
+ * Cuihui customization (operator-managed desktop updates): the real Expo production transform must
+ * embed `EXPO_PUBLIC_HAPPIER_DESKTOP_UPDATES_ENABLED` so a custom export built with `0` never checks,
+ * downloads or installs, while unset or enabled production builds keep the normal updater.
+ */
+function productionUpdaterStoreFactory(enabled: string | undefined): typeof createDesktopUpdaterStore {
+    if (enabled === undefined) {
+        delete process.env[UPDATE_CHECKS_ENV];
+    } else {
+        process.env[UPDATE_CHECKS_ENV] = enabled;
+    }
+    const filename = resolve('sources/desktop/updates/desktopUpdater.ts');
+    const caller = {
+        name: 'metro',
+        bundler: 'metro',
+        platform: 'web',
+        isDev: false,
+        isServer: false,
+        supportsStaticESM: false,
+    };
+    const compiled = transformSync(readFileSync(filename, 'utf8'), {
+        filename,
+        babelrc: false,
+        configFile: false,
+        presets: ['babel-preset-expo'],
+        envName: 'production',
+        caller,
+    });
+    if (!compiled?.code) throw new Error('Expo production transform returned no code');
+    const exports: { createDesktopUpdaterStore?: typeof createDesktopUpdaterStore } = {};
+    runInNewContext(compiled.code, {
+        exports,
+        __DEV__: false,
+        process: { env: {} },
+        require: (id: string) => {
+            if (id === './state') return updaterState;
+            if (id === '@/utils/platform/tauri') return tauri;
+            if (id === '@/components/pets/desktop/runtime/isDesktopPetOverlayWindowContext') return petOverlayContext;
+            if (id === '@/updates/latestVersionCheckFreshness') return latestVersionCheckFreshness;
+            throw new Error(`Unexpected production dependency: ${id}`);
+        },
+    });
+    if (!exports.createDesktopUpdaterStore) throw new Error('Production updater store was not exported');
+    return exports.createDesktopUpdaterStore;
+}
+
+describe('desktop updater production export policy (EXPO_PUBLIC_HAPPIER_DESKTOP_UPDATES_ENABLED)', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        clearDesktopGlobals();
+    });
+
+    afterEach(() => {
+        standardCleanup();
+        clearDesktopGlobals();
+        if (originalUpdateChecksEnv === undefined) delete process.env[UPDATE_CHECKS_ENV];
+        else process.env[UPDATE_CHECKS_ENV] = originalUpdateChecksEnv;
+    });
+
+    it('embeds disabled production policy and blocks check, download and install commands', async () => {
+        const createStore = productionUpdaterStoreFactory('0');
+        // The runtime environment no longer carries the flag; only the embedded value can disable it.
+        delete process.env[UPDATE_CHECKS_ENV];
+        const invoke = vi.fn(async () => offer('0.2.12'));
+        installDesktop(invoke);
+        const store = createStore();
+        const unsubscribe = store.subscribe(() => {});
+        await store.check({ force: true });
+        await store.download();
+        await store.install();
+        unsubscribe();
+        expect(invoke).not.toHaveBeenCalled();
+        expect(store.getSnapshot().phase).toBe('idle');
+    });
+
+    it.each([undefined, '1'])('preserves production check and install with policy %s', async (enabled) => {
+        const createStore = productionUpdaterStoreFactory(enabled);
+        delete process.env[UPDATE_CHECKS_ENV];
+        const invoke = vi.fn(async (command: string) => {
+            if (command === 'desktop_fetch_update') return offer('0.2.12');
+            if (command === 'desktop_install_update') return false;
+            throw new Error(`Unexpected command: ${command}`);
+        });
+        installDesktop(invoke);
+        const store = createStore();
+        await store.check({ force: true });
+        expect(store.getSnapshot().phase).toBe('available');
+        await store.install();
+        const commands = invoke.mock.calls.map((call) => (call as unknown[])[0]);
+        expect(commands).toContain('desktop_fetch_update');
+        expect(commands).toContain('desktop_install_update');
     });
 });

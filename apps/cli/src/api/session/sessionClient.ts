@@ -42,6 +42,7 @@ import {
     applyAgentStateRequestSettlement,
     buildAgentStateRequestSettlement,
 } from './agentStateRequestSettlement';
+import { retireCompletedRequestHistory } from '@/agent/permissions/agentStateRequestStore';
 import { AsyncLock } from '@/utils/lock';
 import { RpcHandlerManager } from '../rpc/RpcHandlerManager';
 import { registerSessionHandlers } from '@/rpc/handlers/registerSessionHandlers';
@@ -418,7 +419,8 @@ function isSessionProviderInputRejectedBeforeEffectReason(
 export type SessionProviderInputOutcome =
     | (SessionProviderInputOutcomeIdentity & Readonly<{
         kind: 'accepted';
-        delivery?: Readonly<{ kind: 'primary_turn' | 'command' }>;
+        /** Terminal handoff confirms invocation and leaves the provider to publish its own turns. */
+        delivery?: Readonly<{ kind: 'primary_turn' | 'command' | 'terminal_handoff' }>;
         providerRequestId?: string;
         providerTurnId?: string;
         /** Model captured for this new provider prompt before dispatch. Omitted for in-flight steer. */
@@ -649,7 +651,7 @@ export class ApiSessionClient extends EventEmitter {
         state: PendingMaterializationDeliveryState;
         requestedAction?: PendingRequestedActionV1;
         providerAction?: import('@happier-dev/protocol').PendingProviderAction;
-        acceptedDeliveryKind?: 'primary_turn' | 'command';
+        acceptedDeliveryKind?: NonNullable<Extract<SessionProviderInputOutcome, { kind: 'accepted' }>['delivery']>['kind'];
         turnPublication?: {
             turnId: string | null;
             published: boolean;
@@ -690,6 +692,8 @@ export class ApiSessionClient extends EventEmitter {
     private thinkingLatchTerminalSinceMs: number | null = null;
     private reportedStuckThinkingSelfHeal = false;
     private localActiveTurnStartedAtMs: number | null = null;
+    /** Decisions settled before this (the latest turn's end, else this runner's start) are history. */
+    private completedRequestHistoryCutoffMs = Date.now();
     private lastLocalActiveTurnProgressAtMs: number | null = null;
     private runtimeActivityProjection: RuntimeActivityProjectionForPendingDrain = {};
     private lastTurnStatusRefreshPendingVersion: number | null = null;
@@ -1758,6 +1762,7 @@ export class ApiSessionClient extends EventEmitter {
         try {
             const claim = this.canonicalPendingDeliveryByLocalId.get(localId);
             if (!claim) return;
+            const terminalHandoff = claim.acceptedDeliveryKind === 'terminal_handoff';
             if (claim.acceptedDeliveryKind === 'primary_turn') {
                 const publication = this.ensureCanonicalPendingTurnPublication(localId);
                 if (!publication) return;
@@ -1787,6 +1792,7 @@ export class ApiSessionClient extends EventEmitter {
                     socket: authority.socket,
                     sessionId: this.sessionId,
                     localId,
+                    ...(terminalHandoff ? { delivery: 'terminal_handoff' } : {}),
                 });
                 if (!this.isAcceptedCanonicalPendingDeliveryOperationCurrent(authority)) return;
                 if (!this.canonicalPendingDeliveryByLocalId.has(localId)) continue;
@@ -1800,7 +1806,7 @@ export class ApiSessionClient extends EventEmitter {
                 const hasExactCommittedReplay = result.didResolve === false
                     && result.message?.localId === localId
                     && typeof result.message.seq === 'number';
-                if (result.didResolve !== true && !hasExactCommittedReplay) {
+                if (!terminalHandoff && result.didResolve !== true && !hasExactCommittedReplay) {
                     // A live no-op cannot prove that this exact accepted row committed. Keep its
                     // claim visible for reconciliation; unrelated wakes must not become retry authority.
                     logger.infoFile('[pendingQueue] accepted provider delivery remains unresolved', {
@@ -1819,7 +1825,7 @@ export class ApiSessionClient extends EventEmitter {
                 const resolvedSeq = typeof result.message?.seq === 'number' ? result.message.seq : null;
                 this.acceptedProviderInputLocalIds.add(localId);
                 this.clearCanonicalPendingDeliveryLocalState(localId);
-                this.recordCommittedUserMessageSeq(localId, resolvedSeq);
+                if (!terminalHandoff) this.recordCommittedUserMessageSeq(localId, resolvedSeq);
                 return;
             } catch (error) {
                 const serializedError = serializeAcceptedPendingSettlementErrorForLog(error);
@@ -2117,7 +2123,10 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private hasMaterializationBlockingCanonicalPendingDelivery(): boolean {
-        for (const localId of this.canonicalPendingDeliveryByLocalId.keys()) {
+        for (const [localId, claim] of this.canonicalPendingDeliveryByLocalId) {
+            // A steer is queued by the provider itself until its next input boundary. The server
+            // claim rule decides whether a further steer may follow it or the claim is rejoined.
+            if (claim.providerAction === 'steer') continue;
             if (
                 this.providerInputTerminalOutcomeByLocalId.get(localId) === 'accepted'
                 || !this.serverBlockedCanonicalPendingDeliveryLocalIds.has(localId)
@@ -2244,6 +2253,7 @@ export class ApiSessionClient extends EventEmitter {
             this.applyLatestTurnStatusProjection(mapped, observedAtMs);
         }
         if (!isTerminalTurnLifecycleEvent(event) || this.closed) return;
+        this.completedRequestHistoryCutoffMs = observedAtMs;
         this.localActiveTurnStartedAtMs = null;
         this.lastLocalActiveTurnProgressAtMs = null;
         logger.debug('[pendingQueue] turn-end drain trigger', {
@@ -5786,7 +5796,10 @@ export class ApiSessionClient extends EventEmitter {
             let handlerInvoked = false;
             const capture = (state: AgentState) => {
                 handlerInvoked = true;
-                const updated = handler(state);
+                const updated = retireCompletedRequestHistory(handler(state), {
+                    settledBeforeMs: this.completedRequestHistoryCutoffMs,
+                    published: state,
+                });
                 if (options?.retainPermissionCompletionsOnFailure) {
                     captured = buildAgentStateRequestSettlement(state, updated, { automaticHistory: true });
                 }

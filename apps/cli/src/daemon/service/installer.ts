@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { prepareServicePlanCopies } from '@happier-dev/cli-common/service';
 
 import { configuration } from '@/configuration';
+import { readSettings } from '@/persistence';
+import { readCopilotSdkExperimentSettings } from '@/settings/copilotSdkExperimentSettings';
 
 import {
   applyDaemonServiceInstallPlan,
@@ -261,6 +263,7 @@ export async function previewDaemonServiceInstall(options: Readonly<{
   const autostart: DaemonServiceAutostartMode = options.autostart ?? installedAutostart ?? 'at-login';
   const managedBy = options.managedBy ?? preservedOptions.managedBy ?? null;
   const bundleId = options.bundleId ?? preservedOptions.bundleId ?? null;
+  const copilotSdkExperiment = readCopilotSdkExperimentSettings(await readSettings());
   const buildPlan = (
     planAutostart: DaemonServiceAutostartMode,
     autostartTriggerChangeOnly = false,
@@ -286,6 +289,7 @@ export async function previewDaemonServiceInstall(options: Readonly<{
     publicServerUrl,
     nodePath: runtimeTarget.nodePath,
     entryPath: runtimeTarget.entryPath,
+    copilotSdkExperiment,
   });
   // "Otherwise unchanged" is proved, not assumed: render this same install with the mode the
   // service already declares and compare it against what is on disk. If they match, the mode is

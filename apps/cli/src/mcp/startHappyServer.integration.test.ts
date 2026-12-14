@@ -374,7 +374,27 @@ describe('startHappyServer (MCP integration)', () => {
         },
       });
       const started = parseMcpJsonText(startedRaw);
+      expect(startedRaw.isError, JSON.stringify(startedRaw)).not.toBe(true);
       expect(String(started.runId)).toMatch(/^run_/);
+
+      const waitedRaw = await client.callTool({
+        name: 'action_execute',
+        arguments: {
+          actionId: 'execution.run.wait',
+          input: { runId: started.runId, timeoutSeconds: 2, pollIntervalMs: 250 },
+        },
+      });
+      expect(waitedRaw.isError, JSON.stringify(waitedRaw)).not.toBe(true);
+      expect(parseMcpJsonText(waitedRaw)).toMatchObject({
+        status: 'succeeded',
+        result: { run: { runId: started.runId, status: 'succeeded' }, latestToolResult: { summary: 'Summary.' } },
+      });
+      const missingRaw = await client.callTool({
+        name: 'action_execute',
+        arguments: { actionId: 'execution.run.wait', input: { runId: 'run_missing' } },
+      });
+      expect(missingRaw.isError).toBe(true);
+      expect(parseMcpJsonText(missingRaw)).toMatchObject({ errorCode: 'execution_run_not_found' });
 
       const listedRaw = await client.callTool({
         name: 'action_execute',

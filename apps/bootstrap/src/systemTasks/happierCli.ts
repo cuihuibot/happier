@@ -110,6 +110,12 @@ export type LocalHappierJsonCommandParams = Readonly<{
   releaseRing: PublicReleaseRingId;
   processEnv?: NodeJS.ProcessEnv;
   allowJsonFailure?: boolean;
+  /**
+   * Decides whether a nonzero exit may still return its parsed stdout. When provided it replaces
+   * `allowJsonFailure` for nonzero exits: only an envelope the predicate explicitly recognises is
+   * returned, and every other nonzero result fails closed as `cli_command_failed`.
+   */
+  admitNonzeroExit?: (parsed: unknown, status: number) => boolean;
   signal?: AbortSignal;
   /**
    * A CLI this caller already resolved through one of the resolvers below. Passing it runs the
@@ -161,6 +167,15 @@ export async function runLocalHappierJsonCommand(params: LocalHappierJsonCommand
   const reportedFailure = readServiceManagerFailure(parsed);
 
   if (result.status !== 0) {
+    if (params.admitNonzeroExit) {
+      if (params.admitNonzeroExit(parsed, result.status)) {
+        return parsed;
+      }
+      throw new systemTasks.SystemTaskExecutionError(
+        'cli_command_failed',
+        result.stderr.trim() || result.stdout.trim() || `Command failed: ${command}`,
+      );
+    }
     if (params.allowJsonFailure && parsed && typeof parsed === 'object') {
       return parsed;
     }

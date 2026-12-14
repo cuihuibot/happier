@@ -222,6 +222,7 @@ export async function startExecutionRun(args: Readonly<{
   // backend with the SAME model, config overrides, and connected-service account (fail-closed) rather
   // than ambient auth + default model. Safe inputs only — no credentials/env values/closures.
   const launch = {
+    ...(args.params.profileId && args.params.intent !== 'voice_agent' ? { profileId: args.params.profileId } : {}),
     ...(args.params.launchOrigin ? { launchOrigin: args.params.launchOrigin } : {}),
     ...(requestedConfiguration ? { requestedConfiguration } : {}),
     ...(args.params.modelId ? { modelId: args.params.modelId } : {}),
@@ -235,6 +236,8 @@ export async function startExecutionRun(args: Readonly<{
       ? { connectedServicesRegistration: args.params.connectedServicesRegistration }
       : {}),
   } as const;
+  const notifyParentOnCompletion = args.params.notifyParentOnCompletion
+    ?? (args.params.accountSettings?.executionRunsNotifyParentOnCompletionDefault === true);
   args.runs.set(runId, {
     runId,
     callId,
@@ -253,8 +256,8 @@ export async function startExecutionRun(args: Readonly<{
     retentionPolicy: args.params.retentionPolicy,
     runClass: args.params.runClass,
     ioMode: args.params.ioMode,
-    notifyParentOnCompletion: args.params.notifyParentOnCompletion
-      ?? (args.params.accountSettings?.executionRunsNotifyParentOnCompletionDefault === true),
+    ...(typeof args.params.boundedTimeoutMs === 'number' ? { boundedTimeoutMs: args.params.boundedTimeoutMs } : {}),
+    notifyParentOnCompletion,
     ...(Object.keys(launch).length > 0 ? { launch } : {}),
     status: 'running',
     startedAtMs,
@@ -291,10 +294,7 @@ export async function startExecutionRun(args: Readonly<{
     ioMode: args.params.ioMode,
     retentionPolicy: args.params.retentionPolicy,
     status: 'running',
-    ...(args.params.notifyParentOnCompletion
-      ?? (args.params.accountSettings?.executionRunsNotifyParentOnCompletionDefault === true)
-      ? { notifyParentOnCompletion: true }
-      : {}),
+    notifyParentOnCompletion,
     startedAtMs,
     updatedAtMs: startedAtMs,
     resumeHandle: null,

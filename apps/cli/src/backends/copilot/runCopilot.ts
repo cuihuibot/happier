@@ -11,7 +11,7 @@ import { initialMachineMetadata } from '@/daemon/machine/metadata';
 import { formatProviderPromptErrorMessage } from '@/agent/runtime/formatProviderPromptErrorMessage';
 import { runStandardAcpProvider, type StandardAcpProviderRunOptions } from '@/agent/runtime/runStandardAcpProvider';
 
-import { createCopilotAcpRuntime } from '@/backends/copilot/acp/runtime';
+import { createCopilotRuntime } from '@/backends/copilot/runtimeFactory';
 
 export async function runCopilot(opts: StandardAcpProviderRunOptions & {
   credentials: Credentials;
@@ -27,7 +27,7 @@ export async function runCopilot(opts: StandardAcpProviderRunOptions & {
     machineMetadata: initialMachineMetadata,
     loadTerminalDisplay: async () => (await import('@/backends/copilot/ui/CopilotTerminalDisplay')).CopilotTerminalDisplay,
     resolveRuntimeDirectory: ({ session, metadata }) => session.getMetadataSnapshot()?.path ?? metadata.path,
-    createRuntime: ({ directory, machineId, session, messageBuffer, mcpServers, permissionHandler, setThinking, getPermissionMode, memoryRecallGuidanceEnabled, processEnv, pendingQueueDrainMaxPopPerWake, providerInputConsumer }) => createCopilotAcpRuntime({
+    createRuntime: ({ directory, machineId, session, messageBuffer, mcpServers, permissionHandler, setThinking, getPermissionMode, memoryRecallGuidanceEnabled, processEnv, providerInputConsumer, sessionLaunchOrigin }) => createCopilotRuntime({
       directory,
       machineId,
       session,
@@ -38,8 +38,10 @@ export async function runCopilot(opts: StandardAcpProviderRunOptions & {
       memoryRecallGuidanceEnabled,
       getPermissionMode,
       processEnv,
-      pendingQueueDrainMaxPopPerWake,
       providerInputConsumer,
+      // The authoritative server resolution decides SDK vs ACP for a fresh
+      // session. Dropping it here silently forced every launch onto ACP.
+      sessionLaunchOrigin,
     }),
     onAttachMetadataSnapshotMissing: (error) => {
       logger.debug(

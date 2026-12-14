@@ -247,6 +247,21 @@ or compatibility change. Native dependencies/configuration/runtime-version
 changes need new native binaries; OTA cannot repair those changes or reach an
 incompatible installed runtime. An all-product release remains all-product.
 
+Development OTA compatibility uses `scripts/pipeline/expo/project-fingerprint.mjs`
+for both native pipeline builds and credential-free OTA preparation. It runs the
+installed Expo fingerprint tool with the resolved EAS profile environment and
+without dotenv or EAS environment acquisition. The UI fingerprint configuration
+sorts autolinking object keys and excludes publicdev release versions/build counters;
+native dependency and configuration changes still change the runtime. Existing dev
+binaries retain their baked runtime: install the next nightly binary after this fix.
+Preview and production native store builds and OTA now share the fixed
+`happierExpoRuntimeVersion` from `apps/ui/package.json`, resolved by
+`scripts/pipeline/expo/mobile-release-environments.mjs` (including APK profiles).
+Existing store binaries keep their embedded fingerprint runtime and need a pinned
+OTA (`ota-update.mjs --runtime-version <id>`) until users install a new store build.
+This source correction takes effect in the next native build; it does not change
+already installed binaries.
+
 ### Early preparation (release-control follow-up)
 
 Exact-source credential-free OTA exports and unsigned Tauri desktop builds can
@@ -911,6 +926,32 @@ For the server, database migrations should be automated as part of the deploymen
 - When an application platform cannot run and await a blocking pre-deploy operation, designate exactly one API service as the migration owner and set `RUN_MIGRATIONS=0` on workers and all other replicas. Protect that owner with start-first rollout, rollback on failure, and sufficient health-check startup grace; webhook acceptance alone does not prove migration or deployment completion.
 - Do not rely on API and worker startup races as migration ownership. Prisma's database lock serializes contenders, but it cannot preserve the winning migration when an orchestrator terminates that container for missing its startup-health window.
 - Avoid running migrations at image build-time (Dockerfile), since migrations require a live DB connection.
+
+## Operator-managed custom desktop updates
+
+Custom desktop bundles that must not consume the upstream stable updater feed
+must export the production frontend with
+`EXPO_PUBLIC_HAPPIER_DESKTOP_UPDATES_ENABLED=0`. This build-time policy keeps
+the desktop updater idle and blocks both refresh and install commands; it is
+not a persisted badge dismissal. Set the flag on the Expo export (including
+Tauri's `beforeBuildCommand` when that command performs the export), not only
+when launching an already packaged app. Re-export and rebuild the signed
+native bundle after changing the policy.
+
+Keep `EXPO_PUBLIC_` reads in static property notation so Expo embeds their
+values. Verify the production export, not just an unbundled development hook.
+The updater store tests execute the actual Expo production transform without
+runtime environment values and cover disabled, explicitly enabled, and default
+production policy. Ordinary production builds with the flag unset still check
+and install updates; source development bundles remain disabled by default.
+
+Until a separately authorized, reviewed custom feed exists, upgrade these
+custom desktops manually through the operator's normal signed-bundle backup,
+graceful quit, replacement, readback, and relaunch procedure. Preserve the
+native bundle/data identity and required customization provenance. Do not
+inflate versions to suppress updates or remove feed endpoints as a substitute
+for this policy: an invalid updater configuration can surface a retryable
+error instead of manual-update mode.
 
 ### Weekly non-publishing build validation
 

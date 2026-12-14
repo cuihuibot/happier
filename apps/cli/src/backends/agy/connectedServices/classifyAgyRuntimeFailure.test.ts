@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { buildUsageLimitIssueFingerprint, type SessionRuntimeIssueV1 } from '@happier-dev/protocol';
+import { accountSettingsParse, buildUsageLimitIssueFingerprint, readSessionEventOpenUrlActionV1, type SessionRuntimeIssueV1 } from '@happier-dev/protocol';
+import { resetActiveAccountSettingsSnapshotForTests, setActiveAccountSettingsSnapshot } from '@/settings/accountSettings/activeAccountSettingsSnapshot';
 import { createSessionTurnLifecycle } from '@/agent/runtime/session/turn/lifecycle';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { createTestAcpRuntime } from '@/testkit/backends/acpRuntime';
@@ -68,6 +69,14 @@ describe('Antigravity native turn-failure classification', () => {
 
   it('keeps unrelated provider errors unclassified', () => {
     expect(classify(new Error('failed to construct executor: plan model not specified; you must specify a valid model'))).toBeNull();
+  });
+
+  it('surfaces a printed verification link as a labelled action on a specific failure notice', () => {
+    const url = 'https://accounts.google.com/signin/continue?sarp=1';
+    const classification = classify(`Verification required. Please complete verification in your browser to continue. ${url}`);
+    const issue = classifyPrimarySessionRuntimeIssue({ provider: 'agy', cause: 'session_error', error: { runtimeAuthClassification: classification }, occurredAt: 1 });
+    expect(issue).toMatchObject({ sanitizedPreview: 'Account verification required',
+      usageLimit: { action: { kind: 'open_url', labelKey: 'verify_account', url } } });
   });
 
   it('surfaces the appeal link of a Terms of Service block as the issue action', () => {
@@ -137,8 +146,9 @@ describe('Antigravity native turn-failure classification', () => {
 describe('Antigravity verification-required turn', () => {
   const VERIFY_URL = 'https://accounts.google.com/signin/continue?sarp=1&continue=private-value';
   const profileSelection = JSON.stringify([{ kind: 'profile', serviceId: 'antigravity', profileId: 'unverified-profile', credentialRevision: 'csr_abcdefghijklmnopqrstuv' }]);
+  const poolSelection = JSON.stringify([{ kind: 'group', serviceId: 'antigravity', groupId: 'pool', activeProfileId: 'unverified-profile', fallbackProfileId: 'unverified-profile', generation: 3, credentialRevision: 'csr_abcdefghijklmnopqrstuv' }]);
 
-  async function runVerificationFailure(params: Readonly<{ loadCodeAssist: () => Response; daemonResult?: unknown; reports?: number }>) {
+  async function runVerificationFailure(params: Readonly<{ loadCodeAssist: () => Response; daemonResult?: unknown; reports?: number; selection?: string; failure?: string }>) {
     const root = await mkdtemp(join(tmpdir(), 'agy-verification-'));
     daemonBoundary.outboxRoot = root;
     const home = join(root, 'gemini-home');
@@ -153,23 +163,53 @@ describe('Antigravity verification-required turn', () => {
       return params.loadCodeAssist();
     }));
     const messages: string[] = [];
-    const session = { sendSessionEvent: (event: { type: string; message?: string }) => { if (event.type === 'message' && event.message) messages.push(event.message); } };
+    const events: Array<Record<string, unknown>> = [];
+    const session = { sendSessionEvent: (event: { type: string; message?: string }) => {
+      events.push(event);
+      if (event.type === 'message' && event.message) messages.push(event.message);
+    } };
     try {
       for (let index = 0; index < (params.reports ?? 1); index += 1) {
-        await reportAgyTurnFailure({ error: new Error('Verification required'), sessionId: 'agy-unverified', session: session as never,
-          processEnv: { HAPPIER_CONNECTED_SERVICE_SELECTIONS_JSON: profileSelection, GEMINI_HOME: home } });
+        await reportAgyTurnFailure({ error: new Error(params.failure ?? 'Verification required'), sessionId: 'agy-unverified', session: session as never,
+          processEnv: { HAPPIER_CONNECTED_SERVICE_SELECTIONS_JSON: params.selection ?? poolSelection, GEMINI_HOME: home } });
       }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-    return { messages, requests };
+    return { messages, events, requests };
   }
 
-  it('posts Google\'s verification link once for the failed turn', async () => {
-    const { messages, requests } = await runVerificationFailure({ reports: 2, loadCodeAssist: () => Response.json({ allowedTiers: [{ id: 'free-tier' }],
+  it('asks a non-pool account to verify in Antigravity without any request to Google', async () => {
+    const { messages, requests } = await runVerificationFailure({ selection: profileSelection,
+      loadCodeAssist: () => Response.json({ ineligibleTiers: [{ reasonCode: 'VALIDATION_REQUIRED', validationUrl: VERIFY_URL }] }) });
+    expect(requests).toEqual([]);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatch(/verify this Antigravity account/u);
+    expect(messages[0]).toMatch(/Antigravity app or `agy`/u);
+    expect(messages[0]).not.toMatch(/https?:/u);
+  });
+
+  it('looks the link up for a non-pool account when the agent\'s account-status setting is on', async () => {
+    setActiveAccountSettingsSnapshot({ source: 'cache', settingsVersion: 1, loadedAtMs: 0, settingsSecretsReadKeys: [],
+      settings: accountSettingsParse({ connectedServicesAccountStatusByAgentIdV1: { agy: true } }) });
+    try {
+      const { messages, requests } = await runVerificationFailure({ selection: profileSelection, loadCodeAssist: () => Response.json({
+        ineligibleTiers: [{ reasonCode: 'VALIDATION_REQUIRED', tierId: 'free-tier', validationUrl: VERIFY_URL }] }) });
+      expect(requests).toHaveLength(1);
+      expect(messages).toEqual([expect.stringContaining(VERIFY_URL)]);
+    } finally {
+      resetActiveAccountSettingsSnapshotForTests();
+    }
+  });
+
+  it('posts Google\'s verification link once for the failed turn of a pool member', async () => {
+    const { messages, events, requests } = await runVerificationFailure({ reports: 2, loadCodeAssist: () => Response.json({ allowedTiers: [{ id: 'free-tier' }],
       ineligibleTiers: [{ reasonCode: 'VALIDATION_REQUIRED', tierId: 'free-tier', validationUrl: VERIFY_URL, validationUrlLinkText: 'Verify' }] }) });
     expect(messages).toEqual([expect.stringContaining(VERIFY_URL)]);
     expect(messages[0]).toMatch(/verify this Antigravity account/u);
+    // Older readers show the prose, so the link ends it; newer ones show the action instead.
+    expect(messages[0]!.endsWith(VERIFY_URL)).toBe(true);
+    expect(readSessionEventOpenUrlActionV1(events[0])).toEqual({ kind: 'open_url', labelKey: 'verify_account', url: VERIFY_URL });
     expect(requests).toEqual([{ url: 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist', authorization: 'Bearer materialized-access-token' }]);
   });
 
@@ -182,6 +222,13 @@ describe('Antigravity verification-required turn', () => {
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatch(/verify this Antigravity account/u);
     expect(messages[0]).not.toMatch(/https?:/u);
+  });
+
+  it('adds no second notice when the failure itself printed the link the failure row already offers', async () => {
+    const { messages, requests } = await runVerificationFailure({ failure: `Verify your account to continue. ${VERIFY_URL}`,
+      loadCodeAssist: () => Response.json({}) });
+    expect(messages).toEqual([]);
+    expect(requests).toEqual([]);
   });
 
   it('keeps the account-switch message when the pool moved the session to another account', async () => {

@@ -33,6 +33,9 @@ type CatalogAcpProviderRuntimeParams<TBackendOptions extends object> = {
   mcpServers: Record<string, McpServerConfig>;
   permissionHandler: AcpPermissionHandler;
   onThinkingChange: (thinking: boolean) => void;
+  keepAliveOwner?: Parameters<typeof createAcpRuntime>[0]['keepAliveOwner'];
+  promptTurnOwner?: Parameters<typeof createAcpRuntime>[0]['promptTurnOwner'];
+  onProviderTurnCompleted?: Parameters<typeof createAcpRuntime>[0]['onProviderTurnCompleted'];
   processEnv?: NodeJS.ProcessEnv;
   getSessionOpenAbortSignal?: () => AbortSignal | undefined;
   backendOptions?: Omit<TBackendOptions, 'cwd' | 'mcpServers' | 'permissionHandler' | 'permissionMode' | 'getPermissionMode' | 'happierSessionId'>;
@@ -63,7 +66,6 @@ type CatalogAcpProviderRuntimeParams<TBackendOptions extends object> = {
   resolveSessionConfigOptionUpdate?: Parameters<typeof createAcpRuntime>[0]['resolveSessionConfigOptionUpdate'];
   sessionMediaProviderRoots?: readonly (string | null | undefined)[];
   startupOverrides?: Parameters<typeof createAcpRuntime>[0]['startupOverrides'];
-  pendingQueueDrainMaxPopPerWake?: number;
   providerInputConsumer: SessionProviderInputConsumer<unknown, unknown>;
 };
 
@@ -80,7 +82,12 @@ export function createCatalogProviderAcpRuntime<TBackendOptions extends object =
         getMetadataSnapshot: () => params.session.getMetadataSnapshot(),
         updateMetadata: (updater) => params.session.updateMetadata(updater),
       });
-      return { kind: 'persist-bound' as const, persistBound: publisher.persistBound };
+      return {
+        kind: 'persist-bound' as const,
+        persistBound: publisher.persistBound,
+        confirmVendorSessionDurable: publisher.confirmVendorSessionDurable,
+        invalidateBound: publisher.invalidateBound,
+      };
     }
     if (params.sessionIdentity.kind === 'custom') {
       return { kind: 'persist-bound' as const, persistBound: params.sessionIdentity.persistBound };
@@ -109,6 +116,9 @@ export function createCatalogProviderAcpRuntime<TBackendOptions extends object =
     mcpServers: params.mcpServers,
     permissionHandler: params.permissionHandler,
     onThinkingChange: params.onThinkingChange,
+    keepAliveOwner: params.keepAliveOwner,
+    promptTurnOwner: params.promptTurnOwner,
+    onProviderTurnCompleted: params.onProviderTurnCompleted,
     getSessionOpenAbortSignal: params.getSessionOpenAbortSignal,
     sessionIdentity,
     resolveExpectedVendorSessionIdForResume: params.resolveExpectedVendorSessionIdForResume,
@@ -124,7 +134,6 @@ export function createCatalogProviderAcpRuntime<TBackendOptions extends object =
       // Exact pending actions such as send-now/interrupt must be claimable while a
       // turn is in flight even when this catalog provider cannot steer.
       drainDuringTurn: true,
-      maxPopPerWake: params.pendingQueueDrainMaxPopPerWake,
       inputConsumer: params.providerInputConsumer,
     },
     ...(shouldPersistSessionMedia

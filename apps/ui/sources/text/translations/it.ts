@@ -600,6 +600,7 @@ function plural({
  */
 export const it: TranslationStructure = {
     keepOrLetGo: {
+        cardLeaves: ({ date, tab }: { date: string; tab: string }) => `Lascia Happier Cloud il ${date} e resta nella tua lista, in ${tab}.`,
         localLeaving: ({ count }: { count: number }) => `${count} sessioni conservate scadranno presto`,
         localKeepFor: ({ days }: { days: number }) => `Conserva per altri ${days} giorni`,
         localLetGoHint: 'L’agente può rimuovere questo registro alla data prevista.',
@@ -611,35 +612,49 @@ export const it: TranslationStructure = {
         review: 'Rivedi',
         dismiss: 'Nascondi',
         learnMore: 'Scopri di più',
-        policyFoot: ({ date, days, tab, serverName }: { date: string; days: number; tab: string; serverName: string }) => `Dal ${date}, ${serverName} conserva le sessioni per ${days} giorni dopo l'ultima attività. Quelle più vecchie lasciano il cloud e restano nella tua lista, in ${tab}.`,
+        policyFoot: ({ date, days, serverName }: { date: string; days: number; serverName: string }) => `Dal ${date}, ${serverName} conserva le sessioni per ${days} giorni dopo l'ultima attività. Le più vecchie lasciano il cloud e restano nella tua lista.`,
         rowLeaves: ({ date }: { date: string }) => `Esce il ${date}`,
+        open: 'Apri',
+        openA11y: ({ title }: { title: string }) => `Apri ${title}`,
+        openPreviewNote: 'Apre la sessione reale',
+        viewCards: 'Schede',
+        viewList: 'Elenco',
+        kept: 'Mantenuta',
+        letRestGo: ({ count }: { count: number }) => `Lascia andare le altre ${count}`,
         rowLeavingNow: 'In uscita ora',
-        sheetTitle: ({ count }: { count: number }) => (count === 1 ? '1 sessione lascia Happier Cloud' : `${count} sessioni lasciano Happier Cloud`),
-        sheetSubtitle: ({ days }: { days: number }) => `Nessuna attività da ${days} giorni. Fissa quelle che vuoi tenere qui.`,
-        cardLeaves: ({ date, tab }: { date: string; tab: string }) => `Lascia Happier Cloud il ${date} e resta nella tua lista, in ${tab}.`,
+        sheetTitle: "In uscita da Happier Cloud",
+        sheetSubtitle: "Queste sessioni lasceranno presto Happier Cloud. Le tue copie locali restano sulla tua macchina: fissa quelle che vuoi mantenere sincronizzate tra i dispositivi.",
+        leavesStaysOnMachine: ({ date, machine }: { date: string; machine: string }) => `Lascia il Cloud il ${date} · resta su ${machine}`,
+        leavesStaysOnYourMachine: ({ date }: { date: string }) => `Lascia il Cloud il ${date} · resta sulla tua macchina`,
+        leavesNoLocalCopy: ({ date }: { date: string }) => `Lascia il Cloud il ${date} · nessuna copia locale: fissala per tenerla`,
+        leavesStaysInList: ({ date }: { date: string }) => `Lascia il Cloud il ${date} · resta nella tua lista`,
         cardLastActive: ({ date }: { date: string }) => `ultima attività ${date}`,
         keep: 'Mantieni',
         letGo: 'Lascia andare',
+        keepInCloud: "Tieni nel Cloud",
+        keptInCloud: "Nel Cloud",
+        localOnly: "Solo locale",
+        restLocalOnly: ({ count }: { count: number }) => `Lascia le altre ${count} solo in locale`,
         keepHint: 'Fissa questa sessione così resta su Happier Cloud.',
-        letGoHint: ({ tab }: { tab: string }) => `Per ora non cambia nulla. Lascerà Happier Cloud alla sua data e resterà nella tua lista, in ${tab}.`,
+        letGoHint: "Per ora non cambia nulla. Lascerà Happier Cloud alla sua data e resterà nella tua lista.",
         swipeHint: 'Scorri a destra per mantenere, a sinistra per lasciare andare.',
         getPlus: 'Passa a Plus',
         loadFailed: 'Impossibile caricare le sessioni in uscita.',
         allSetTitle: 'Fatto.',
-        allSetSummary: ({ kept, letGo, date, sameDay, tab }: { kept: number; letGo: number; date: string; sameDay: boolean; tab: string }) => {
-            const keptPart = `${kept} ${kept === 1 ? 'fissata' : 'fissate'}`;
+        allSetSummary: ({ kept, letGo, date, sameDay }: { kept: number; letGo: number; date: string; sameDay: boolean }) => {
+            const keptPart = `${kept} nel Cloud`;
             if (letGo === 0) return keptPart;
-            const letGoPart = `${letGo} ${letGo === 1 ? 'lascia' : 'lasciano'} il cloud ${sameDay ? `il ${date}` : `entro il ${date}`} e ${letGo === 1 ? 'resta' : 'restano'} nella tua lista, in ${tab}.`;
+            const letGoPart = `${letGo} solo in locale, ${letGo === 1 ? 'lascia' : 'lasciano'} Happier Cloud ${sameDay ? `il ${date}` : `entro il ${date}`}.`;
             return kept === 0 ? letGoPart : `${keptPart} · ${letGoPart}`;
         },
     },
     supporterAsk: {
+        notNow: "Non ora",
         starTitle: "Ti piace Happier?",
         starBody: "Una stella su GitHub aiuta altri sviluppatori a trovarlo.",
         supportTitle: "Sostieni lo sviluppo di Happier",
         supportBody: "Happier è open source e viene sviluppato in modo indipendente. Se ti è utile, diventare Supporter aiuta a portarlo avanti.",
         supportAction: "Sostieni Happier",
-        notNow: "Non ora",
         star: "Aggiungi una stella",
         starring: "Aggiunta della stella…",
         thankYou: "Grazie",
@@ -648,7 +663,7 @@ export const it: TranslationStructure = {
         starWithCount: ({ count }: { count: string }) => `Aggiungi una stella · ${count}`,
     },
     planSurface: {
-        claimGitHubSponsor: "Riscatta la sponsorizzazione GitHub",
+        claimGitHubSponsor: "Hai sponsorizzato o contribuito su GitHub?",
         restorePurchases: "Ripristina acquisti",
         titlePlans: 'Piani e Sostenitore',
         titleSupport: 'Sostieni Happier',
@@ -753,6 +768,18 @@ export const it: TranslationStructure = {
         localHistoryHint: 'Log degli agenti sui tuoi computer',
         discordLinkTitle: 'Collega Discord',
         discordLinkFailed: 'Impossibile aprire Discord. Riprova tra poco.',
+        supportAgain: "Sostieni di nuovo",
+        planHeading: ({ plan }: { plan: string }) => `Happier ${plan}`,
+        planRenewsLine: ({ date, price }: { date: string; price: string }) => `Si rinnova il ${date} · ${price} al mese`,
+        planEndsLine: ({ date }: { date: string }) => `Termina il ${date}`,
+        creditsOptInTitle: "Comparire nei crediti e sul muro dei supporter",
+        creditsOptInSubtitle: "Visibile pubblicamente su happier.dev/supporters e nei crediti dell’app, con il nome che scegli.",
+        creditsOptInNameLabel: "Nome visualizzato",
+        creditsOptInNamePlaceholder: "Come vuoi essere citato",
+        creditsOptInNameInvalid: "Usa un nome da 1 a 48 caratteri.",
+        creditsOptInSaved: "Salvato.",
+        creditsOptInSaveFailed: "Impossibile salvare. Riprova tra poco.",
+        creditsOptInLoadFailed: "Impossibile caricare questa impostazione. Riprova più tardi.",
         ringTitle: 'Anello Sostenitore',
         ringSubtitle: 'Un anello discreto attorno al tuo avatar per le persone con cui lavori',
         ringFailed: 'Impossibile cambiare l’anello. Riprova.',
@@ -768,6 +795,7 @@ export const it: TranslationStructure = {
             `Pass Happier ${edition}, numero ${number}, ${name}, dal ${since}`,
         passBlankA11y: 'Pass Happier Sostenitore, prima della tua adesione',
         passSupporterNo: 'Sostenitore N.',
+        passContributorNo: 'Contributore N.',
         passName: 'Nome',
         passSince: 'Dal',
         supportingForMonths: ({ count, since }: { count: number; since: string }) => `Sostieni Happier da ${count} ${count === 1 ? 'mese' : 'mesi'} · da ${since}`,
@@ -775,6 +803,21 @@ export const it: TranslationStructure = {
         passYou: 'Tu',
         passToday: 'Oggi',
         passSupporterEdition: 'Sostenitore',
+        passContributorEdition: 'Contributore',
+        passSavePng: "Salva PNG",
+        passSaveSvg: "Salva SVG",
+        passShare: "Condividi il pass",
+        passShareTitle: "Condividi il tuo pass",
+        passExportFailed: "Impossibile salvare il pass. Riprova.",
+        walletAddApple: "Aggiungi a Apple Wallet",
+        walletAddGoogle: "Aggiungi a Google Wallet",
+        walletFailed: "Impossibile aggiungere il pass al wallet. Riprova.",
+        copySupporterCode: "Copia il codice sostenitore",
+        supporterCodeCopied: "Copiato",
+        supporterCodeCopyFailed: "Impossibile copiare il codice sostenitore. Riprova.",
+        passPreviewCaption: "Anteprima del tuo pass",
+        alreadySupporterTitle: "Già sostenitore",
+        pasteSupporterCodeRow: "Incolla un codice sostenitore",
         sheetTitle: 'Sostieni Happier',
         sheetSubtitle: 'Ogni importo sblocca tutto il pacchetto Supporter: il tuo numero permanente, un pass da personalizzare, un badge e il tuo nome nei crediti.',
         monthly: 'Ogni mese',
@@ -791,8 +834,10 @@ export const it: TranslationStructure = {
         codeInvalid: 'Questo codice non sembra corretto. Ha 32 lettere e numeri.',
         codeNotFound: 'Non troviamo ancora questo codice. Se hai appena completato l’acquisto, riprova tra un minuto.',
         codeConflict: 'Questo account ha già un altro codice sostenitore.',
-        thanksTitle: 'Grazie',
+        thanksTitle: 'Grazie.',
+        thanksNumberLine: ({ number }: { number: string }) => `Sostenitore N. ${number}`,
         thanksBody: ({ number }: { number: string }) => `Sei il sostenitore N. ${number}. Il pacchetto resta tuo.`,
+        contributorThanksBody: ({ number }: { number: string }) => `Sei il contributore N. ${number}. Una pull request unita ti ha fatto guadagnare questo pass, ed è tuo per sempre.`,
         thanksRingHint: 'Le persone con cui lavori vedono un anello discreto attorno al tuo avatar. Puoi disattivarlo quando vuoi.',
         done: 'Fatto',
         creditsTitle: 'Riconoscimenti',
@@ -2028,6 +2073,8 @@ export const it: TranslationStructure = {
     openMachine: "Apri macchina",
     terminalUrlPlaceholder: "happier://terminal?...",
     accountUrlPlaceholder: "happier:///account?...",
+    accountLinkKeyFamilyUnverifiedTitle: 'Impossibile verificare la chiave di crittografia di questo account',
+    accountLinkKeyFamilyUnverifiedBody: 'Questo dispositivo non ha potuto confermare quale chiave di crittografia usa l\'account, quindi si è fermato invece di salvare una chiave forse sbagliata. Apri Impostazioni → Account sul dispositivo in cui hai già effettuato l\'accesso, attendi il termine della sincronizzazione e scansiona di nuovo.',
     restoreQrInstructions:
       "Su un dispositivo dove hai già effettuato l’accesso, vai su Impostazioni → Account e scansiona questo codice QR.",
     externalAuthVerifiedTitle: ({ provider }: { provider: string }) =>
@@ -3153,6 +3200,15 @@ export const it: TranslationStructure = {
   },
 
   connectedServices: {
+    accountStatusConsent: {
+      sectionTitle: "Stato dell’account",
+      toggleTitle: "Leggi l’utilizzo dell’account",
+      toggleSubtitle: "Legge i limiti di utilizzo e lo stato di verifica degli account di questo servizio. I pool lo attivano per i loro membri.",
+      toggleSubtitleDefaultOn: "Mostra la quota e gli orari di reset degli account di questo servizio.",
+      noticeTitle: "Informazioni sullo stato dell’account",
+      noticeBody: "Legge l’utilizzo dal servizio account di Google. Google non supporta ufficialmente l’accesso di terze parti a questi servizi; l’attivazione è a tua discrezione.",
+      learnMore: "Scopri di più",
+    },
     importAccounts: {
         unknownResult: "Il risultato dell’importazione è sconosciuto. Aggiorna l’elenco degli account e verifica questo profilo prima di riprovare.",
         title: "Importa un accesso esistente",
@@ -5115,7 +5171,11 @@ export const it: TranslationStructure = {
                 title: "Grok Build"
             },
             pi: {
-                title: "Pi"
+                title: "Pi",
+                nativeTerminal: {
+                    title: "Usa il terminale nativo di Pi",
+                    subtitle: "Si applica alle nuove sessioni Pi avviate nel terminale. La lettura automatica in modalità nativa richiede un’app Happier aggiornata.",
+                },
             },
             qwen: {
                 title: "Qwen Code"
@@ -5747,6 +5807,8 @@ export const it: TranslationStructure = {
   },
 
   newSession: {
+    modelMissingFromCatalogTitle: "Il modello configurato non compare nell’elenco di Codex",
+    modelMissingFromCatalogMessage: ({ model }: { model: string }) => `L’elenco dei modelli di Codex non include ${model}, il modello impostato nella CLI. Torna indietro per scegliere un modello dall’elenco oppure aggiorna Codex sulla macchina selezionata.`,
     terminalHostUnavailableTitle: "Host del terminale non disponibile",
     terminalHostUnavailableBody: ({ host }: { host: string }) => `Installa o aggiorna ${host} e riavvia il suo server su questa macchina, oppure scegli un altro host del terminale. La bozza viene conservata.`,
     ...newSessionMcpTranslationExtension,
@@ -6345,6 +6407,8 @@ export const it: TranslationStructure = {
           targetUnavailable: ({ agent }: { agent: string }) => `${agent} non è disponibile su questa macchina. Non è stato inviato nulla.`,
           sourceNotIdle: ({ agent }: { agent: string }) => `${agent} sta ancora lavorando. Non è stato inviato nulla: riprova quando ha finito.`,
           sourceStopFailed: ({ agent }: { agent: string }) => `Non è stato possibile arrestare ${agent}, quindi non è cambiato nulla. Non è stato inviato nulla.`,
+          connectedAccountUnsupported: ({ agent }: { agent: string }) => `Questo account non può essere usato con ${agent}. Non è stato inviato nulla: scegli un altro account e riprova.`,
+          connectedAccountMissing: ({ account }: { account: string }) => `L’account selezionato «${account}» non esiste più. Il cambio non è iniziato e la sessione corrente è invariata. Scegli un altro account e riprova.`,
         },
         conflictingDestination: ({ agent }: { agent: string }) => `Non è stato inviato nulla. Questo messaggio ha già un’altra destinazione, quindi non può anche passare questa sessione a ${agent}. Rimuovine uno dei due e invia di nuovo.`,
         sourceStopped: ({ source, agent }: { source: string; agent: string }) => `${source} si è arrestato, ma il passaggio a ${agent} non è stato completato. Il messaggio non è stato inviato.`,
@@ -8183,6 +8247,7 @@ export const it: TranslationStructure = {
       switchMode: "Cambia modalità",
       taskOutput: "Output dell’attività",
       taskStop: "Interrompi attività",
+      taskComplete: "Attività completata",
     },
     geminiExecute: {
       cwd: ({ cwd }: { cwd: string }) => `📁 ${cwd}`,
@@ -9305,17 +9370,6 @@ settingsSession: {
         },
         inactiveSessionsTitle: 'Sessioni inattive',
         inactiveSessionsFooter: 'Si applica quando invii a una sessione il cui agente si è fermato o la cui macchina è offline.',
-        pendingDrainModeTitle: "Elaborazione della coda in attesa",
-        pendingDrainModeFooter:
-          "Scegli se l'agente prende un messaggio per ogni punto di disponibilità o raggruppa tutta la coda in attesa.",
-        pendingDrainMode: {
-          oneAtATimeTitle: "Un messaggio alla volta",
-          oneAtATimeSubtitle:
-            "Elabora solo il messaggio in attesa successivo ogni volta che l'agente è pronto.",
-          drainAllTitle: "Svuota tutti i messaggi in attesa",
-          drainAllSubtitle:
-            "Elabora insieme tutti i messaggi in coda al prossimo punto di disponibilità (comportamento legacy).",
-        },
         pendingDeliveryTimingTitle: "Tempistica della coda in attesa",
         pendingDeliveryTimingFooter:
           "Scegli se i messaggi in attesa partono quando la risposta principale è pronta o aspettano che tutta l'attività runtime tracciata sia inattiva.",
@@ -9740,6 +9794,10 @@ settingsSession: {
               askAgentToSuggestReplyOptionsTitle: 'Ask the agent to suggest reply options',
               askAgentToSuggestReplyOptionsEnabledSubtitle: 'The prompt asks agents to propose quick reply options when useful.',
               askAgentToSuggestReplyOptionsDisabledSubtitle: 'The prompt does not ask agents to add quick reply options.',
+              planStepsGuidanceTitle: 'Chiedi agli agenti di tenere un piano',
+              planStepsGuidanceDescription: 'Gli agenti elencano i passaggi dei lavori più lunghi e segnano i progressi, così puoi seguirli.',
+              visualSuggestionsTitle: 'Suggerisci elementi visivi',
+              visualSuggestionsDescription: 'Gli agenti possono rispondere con un grafico, una tabella o un diagramma quando spiega più del testo. Puoi sempre chiederne uno quando vuoi.',
           },
       defaultPermissions: {
         title: "Permessi predefiniti",
@@ -11761,6 +11819,8 @@ settingsSession: {
     connectedServiceRuntimeAuthRecoveryRecovered: "Autenticazione provider recuperata",
     connectedServiceRuntimeAuthRecoveryCancelled: "Recupero autenticazione provider annullato",
         connectedServiceRuntimeAuthRecoveryStopped: "Ripristino del provider interrotto; nessun nuovo tentativo automatico",
+        eventActionOpenLink: "Apri link",
+        eventActionVerifyAccount: "Verifica account",
     runtimeConfigOutcomeAppliesBeforeNextMessage: "Verrà applicato prima del tuo prossimo messaggio",
     runtimeConfigOutcomeQueuedUntilReady: "In coda finché non è pronto",
     runtimeConfigOutcomeAlreadySet: "Già impostato",

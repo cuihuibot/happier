@@ -12,7 +12,7 @@ import { PromptRegistryConfiguredSourceV1Schema } from '../promptLibrary/promptR
 import { PromptAssetInstallModeV1Schema, PromptAssetScopeV1Schema } from '../promptLibrary/promptAssetsV1.js';
 import { BackendTargetKeySchema, BackendTargetRefSchema, buildBackendTargetKey, parseBackendTargetKey } from '../backendTargets/backendTargetRef.js';
 import { ExecutionRunListRequestSchema } from '../executionRunListRequest.js';
-import { ExecutionRunStartRequestSchema } from '../executionRunStartRequest.js';
+import { ExecutionRunDisplaySchema, ExecutionRunStartRequestSchema } from '../executionRunStartRequest.js';
 import { MAX_EXECUTION_RUN_OBSERVATION_TIMEOUT_SECONDS } from '../executionRunObservationTimeout.js';
 import { SessionRollbackTargetSchema } from '../sessionRollback.js';
 import { SessionForkRpcParamsSchema } from '../sessionFork.js';
@@ -186,6 +186,14 @@ export const ActionInputFieldHintSchema = lazySchema(() => z
     }
   }));
 export type ActionInputFieldHint = z.infer<typeof ActionInputFieldHintSchema>;
+
+const EXECUTION_RUN_NOTIFICATION_FIELD = {
+  path: 'notifyParentOnCompletion',
+  title: 'Notify parent on run completion',
+  description: 'Optional boolean. Omit to use the account default; false suppresses the automatic terminal notification for this run, not its result or explicit callback.',
+  widget: 'toggle',
+  required: false,
+} satisfies ActionInputFieldHint;
 
 export const ActionInputHintsSchema = lazySchema(() => z
   .object({
@@ -438,13 +446,16 @@ const SessionCatalogListInputSchema = lazySchema(() => z.object({
 }).passthrough());
 
 const IntentStartCommonSchema = lazySchema(() => z.object({
+  profileId: z.string().min(1).nullable().optional(),
   sessionId: z.string().min(1).optional(),
   backendTargetKeys: z.array(BackendTargetKeySchema).min(1),
   instructions: z.string().trim().min(1),
+  display: ExecutionRunDisplaySchema.optional(),
   permissionMode: ExecutionRunActionPermissionModeSchema.optional(),
   retentionPolicy: z.enum(['ephemeral', 'resumable']).optional(),
   runClass: z.enum(['bounded', 'long_lived']).optional(),
   ioMode: z.enum(['request_response', 'streaming']).optional(),
+  notifyParentOnCompletion: z.boolean().optional(),
   // Optional model selection for every fanned-out run, using the SAME canonical shape as
   // session spawn (`session.spawn_new`'s `modelId`). Omit to use each backend's default model.
   modelId: z.string().min(1).optional(),
@@ -473,6 +484,18 @@ const PlanStartInputSchema = lazySchema(() => IntentStartCommonSchema.extend({
   ioMode: z.enum(['request_response', 'streaming']).default('request_response'),
 }).passthrough());
 
+function withNativeWorkerProfileInput(schema: z.ZodObject<z.ZodRawShape>) {
+  const deferred = new Set(['backendTargetKeys', 'backendTarget', 'permissionMode', 'retentionPolicy', 'runClass', 'ioMode']);
+  const fields = Object.fromEntries(Object.entries(schema.shape).filter(([key]) => deferred.has(key)).map(([key, field]) => [
+    key, z.optional(field instanceof z.ZodDefault ? field.removeDefault() : field),
+  ]));
+  return schema.extend(fields).superRefine((value, context) => {
+    if (value.profileId != null && value.intent !== 'voice_agent') return;
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) for (const issue of parsed.error.issues) context.addIssue({ ...issue });
+  }).transform((value) => value.profileId != null && value.intent !== 'voice_agent' ? value : schema.parse(value));
+}
+
 const DelegateStartInputSchema = lazySchema(() => IntentStartCommonSchema.extend({
   permissionMode: ExecutionRunActionPermissionModeSchema.optional(),
   retentionPolicy: z.enum(['ephemeral', 'resumable']).default('ephemeral'),
@@ -493,15 +516,17 @@ const ExecutionRunIdInputSchema = lazySchema(() => z.object({
 }).passthrough());
 
 const ExecutionRunStartInputSchema = lazySchema(() => z.object({
+  profileId: z.string().min(1).nullable().optional(),
   sessionId: z.string().min(1).optional(),
   intent: z.enum(['review', 'plan', 'delegate', 'voice_agent', 'memory_hints']),
   backendTarget: BackendTargetRefSchema,
   instructions: z.string().optional(),
-  display: z.unknown().optional(),
+  display: ExecutionRunDisplaySchema.optional(),
   permissionMode: ExecutionRunActionPermissionModeSchema,
   retentionPolicy: z.enum(['ephemeral', 'resumable']),
   runClass: z.enum(['bounded', 'long_lived']),
   ioMode: z.enum(['request_response', 'streaming']),
+  notifyParentOnCompletion: z.boolean().optional(),
   initialContextMode: z.enum(['bootstrap', 'first_turn']).optional(),
   // Optional model selection for the run's backend — SAME canonical shape as session spawn's
   // `modelId`. Omit to use the backend's default model.
@@ -1406,6 +1431,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       title: 'Start a planning run',
       description: 'Start Happier-managed planning runs using explicit agent provider/backend targets.',
       fields: [
+        EXECUTION_RUN_NOTIFICATION_FIELD,
         {
           path: 'backendTargetKeys',
           title: 'Provider/backend targets',
@@ -1462,7 +1488,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
 	      mcp: true,
 	      cli: true,
 	    },
-	    inputSchema: PlanStartInputSchema,
+	    inputSchema: lazySchema(() => withNativeWorkerProfileInput(PlanStartInputSchema)),
 	  },
   {
     id: 'subagents.delegate.start',
@@ -1477,6 +1503,9 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       title: 'Start a delegation run',
       description: 'Start Happier-managed delegation runs using explicit agent provider/backend targets.',
       fields: [
+        EXECUTION_RUN_NOTIFICATION_FIELD,
+        { path: 'profileId', title: 'Saved native worker profile', widget: 'text', optionsSourceId: 'sessions.spawn.profiles.available',
+          description: 'Optional ID or unique name. Supplies one backend and defaults; explicit call options and parent permission policy take precedence.' },
         {
           path: 'backendTargetKeys',
           title: 'Provider/backend targets',
@@ -1540,7 +1569,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
 	      mcp: true,
 	      cli: true,
 	    },
-	    inputSchema: DelegateStartInputSchema,
+	    inputSchema: lazySchema(() => withNativeWorkerProfileInput(DelegateStartInputSchema)),
 	  },
   {
     id: 'voice_agent.start',
@@ -1554,6 +1583,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
       title: 'Start a voice agent run',
       description: 'Start a voice agent execution run (typically used by the voice control plane).',
       fields: [
+        EXECUTION_RUN_NOTIFICATION_FIELD,
         {
           path: 'backendTargetKeys',
           title: 'Provider/backend targets',
@@ -1624,6 +1654,8 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
     inputHints: {
       title: 'Start a run',
       fields: [
+        EXECUTION_RUN_NOTIFICATION_FIELD,
+        { path: 'profileId', title: 'Saved native worker profile', widget: 'text', optionsSourceId: 'sessions.spawn.profiles.available' },
         { path: 'sessionId', title: 'Session id', widget: 'text' },
         { path: 'intent', title: 'Intent', widget: 'text', required: true },
         { path: 'backendTarget', title: 'Backend target (json)', widget: 'textarea', required: true },
@@ -1668,7 +1700,7 @@ export const ACTION_SPECS: readonly ActionSpec[] = Object.freeze([
         },
       ],
     },
-    inputSchema: ExecutionRunStartInputSchema,
+    inputSchema: lazySchema(() => withNativeWorkerProfileInput(ExecutionRunStartInputSchema)),
   },
   {
     id: 'execution.run.list',

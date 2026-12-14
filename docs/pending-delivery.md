@@ -30,6 +30,18 @@ the canonical Pending owner returns it to ordinary delivery admission, including
 `after_runtime_idle`. Explicit steering does not require the foreground or
 background activity summary to become idle first.
 
+Claims are otherwise one provider invocation at a time: the server rejoins an
+unresolved `delivering` claim before claiming another row. Steers are the
+exception. While every unresolved claim is a `steer` and the runner reports the
+turn as `active_steerable`, the server may claim a further steer row
+(`steer_if_active` or `steer_now`) without waiting for the earlier steer's
+acceptance. The provider queues each steer natively and injects all of them, in
+order, at its next input boundary, with per-steer acceptance evidence (Claude
+Code replays each queued message and records one `queued_command` attachment per
+prompt). Any other candidate, an unresolved non-steer claim, or a turn that is no
+longer steerable rejoins the unresolved claim first. The runner's claim gate
+likewise ignores held steer claims and leaves the decision to the server rule.
+
 Claude terminal readiness uses positive native generation evidence even when a
 turn-start lifecycle signal is missing or delayed. Input safety and provider
 acceptance remain owned by the existing terminal readiness and custody paths.
@@ -214,6 +226,13 @@ acceptance or settlement; an absent server row with a stale mounted Pending row
 points to client convergence. Host contention can delay either path and is not
 itself evidence of a projection defect.
 
+In development source, a Pending claim that conflicts with the transcript at
+the same `localId` moves to blocked delivery. The server preserves both
+records and publishes the new Pending version and blocked count. The conflict
+cannot establish whether the provider previously saw the input. Dismiss the
+blocked item to resume queued delivery, or use Send as new after checking the
+transcript for prior delivery.
+
 Accepted settlement retries transient server `internal` errors, transaction
 unavailability, and lost socket acknowledgements through the same exact-`localId`
 operation while its session/runtime authority remains current. This retries only
@@ -227,6 +246,39 @@ diagnostic with the session and `localId`. This includes server no-ops or
 not-found responses without exact committed proof, and unexpected resolution
 crashes. The diagnostic is present at the default session file log level and
 does not write to the provider's interactive terminal.
+
+## Pi terminal handoff (development)
+
+The native Pi bridge confirms when it invokes the stock Pi submission API. Pi
+can still transform, consume or reject the input during preparation. Happier
+projects the actual user turn from Pi's events. An error after confirmed handoff
+is visible in the terminal. When the bridge reply is lost, the original Pending
+item follows the existing uncertain-delivery path. The existing turn lifecycle
+publishes readiness after the Pi transcript is committed and the turn settles.
+
+The exact settlement socket event `pending-delivery-accepted-v1` also accepts
+`{ v: 2, sessionId, localId, outcome: 'handed_off' }`. The current authenticated
+session publisher can retire an active provider claim for that exact `localId`.
+The server updates the existing Pending counts, version, activation and
+participant projections in one transaction. The successful response carries
+`didResolve`, `pendingCount`, `pendingBlockedCount` and `pendingVersion`.
+An already absent row returns current state with `didResolve: false`. Removing
+a row publishes the existing Pending update. Settlement retries contact the
+server only. V1 keeps its transcript-writing acceptance contract.
+
+Eligible CLI launches require `capabilities.session.pendingTerminalHandoff`
+to be `true` in `GET /v1/features`. Servers that omit it use the existing RPC
+launch path. The capability is separate from the Pending input protocol version,
+which describes the broader queue contract.
+
+When a Pending snapshot drops several locally admitted sends before their
+transcript rows arrive, the app checks their local IDs in one authenticated
+request to `POST /v2/sessions/:sessionId/messages/by-local-id`. The request
+carries `localIds` and the response lists only `absentLocalIds`. A confirmed
+absence clears that local Pending projection. A matching transcript row replaces
+it after the row reaches the app. An unavailable lookup preserves the projection
+and the app still applies the rest of the Pending snapshot. Older servers
+continue to materialize ordinary sends in the transcript.
 
 ## Live runner wake-up recovery (development)
 
@@ -349,6 +401,53 @@ Pending Queue V2 remains the sole durable owner of message custody, ordering, an
 - The banner action **Process when online** re-arms the exact Session authorization. **Retry** uses the existing manual resume action when the machine is reachable. **Keep queued** clears the authorization and preserves FIFO delivery. These actions do not change the account preference or create a second activation path.
 
 This design intentionally has no polling loop, lease, generation, retry counter, or client-side activation clock. Pending owns the payload; the server owns activation intent; session activity fences staleness; and the daemon owns process start.
+
+## Session send blocked-delivery diagnostics
+
+Candidate `952e5a6bec06f7006a51c4ce3867cc342e8f3475`, not merged into this
+branch. This change is shared by every Copilot transport; it is not part of the
+experimental SDK opt-in.
+
+`happier session send --wait --json` previously reported a blocked pending
+delivery as `{"code":"wait_failed","message":"wait_failed"}`. The service knew
+the specific typed reason, but the CLI action seam collapsed the failure to its
+bare code and the serializer echoed that code back as the message, so a blocked
+delivery was indistinguishable from a wait-path exception.
+
+The service now carries the reason in a typed `blockedDeliveryReason` field,
+deliberately separate from `message`. The CLI action seam republishes it only
+after it round-trips the closed `PENDING_DELIVERY_BLOCKED_REASONS` vocabulary,
+rendered by the existing canonical formatter as
+`Current turn failed: pending delivery blocked (<reason>)`.
+
+What is unchanged, and must stay unchanged: `error.code`, the public envelope
+shape, and unsuccessful exit behavior. Only the human-readable message widens.
+
+What is deliberately withheld:
+
+- The service `message`, which legitimately carries provider prose for other
+  `wait_failed` producers. It is never forwarded.
+- `unknown`, even though it is a real vocabulary member, because the upstream
+  projection parser also uses it as the catch-all for an unrecognized server
+  reason. Publishing it would present an unparsed value as an authoritative
+  diagnosis.
+- Anything absent, malformed, or out of vocabulary. Each keeps the pre-existing
+  generic code as the message.
+
+A send that publishes no reason at all keeps the originating generic
+code/message pair. In the bounded outer-scenario fixture this remained
+`{"code":"timeout","message":"timeout"}`, but the general no-reason contract is
+broader: when no publishable reason exists, the public envelope preserves the
+underlying generic failure such as `wait_failed` or `timeout`, and no reason is
+invented.
+
+The repair is local to the send path. `packages/protocol` was not changed, so no
+error disclosure was broadened across unrelated actions.
+
+Sources at that candidate:
+`apps/cli/src/session/services/sendSessionMessage.ts:59-70,309,598-599`,
+`apps/cli/src/session/actions/createCliActionDeps.ts:1660-1686`,
+`packages/protocol/src/sessionMessages/pendingDeliveryBlockedReason.ts:6-38`.
 
 > **Superseded attempt-design record (2026-07-14).** Queue V2 is the only active pending-delivery system. `attempt_v1` will not be activated: its runtime/protocol branches are removed after the live exact-selector contract is extracted, and its schema/migrations are squashed or forward-contracted from bounded persistence evidence. Current authority and markers: `.project/plans/pending-delivery-attempt-v1-and-session-lifecycle-reliability-unification.md`. Everything below this notice is historical design evidence, not implementation or cutover instruction.
 

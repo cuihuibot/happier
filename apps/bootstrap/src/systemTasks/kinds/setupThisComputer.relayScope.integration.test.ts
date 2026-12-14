@@ -74,7 +74,8 @@ if (args[0] === 'server' && args[1] === 'set') {
     auth: { authenticated: false, machineRegistered: false, machineId: null, needsAuth: true, accountId: null },
   });
 } else if (args[0] === 'auth' && args[1] === 'status') {
-  out({ ok: false, error: { code: 'not_authenticated' } });
+  // The real CLI prints its versioned auth_status envelope (Cuihui fail-closed admission checks it).
+  out({ v: 1, ok: false, kind: 'auth_status', error: { code: 'not_authenticated' } });
   process.exit(1);
 } else if (args[0] === 'auth' && args[1] === 'request') {
   out({ publicKey: 'cHVibGljLWtleQ==', publicKeyB64Url: 'cHVibGljLWtleQ', pairingRequirement: 'compatible' });

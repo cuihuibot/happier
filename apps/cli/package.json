@@ -1,6 +1,6 @@
 {
   "name": "@happier-dev/cli",
-  "version": "0.2.22",
+  "version": "0.2.26",
   "description": "Mobile and Web client for Claude Code and Codex",
   "author": "Leeroy Brun <leeroy.brun@gmail.com>",
   "license": "MIT",
@@ -98,6 +98,7 @@
     "vitest": "vitest",
     "test:unit": "yarn -s test:unit:vitest && yarn -s test:import-cycles",
     "test:unit:vitest": "node scripts/runVitestShards.mjs --config vitest.config.ts",
+    "test:copilot-steering": "vitest run --passWithNoTests=false src/backends/copilot/acp/runtime.test.ts src/agent/acp/__tests__/AcpBackend.promptSubmissionEvidence.test.ts src/agent/acp/runtime/__tests__/createAcpRuntime.inFlightSteer.test.ts src/agent/runtime/permission/bindPermissionModeQueue.inFlightSteer.test.ts",
     "test:import-cycles": "node scripts/importCycleGuard.mjs",
     "test:integration": "node scripts/runVitestShards.mjs --config vitest.integration.config.ts",
     "test:slow": "vitest run --config vitest.slow.config.ts",
@@ -140,6 +141,7 @@
     "@agentclientprotocol/sdk": "^1.2.1",
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
     "@fastify/swagger": "9.7.0",
+    "@github/copilot-sdk": "1.0.13",
     "@happier-dev/agents": "0.0.0",
     "@happier-dev/cli-common": "0.0.0",
     "@happier-dev/connection-supervisor": "0.0.0",
@@ -182,10 +184,8 @@
     "ws-node": "npm:ws@^8.18.3",
     "zod": "4.6.7"
   },
-  "optionalDependencies": {
-    "@huggingface/transformers": "^3.8.1"
-  },
   "devDependencies": {
+    "@huggingface/transformers": "^3.8.1",
     "@eslint/compat": "^1",
     "@types/archiver": "^7.0.0",
     "@types/node": ">=20",

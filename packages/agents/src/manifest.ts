@@ -21,6 +21,7 @@ export const AGENTS_CORE = {
         connectedServices: {
             supportedServiceIds: ['claude-subscription', 'anthropic'],
             quotaResetServiceIds: ['claude-subscription'],
+            accountUsageReads: [{ serviceId: 'claude-subscription', defaultEnabled: true, confirmBeforeEnabling: false }],
             sessionAuthSwitch: {
                 accountSwitchTiming: 'mid_turn',
                 continuityMode: 'restart_same_home',
@@ -83,6 +84,7 @@ export const AGENTS_CORE = {
         connectedServices: {
             supportedServiceIds: ['openai-codex', 'openai'],
             quotaResetServiceIds: ['openai-codex'],
+            accountUsageReads: [{ serviceId: 'openai-codex', defaultEnabled: true, confirmBeforeEnabling: false }],
             sessionAuthSwitch: {
                 accountSwitchTiming: 'mid_turn',
                 continuityMode: 'restart_shared_state_required',
@@ -228,6 +230,7 @@ export const AGENTS_CORE = {
         cloudConnect: { vendorKey: 'gemini', status: 'wired' },
         connectedServices: {
             supportedServiceIds: ['gemini'],
+            accountUsageReads: [{ serviceId: 'gemini', defaultEnabled: false, confirmBeforeEnabling: true }],
             sessionAuthSwitch: {
                 continuityMode: 'restart_same_home',
                 supportedTransitions: ['native_to_connected', 'connected_to_connected', 'same_connected_group'],
@@ -483,7 +486,15 @@ export const AGENTS_CORE = {
         flavorAliases: ['github-copilot', 'copilot-cli'],
         cloudConnect: null,
         connectedServices: null,
-        resume: { vendorResume: 'supported', vendorResumeIdField: 'copilotSessionId' },
+        resume: {
+            vendorResume: 'supported',
+            vendorResumeIdField: 'copilotSessionId',
+            // Copilot mints the session id at `session/new` but only writes a
+            // loadable session once the first turn is persisted. Publishing the
+            // id earlier records a resume target that both ACP `session/load`
+            // and native `copilot --resume` reject with "session not found".
+            vendorResumeIdDurability: 'after-first-persisted-turn',
+        },
         sessionStorage: { direct: false, persisted: true },
         sessionCapabilities: {
             sessionListing: 'supported',
@@ -565,6 +576,10 @@ export const AGENTS_CORE = {
         cloudConnect: { vendorKey: 'antigravity', status: 'wired' },
         connectedServices: {
             supportedServiceIds: ['antigravity'],
+            accountUsageReads: [{
+                serviceId: 'antigravity', defaultEnabled: false, confirmBeforeEnabling: true,
+                learnMoreUrl: 'https://antigravity.google/docs/faq',
+            }],
             sessionAuthSwitch: {
                 continuityMode: 'restart_shared_state_required',
                 supportedTransitions: ['same_connected_group'],

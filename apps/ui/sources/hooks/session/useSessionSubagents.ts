@@ -1,6 +1,7 @@
 import { readSessionRuntimeLostSinceMs, resolveNextSessionRuntimePresentationFreshnessAtMs } from '@/sync/domains/session/attention/deriveSessionRuntimePresentationState';
 import { useSessionListRuntimeNowMs, useSessionListRuntimeWake } from './sessionListRuntimeClock';
 import * as React from 'react';
+import { resolveExecutionRunDisplayTitle } from '@happier-dev/protocol';
 
 import type { Message } from '@/sync/domains/messages/messageTypes';
 import { shouldEnableExecutionRunPolling } from '@/sync/domains/session/participants/shouldEnableExecutionRunPolling';
@@ -25,7 +26,7 @@ import { useStableValueBySignature } from '@/hooks/ui/useStableValueBySignature'
 
 function buildExecutionRunStateSignature(runs: readonly SessionSubagentActiveExecutionRunState[]): string {
     if (runs.length === 0) return '';
-    return runs.map((run) => `${run.runId}\u0000${run.status ?? ''}\u0000${run.runClass ?? ''}\u0000${run.turnInFlight ?? ''}`).join('\u0001');
+    return JSON.stringify(runs.map((run) => [run.runId, run.status ?? '', run.runClass ?? '', run.turnInFlight ?? '', resolveExecutionRunDisplayTitle(run)]));
 }
 
 function readSubagentKey(subagent: SessionSubagent): string {

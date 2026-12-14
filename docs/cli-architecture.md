@@ -2,6 +2,10 @@
 
 This document describes the Happier CLI (`apps/cli`) and its daemon. The CLI is both an interactive tool and a background session manager that keeps machine state in sync with the server.
 
+Environment-specific rollout, acceptance, and recovery records are intentionally
+outside this public architecture page. See
+[Repository boundary for custom deployments](repository-boundary.md).
+
 ## System overview
 
 ```mermaid
@@ -212,6 +216,10 @@ convergence, after the replacement socket settles its Runtime Activity publisher
 registration on relays that support the publisher fence. The writer waits for
 any in-flight attempt, then retries with the original local id and terminal state.
 Pending input materialization becomes eligible once the replay attempt settles.
+
+The writer batches live appends on a 100 ms default interval. Set
+`HAPPIER_STREAM_LIVE_INTERVAL_MS` to tune it. Opening snapshots and terminal
+publications bypass the batching window.
 The subscription ends when the snapshots settle or the writer is discarded.
 Retention lasts for the lifetime of the session client in the current process.
 
@@ -321,18 +329,17 @@ strip it during writeback; this addition does not provide lossless old-editor
 round trips. The successor line translates the preference into its native
 preferred-Agent model rather than adding another default field.
 
-### Profile restoration on resume (development)
+### Profile environment on daemon launch (development)
 
 The daemon runtime snapshot restores the session's persisted `profileId` when a
 resume or respawn caller omits it. An explicit empty identity selects no profile.
-Before launching an existing session, the child-environment owner uses the same
-profile lookup, target compatibility, template expansion and saved-secret
-resolver as `--profile`. Explicit session environment values win; a selected
-saved-secret binding wins over ambient daemon credentials. Missing profiles,
-unavailable account settings, and unavailable bound secrets fail spawn validation
-instead of silently launching with native authentication. Sessions without a
-profile retain their existing behavior. This correction requires the updated
-CLI daemon; it does not change the resume RPC or session metadata format.
+For fresh and resumed sessions with a profile ID, the child-environment owner
+uses the same profile lookup, target compatibility, template expansion and
+saved-secret resolver as `--profile`. Explicit session environment values take
+precedence over the profile. A selected saved-secret binding takes precedence
+over ambient daemon credentials. Missing profiles, unavailable account settings,
+and unavailable bound secrets fail spawn validation. This behavior requires an
+updated CLI daemon and uses the existing spawn RPC and session metadata format.
 
 ## Automated session targets and permissions (development)
 
@@ -1016,6 +1023,11 @@ quit, an OS shutdown or a logout that kills the app part-way through leaves it r
 update relaunch never asks at all. Nothing waits on a timer: a quit the webview cannot finish is
 finished by pressing Quit again.
 
+When a native system task is in flight, the desktop shell defers Quit until the task store is
+idle, then runs the same shutdown policy with the original request. A tray status refresh can
+briefly defer Quit without showing a setup error or requiring another click. An executor's final
+result is insufficient to resume Quit until the child has exited.
+
 **Which quit gestures reach the handoff.** Only `app.exit` produces `RunEvent::ExitRequested`, so a
 quit reaches the handoff exactly when it goes through a menu item this app owns. Two menus do, and
 both route through one global menu-event router (`src-tauri/src/menu.rs`), registered once at the app
@@ -1560,6 +1572,12 @@ host creation and records it in the attachment for subsequent control and attach
 The shared tmux spawn owner creates a missing socket root before contacting tmux;
 passing the root only into the pane's environment would create the host on the
 ambient server while recording a different attachment endpoint.
+On macOS, a new Happier-owned tmux host defaults to a private socket root scoped
+to the Happier installation and its executable path. An update can change the
+path macOS uses for protected-folder grants while the previous tmux server is
+still running. New hosts use the current executable's socket. Existing
+attachments continue to use their recorded sockets, and explicit socket roots
+and shared tmux sessions retain their selected server.
 For these shared provider-attach runtimes, the hosted native TUI is optional:
 `spawnHooks.resolveDaemonTerminalPresentation` keeps the controller headless,
 and `createSharedProviderLocalControl.onTerminalExit` releases the local-control
@@ -1719,7 +1737,9 @@ the panes rather than creating separate Herdr servers.
 Claude unified reuses the existing composer parser and prompt-submission verifier;
 successful terminal writes are not provider acceptance acknowledgements.
 The development parser recognizes Claude's bordered `↑ N more` composer viewport
-when a small terminal hides the prompt marker. Submission verifies the visible
+when a small terminal hides the prompt marker. The parser accepts labels such as the
+session name or `↓ N more` in the horizontal rules. A scrolled viewport requires an
+`↑ N more` label delimited by rule glyphs in its top row. Submission verifies the visible
 prompt text through that same parser, without requiring a terminal attachment or
 resize; an unrelated visible draft remains protected.
 In development source, normal and shell prompts share one active-input selection and
@@ -2586,6 +2606,51 @@ Sessions can be started by:
 
 Daemon session spawning uses `registerCommonHandlers` to expose a controlled RPC surface (shell commands, file operations, search/diff helpers).
 
+### Accepted spawn identity settlement
+
+The customization fork includes a compatibility adapter for callers that omit a
+usable spawn nonce. See the [maintained customization contract](cuihui-customizations.md#daemon-spawn-identity-settlement)
+and [mixed-client limits](compatibility.md#daemon-spawn-identity-settlement).
+
+The machine RPC adapter in `apps/cli/src/api/machine/rpcHandlers.ts` calls
+`handleTrackedSpawnHappySession` once per handler invocation. For
+`SPAWN_HAPPY_SESSION_PROVIDER_SAFE`, a caller-supplied `spawnNonce` that is a
+string with nonblank trimmed content retains the existing response, including
+modern accepted-but-pending success. The opaque identifier helper validates
+presence without rewriting its bytes.
+
+When that caller nonce is absent, non-string, empty, or whitespace-only, the
+provider-safe route uses `settleAcceptedSpawnIdentity`, also used by the
+legacy `SPAWN_HAPPY_SESSION` RPC. Existing errors, directory-approval responses,
+and successes already carrying `sessionId` pass through. For a pending success,
+the adapter delegates to `awaitSpawnedSessionId` in
+`apps/cli/src/session/services/awaitSpawnedSessionId.ts`. Resolution uses only
+the nonce on that accepted spawn's result, including a daemon-generated nonce.
+It does not guess from the newest session, directory, timestamp, or current
+child, and settlement does not spawn a second session.
+
+On settlement success the response is `{ type: 'success', sessionId }`,
+preserving `pendingFirstInputAccepted` if it was a boolean, including `false`.
+This preserves the custody signal; it does not assert that the first input was
+executed. Existing daemon admission/coalescing and retry behavior is unchanged:
+per-result identity correlation is not a guarantee that identical requests
+create distinct sessions or that nonce-less requests have caller-key idempotency.
+
+The existing helper defaults to a 90-second settlement budget and 250 ms polling.
+`HAPPIER_SPAWN_SESSION_ID_RESOLVE_TIMEOUT_MS` and
+`HAPPIER_SPAWN_SESSION_ID_RESOLVE_POLL_INTERVAL_MS` retain their existing bounds
+(100 ms to 10 minutes and 25 ms to 10 seconds, respectively); this experiment
+does not change those settings. Failure to resolve is not fabricated success:
+timeout returns `SESSION_WEBHOOK_TIMEOUT`, while missing resolution capability,
+untracked identity, and resolver errors retain the helper's explicit errors.
+The inspected old client still polls its own never-submitted nonce on that
+timeout, so the adapter does not solve every delayed-start case.
+
+Regression cases in `apps/cli/src/api/machine/rpcHandlers.test.ts` cover
+generated-nonce direct identity with first-input acknowledgement, malformed or
+blank nonce handling, out-of-order settlement, bounded timeout, and an
+already-direct ID. These tests do not establish live client acceptance.
+
 In development builds, the regular daemon runner inherits the daemon's D-Bus session address and the tmux runner carries it in its essential window environment. Claude's Agent SDK and unified-terminal launches both use `buildClaudeSubprocessEnv`, which preserves that address. `resolveSpawnChildEnvironment` takes named defaults from the daemon's `HAPPIER_SESSION_FORWARD_ENV` setting and uses the existing explicit environment handoff so the same values reach hosted runners and filtered provider launches. Profile and session values take precedence. Selected values stay in the process launch environment.
 
 In development builds, Claude's metadata producer supplies its explicit non-secret native account-directory override to `createSessionMetadata`, which publishes it in `nativeAgentEnvironmentV1`. `resolveSessionRuntimeSnapshot` restores it before spawn environment validation, with explicit incoming overrides taking precedence. `sessionNativeEnvironment` owns the allowlist also consumed by durable respawn descriptors; arbitrary shell variables and credentials are not copied into metadata. The shared factory does not infer native directories from another Agent's ambient environment. Older session metadata without this optional field retains its existing behavior.
@@ -2657,6 +2722,109 @@ RPC is used to send commands over the Socket.IO connection:
 - The daemon registers a spawn-session handler so the server/mobile client can ask it to start a local session.
 
 This mechanism allows the server and mobile clients to drive local actions without exposing a broad REST surface.
+
+## Native worker profiles and parent routing (development)
+
+`profiles set` uses the existing optimistic account-settings update owner.
+`AIBackendProfile.executionRunDefaults` stores target, canonical config selections,
+optional lifetime and connected-account references; it does not install definitions.
+`resolveExecutionRunProfile` resolves ID/name before action defaults and permission
+admission. The execution-run RPC repeats host-side validation, materializes the
+existing profile environment requirements, then lets connected-service materialization
+override that overlay. Neither overlay mutates the parent's process environment.
+
+The immutable launch record retains the profile ID plus requested model/config and
+connected selection. Resume rehydrates environment/account references without
+reapplying an edited mapping. Public state separates `requestedModelId` from
+provider-acknowledged `nativeSelection`; absent acknowledgment remains unverified.
+
+Managed run names use the existing optional `display` contract (development).
+Caller `title` or `participantLabel` takes precedence over a resolved saved
+profile's human name. Without either, the shared runtime records a specialist ID
+only after provider acknowledgment; it does not infer identity from prompts,
+environment variables, arbitrary config options, or a generic backend name.
+Without caller/profile labels, providers without native identity acknowledgment
+retain generic titles.
+Display metadata travels through live public state and daemon markers, initial
+transcript input for caller/profile labels, and terminal structured tool results.
+The shared UI resolver reads it for the roster, recipients, transcript header,
+run list and details, retaining legacy top-level `label` and unnamed-run fallbacks.
+Native labels arrive through live state while a run is active and remain in the
+terminal transcript after completion; this changes presentation, not run IDs,
+sidechain routing, permissions, model selection, lifetime or provider-native tasks.
+Historical unnamed runs remain unnamed unless their existing display or
+acknowledged identity is available; this is not a retrospective name backfill.
+
+Profile-based `execution_run_start` tool calls use the canonical action input and
+profile resolver, including when the backend is supplied by the saved profile.
+Malformed profile input is rejected rather than retried as a backend-only start.
+This returns the canonical single-run result; preferred delegation keeps its
+fan-out result shape. Voice starts keep their existing dedicated action route.
+Bounded resume uses the bounded completion pipeline: each completed follow-up
+publishes a new structured result and terminal state while retaining the vendor
+session. Completion/disposal rejects overlapping resume requests as busy, and
+turn limits remain cumulative even after explicit rehydration. Long-lived turns
+remain nonterminal and deliver output to the sidechain.
+Run-start actions accept `notifyParentOnCompletion` as an optional boolean:
+omission preserves the account default, while an explicit value overrides it
+for that run. Delegation that already sends an explicit result callback uses
+`false` to avoid a second parent input announcing terminal completion. A
+long-lived worker sends a result for each assigned task without treating its
+turn completion as the end of the worker session. Public get/list state exposes
+the effective notification boolean so callers can check an existing worker
+before reuse. The resolved policy stays fixed across supported same-run resume,
+even if the account default changes. Start, activity and terminal markers
+preserve both boolean values so marker-backed get/list recovery retains known
+policy. Older hosts, legacy sparse markers and transcript-only history may
+omit it; omission means unknown, not false. Markers remain best-effort telemetry,
+not a live controller or a guarantee of callback delivery. This development
+source contract requires an updated host; the installed primitive PoC does not
+activate the high-level route or its discovery/public-state changes.
+Execution-run prompt delivery reuses the normal Happier tools appendix for
+catalog-declared shell-bridge Agents. Bounded initial, interrupt, and resumed
+turns and long-lived initial, follow-up, and resumed turns receive discovery
+and call guidance with the authenticated host-parent session ID and the worker
+directory. Calls retain `--session-agent-bridge` and use `--args-json` with the
+listed tool schema; action-backed capabilities use `action_execute` and the
+canonical action ID rather than assuming advertised aliases are callable.
+The shell-command parser retains the session-agent surface flag during
+trusted launcher reconstruction and managed-tool labeling; legacy commands
+without the flag retain their existing parsed shape and admission behavior.
+Worker guidance disables title updates because the bridge targets the parent,
+not a separately titled Happier session. Native-MCP and unsupported Agents keep
+their existing prompts. This source behavior requires an updated host runtime;
+per-run guidance supplied to an older host is a diagnostic workaround, not
+automatic activation of the source correction.
+Per-run bounded timeout overrides are retained across resume. A resume rejected
+as `execution_run_busy` during prior-turn teardown can be retried after cleanup.
+Reattaching a session refreshes its CLI version from the new process while
+preserving its workspace identity and permission intent.
+
+`codingPromptBehaviorV1.delegationRouting` is the sole saved route owner.
+Account native is the effective default; a parent override can be absent.
+The existing session prompt merge and first-turn runtime delivery consume one
+resolved block. Guidance-off and feature-off preserve their existing behavior.
+Only fresh parents receive changed guidance. Current user instructions and enforced
+permissions remain above the preference.
+
+A `subagents.delegate.start` or `subagents.plan.start` request must provide either
+`profileId` or a nonempty `backendTargetKeys` selection. Low-level
+`execution.run.start` uses `backendTarget` instead of `backendTargetKeys`.
+The saved routing preference chooses the execution
+route; it does not by itself select a backend or specialist.
+
+Session-scoped MCP waits use the session execution-run service when supplied.
+The local-RPC adapter otherwise reuses the same wait algorithm over
+`execution.run.get`; there is no host `execution.run.wait` RPC. Both paths retain
+terminal results, typed lookup errors and observation-timeout semantics without
+starting or replacing a worker.
+
+Native mapping is development-only and requires matching client/host builds:
+the start service requires the live list response's `nativeWorkerProfiles` capability
+before sending a profile start. Marker/history fallback cannot establish support.
+Older passthrough hosts are rejected before launch, not probed by sending work.
+Real Copilot native/model acceptance, fresh-parent tool routing and independent
+quality/compatibility review remain release gates; local fixture tests do not close them.
 
 Session MCP selection in development source is owned by
 `packages/protocol/src/mcpServers/sessionSelectionV1.ts`. Authoring through
@@ -2802,6 +2970,7 @@ journal for publication or recovery after process exit; completion history retai
 the separate durable owner described above.
 
 ## Implementation references
+
 - CLI entry: `apps/cli/src/index.ts`
 - Daemon: `apps/cli/src/daemon`
 - Control server/client: `apps/cli/src/daemon/controlServer.ts`, `apps/cli/src/daemon/controlClient.ts`

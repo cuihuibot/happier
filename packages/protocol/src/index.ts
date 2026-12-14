@@ -56,11 +56,21 @@ export {
 } from './sessionMessages/pendingLocalId.js';
 
 export {
+  SessionMessagePresenceRequestSchema,
+  SessionMessagePresenceResponseSchema,
+} from './sessionMessages/sessionMessagePresence.js';
+
+export {
   ACCEPTED_PENDING_SETTLEMENT_EVENT_V1,
+  AcceptedPendingSettlementRequestSchema,
   AcceptedPendingSettlementRequestV1Schema,
   AcceptedPendingSettlementResponseV1Schema,
   type AcceptedPendingSettlementRequestV1,
   type AcceptedPendingSettlementResponseV1,
+  AcceptedPendingSettlementRequestV2Schema,
+  AcceptedPendingSettlementResponseV2Schema,
+  type AcceptedPendingSettlementRequestV2,
+  type AcceptedPendingSettlementResponseV2,
 } from './sessionMessages/acceptedPendingSettlementV1.js';
 
 export {
@@ -754,6 +764,7 @@ export {
 } from './connect/normalizeConnectedServiceSelectionInput.js';
 
 export {
+  CONNECTED_SERVICE_MANUAL_OVERRIDABLE_RUNTIME_BLOCKER_KEYS,
   clearConnectedServiceAuthGroupMemberRuntimeBlockers,
   readConnectedServiceManualActiveProfileRuntimeBlocker,
   type ConnectedServiceManualActiveProfileRuntimeBlocker,
@@ -1137,6 +1148,13 @@ export {
 } from './sessionMessages/transcriptRawRecordV1.js';
 export { coerceSessionUserPromptV1 } from './sessionMessages/coerceSessionUserPromptV1.js';
 export {
+  SESSION_EVENT_ACTION_SIDECAR_KEY,
+  SESSION_OPEN_URL_ACTION_LABEL_KEYS,
+  SessionOpenUrlActionV1Schema,
+  readSessionEventOpenUrlActionV1,
+  type SessionOpenUrlActionV1,
+} from './sessionMessages/sessionEventActionV1.js';
+export {
   SESSION_TRANSCRIPT_OBSERVATION_CAPABILITY_V1,
   SESSION_TRANSCRIPT_OBSERVATION_CAPABILITY_EVENT_V1,
   SESSION_TRANSCRIPT_OBSERVATION_EVENT_V1,
@@ -1286,6 +1304,7 @@ export {
   BOX_BUNDLE_NONCE_BYTES,
   BOX_BUNDLE_PUBLIC_KEY_BYTES,
   deriveBoxPublicKeyFromSeed,
+  deriveBoxPublicKeyFromSecretKey,
   deriveBoxSecretKeyFromSeed,
   openBoxBundle,
   sealBoxBundle,
@@ -1627,7 +1646,7 @@ export {
 export { applyInstallablePolicyOverride, resolveInstallablePolicy, type InstallablePolicyOverride } from './installablesPolicy.js';
 export { SOCKET_RPC_EVENTS, type SocketRpcEvent } from './socketRpc.js';
 export type { SocketRpcTargetFailureV1 } from './socketRpc.js';
-export { SESSION_UPDATE_INTEREST_SOCKET_AUTH_FIELD } from './socketSessionUpdateInterest.js';
+export { SESSION_UPDATE_INTEREST_SOCKET_AUTH_FIELD, LIVE_TRANSCRIPT_DISABLED_SOCKET_AUTH_FIELD } from './socketSessionUpdateInterest.js';
 export * from './tools/structuredQuestionAnswersV1.js';
 export {
   ChangeEntrySchema,
@@ -2584,6 +2603,7 @@ export {
   type ExecutionRunTurnStreamEventError,
   type ExecutionRunStatus,
 } from './executionRuns.js';
+export { resolveExecutionRunDisplayTitle, resolveExecutionRunTranscriptDisplayTitle } from './executionRunDisplay.js';
 
 export { MAX_EXECUTION_RUN_OBSERVATION_TIMEOUT_SECONDS } from './executionRunObservationTimeout.js';
 
@@ -3581,6 +3601,12 @@ export {
   ConnectedServicesProviderStateSharingModeV1Schema,
   ConnectedServicesProviderStateSharingPolicyV1Schema,
   ConnectedServicesProviderStateSharingSettingsV1Schema,
+  ConnectedServicesAccountStatusByAgentIdV1Schema,
+  DEFAULT_CONNECTED_SERVICES_ACCOUNT_STATUS_BY_AGENT_ID_V1,
+  type ConnectedServicesAccountStatusByAgentIdV1,
+  ConnectedServicesAccountUsageReadsByServiceIdV1Schema,
+  DEFAULT_CONNECTED_SERVICES_ACCOUNT_USAGE_READS_BY_SERVICE_ID_V1,
+  type ConnectedServicesAccountUsageReadsByServiceIdV1,
   ForegroundBehaviorSchema,
   NotificationsSettingsV1Schema,
   DEFAULT_ACTIONS_SETTINGS_V1,
@@ -3671,6 +3697,7 @@ export {
   normalizeBugReportIssueTarget,
   normalizeBugReportProviderUrl,
   normalizeBugReportReproductionSteps,
+  hasNamedCredentialTokenPrefix,
   pushBugReportArtifact,
   redactBugReportSensitiveText,
   resolveBugReportIssueTargetWithDefaults,
@@ -3726,6 +3753,7 @@ export {
   isProfileCompatibleWithBackendTarget,
   isProfileCompatibleWithAgent,
   resolveBackendProfile,
+  resolveExecutionRunProfile,
   type AIBackendProfile,
   type BackendProfileRefCandidate,
   type EnvVarRequirement,

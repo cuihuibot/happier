@@ -343,6 +343,7 @@ async function runInvocationJsonCommand(params: Readonly<{
   releaseRing: PublicReleaseRingId;
   invocation?: LocalHappierCliInvocation;
   allowJsonFailure?: boolean;
+  admitNonzeroExit?: (parsed: unknown, status: number) => boolean;
   /** Added on top of the invocation's (or the cleared inherited) env for this one command. */
   extraEnv?: Readonly<Record<string, string>>;
 }>): Promise<unknown> {
@@ -356,6 +357,7 @@ async function runInvocationJsonCommand(params: Readonly<{
     processEnv,
     signal: params.invocation?.signal,
     ...(params.allowJsonFailure ? { allowJsonFailure: true } : {}),
+    ...(params.admitNonzeroExit ? { admitNonzeroExit: params.admitNonzeroExit } : {}),
   });
 }
 
@@ -382,10 +384,15 @@ export async function readAuthStatus(
   releaseRing: PublicReleaseRingId,
   cli?: LocalHappierCliInvocation,
 ): Promise<AuthStatusSnapshot> {
+  // `happier auth status --json` reports a missing session as a structured envelope on stdout
+  // with exit 1, so the exit status alone cannot decide the outcome. Only that exact envelope is
+  // admitted after a nonzero exit; any other nonzero result stays fatal, matching the remote
+  // bootstrap path (Cuihui customization: fail closed on auth status).
   const parsed = await runInvocationJsonCommand({
     args: ['auth', 'status', '--json'],
     releaseRing,
     allowJsonFailure: true,
+    admitNonzeroExit: (value, status) => systemTasks.isRemoteBootstrapUnauthenticatedCliResult(value, status),
     invocation: cli,
   });
   if (!parsed || typeof parsed !== 'object') {
@@ -394,6 +401,7 @@ export async function readAuthStatus(
 
   const record = parsed as {
     ok?: boolean;
+    kind?: unknown;
     error?: { code?: unknown };
     data?: {
       authenticated?: unknown;
@@ -405,6 +413,9 @@ export async function readAuthStatus(
 
   if (record.ok === false) {
     const errorCode = typeof record.error?.code === 'string' ? record.error.code.trim() : '';
+    if (errorCode === 'not_authenticated' && record.kind !== 'auth_status') {
+      throw new systemTasks.SystemTaskExecutionError('invalid_cli_response', 'Received an invalid auth status response.');
+    }
     if (errorCode === 'not_authenticated') {
       return {
         authenticated: false,
@@ -416,6 +427,10 @@ export async function readAuthStatus(
       errorCode || 'auth_status_unavailable',
       'Could not determine authentication status for the selected Relay.',
     );
+  }
+
+  if (record.ok !== true || record.kind !== 'auth_status') {
+    throw new systemTasks.SystemTaskExecutionError('invalid_cli_response', 'Received an invalid auth status response.');
   }
 
   // Not defaulted to "not authenticated": the executor answers that state by requesting a pairing

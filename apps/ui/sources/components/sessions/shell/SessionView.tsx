@@ -5245,7 +5245,18 @@ function SessionViewLoaded({
             serverId: capabilityServerId,
             agentCore: getAgentCore(liveComposerState.agentId),
             armedContinuationAgent: armedContinuationAgentId
-                ? { agentId: armedContinuationAgentId, agentCore: getAgentCore(armedContinuationAgentId) }
+                ? {
+                    agentId: armedContinuationAgentId,
+                    agentCore: getAgentCore(armedContinuationAgentId),
+                    // The account is chosen before Continue and rides the armed intent; nothing
+                    // about the running session's own binding changes until the switch is sent.
+                    connectedServices: inSessionAgentPicker.armedContinuation?.selection.connectedServices ?? null,
+                    // While a submission is issued the choice is final, so the popover goes back to a
+                    // read-only preview instead of offering a pick that would be ignored.
+                    onConnectedServicesChange: inSessionAgentPicker.armedContinuationSubmission
+                        ? undefined
+                        : inSessionAgentPicker.setArmedContinuationConnectedServices,
+                }
                 : null,
             sessionMetadata: session.metadata,
             settings: {
@@ -5662,17 +5673,18 @@ function SessionViewLoaded({
                     }
                     : transitionSubmission;
                 const isScopeCurrent = () => areServerAccountScopesEqual(activeServerAccountScope, getActiveServerAccountScope());
+                const issuedSubmission = existingSubmission?.localId === destination.localId ? existingSubmission : {
+                    localId: destination.localId,
+                    input: transitionInput,
+                    currentness: {
+                        text: previousMessage,
+                        mentions: semanticDraftSnapshot.structuredInputMentions ?? [],
+                        attachmentDraftIds: attachmentDrafts.map((draft) => draft.id),
+                    },
+                };
                 const { disposition, result } = await continueSessionWithArmedAgent(submissionForDispatch, {
                     isCurrent: isScopeCurrent,
-                    onBeforeTransitionDispatch: () => inSessionAgentPicker.recordArmedContinuationSubmission({
-                        localId: destination.localId,
-                        input: transitionInput,
-                        currentness: {
-                            text: previousMessage,
-                            mentions: semanticDraftSnapshot.structuredInputMentions ?? [],
-                            attachmentDraftIds: attachmentDrafts.map((draft) => draft.id),
-                        },
-                    }),
+                    onBeforeTransitionDispatch: () => inSessionAgentPicker.recordArmedContinuationSubmission(issuedSubmission),
                 });
                 if (!isScopeCurrent()) return;
                 if (result === null) {
@@ -5685,7 +5697,9 @@ function SessionViewLoaded({
                 // promise about the next message.
                 // A draft clear is consumed by the one compare-clear owner below,
                 // which needs the nested snapshot to remain available first.
-                if (disposition.arm === 'clear' && disposition.draft !== 'clear') {
+                if (result.type === 'rejected') {
+                    inSessionAgentPicker.clearArmedContinuationSubmissionIfCurrent(issuedSubmission, disposition.arm);
+                } else if (disposition.arm === 'clear' && disposition.draft !== 'clear') {
                     inSessionAgentPicker.clearArmedContinuation();
                 }
                 // The outcome itself is recorded, not its rendering: the banner
@@ -6228,9 +6242,6 @@ function SessionViewLoaded({
     }, [setDraftValue]);
     const input = shouldShowInput ? (
         <View onTouchStart={touchSessionSupporterAsk}>
-            {!session.accessLevel ? (
-                <SessionSupporterAsk sessionId={sessionId} serverId={session.serverId ?? sessionRouteServerId} />
-            ) : null}
             {voiceEnabled && voiceProviderId !== 'off' && !isHiddenSystemSessionSession ? <VoiceSurface variant="session" sessionId={sessionId} /> : null}
             {authSurfaceState && !authRecoveryBanner.collapsed ? (
                 <ComposerAuxiliaryFrame>
@@ -6507,16 +6518,17 @@ function SessionViewLoaded({
             currentWidth === nextWidth ? currentWidth : nextWidth
         ));
     }, [contentWidthSurfaceId, windowWidth]);
+    const sessionViewAvailableWidth = resolveSessionViewAvailableWidth({
+        measuredContentWidthPx: measuredContentWidth,
+        windowWidthPx: windowWidth,
+    });
     const contentPaddingBottom = resolveSessionViewContentBottomSpacing({
         chatBottomSpacing,
         // AgentContentView's keyboard scaffold owns the native safe-area inset for
         // the composer and transcript. Keeping the native inset out of this outer
         // layout avoids lifting the composer twice in classic/no-cockpit sessions.
         safeAreaBottomPx: Platform.OS === 'web' ? safeArea.bottom : 0,
-        availableWidthPx: resolveSessionViewAvailableWidth({
-            measuredContentWidthPx: measuredContentWidth,
-            windowWidthPx: windowWidth,
-        }),
+        availableWidthPx: sessionViewAvailableWidth,
         contentMaxWidthPx: layout.maxWidth,
         defaultContentBottomGapPx: (isRunningOnMac() || Platform.OS === 'web')
             ? SESSION_VIEW_DEFAULT_CONTENT_BOTTOM_GAP_PX
@@ -6598,6 +6610,15 @@ function SessionViewLoaded({
                     </TranscriptQuoteProvider>
                 </TranscriptMessageSelectionProvider>
             </View >
+
+            {/* The Star Ask floats in the pane's bottom-right corner, over the transcript, like a toast. */}
+            {shouldShowInput && !session.accessLevel ? (
+                <SessionSupporterAsk
+                    sessionId={sessionId}
+                    serverId={session.serverId ?? sessionRouteServerId}
+                    availableWidth={sessionViewAvailableWidth}
+                />
+            ) : null}
 
             {/* Back button for landscape phone mode when header is hidden */}
             {

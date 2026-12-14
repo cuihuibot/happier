@@ -107,6 +107,8 @@ export type ConnectedServicesProviderStateSharingCapability = Readonly<{
     }>;
 }>;
 
+export type VendorResumeIdDurability = 'at-session-open' | 'after-first-persisted-turn';
+
 export type AgentResumeConfig = Readonly<{
     vendorResume: VendorResumeSupportLevel;
     vendorResumeIdField?: VendorResumeIdField | null;
@@ -131,6 +133,19 @@ export type AgentResumeConfig = Readonly<{
      * runtime reading an absent key and silently drop the pointer.
      */
     vendorResumeContinuityProofField?: string | null;
+    /**
+     * When this Agent's vendor resume id becomes usable for a later resume.
+     *
+     * `at-session-open` (the default) means the id the Agent returns when a
+     * session is opened can be resumed from that moment on.
+     *
+     * `after-first-persisted-turn` means the Agent mints the id at session open
+     * but only materializes a resumable session once its first turn is
+     * persisted. Publishing such an id before the turn lands records a resume
+     * target the Agent will reject, so the host must defer publication until the
+     * vendor session is confirmed durable.
+     */
+    vendorResumeIdDurability?: VendorResumeIdDurability;
     experimentalResumePolicy?: 'disabled_by_default' | 'runtime_checked';
 }>;
 
@@ -202,6 +217,20 @@ export type AgentCore = Readonly<{
     connectedServices?: Readonly<{
       supportedServiceIds: ReadonlyArray<ConnectedServiceId>;
       quotaResetServiceIds?: ReadonlyArray<ConnectedServiceId>;
+      /**
+       * Connected services whose quota/usage Happier reads itself (polling and probes), declared by
+       * the agent that owns the reader. Each gets one "Read account usage" switch. `defaultEnabled`
+       * is its value when unset; a default-off service keeps provider-account features (quota
+       * reads, onboarding, verification lookups, automatic switching) to pool members until the
+       * switch is on, and `confirmBeforeEnabling` asks in a dialog before either. Resolved by
+       * `packages/agents/src/connectedServices/poolConsent.ts`.
+       */
+      accountUsageReads?: ReadonlyArray<Readonly<{
+        serviceId: ConnectedServiceId;
+        defaultEnabled: boolean;
+        confirmBeforeEnabling: boolean;
+        learnMoreUrl?: string;
+      }>>;
       providerStateSharing?: ConnectedServicesProviderStateSharingCapability;
       sessionAuthSwitch?: Readonly<{
         continuityMode: 'hot_apply' | 'restart_same_home' | 'restart_shared_state_required';

@@ -2,6 +2,11 @@
 
 This document defines when Happier preserves old behavior across UI, CLI, daemon, server, installers, and persisted state. The goal is safe upgrades and mixed-version operation without turning undeployed implementation history into permanent compatibility debt.
 
+Environment-specific rollout, acceptance, artifact, and recovery status belongs
+in an operator-controlled deployment repository. See
+[Repository boundary for custom deployments](repository-boundary.md). This
+documentation split changes no compatibility requirement or runtime behavior.
+
 ## Trigger
 
 Apply this policy when a change affects a cross-component wire shape or semantic, persisted/session/settings data, schema or migration, feature/capability negotiation, installer or service state, upgrade/coexistence, or rollback. Routine internal refactors that leave these seams unchanged do not need a compatibility matrix or shim.
@@ -90,6 +95,13 @@ optional service/quota references from runtime issues while retaining generic
 failure, retry/reset and status facts. Stored identity is unchanged. Encrypted
 transcript records and recovery metadata retain their existing per-record
 degradation on older clients; the server cannot rewrite encrypted content.
+
+A session notice can carry a link as the `actionV1` sidecar on the passthrough
+`type:'message'` agent-event arm, in the same open-url shape as a runtime
+issue's `usageLimit.action` (`SessionOpenUrlActionV1Schema`). Writers also end
+the prose with the URL, so older clients still show the link as text; newer
+clients read the sidecar only through `readSessionEventOpenUrlActionV1`, which
+accepts http(s) links, and render one action control for both carriers.
 
 New-service authoring requires the server's typed `supportedServiceIds` operation
 declaration. Session launch separately requires the selected daemon's real
@@ -261,6 +273,45 @@ Every retained compatibility path records:
 - its removal condition.
 
 Remove the path when its support window has ended and evidence shows no supported reader, writer, or stored shape still requires it. Do not remove a released-data reader merely because current writers stopped producing that shape.
+
+### Daemon spawn identity settlement
+
+The customization fork carries a prospective coexistence adapter for clients
+that omit a usable caller nonce. This is not a new support window, client floor,
+relay protocol revision, startup SLO, or caller-key idempotency guarantee.
+
+| Reachable direction | Required behavior |
+| --- | --- |
+| Nonce-omitting client to updated daemon, provider-safe RPC | Settle only the exact accepted result nonce and return its `sessionId`; do not guess or spawn again. |
+| Nonblank string caller nonce to updated daemon | Preserve modern accepted-but-pending behavior so the caller can resolve its own nonce. |
+| Missing, non-string, empty, or whitespace-only nonce | Use the shared settlement adapter rather than selecting modern pending behavior. |
+| Legacy spawn RPC to updated daemon | Preserve direct settlement and boolean `pendingFirstInputAccepted`, including `false`. |
+| Rollback to a daemon without the adapter | Existing nonce-less failure can return; rollback readiness and artifact availability are environment-specific. |
+
+The adapter delegates to `awaitSpawnedSessionId` and the existing nonce
+settlement primitive; it does not own a parallel identity lookup or admission
+policy. Preserve `pendingFirstInputAccepted` on direct settlement so the client
+does not lose the existing custody signal. Acknowledgement does not prove
+first-turn execution.
+
+The daemon settlement default remains 90 seconds, with existing environment
+bounds. The inspected client's spawn RPC default is five minutes, separately
+bounded by its existing timeout reader; neither default is a startup SLO.
+On daemon `SESSION_WEBHOOK_TIMEOUT`, the inspected old client still polls its
+own unknown nonce. Slow or failed identity settlement can therefore retain
+the original failure even if a session exists. Transport/retry behavior and
+semantic request coalescing are unchanged. No guarantee is made that two
+identical nonce-less requests always create different sessions or that they
+provide caller-key idempotency. Mocked out-of-order resolver coverage proves
+neither real daemon admission behavior nor phone acceptance. In particular,
+"no caller-key deduplication" must not be restated as a guarantee that every
+retry creates a distinct session.
+
+This prospective coexistence adapter has no invented expiration date.
+Retirement requires a separate owner decision supported by evidence that
+nonce-omitting callers are no longer supported, or
+that an independently validated replacement covers them. This experiment
+does not establish a permanent released-client obligation.
 
 ### Native reminder picker on older mobile binaries (0.2.15)
 
@@ -988,6 +1039,20 @@ The migration edit and its retained-development reconciliation are one work unit
 That reconciliation is an operator/development action, not a shipped compatibility path. Do not add runtime checksum exceptions, migration-name aliases, duplicate no-op migrations, or automatic ledger repair merely to preserve unpublished development history.
 
 Keep PostgreSQL, SQLite, and MySQL migrations aligned by intent. Before publication, validate both a clean migration from the published baseline and the approved reconciliation path for any retained development database. After publication, preserve the exact migration history and test upgrades append-only.
+
+### Contributor grants (0.2 development)
+
+The migration creates a separate, database-assigned Contributor sequence and backfills attached legacy grants in grant-date order. For a legacy row that also carried a financial grant, the date comes from the original grant timestamp shared by that row. The migration keeps the historical Supporter rows and their numbers. The plan and public wall count active financial kinds only.
+
+GitHub grants a Contributor pass to an authenticated account after verifying a merged PR in `happier-dev/happier`. Detached codes continue to carry financial sponsorships. A self-hosted server that receives legacy contributor facts from a detached-code lookup assigns the local account its own Contributor number. Billing reconciliation changes financial facts independently and keeps an enabled avatar ring while the account has a Contributor pass.
+
+`GET /v1/account/plan` adds an optional `contributor` object with its number and ISO 8601 grant date. Updated readers accept the retired `supporterKind` value from older servers and normalize that value to null.
+
+### Wallet export (0.2 development)
+
+`GET /v1/account/plan` includes an optional `walletAvailable` object with boolean `apple` and `google` fields based on that server's credential configuration. Clients can hide both export controls on older servers that omit the field.
+
+With the Supporter feature enabled, authenticated `GET /v1/supporter/wallet/apple.pkpass` and `POST /v1/supporter/wallet/google` issue a signed export for the account's explicit `card` selection. The GET accepts the selection as a query parameter and the POST accepts it in a JSON body. An omitted selection prefers an active financial Supporter grant and falls back to a Contributor grant. Missing provider configuration returns `503 wallet_unavailable`. A missing grant returns `404 pass_not_found`. The exports carry the account's profile name and public QR destination. Google Wallet object IDs are scoped to the holder, so a grant transfer produces a new object. Saved passes are snapshots of the issued card.
 
 ### Unistyles native bindings (development)
 

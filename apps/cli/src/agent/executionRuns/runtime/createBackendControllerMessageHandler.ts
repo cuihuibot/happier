@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { ExecutionRunPublicStateSchema, resolveExecutionRunDisplayTitle } from '@happier-dev/protocol';
 
 import type { ACPProvider } from '@/api/session/sessionMessageTypes';
 import { createAcpAgentMessageForwarder } from '@/agent/acp/bridge/createAcpAgentMessageForwarder';
@@ -69,6 +70,23 @@ export function createBackendControllerMessageHandler(args: Readonly<{
     // overwrite a successor's resume handle, transcript, buffers, or activity markers.
     if (!args.isCurrentController()) return;
 
+    if (msg.type === 'event' && msg.name === 'execution_run_native_selection') {
+      const selection = ExecutionRunPublicStateSchema.shape.nativeSelection.unwrap().parse(msg.payload);
+      const run = args.runs.get(args.runId);
+      if (run) {
+        const title = resolveExecutionRunDisplayTitle({ nativeSelection: selection, backendTarget: run.backendTarget });
+        args.runs.set(args.runId, {
+          ...run,
+          nativeSelection: selection,
+          ...(!resolveExecutionRunDisplayTitle({ display: run.display }) && title
+            ? { display: { ...run.display, title } } : {}),
+        });
+        args.onPublicStateUpdated?.(args.runId);
+        if (title) void args.writeActivityMarker(args.runId, args.getNowMs(), { force: true });
+      }
+      return;
+    }
+
     if (msg.type === 'event' && msg.name === 'vendor_session_id') {
       const payload = msg.payload;
       const vendorSessionId = payload
@@ -98,12 +116,12 @@ export function createBackendControllerMessageHandler(args: Readonly<{
       args.ctrl.turnHadMeaningfulActivity = true;
     }
 
-    const segmentBoundary = isModelOutputSegmentBoundary(msg);
+    const state = {
+      turnText: args.ctrl.buffer,
+      segmentText: args.ctrl.modelOutputSegmentSnapshot ?? '',
+    };
+    const segmentBoundary = isModelOutputSegmentBoundary(msg, state);
     if (segmentBoundary) {
-      const state = {
-        turnText: args.ctrl.buffer,
-        segmentText: args.ctrl.modelOutputSegmentSnapshot ?? '',
-      };
       resetModelOutputSegment(state);
       args.ctrl.modelOutputSegmentSnapshot = state.segmentText;
     }
