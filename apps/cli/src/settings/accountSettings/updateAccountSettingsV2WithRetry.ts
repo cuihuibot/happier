@@ -95,7 +95,8 @@ async function parseSettingsFromContent(params: Readonly<{
   credentials: Credentials;
 }>): Promise<{ raw: AccountSettingsPersistedObject; envelopeKind: 'plain' | 'encrypted' }> {
   if (!params.content) {
-    return { raw: {}, envelopeKind: 'encrypted' };
+    // Keyless (plain) accounts cannot seal an encrypted envelope; start their first write as plain.
+    return { raw: {}, envelopeKind: params.credentials.encryption ? 'encrypted' : 'plain' };
   }
 
   if (params.content.t === 'plain') {
