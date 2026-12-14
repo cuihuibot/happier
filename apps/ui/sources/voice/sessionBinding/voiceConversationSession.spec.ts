@@ -199,6 +199,36 @@ describe('ensureVoiceConversationSessionForVoiceHome', () => {
     }));
   });
 
+  it('hydrates a spawned plain session by id when the list refresh only renders it', async () => {
+    // Plain list rows render from their readable metadata and are not hydrated into storage.sessions.
+    machineSpawnNewSession.mockImplementation(async (params: any) => ({
+      type: 'success',
+      sessionId: 'plain-voice-home',
+      spawnAttemptCustody: {
+        status: 'completed',
+        userAttemptId: params.userAttemptId,
+        spawnNonce: 'plain-nonce',
+        targetFingerprint: 'plain-target',
+      },
+    }));
+    ensureSessionVisibleForMessageRoute.mockImplementation(async (sessionId: string) => {
+      if (sessionId === 'plain-voice-home') {
+        state.sessions[sessionId] = {
+          id: sessionId,
+          active: true,
+          updatedAt: 1,
+          encryptionMode: 'plain',
+          metadata: { machineId: 'machine-1', path: voiceHome },
+        };
+      }
+      return { status: 'available', sessionId };
+    });
+    const { ensureVoiceConversationSessionForVoiceHome } = await import('./voiceConversationSession');
+
+    await expect(ensureVoiceConversationSessionForVoiceHome()).resolves.toBe('plain-voice-home');
+    expect(ensureSessionVisibleForMessageRoute).toHaveBeenCalledWith('plain-voice-home');
+  });
+
   it('spawns the voice home session on the account default connected service for the voice agent', async () => {
     state.settings.voice.adapters.local_conversation.agent = {
       ...state.settings.voice.adapters.local_conversation.agent,
