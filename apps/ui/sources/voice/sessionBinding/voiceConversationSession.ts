@@ -325,11 +325,22 @@ function assertTargetMachineOnline(machineId: string): void {
   );
 }
 
+const WAIT_FOR_SESSION_METADATA_HYDRATE_INTERVAL_MS = 1_000;
+
 async function waitForSessionMetadata(sessionId: string, timeoutMs: number): Promise<void> {
   const startedAt = Date.now();
+  let lastHydrateAt = 0;
   while (Date.now() - startedAt < timeoutMs) {
     const session = storage.getState().sessions?.[sessionId] ?? null;
     if (session?.metadata) return;
+    // A list refresh only warms rows it cannot render from the list row itself. A plain session's
+    // row already carries readable metadata, so it is shown from the list and never hydrated into
+    // `storage.sessions`. Fetch the spawned session by id so it lands there like an opened session.
+    if (Date.now() - lastHydrateAt >= WAIT_FOR_SESSION_METADATA_HYDRATE_INTERVAL_MS) {
+      lastHydrateAt = Date.now();
+      await Promise.resolve(sync.ensureSessionVisibleForMessageRoute(sessionId)).catch(() => {});
+      continue;
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('voice_conversation_session_not_ready');
