@@ -16,6 +16,8 @@ import { readAuthOauthKeylessFeatureEnv } from "@/app/features/catalog/readFeatu
 import { resolveKeylessAutoProvisionEligibility } from "@/app/auth/keyless/resolveKeylessAutoProvisionEligibility";
 import { resolveKeylessAccountsAvailability } from "@/app/features/e2ee/resolveKeylessAccountsEnabled";
 import { resolveEffectiveAccountEncryptionModeFromAccountRow } from "@/app/encryption/accountEncryptionMode";
+import { runKeylessAccountProvisioningBestEffort } from "@/app/auth/keyless/provisioning/runKeylessAccountProvisioning";
+import { logger } from "@/utils/logging/log";
 
 function sha256Hex(value: string): string {
     return createHash("sha256").update(value, "utf8").digest("hex");
@@ -200,6 +202,14 @@ export function registerExternalAuthFinalizeKeylessRoute(app: Fastify) {
             }
             throw error;
         }
+
+        // Company defaults for brand-new keyless accounts (run once; never blocks login).
+        await runKeylessAccountProvisioningBestEffort({
+            accountId: account.id,
+            env: process.env,
+            trigger: `oauth:${providerId}:finalize-keyless`,
+            log: (level, message, details) => logger[level]({ module: "keyless-provisioning", ...details }, message),
+        });
 
         const token = await auth.createToken(account.id);
         return reply.send({ success: true, token });

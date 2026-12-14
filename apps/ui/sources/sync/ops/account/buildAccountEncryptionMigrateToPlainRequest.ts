@@ -36,6 +36,15 @@ type ConnectedServiceCredentialMetadataInput = Readonly<{
   expiresAt?: number | null;
 }>;
 
+function projectMigrateCredentialMetadata(metadata: ConnectedServiceCredentialMetadataInput): ConnectedServiceCredentialMetadataInput {
+  return {
+    kind: metadata.kind,
+    ...(metadata.providerEmail !== undefined ? { providerEmail: metadata.providerEmail } : {}),
+    ...(metadata.providerAccountId !== undefined ? { providerAccountId: metadata.providerAccountId } : {}),
+    ...(metadata.expiresAt !== undefined ? { expiresAt: metadata.expiresAt } : {}),
+  };
+}
+
 export async function buildAccountEncryptionMigrateToPlainRequest(params: Readonly<{
   credentials: AuthCredentials;
   expectedSettingsVersion: number;
@@ -88,7 +97,9 @@ export async function buildAccountEncryptionMigrateToPlainRequest(params: Readon
         profileId: profile.profileId,
         kind: 'plain',
         record,
-        metadata: fetched.metadata,
+        // The migrate contract accepts only these metadata fields (strict schema); the sealed
+        // credential read may also carry e.g. providerOrganizationId, which lives in the record.
+        metadata: projectMigrateCredentialMetadata(fetched.metadata),
       });
     }
     return { action: 'migrate' as const, credentials };
