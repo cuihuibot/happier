@@ -24,7 +24,7 @@ function readProactiveLevel(): VoiceProactiveLevel {
   const local = voice.adapters?.local_conversation;
   if (local?.conversationMode !== 'agent') return 'off';
   const level = local.agent?.proactivity;
-  return level === 'off' || level === 'all' ? level : 'needs_you_and_errors';
+  return level === 'off' || level === 'needs_you_and_errors' ? level : 'all';
 }
 
 /** Generous: announcing is not urgent, and the first load of a long transcript can take several seconds. */
