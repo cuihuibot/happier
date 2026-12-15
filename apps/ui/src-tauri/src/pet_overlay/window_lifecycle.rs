@@ -60,9 +60,15 @@ pub(crate) fn build_pet_overlay_window_spec(always_on_top: bool) -> DesktopPetOv
     }
 }
 
+/// `None` while the webview still reports `about:blank`: WebView2 on Windows shows that until it starts
+/// the initial navigation to the overlay route, and a path set on it (`about:/desktop/...`) would replace
+/// that navigation with a blank page.
 pub(crate) fn build_pet_overlay_window_navigation_url(
     current_url: &tauri::Url,
-) -> Result<tauri::Url, String> {
+) -> Result<Option<tauri::Url>, String> {
+    if current_url.cannot_be_a_base() {
+        return Ok(None);
+    }
     let preserved_query_pairs: Vec<(String, String)> = current_url
         .query_pairs()
         .filter(|(key, _)| key != "desktopPetOverlayWindow")
@@ -78,7 +84,7 @@ pub(crate) fn build_pet_overlay_window_navigation_url(
             query.append_pair(&key, &value);
         }
     }
-    Ok(next)
+    Ok(Some(next))
 }
 
 pub(crate) fn resolve_pet_overlay_ignore_cursor_events(input_locked: bool) -> bool {
@@ -442,7 +448,9 @@ pub(crate) fn navigate_pet_overlay_window_to_route<R: Runtime>(
     window: &WebviewWindow<R>,
 ) -> Result<(), String> {
     let current_url = window.url().map_err(|error| error.to_string())?;
-    let target_url = build_pet_overlay_window_navigation_url(&current_url)?;
+    let Some(target_url) = build_pet_overlay_window_navigation_url(&current_url)? else {
+        return Ok(());
+    };
     if current_url.as_str() == target_url.as_str() {
         return Ok(());
     }
@@ -564,13 +572,21 @@ mod tests {
             tauri::Url::parse("http://localhost:8081/sessions?serverId=srv-1").expect("valid URL");
 
         let target_url = build_pet_overlay_window_navigation_url(&current_url)
-            .expect("navigation URL should build");
+            .expect("navigation URL should build")
+            .expect("an app URL is navigated to the overlay route");
 
         assert_eq!(target_url.path(), "/desktop/pet-overlay");
         assert_eq!(
             target_url.query(),
             Some("desktopPetOverlayWindow=1&serverId=srv-1"),
         );
+    }
+
+    #[test]
+    fn pet_overlay_navigation_leaves_the_pending_initial_blank_page_alone() {
+        let current_url = tauri::Url::parse("about:blank").expect("valid URL");
+
+        assert_eq!(build_pet_overlay_window_navigation_url(&current_url), Ok(None));
     }
 
     #[test]
