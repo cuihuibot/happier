@@ -496,8 +496,10 @@ pub struct DesktopPetOverlayInteractionResultPayload {
     pub error: Option<String>,
 }
 
+// Async: on Windows, building a webview window inside a synchronous command deadlocks the
+// WebView2 IPC handler (tauri docs, "Create windows in async commands"); these may create the overlay.
 #[tauri::command]
-pub fn sync_desktop_pet_overlay_state<R: Runtime>(
+pub async fn sync_desktop_pet_overlay_state<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, DesktopPetOverlayState>,
     payload: DesktopPetOverlaySyncPayload,
@@ -555,8 +557,10 @@ pub fn desktop_pet_overlay_read_window_state<R: Runtime>(
         .map_err(|_| "DesktopPetOverlayState poisoned".to_string())
 }
 
+// Async: on Windows, building a webview window inside a synchronous command deadlocks the
+// WebView2 IPC handler (tauri docs, "Create windows in async commands"); these may create the overlay.
 #[tauri::command]
-pub fn desktop_pet_overlay_sync_element_metrics<R: Runtime>(
+pub async fn desktop_pet_overlay_sync_element_metrics<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, DesktopPetOverlayState>,
     payload: DesktopPetOverlayMeasuredContentMetricsPayload,
@@ -826,8 +830,10 @@ pub fn desktop_pet_overlay_end_drag_session<R: Runtime>(
     Ok(())
 }
 
+// Async: on Windows, building a webview window inside a synchronous command deadlocks the
+// WebView2 IPC handler (tauri docs, "Create windows in async commands"); these may create the overlay.
 #[tauri::command]
-pub fn desktop_pet_overlay_reset_position<R: Runtime>(
+pub async fn desktop_pet_overlay_reset_position<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, DesktopPetOverlayState>,
     caller_window: WebviewWindow<R>,
