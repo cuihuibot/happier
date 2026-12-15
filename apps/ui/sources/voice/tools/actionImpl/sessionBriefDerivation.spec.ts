@@ -231,6 +231,13 @@ describe('deriveSessionBrief', () => {
     expect(brief.spoken).toBe('Auth refactor is still working on add rate limiting, 1 of 3 todos done. Right now: Write tests.');
   });
 
+  it('reports a finished session that was never opened as finished, not idle', () => {
+    const messages = [user('Check which workstations are free'), agent('Two workstations are free.')];
+    const brief = deriveSessionBrief(input({ messages, lastViewedSeq: null }));
+
+    expect(brief.state).toBe('done_unreviewed');
+  });
+
   it('is idle once the latest result has been viewed', () => {
     const messages = [user('Hi'), agent('All done.')];
     const brief = deriveSessionBrief(input({ messages, lastViewedSeq: 10_000 }));
