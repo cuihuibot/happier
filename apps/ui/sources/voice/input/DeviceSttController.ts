@@ -60,7 +60,7 @@ export function createDeviceSttController(deps: {
   const start = async (sessionId: string) => {
     const microphonePermission = await requestMicrophonePermission();
     if (!microphonePermission.granted) {
-      showMicrophonePermissionDeniedAlert(microphonePermission.canAskAgain);
+      showMicrophonePermissionDeniedAlert(microphonePermission.canAskAgain, microphonePermission.errorName);
       return;
     }
 

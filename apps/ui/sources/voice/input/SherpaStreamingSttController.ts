@@ -233,7 +233,7 @@ export function createSherpaStreamingSttController(deps: {
     const permission = await requestMicrophonePermission();
     if (attempt.cancelled) return;
     if (!permission.granted) {
-      showMicrophonePermissionDeniedAlert(permission.canAskAgain);
+      showMicrophonePermissionDeniedAlert(permission.canAskAgain, permission.errorName);
       return;
     }
 

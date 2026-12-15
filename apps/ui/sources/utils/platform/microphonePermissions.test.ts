@@ -35,6 +35,30 @@ describe('showMicrophonePermissionDeniedAlert', () => {
     });
   });
 
+  it('points the Windows desktop app to Windows microphone privacy settings', async () => {
+    tauriDesktop = true;
+    const ua = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/158.0');
+    const { showMicrophonePermissionDeniedAlert } = await import('./microphonePermissions');
+    showMicrophonePermissionDeniedAlert(false, 'NotAllowedError');
+
+    const [, message, buttons] = alert.mock.calls[0]!;
+    expect(message).toBe('modals.microphoneAccessRequiredWindowsInstructions');
+    (buttons as Array<{ text: string; onPress?: () => void }>).find((b) => b.text === 'modals.openSettings')!.onPress!();
+    expect(invokeTauri).toHaveBeenCalledWith('plugin:opener|open_url', { url: 'ms-settings:privacy-microphone' });
+    ua.mockRestore();
+  });
+
+  it('reports a missing or busy microphone instead of a permission problem on desktop', async () => {
+    tauriDesktop = true;
+    const { showMicrophonePermissionDeniedAlert } = await import('./microphonePermissions');
+    showMicrophonePermissionDeniedAlert(true, 'NotReadableError');
+
+    const [title, , buttons] = alert.mock.calls[0]!;
+    expect(title).toBe('modals.microphoneUnavailableTitle');
+    expect((buttons as Array<{ text: string }>).map((b) => b.text)).toEqual(['common.ok']);
+    expect(invokeTauri).not.toHaveBeenCalled();
+  });
+
   it('keeps browser instructions outside the desktop app', async () => {
     tauriDesktop = false;
     const { showMicrophonePermissionDeniedAlert } = await import('./microphonePermissions');

@@ -6,10 +6,19 @@ import { ensureVoiceForegroundAudioMode } from '@/voice/runtime/voiceAudioMode';
 import { invokeTauri, isTauriDesktop } from '@/utils/platform/tauri';
 
 const MACOS_MICROPHONE_PRIVACY_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
+const WINDOWS_MICROPHONE_PRIVACY_SETTINGS_URL = 'ms-settings:privacy-microphone';
+// getUserMedia failures that mean no usable device rather than a denied permission.
+const MICROPHONE_DEVICE_ERROR_NAMES = new Set(['NotFoundError', 'NotReadableError', 'OverconstrainedError', 'AbortError']);
+
+function isWindowsDesktop(): boolean {
+  return typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent ?? '');
+}
 
 export interface MicrophonePermissionResult {
   granted: boolean;
   canAskAgain?: boolean;
+  /** getUserMedia error name when the web request failed (e.g. NotAllowedError, NotFoundError). */
+  errorName?: string;
 }
 
 /**
@@ -30,7 +39,7 @@ export async function requestMicrophonePermission(): Promise<MicrophonePermissio
       } catch (error: any) {
         // User denied permission or browser doesn't support getUserMedia
         console.error('Web microphone permission denied:', error);
-        return { granted: false, canAskAgain: error.name !== 'NotAllowedError' };
+        return { granted: false, canAskAgain: error.name !== 'NotAllowedError', errorName: typeof error?.name === 'string' ? error.name : undefined };
       }
     } else {
       // iOS and Android: Use expo-audio (SDK 52+)
@@ -82,21 +91,26 @@ export async function checkMicrophonePermission(): Promise<MicrophonePermissionR
 /**
  * Show appropriate error message when permission is denied
  */
-export function showMicrophonePermissionDeniedAlert(canAskAgain: boolean = false) {
+export function showMicrophonePermissionDeniedAlert(canAskAgain: boolean = false, errorName?: string) {
+  if (Platform.OS === 'web' && isTauriDesktop() && errorName && MICROPHONE_DEVICE_ERROR_NAMES.has(errorName)) {
+    Modal.alert(t('modals.microphoneUnavailableTitle'), t('modals.microphoneUnavailableDesktop', { reason: errorName }), [{ text: t('common.ok') }]);
+    return;
+  }
   const title = t('modals.microphoneAccessRequiredTitle');
   const message = canAskAgain
     ? t('modals.microphoneAccessRequiredRequestPermission')
     : t('modals.microphoneAccessRequiredEnableInSettings');
 
   if (Platform.OS === 'web' && isTauriDesktop()) {
-    // The desktop app has no browser site settings; macOS privacy settings own microphone access.
-    Modal.alert(title, t('modals.microphoneAccessRequiredDesktopInstructions'), [
+    // The desktop app has no browser site settings; the OS privacy settings own microphone access.
+    const windows = isWindowsDesktop();
+    Modal.alert(title, t(windows ? 'modals.microphoneAccessRequiredWindowsInstructions' : 'modals.microphoneAccessRequiredDesktopInstructions'), [
       { text: t('common.cancel'), style: 'cancel' },
       {
         text: t('modals.openSettings'),
         onPress: () => {
-          invokeTauri('plugin:opener|open_url', { url: MACOS_MICROPHONE_PRIVACY_SETTINGS_URL }).catch(() => {
-            console.error('Could not open macOS microphone privacy settings');
+          invokeTauri('plugin:opener|open_url', { url: windows ? WINDOWS_MICROPHONE_PRIVACY_SETTINGS_URL : MACOS_MICROPHONE_PRIVACY_SETTINGS_URL }).catch(() => {
+            console.error('Could not open microphone privacy settings');
           });
         },
       },

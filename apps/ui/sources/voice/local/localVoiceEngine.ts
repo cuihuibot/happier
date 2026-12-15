@@ -250,7 +250,7 @@ async function startRecording(sessionId: string): Promise<void> {
   const permission = await requestMicrophonePermission();
   if (epoch !== inputEpoch) return;
   if (!permission.granted) {
-    showMicrophonePermissionDeniedAlert(permission.canAskAgain);
+    showMicrophonePermissionDeniedAlert(permission.canAskAgain, permission.errorName);
     return;
   }
 

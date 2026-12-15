@@ -169,7 +169,7 @@ export async function startRealtimeSession(
                 // Critical for iOS/Android - first session will fail without this
                 const permissionResult = await requestMicrophonePermission();
                 if (!permissionResult.granted) {
-                    showMicrophonePermissionDeniedAlert(permissionResult.canAskAgain);
+                    showMicrophonePermissionDeniedAlert(permissionResult.canAskAgain, permissionResult.errorName);
                     return;
                 }
             }
