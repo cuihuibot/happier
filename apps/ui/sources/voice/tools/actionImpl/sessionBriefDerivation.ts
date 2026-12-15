@@ -436,9 +436,10 @@ export function deriveSessionBrief(input: DeriveSessionBriefInput): SessionBrief
 
   const lastAgentSeq = messageSeq(lastAgentText)
     ?? (messages.length === 0 && input.latestTurnStatus === 'completed' ? input.sessionSeq ?? null : null);
+  // A session that was never opened (for example one another agent started) has no viewed position;
+  // its latest reply is still unreviewed.
   const finishedUnviewed = lastAgentSeq !== null
-    && typeof input.lastViewedSeq === 'number'
-    && lastAgentSeq > input.lastViewedSeq;
+    && (typeof input.lastViewedSeq !== 'number' || lastAgentSeq > input.lastViewedSeq);
 
   const state: SessionBriefState = pendingPermission || pendingQuestion || options.length > 0
     ? 'needs_you'
