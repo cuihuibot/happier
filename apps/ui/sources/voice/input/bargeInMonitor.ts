@@ -3,6 +3,7 @@ import { createBargeInHandoffBuffer } from './bargeInHandoffBuffer';
 import { createBargeInDetector } from './bargeInDetector';
 import { loadSileroVad } from './sileroEndpointDetector';
 import { resampleLinear } from './wavEncoding';
+import { getUserMediaWithDeviceFallback } from './getUserMediaWithDeviceFallback';
 
 const VAD_RATE = 16_000;
 const CHUNK = 512;
@@ -34,9 +35,9 @@ export function startBargeInMonitor(handlers: BargeInHandlers): BargeInMonitor {
   void (async () => {
     const model = await loadSileroVad();
     if (stopped) return;
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    stream = await getUserMediaWithDeviceFallback(
+      { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    );
     if (stopped) return release();
     const Ctor = (globalThis as any).AudioContext ?? (globalThis as any).webkitAudioContext;
     context = new Ctor() as AudioContext;

@@ -3,6 +3,7 @@ import { compactSilence } from './silenceCompaction';
 import { createSileroEndpointDetector, type VadModel } from './sileroEndpointDetector';
 import { createPhraseCutter } from './phraseCutter';
 import type { TurnEndpointPolicy } from './TurnEndpointDetector';
+import { getUserMediaWithDeviceFallback } from './getUserMediaWithDeviceFallback';
 
 const STT_SAMPLE_RATE = 16_000;
 const PROCESSOR_BUFFER_SIZE = 4096;
@@ -107,9 +108,9 @@ export function createWebPcmRecorder(opts?: Readonly<{
       // (Voice Isolation), which strips 2–4 kHz consonant energy and wrecks STT in noisy rooms.
       // The mic is never open during TTS playback (hands-free re-arms after the reply; barge-in stops
       // playback first) and the STT server denoises, so the browser DSP only hurts accuracy here.
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: processed, noiseSuppression: processed, autoGainControl: processed },
-      });
+      stream = await getUserMediaWithDeviceFallback(
+        { channelCount: 1, echoCancellation: processed, noiseSuppression: processed, autoGainControl: processed },
+      );
       try {
         context = new Ctor();
         source = context.createMediaStreamSource(stream);

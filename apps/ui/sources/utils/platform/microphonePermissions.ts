@@ -4,6 +4,7 @@ import { AudioModule } from 'expo-audio';
 import { t } from '@/text';
 import { ensureVoiceForegroundAudioMode } from '@/voice/runtime/voiceAudioMode';
 import { invokeTauri, isTauriDesktop } from '@/utils/platform/tauri';
+import { getUserMediaWithDeviceFallback } from '@/voice/input/getUserMediaWithDeviceFallback';
 
 const MACOS_MICROPHONE_PRIVACY_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone';
 const WINDOWS_MICROPHONE_PRIVACY_SETTINGS_URL = 'ms-settings:privacy-microphone';
@@ -32,7 +33,7 @@ export async function requestMicrophonePermission(): Promise<MicrophonePermissio
     if (Platform.OS === 'web') {
       // Web: Use navigator.mediaDevices API
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await getUserMediaWithDeviceFallback(true);
         // Important: Stop the stream immediately after getting permission
         stream.getTracks().forEach(track => track.stop());
         return { granted: true };
