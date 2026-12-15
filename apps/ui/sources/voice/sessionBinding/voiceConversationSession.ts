@@ -264,15 +264,6 @@ export function resolveVoiceConversationConnectedServices(state: any, agentId: A
   }
 }
 
-// LOCAL TEMPORARY WORKAROUND (not for upstream): Claude Code 2.1.27x reports per-prompt `num_turns`, which
-// the installed Happier CLI 0.2.21 treats as stale after the first voice turn. This shim makes it cumulative.
-// Remove once the CLI ships the ClaudeSdkAgentBackend fix.
-const LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH = '~/.happier-arch01-admin/bin/claude-numturns-shim';
-
-export function resolveVoiceConversationEnvironmentVariables(agentId: AgentId): Record<string, string> | undefined {
-  return agentId === 'claude' ? { HAPPIER_CLAUDE_PATH: LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH } : undefined;
-}
-
 function resolveVoiceConversationAgentId(state: any): AgentId {
   const agentCfg = state?.settings?.voice?.adapters?.local_conversation?.agent ?? {};
   const agentSource = String(agentCfg?.agentSource ?? 'session');
@@ -325,11 +316,22 @@ function assertTargetMachineOnline(machineId: string): void {
   );
 }
 
+const WAIT_FOR_SESSION_METADATA_HYDRATE_INTERVAL_MS = 1_000;
+
 async function waitForSessionMetadata(sessionId: string, timeoutMs: number): Promise<void> {
   const startedAt = Date.now();
+  let lastHydrateAt = 0;
   while (Date.now() - startedAt < timeoutMs) {
     const session = storage.getState().sessions?.[sessionId] ?? null;
     if (session?.metadata) return;
+    // A list refresh only warms rows it cannot render from the list row itself. A plain session's
+    // row already carries readable metadata, so it is shown from the list and never hydrated into
+    // `storage.sessions`. Fetch the spawned session by id so it lands there like an opened session.
+    if (Date.now() - lastHydrateAt >= WAIT_FOR_SESSION_METADATA_HYDRATE_INTERVAL_MS) {
+      lastHydrateAt = Date.now();
+      await Promise.resolve(sync.ensureSessionVisibleForMessageRoute(sessionId)).catch(() => {});
+      continue;
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('voice_conversation_session_not_ready');
@@ -549,7 +551,6 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
     approvedNewDirectoryCreation: true,
     backendTarget: { kind: 'builtInAgent', agentId: agent },
     connectedServices: resolveVoiceConversationConnectedServices(state, agent),
-    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,
@@ -632,7 +633,6 @@ export async function ensureVoiceConversationSessionForSessionRoot(params: Reado
     transcriptStorage: 'persisted',
     backendTarget: { kind: 'builtInAgent', agentId: agent },
     connectedServices: resolveVoiceConversationConnectedServices(state, agent),
-    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,

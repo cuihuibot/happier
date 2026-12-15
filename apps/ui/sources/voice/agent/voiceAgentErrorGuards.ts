@@ -47,11 +47,17 @@ export function isVoiceAgentRpcMethodUnavailable(error: unknown): error is RpcEr
     return typeof error === 'object' && error !== null && isRpcMethodNotAvailableError(error as RpcErrorCarrier);
 }
 
-/** The connection to the voice conversation dropped, so the turn most likely never reached the assistant. */
+/**
+ * The turn most likely never reached the assistant: the connection to the voice conversation dropped,
+ * or the voice process never acknowledged starting the turn.
+ */
 export function isVoiceConnectionDropError(error: unknown): boolean {
     if (isVoiceAgentRpcMethodUnavailable(error)) return true;
+    if ((error as any)?.code === 'VOICE_TURN_STALLED') return true;
     const message = typeof (error as any)?.message === 'string' ? (error as any).message.toLowerCase() : '';
-    return message.includes('socket has been disconnected') || message.includes('transport close');
+    return message.includes('socket has been disconnected')
+        || message.includes('transport close')
+        || message.includes('voice_turn_stalled');
 }
 
 /** A spoken update did not reach the assistant because the connection dropped; the sender may resend it. */
