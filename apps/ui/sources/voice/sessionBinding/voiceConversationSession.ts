@@ -264,15 +264,6 @@ export function resolveVoiceConversationConnectedServices(state: any, agentId: A
   }
 }
 
-// LOCAL TEMPORARY WORKAROUND (not for upstream): Claude Code 2.1.27x reports per-prompt `num_turns`, which
-// the installed Happier CLI 0.2.21 treats as stale after the first voice turn. This shim makes it cumulative.
-// Remove once the CLI ships the ClaudeSdkAgentBackend fix.
-const LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH = '~/.happier-arch01-admin/bin/claude-numturns-shim';
-
-export function resolveVoiceConversationEnvironmentVariables(agentId: AgentId): Record<string, string> | undefined {
-  return agentId === 'claude' ? { HAPPIER_CLAUDE_PATH: LOCAL_CLAUDE_NUM_TURNS_SHIM_PATH } : undefined;
-}
-
 function resolveVoiceConversationAgentId(state: any): AgentId {
   const agentCfg = state?.settings?.voice?.adapters?.local_conversation?.agent ?? {};
   const agentSource = String(agentCfg?.agentSource ?? 'session');
@@ -560,7 +551,6 @@ export async function ensureVoiceConversationSessionForVoiceHome(): Promise<stri
     approvedNewDirectoryCreation: true,
     backendTarget: { kind: 'builtInAgent', agentId: agent },
     connectedServices: resolveVoiceConversationConnectedServices(state, agent),
-    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,
@@ -643,7 +633,6 @@ export async function ensureVoiceConversationSessionForSessionRoot(params: Reado
     transcriptStorage: 'persisted',
     backendTarget: { kind: 'builtInAgent', agentId: agent },
     connectedServices: resolveVoiceConversationConnectedServices(state, agent),
-    environmentVariables: resolveVoiceConversationEnvironmentVariables(agent),
     serverId,
     userAttemptId: spawnAttempt.userAttemptId,
     firstTurnLocalId: spawnAttempt.firstTurnLocalId,
