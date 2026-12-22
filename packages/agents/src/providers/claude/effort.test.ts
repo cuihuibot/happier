@@ -17,6 +17,13 @@ describe('claude effort support', () => {
     expect(isClaudeUltracodeSupportedModelId('claude-fable-5-1')).toBe(true);
     expect(isClaudeUltracodeSupportedModelId('claude-opus-5-5')).toBe(true);
   });
+  it('uses the documented effort controls for Opus 5.6 and Sonnet 5.6', () => {
+    for (const modelId of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+      expect(resolveClaudeEffortLevelsForModelId(modelId)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+      expect(resolveClaudeDefaultEffortLevelForModelId(modelId)).toBe('medium');
+      expect(isClaudeUltracodeSupportedModelId(modelId)).toBe(true);
+    }
+  });
   it('uses the account-catalog effort controls for Fable 5.2 and Haiku 5.5', () => {
     for (const modelId of ['claude-fable-5-2', 'claude-haiku-5-5']) {
       expect(resolveClaudeEffortLevelsForModelId(modelId)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);

@@ -81,7 +81,7 @@ describe('describeEffectiveModelMode', () => {
     it('only shows the custom model note for explicit unknown model ids', () => {
         const known = describeEffectiveModelMode({
             agentType: 'claude',
-            selectedModelId: 'claude-sonnet-4-5',
+            selectedModelId: 'claude-sonnet-5-6',
             metadata: null,
         });
         const custom = describeEffectiveModelMode({
