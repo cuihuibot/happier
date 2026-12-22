@@ -15,10 +15,13 @@ const credentials: Credentials = {
   encryption: { type: 'legacy', secret: new Uint8Array(32) },
 };
 
-function anthropicRecord(token: string): ConnectedServiceCredentialRecordV1 {
+function tokenRecord(
+  token: string,
+  serviceId: ConnectedServiceCredentialRecordV1['serviceId'] = 'anthropic',
+): ConnectedServiceCredentialRecordV1 {
   return {
     v: 1,
-    serviceId: 'anthropic',
+    serviceId,
     profileId: 'selected-account',
     kind: 'token',
     token: { token, providerAccountId: null, providerEmail: null, raw: null },
@@ -155,8 +158,41 @@ describe('resolveClaudeModelProbeTarget', () => {
     })).resolves.toBeNull();
   });
 
+  it('uses a selected Claude subscription setup-token profile as bearer auth', async () => {
+    const record = tokenRecord('setup-token', 'claude-subscription');
+    const api: ConnectedServiceCredentialApi & ConnectedServiceAuthGroupApi = {
+      getAccountEncryptionMode: async () => 'plain',
+      getConnectedServiceCredentialSealed: async () => null,
+      getConnectedServiceCredentialPlain: async () => ({
+        content: { t: 'plain', v: record },
+        revisionSemantics: 'revisioned',
+        credentialRevision: 'csr_abcdefghijklmnopqrstuv',
+      }),
+      listConnectedServiceAuthGroups: async () => [],
+      getConnectedServiceAuthGroup: async () => null,
+    };
+
+    const target = await resolveClaudeModelProbeTarget({ timeoutMs: 5_000,
+      credentials,
+      connectedServices: {
+        v: 1,
+        bindingsByServiceId: {
+          'claude-subscription': {
+            source: 'connected',
+            selection: 'profile',
+            profileId: 'selected-account',
+          },
+        },
+      },
+      processEnv: { ANTHROPIC_API_KEY: 'wrong-ambient-key' },
+      createCredentialApi: () => api,
+    });
+
+    expect(target?.credential).toEqual({ kind: 'bearer', value: 'setup-token' });
+  });
+
   it('uses the selected connected Anthropic account instead of ambient auth', async () => {
-    const record = anthropicRecord('selected-api-key');
+    const record = tokenRecord('selected-api-key');
     const api: ConnectedServiceCredentialApi & ConnectedServiceAuthGroupApi = {
       getAccountEncryptionMode: async () => 'plain',
       getConnectedServiceCredentialSealed: async () => null,

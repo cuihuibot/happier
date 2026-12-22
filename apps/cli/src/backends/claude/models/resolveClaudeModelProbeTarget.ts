@@ -108,7 +108,10 @@ function projectConnectedCredential(
   if (serviceId === 'anthropic') {
     return record.kind === 'token' ? { kind: 'api_key', value: record.token.token } : null;
   }
-  return record.kind === 'oauth' ? { kind: 'bearer', value: record.oauth.accessToken } : null;
+  // A Claude subscription profile is either an OAuth login or a long-lived setup-token; both are
+  // the bearer access token the session runtime materializes for Claude Code.
+  if (record.kind === 'oauth') return { kind: 'bearer', value: record.oauth.accessToken };
+  return record.kind === 'token' ? { kind: 'bearer', value: record.token.token } : null;
 }
 
 type ConnectedServiceReadApi = ConnectedServiceCredentialApi & ConnectedServiceAuthGroupApi;
