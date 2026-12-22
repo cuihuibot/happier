@@ -75,6 +75,10 @@ describe('resolveClaudeContextWindowTokensForModelId', () => {
   });
 
   it('resolves 1M for always-1M models even with a BASE id (Unified hook/JSONL model is the base id)', () => {
+    expect(resolveClaudeContextWindowTokensForModelId('claude-opus-5-6')).toBe(1_000_000);
+    expect(resolveClaudeContextWindowTokensForModelId('claude-sonnet-5-6')).toBe(1_000_000);
+    expect(isClaude1mAlwaysOnModelId('claude-opus-5-6')).toBe(true);
+    expect(isClaude1mAlwaysOnModelId('claude-sonnet-5-6')).toBe(true);
     expect(resolveClaudeContextWindowTokensForModelId('claude-fable-5-1')).toBe(1_000_000);
     expect(resolveClaudeContextWindowTokensForModelId('claude-opus-5-5')).toBe(1_000_000);
     expect(resolveClaudeContextWindowTokensForModelId('claude-fable-5')).toBe(1_000_000);

@@ -17,7 +17,7 @@ describe('agent model config', () => {
 
   it('keeps the flagship Claude default pointing at a real catalog model', () => {
     const claudeModels = getAgentStaticModels('claude');
-    expect(CURRENT_FLAGSHIP_CLAUDE_MODEL_ID).toBe('claude-opus-5-5');
+    expect(CURRENT_FLAGSHIP_CLAUDE_MODEL_ID).toBe('claude-opus-5-6');
     expect(claudeModels.some((model) => model.id === CURRENT_FLAGSHIP_CLAUDE_MODEL_ID)).toBe(true);
   });
 
@@ -29,9 +29,11 @@ describe('agent model config', () => {
 
     expect(claude.staticModels?.slice(0, 3)).toMatchObject([
       { id: 'claude-fable-5-2', name: 'Fable 5.2', contextWindowTokens: 1_000_000 },
-      { id: 'claude-fable-5-1', name: 'Fable 5.1', contextWindowTokens: 1_000_000 },
-      { id: 'claude-opus-5-5', name: 'Opus 5.5', contextWindowTokens: 1_000_000 },
+      { id: 'claude-opus-5-6', name: 'Opus 5.6', description: expect.any(String), contextWindowTokens: 1_000_000 },
+      { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6', description: expect.any(String), contextWindowTokens: 1_000_000 },
     ]);
+    // Retired by Anthropic (outside Bedrock) and absent from the account Models API.
+    expect(claude.staticModels?.some((model) => model.id === 'claude-sonnet-4-5')).toBe(false);
 
     expect(claude.staticModels?.find((model) => model.id === 'claude-haiku-5-5')).toMatchObject({
       id: 'claude-haiku-5-5',
@@ -157,7 +159,7 @@ describe('agent model config', () => {
     const optionIdsFor = (modelId: string): string[] =>
       claudeModels.find((model) => model.id === modelId)?.modelOptions?.map((option) => option.id) ?? [];
 
-    for (const modelId of ['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-fable-5', 'claude-opus-4-8', 'claude-opus-4-7']) {
+    for (const modelId of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-fable-5', 'claude-opus-4-8', 'claude-opus-4-7']) {
       expect(optionIdsFor(modelId)).toContain('ultracode');
       const ultracode = claudeModels
         .find((model) => model.id === modelId)?.modelOptions?.find((option) => option.id === 'ultracode');
